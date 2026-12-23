@@ -4,7 +4,7 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const tar = require('tar');
 
@@ -16,6 +16,9 @@ const { expect } = chai;
 
 // A file this test's user cannot own, and so is never fluxd's here.
 const ROOTS_FILE = '/etc/passwd';
+
+// Builds a named pipe to refuse.
+require('./realCommands').runsPrograms(__filename, ['mkfifo']);
 
 describe('fluxdFiles tests', () => {
   let dir;
@@ -156,10 +159,8 @@ describe('fluxdFiles tests', () => {
       const found = {};
       await tar.list({
         file: out,
-        onReadEntry: (entry) => {
-          const chunks = [];
-          entry.on('data', (chunk) => chunks.push(chunk));
-          entry.on('end', () => { found[entry.path] = entry.type === 'File' ? Buffer.concat(chunks) : entry.type; });
+        onEntry: async (entry) => {
+          found[entry.path] = entry.type === 'File' ? Buffer.from(await entry.bytes()) : entry.type;
         },
       });
       return found;
@@ -182,7 +183,7 @@ describe('fluxdFiles tests', () => {
       const order = [];
       const out = path.join(dir, 'archive.tar');
       await fs.writeFile(out, await archive(base, uid));
-      await tar.list({ file: out, onReadEntry: (entry) => order.push(entry.path) });
+      await tar.list({ file: out, onEntry: (entry) => order.push(entry.path) });
       expect(order.filter((p) => folders.includes(p.slice(0, -1)))).to.eql(['determ_zelnodes/', 'chainstate/', 'blocks/']);
     });
 

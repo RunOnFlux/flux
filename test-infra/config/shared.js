@@ -2,7 +2,9 @@ module.exports = {
   testEventStream: true,
   logConsole: true,
   fluxTeamFluxID: '19J4Ef396goaQhrqgNLTFvtCXYqjFAx2Js',
-  daemon: { host: '25.192.0.3' },
+  // The silence a node takes as announcements having stopped is four of the
+  // ticker's blocks, as production's is four of the chain's.
+  daemon: { host: '25.192.0.3', subscriptions: { silenceThresholdMs: 20000 } },
   benchmark: { host: '25.192.0.3' },
   // upnpService builds its client at module load, and with no gateway URL the client
   // discovers one by SSDP - every node multicasting to 239.255.255.250:1900 for the life of
@@ -56,7 +58,6 @@ module.exports = {
     // (production is minutes-scale). Suites that exercise the stale/expiry
     // removal flows override these per-env to fast values.
     daemonStaleMs: 300000,
-    daemonExpiredMs: 600000,
   },
   // Under the stub's 5 s block, as production's 25 s is under its 30 s block, so the
   // list refreshes on every block (coupled-knobs.js assertListRefreshesEveryBlock).
@@ -138,7 +139,6 @@ module.exports = {
     availabilityRecheckMs: 20000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
-    publicIpAsksBeforeDos: 8,
     maxAppsPerNode: 200,
     blocksLasting: 22000,
     newMinBlocksAllowance: 100,
@@ -173,7 +173,8 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 3,
-    hashSyncFallbackRecheckBlocks: 10,
+    // A fleet of five holds four peers: production's 5 is never reached here.
+    hashSyncReachedBeforeBackoff: 2,
     // A peer that sends nothing for this long during a bulk fetch is abandoned. Production waits
     // 120 s, which covers the first byte of the whole-log route; a harness peer builds that answer
     // from a few thousand messages, and a suite waiting out a silent peer waits this long.
@@ -204,9 +205,12 @@ module.exports = {
     // appConstants derives that from this number, so compressing this one
     // compresses both and the ratio between them - how many announcements a
     // node may miss before its apps look gone - is structural rather than a
-    // pairing this file has to hold. 63s gives a 30s announce, the value this
-    // file used to carry by hand.
+    // pairing this file has to hold. With lapseMarginS, 63s gives a 29s announce.
     locationTtlS: 63,
+    // How long an announcement takes to reach every node: not compressed, it is
+    // real work. It reaches a harness fleet in under a second
+    // (coupled-knobs DEPARTURE_ANNOUNCE_MS).
+    lapseMarginS: 2,
     // NOT the announce ratio, deliberately. What locationTtlS is coupled to is
     // a compressed clock; what this is measured across is a NODE BOOT, and the
     // harness does not compress boots. Measured on cindy under a MAXN=6 gate: a
@@ -218,7 +222,7 @@ module.exports = {
     // comfortably above the 16s drift, comfortably below locationTtlS's 63s so
     // the ordering holds and a clean shutdown still gets a grace the running
     // expiry does not pre-empt. coupled-knobs.js asserts both ends.
-    sigtermExpiryS: 30,
+    absenceGraceS: 30,
     // NOT compressed, and not compressible by a ratio. What this must outlive is
     // an install, and the harness does not compress installs - they are real
     // image pulls and real container starts. The suites' own budgets say so:
@@ -251,8 +255,10 @@ module.exports = {
     spawnReconfirmDelayMs: 30000,
     globalCmdDelayMs: 100,
     discoveryAutostart: false,
-    discoveryRetryMs: 5000,
-    discoveryFailRetryMs: 5000,
+    // Compressed by absenceGraceS's factor (420 s to 30 s): the grace spans as many
+    // passes as in production (coupled-knobs assertGraceSpansDiscovery).
+    discoveryRetryMs: 4286,
+    discoveryFailRetryMs: 8572,
     connectionBackoffMs: [2000, 5000, 10000, 15000],
     nodeMonitorIntervalMs: 10000,
     spawnDeferrals: {
@@ -270,29 +276,8 @@ module.exports = {
       domainShareMs: { enterprise: 600000, standard: 600000 },
     },
     spawnDelayMultiplier: 0.002,
+    // 1:1 with the ticker's block, as production's is with a 30 s block.
     daemonInfoIntervalMs: 5000,
-    // The poll is NOT how often the chain is asked - pollForNewBlocks reads a
-    // height cached by daemonServiceMiscRpcs and refreshed on its own
-    // daemonInfoIntervalMs timer. It is the rate at which the node works
-    // through blocks once it knows it is behind, and its share of the
-    // tip-refresh window is what decides whether a block is still the tip when
-    // it is processed - which is what gates every maintenance pass hung off
-    // block processing.
-    //
-    // Both clocks are already 1:1 with block time at either scale - 30s/30s in
-    // production, 5s/5s here - so one block arrives per window either way. What
-    // has to hold is the poll's share of that window:
-    //
-    //   production   5000 / 30000  =  16.7%
-    //   here          833 /  5000  =  16.7%
-    //
-    // 250ms was three times MORE forgiving than production, which is the wrong
-    // direction: a node too slow to clear a window's block, so blocks bunch and
-    // maintenance is skipped, is a production failure the harness would never
-    // show. Suite 55 hit that failure twice and it was read as a harness
-    // artefact; making the harness faster until it stops happening is the same
-    // move one layer down. Measured at 4.8s a block at the old hardcoded 5000,
-    // which was poll-dominated - a block sat unnoticed for a whole window.
     // How many blocks between runs of the give-up pass, which is what suites
     // waiting on a surplus trim, an expiry or a reinstall actually wait for.
     // Production's 11 costs 44 blocks a firing once speedMultiplier is applied,
@@ -304,7 +289,6 @@ module.exports = {
     // longer holds.
     removeFluxAppsPeriod: 4,
     explorerPollIntervalMs: 833,
-    explorerSyncRetryMs: 5000,
     explorerDeepRestoreBlocks: 0,
     imageUpdateCheckIntervalMs: 5000,
     imageUpdateInitialDelayMinMs: 1000,
@@ -319,13 +303,6 @@ module.exports = {
     // the one ahead takes to commit: production's six, at this fleet's cycle.
     // Suites wait on election decisions, never on this.
     masterSlaveStaggerMs: 18000,
-    installation: { probability: 100, delay: 5 },
-    removal: { probability: 25, delay: 5 },
-    // 1 = every pass. `Math.floor(Math.random() * probability) === 0` gates the
-    // reinstall of an app whose on-chain spec has changed; production spreads
-    // that over the fleet at 50% so a spec change does not restart every
-    // instance at once. A suite has one app and a bounded wait, and nothing here
-    // has an obsolete spec unless a suite deliberately made one.
-    redeploy: { probability: 1, composedDelay: 1 },
+    installation: { delay: 5 },
   },
 };

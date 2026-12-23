@@ -88,7 +88,7 @@ describe('a network link joins apps of one owner', function () {
       // The boot test keeps FluxOS down while it stops the apps; the node's location records
       // outlive that at production's lifetime, as they outlive a reboot.
       configOverrides: {
-        fluxapps: { sigtermExpiryS: PRODUCTION.sigtermExpiryS, locationTtlS: PRODUCTION.locationTtlS },
+        fluxapps: { absenceGraceS: PRODUCTION.absenceGraceS, locationTtlS: PRODUCTION.locationTtlS },
       },
     });
     await bootAndPeer(env);

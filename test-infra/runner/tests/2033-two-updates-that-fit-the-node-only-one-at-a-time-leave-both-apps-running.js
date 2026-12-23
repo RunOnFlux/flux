@@ -7,8 +7,8 @@
  * Node 2 (client index 1) is a cumulus node with 25 GB left for apps (240 GB disk,
  * 228 usable, 203 reserved), and runs two apps, alpha and beta, each one component
  * of 5 GB (7 GB counted, with the 2 GB a volume carries). Updates give both 15 GB.
- * Either fits alone: 15 against 25 less the other app's 7. Together they do not:
- * once one is counted at 17, the other's 15 has 8. Both updates are held at
+ * Either fits alone: 17 against 25 less the other app's 7. Together they do not:
+ * once one is counted at 17, the other's 17 has 8. Both updates are held at
  * update:afterTeardown, so each that gets as far as taking its component down is
  * held there. One is held and the other declined, its component running in the
  * container it had; released, the held one is applied, and both apps run.

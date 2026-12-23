@@ -7,7 +7,9 @@ const proxyquire = require('proxyquire').noCallThru();
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 const eventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const folderStates = require('../../ZelBack/src/services/appMonitoring/folderStates');
-const { folderStates: folderStateMap } = require('../../ZelBack/src/services/utils/globalState');
+const globalStateModule = require('../../ZelBack/src/services/utils/globalState');
+
+const { folderStates: folderStateMap } = globalStateModule;
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 
 // Create mocks for all dependencies
@@ -168,6 +170,8 @@ const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/sy
 
 describe('syncthingMonitor tests', () => {
   beforeEach(() => {
+    // Every pass waits for the local database to answer.
+    globalStateModule.localDatabase.open('test');
     appsRuntimeStateMock.isRestoreUnfinished.reset();
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();
@@ -633,6 +637,34 @@ describe('syncthingMonitor tests', () => {
       sinon.assert.calledWith(demote, 'testapp');
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
       sinon.assert.callOrder(demote, appReconcilerMock.setControllerDesired);
+      demote.restore();
+    });
+
+    it('leaves a folder whose volume FluxOS is shrinking for a later pass, neither demoted nor held', async () => {
+      mockInstalledAppsFn.resolves({
+        status: 'success',
+        data: [{ name: 'testapp', version: 3, containerData: 'g:/appdata' }],
+      });
+      syncthingEventsConsumerMock.mountVerifyPendingIds.returns(['testapp']);
+      syncthingFolderStateMachineMock.verifyFolderMountSafety.resolves({ isSafe: false, isMounted: false, reason: 'empty_unmounted_directory' });
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.resolves({ isSafe: false, isMounted: false, reason: 'empty_unmounted_directory' });
+      volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_reshaping' });
+      syncthingServiceMock.getConfigFolders.resolves([{ id: 'testapp', path: '/apps/testapp', type: 'sendreceive' }]);
+      syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
+      syncthingMonitorHelpersMock.requiresSyncing.returns(true);
+      const demote = sinon.spy(primaryRole, 'demoteForSafety');
+
+      monitorControl = syncthingMonitor.syncthingApps(
+        mockState,
+        mockInstalledAppsFn,
+        mockGetGlobalStateFn,
+      );
+      await clock.tickAsync(100);
+
+      sinon.assert.calledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp');
+      sinon.assert.notCalled(demote);
+      sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
+      sinon.assert.neverCalledWith(syncthingEventsConsumerMock.resolveMountVerify, 'testapp');
       demote.restore();
     });
 

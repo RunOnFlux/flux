@@ -1,6 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
-const fs = require('fs');
+const { memoryFs } = require('./memoryFs');
 const os = require('os');
 const path = require('path');
 const config = require('config');
@@ -12,6 +12,9 @@ const hostStallService = require('../../ZelBack/src/services/hostStallService');
 const { stuckIntervals, readIntervalMs } = config.hostStall;
 
 describe('hostStallService tests', () => {
+  // The fake /proc and the kept state, in memory: a reading reads and writes them
+  // through `files`, as it does the real ones through fs.promises.
+  let fs;
   let procRoot;
   let paths;
 
@@ -70,12 +73,13 @@ describe('hostStallService tests', () => {
   };
 
   beforeEach(() => {
+    fs = memoryFs();
     procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hoststall-'));
     // FluxOS may follow its own ns/ link; another account's, it may not
     fs.mkdirSync(path.join(procRoot, 'self', 'ns'), { recursive: true });
     fs.symlinkSync('pid:[4026531836]', path.join(procRoot, 'self', 'ns', 'pid'));
     fs.writeFileSync(path.join(procRoot, 'self', 'status'), 'Name:\tnode\nNSpid:\t4242\n');
-    paths = { procRoot, stateFile: path.join(procRoot, 'flux-host-stall.json') };
+    paths = { procRoot, stateFile: path.join(procRoot, 'flux-host-stall.json'), files: fs.promises };
     setUptime(1000000);
   });
 

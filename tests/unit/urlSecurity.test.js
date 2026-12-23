@@ -4,7 +4,7 @@ const net = require('net');
 const { once } = require('events');
 const axios = require('axios');
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const proxyquire = require('proxyquire');
 
 chai.use(chaiAsPromised);

@@ -51,6 +51,7 @@ describe('appInstaller tests', () => {
   // The same stub map the default instance is built from, so a test that needs one
   // more seam spreads it rather than restating eighty lines of it.
   let baseStubs;
+  let swapPoolStub;
   let verificationHelperStub;
   let messageHelperStub;
   let dbHelperStub;
@@ -159,7 +160,10 @@ describe('appInstaller tests', () => {
     };
 
     // Proxy require
+    swapPoolStub = { reconcile: sinon.stub().resolves() };
+
     baseStubs = {
+      './appSwapPoolService': swapPoolStub,
       './appTestRun': testRunStub(),
       '../appManagement/appPlacements': appPlacementsStub,
       config: configStub,
@@ -490,6 +494,37 @@ describe('appInstaller tests', () => {
       });
     });
 
+    it('creates a container without a swap pool pass of its own', async () => {
+      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() });
+      const { appDockerCreate } = baseStubs['../dockerService'];
+      appDockerCreate.resetHistory();
+      const spec = {
+        name: 'web', repotag: 'a/b:1', containerData: 'r:/data', ports: [], domains: [], environmentParameters: [], commands: [],
+      };
+
+      await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: false });
+
+      sinon.assert.calledOnce(appDockerCreate);
+      sinon.assert.notCalled(swapPoolStub.reconcile);
+    });
+
+    it('creates a container without a swap pool pass of its own, on a hard install', async () => {
+      const installer = softInstaller(
+        { ensureMountPathsExist: sinon.stub().resolves(), verifyAppVolumeMount: sinon.stub().resolves() },
+        { ensureStignoreCovers: sinon.stub().resolves() },
+      );
+      const { appDockerCreate } = baseStubs['../dockerService'];
+      appDockerCreate.resetHistory();
+      const spec = {
+        name: 'web', repotag: 'a/b:1', containerData: 'r:/data', ports: [], domains: [], environmentParameters: [], commands: [],
+      };
+
+      await installer.installApplicationHard(spec, 'myapp', true, null, { name: 'myapp', version: 8, compose: [spec] }, true);
+
+      sinon.assert.calledOnce(appDockerCreate);
+      sinon.assert.notCalled(swapPoolStub.reconcile);
+    });
+
     it('asserts the ignore policy before the directory is created', async () => {
       const { ensureStignoreCovers, ensureMountPathsExist } = await drive('r:/data|ml:cache:/cache');
 
@@ -515,6 +550,21 @@ describe('appInstaller tests', () => {
   });
 
   describe('checkAppRequirements', () => {
+    it('reserves the room it checks for an operation about to take the app down', async () => {
+      const appSpecs = { name: 'testapp' };
+
+      await appInstaller.checkAppRequirements(appSpecs, false, false, false, { replacing: 'testapp' });
+
+      sinon.assert.calledOnceWithExactly(hwRequirementsStub.admitApp, appSpecs);
+      sinon.assert.notCalled(hwRequirementsStub.checkAppHWRequirements);
+    });
+
+    it('reserves nothing for an app that is not installed', async () => {
+      await appInstaller.checkAppRequirements({ name: 'testapp' });
+
+      sinon.assert.notCalled(hwRequirementsStub.admitApp);
+    });
+
     it('should check all hardware requirements', async () => {
       const appSpecs = {
         name: 'testapp',
@@ -1664,6 +1714,7 @@ describe('appInstaller tests', () => {
     function buildFailingInstaller(removeAppLocallyStub, {
       failBeforeRow = false, alreadyInstalled = false, signBroadcast = sinon.stub().resolves(), sendToAll = sinon.stub().resolves(), storeSignedAppInstallingErrorBroadcast = sinon.stub().resolves(), volumeError = new Error('volume creation failed'),
       dockerService = makeDockerServiceStub(),
+      swapPool = { reconcile: sinon.stub().resolves() }, createAppVolume = sinon.stub().rejects(volumeError),
     } = {}) {
       const dbHelperStubLocal = {
         databaseConnection: sinon.stub().returns({ db: () => ({ collection: () => ({}) }) }),
@@ -1722,8 +1773,9 @@ describe('appInstaller tests', () => {
         './advancedWorkflows': {
           // The volume is built after the row, so this is the failure a real
           // placement has: the app is claimed, then the install gives up.
-          createAppVolume: sinon.stub().rejects(volumeError),
+          createAppVolume,
         },
+        './appSwapPoolService': swapPool,
         '../fluxCommunicationMessagesSender': {
           broadcastMessageToOutgoing: sinon.stub().resolves(),
           broadcastMessageToIncoming: sinon.stub().resolves(),
@@ -1783,6 +1835,26 @@ describe('appInstaller tests', () => {
         },
       });
     }
+
+    it('covers the swap pool once it has written the app\'s row, before it builds the app\'s volume', async () => {
+      const swapPool = { reconcile: sinon.stub().resolves() };
+      const createAppVolume = sinon.stub().rejects(new Error('volume creation failed'));
+      const installer = buildFailingInstaller(sinon.stub().resolves(), { swapPool, createAppVolume });
+
+      await installer.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() });
+
+      sinon.assert.calledOnce(swapPool.reconcile);
+      sinon.assert.callOrder(swapPool.reconcile, createAppVolume);
+    });
+
+    it('admits a first install as one, so the swap pool\'s disk beyond what is paid is counted', async () => {
+      const installer = buildFailingInstaller(sinon.stub().resolves(), { dockerService: makeDockerServiceStub() });
+      hwRequirementsStub.admitApp.rejects(new Error('Insufficient space on Flux Node to spawn an application'));
+
+      await installer.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() });
+
+      sinon.assert.calledWithExactly(hwRequirementsStub.admitApp, sinon.match({ name: appSpec.name }), { newInstall: true });
+    });
 
     it('declines, touching nothing, an app the node has no room for', async () => {
       const removeAppLocallyStub = sinon.stub().resolves();
@@ -2285,6 +2357,26 @@ describe('appInstaller tests', () => {
       });
     });
 
+    it('tells of an app it installed once the install no longer holds it, and of none it did not install', async () => {
+      const held = [];
+      const onInstalled = sinon.stub().callsFake((name) => held.push(operationRegistry.isHeld(name)));
+      const installer = buildSucceedingInstaller();
+      installer.setOnInstalled(onInstalled);
+      const response = () => ({ write: sinon.stub(), end: sinon.stub() });
+
+      expect(await installer.registerAppLocally(appSpec, false, response())).to.equal(InstallOutcome.INSTALLED);
+      sinon.assert.calledOnceWithExactly(onInstalled, appSpec.name);
+      expect(held).to.deep.equal([false]);
+
+      const token = operationRegistry.acquire(appSpec.name, 'backup', 'test');
+      try {
+        expect(await installer.registerAppLocally(appSpec, false, response(), false, { wait: false })).to.equal(InstallOutcome.BUSY);
+      } finally {
+        operationRegistry.release(appSpec.name, token);
+      }
+      sinon.assert.calledOnce(onInstalled);
+    });
+
     it('runs the post-install broadcast only after releasing its port claims', async () => {
       // The announcement runs for as long as a broadcast cycle takes, and another
       // install waits on a port this install claims, so the claims are released
@@ -2311,6 +2403,7 @@ describe('appInstaller tests', () => {
     let appInstallerPorts;
     let firewallStub;
     let upnpStub;
+    let upnpdStub;
     let reconcilerStub;
     let logStub;
 
@@ -2321,9 +2414,11 @@ describe('appInstaller tests', () => {
         allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
       };
       upnpStub = { isUPNP: sinon.stub().returns(true) };
+      upnpdStub = { whenUpnpKnown: sinon.stub().resolves() };
       reconcilerStub = { want: sinon.stub().resolves(MAPPED), declare: sinon.stub().resolves() };
       logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
       appInstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
+        '../upnpd': upnpdStub,
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         '../fluxNetworkHelper': firewallStub,
@@ -2335,6 +2430,20 @@ describe('appInstaller tests', () => {
 
     afterEach(() => {
       sinon.restore();
+    });
+
+    it('maps nothing until the node knows whether it maps its ports through UPnP', async () => {
+      let known;
+      upnpdStub.whenUpnpKnown.returns(new Promise((resolve) => { known = resolve; }));
+
+      const setup = appInstallerPorts.setupApplicationPorts({ ports: [31000] }, 'myapp', false, null);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      sinon.assert.notCalled(upnpStub.isUPNP);
+      sinon.assert.notCalled(reconcilerStub.want);
+      known();
+      await setup;
+      expect(reconcilerStub.want.calledWith(31000, 'Flux_App_myapp')).to.be.true;
     });
 
     it('maps app ports on the router and opens them in the host firewall', async () => {

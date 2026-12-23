@@ -18,14 +18,16 @@ jobs:
   # credential is held by whoever can land a workflow change on any branch here, who can already get
   # a hash listed by pushing -- the same trust boundary, not a defence against it.
   # NEW_HASH rides along as a tripwire the signer checks against its own computation -- a mismatch
-  # is a red signing run, never a listed value. Forks publish nothing.
+  # is a red signing run, never a listed value. Forks, and Dependabot pushing its own branches,
+  # publish nothing: GitHub runs neither with this repository's secrets. A Dependabot branch changes
+  # no ZelBack file, so its hash is its base commit's.
   #
   # Its own job, deliberately: the hash describes a checkout nothing else has touched, and a
   # publication failure (fluxhashes unavailable, token expired) stays a red publish job instead of
   # blocking the test suite.
   publish:
     runs-on: ubuntu-22.04
-    if: github.repository == 'RunOnFlux/flux'
+    if: github.repository == 'RunOnFlux/flux' && !(github.actor == 'dependabot[bot]' && startsWith(github.ref_name, 'dependabot/'))
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -67,6 +69,35 @@ jobs:
             -f "inputs[ref_type]=${GITHUB_REF_TYPE}" \
             -f "inputs[claimed_hash]=${NEW_HASH}"
 
+  # Installs the way a node installs (scripts off, then secp256k1 rebuilt) on the oldest
+  # distributions the network runs, on both CPU architectures, and loads every native module.
+  native-modules:
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ['debian:12', 'ubuntu:22.04']
+    env:
+      NODE_VERSION: 24.14.1
+    steps:
+      - name: Install Node.js and build tools
+        run: |
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq curl xz-utils ca-certificates git build-essential python3
+          ARCH=$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${ARCH}.tar.xz" | tar -xJ -C /opt
+          echo "/opt/node-v${NODE_VERSION}-linux-${ARCH}/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - name: Install as a node does
+        run: npm install --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm rebuild secp256k1
+      - name: Load the native modules
+        run: node scripts/check-native-modules.js
+
   build:
     runs-on: ${{ matrix.os }}
     # id-token lets the Codecov upload prove which repository and run it comes from.
@@ -97,8 +128,8 @@ jobs:
         run: |
           node -v
           npm -v
-      - name: npm install
-        run: npm i
+      - name: npm ci
+        run: npm ci
       - name: configure
         run: npm run ciconfig
       - name: prebuild

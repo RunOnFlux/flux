@@ -142,7 +142,8 @@ async function sweep() {
  * The bind mounts of one component, each on a directory or file of its own
  * under the run's directory, laid out as an installed app's volumes are: a
  * component's mounts under its name, and a reference to another component's
- * storage on that component's.
+ * storage on that component's. Each is mode 777, as a real install makes it:
+ * the container's user is seldom FluxOS's.
  * @param {object} component
  * @param {object[]} components Every component of the app, in compose order.
  * @param {object} appSpecs The app's specification.
@@ -167,6 +168,8 @@ async function mountsFor(component, components, appSpecs, runDir) {
       // eslint-disable-next-line no-await-in-loop
       await fs.mkdir(source, { recursive: true });
     }
+    // eslint-disable-next-line no-await-in-loop
+    await fs.chmod(source, 0o777);
     mounts.push({ Type: 'bind', Source: source, Target: mount.containerPath });
   }
   return mounts;

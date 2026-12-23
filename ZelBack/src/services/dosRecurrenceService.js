@@ -2,6 +2,7 @@ const config = require('config');
 const log = require('../lib/log');
 const dbHelper = require('./dbHelper');
 const nodeDosState = require('./nodeDosState');
+const nodeConfirmationService = require('./nodeConfirmationService');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
 const {
@@ -24,6 +25,10 @@ const {
 // on purpose (residential, tampering, a version floor, a second machine on the
 // collateral, a misconfigured fluxd, the IP change limit) is not one: it ends
 // when its condition does, and repeating it says nothing about the node failing.
+//
+// Back in service is out of DOS and confirmed by fluxd. A node that left DOS off
+// the network (expired, or held past its confirmation) is back once fluxd
+// confirms it again, so its quarantine runs while it can take apps.
 //
 // The lengths are config.dosRecurrence's, in blocks (utils/blockWindowHolds).
 const WINDOW_BLOCKS = config.dosRecurrence.windowBlocks;
@@ -185,11 +190,12 @@ function onEntered() {
 }
 
 /**
- * The node is back in service: after an episode it counted, it takes no new apps
- * for the quarantine.
+ * The node is back in service, out of DOS and confirmed: after an episode it
+ * counted, it takes no new apps for the quarantine.
  * @returns {Promise<object|undefined>}
  */
-function onCleared() {
+function onBackInService() {
+  if (nodeDosState.isNodeDos() || !nodeConfirmationService.isConfirmed()) return Promise.resolve();
   return pass((state, height) => (state.awaitingExit ? {
     ...state,
     awaitingExit: false,
@@ -206,8 +212,8 @@ fluxEventBus.snapshot('dosRecurrence', () => ({ judgedHeight, record }));
  * Restores the record and the holds it states, then follows the node's DOS
  * state and the chain. A DOS standing before this starts is not counted: it
  * cannot be told apart from one this node was already in before a restart.
- * A counted episode still awaiting its exit, on a node not in DOS when this
- * starts, takes its exit here and its quarantine starts. This runs before the
+ * A counted episode still awaiting its exit takes it here when the node is back
+ * in service, or when it next is, and its quarantine starts. This runs before the
  * node's checks do, so a failure that persists across the restart is counted
  * again as a new episode once a check takes the node out.
  * @returns {Promise<void>}
@@ -219,13 +225,14 @@ async function start() {
   // out of service, so it is never one either.
   holdBy(record);
   stopListening = [
-    nodeDosState.onNodeDos(() => {
-      if (outOnFailure()) onEntered();
+    nodeDosState.clearOfDos.onChange((clear) => {
+      if (clear) onBackInService();
+      else if (outOnFailure()) onEntered();
     }),
-    nodeDosState.onNodeDosCleared(() => { onCleared(); }),
+    nodeConfirmationService.confirmed.onChange((confirmed) => { if (confirmed) onBackInService(); }),
     rule.watch((error) => log.error(`dosRecurrence - ${error.message}`)),
   ];
-  if (record.awaitingExit && !nodeDosState.isNodeDos()) await onCleared();
+  if (record.awaitingExit) await onBackInService();
 }
 
 /**

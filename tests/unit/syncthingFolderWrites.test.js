@@ -283,6 +283,11 @@ describe('syncthing folder writes', () => {
   });
 
   describe('one write at a time per folder', () => {
+    // The scans that cover a type change fail, as against a syncthing that cannot be asked.
+    beforeEach(() => {
+      sinon.stub(syncthingService, 'scanFolder').rejects(new Error('syncthing is not asked in a unit test'));
+    });
+
     it('sends a second write to a folder only once the first has ended', async () => {
       const first = heldWrite();
       const adjust = sinon.stub(syncthingService, 'adjustConfigFolders');
@@ -623,6 +628,11 @@ describe('syncthing folder writes', () => {
   });
 
   describe('the types it records', () => {
+    // The scans that cover a type change fail, as against a syncthing that cannot be asked.
+    beforeEach(() => {
+      sinon.stub(syncthingService, 'scanFolder').rejects(new Error('syncthing is not asked in a unit test'));
+    });
+
     it('publishes a folder turning writable once, and tells peers it is writable', async () => {
       const publish = sinon.stub(fluxEventBus, 'publish');
       sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });

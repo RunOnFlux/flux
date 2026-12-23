@@ -12,19 +12,16 @@
 
 const fs = require('node:fs');
 const nodePath = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const { expect } = require('chai');
 const espree = require('espree');
 
 const { Privilege, APP_SCOPED } = require('../../ZelBack/src/services/utils/privileges');
+const { sourceFiles } = require('./sourceFiles');
 
 const ROOT = nodePath.join(__dirname, '../..');
 const MEMBERS = new Set(Object.keys(Privilege));
 const SCOPED = new Set(Object.entries(Privilege).filter(([, v]) => APP_SCOPED.includes(v)).map(([k]) => k));
-
-const sourceFiles = () => execFileSync('git', ['-C', ROOT, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-  .split('\n').filter((f) => f.endsWith('.js'));
 
 function callSites() {
   const sites = [];
@@ -61,7 +58,11 @@ function callSites() {
 }
 
 describe('privilege call shape', () => {
-  const sites = callSites();
+  let sites;
+
+  before(() => {
+    sites = callSites();
+  });
 
   it('finds every call site, and there are as many as the tree has', () => {
     // A floor, so this fails loudly if the sweep silently stops finding them -

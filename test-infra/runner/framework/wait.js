@@ -251,8 +251,14 @@ export async function waitForComponentRedeployed(node, appName, componentName, h
   );
 }
 
-export async function waitForNodeStatus(node, predicate, timeout = 30000, opts) {
-  return node.waitForEvent('confirmation:changed', predicate, timeout, opts);
+// fluxd's verdict on the node: the `confirmed` gate opening (true) or closing (false).
+export async function waitForConfirmed(node, confirmed, timeout = 30000, opts) {
+  return node.waitForEvent(confirmed ? 'confirmed:back' : 'confirmed:lost', () => true, timeout, opts);
+}
+
+// fluxd's first verdict on the node, whichever it is.
+export async function waitForConfirmationKnown(node, timeout = 30000, opts) {
+  return node.waitForEvent('confirmationKnown:back', () => true, timeout, opts);
 }
 
 export async function waitForAppSpecStored(node, appName, timeout = 120000, opts) {
@@ -271,8 +277,9 @@ export async function waitForExplorerReady(node, timeout = 120000, opts) {
   return node.waitForEvent('explorer:ready', () => true, timeout, opts);
 }
 
-export async function waitForMessageCapabilityChanged(node, capable, timeout = 30000, opts) {
-  return node.waitForEvent('messageCapability:changed', (d) => d.capable === capable, timeout, opts);
+// The `heard` gate opening (true) or closing (false).
+export async function waitForHeard(node, heard, timeout = 30000, opts) {
+  return node.waitForEvent(heard ? 'heard:back' : 'heard:lost', () => true, timeout, opts);
 }
 
 export async function waitForOrchestratorStarted(node, timeout = 120000, opts) {
@@ -287,21 +294,8 @@ export async function waitForPeerThreshold(node, timeout = 120000, opts) {
   return node.waitForEvent('peers:thresholdReached', () => true, timeout, opts);
 }
 
-// A node that looks for no peers cannot sync its app state, so unless fluxd
-// itself is what boot lacks, it settles its boot only at boot's deadline, out of
-// service for its app database. A wait that ends there refuses, naming why: the
-// fleet is peered (bootAndPeer) before a boot is waited on. Asked only of a node
-// on the build under test: a release has neither the deadline nor the states read.
 export async function waitForBootSettled(node, timeout = 120000, opts) {
-  const settled = await node.waitForEvent('boot:settled', () => true, timeout, opts);
-  if (node.runsBuildUnderTest === false) return settled;
-  const [dos, discovery] = await Promise.all([node.getTestState('dos'), node.getTestState('discovery')]);
-  const reason = dos?.dosMessage ?? '';
-  if (discovery?.running !== true && reason.startsWith('boot did not meet ')
-    && reason.includes('the app database ready') && !reason.includes('fluxd')) {
-    throw new Error(`waitForBootSettled: ${node.url} looks for no peers, so its boot settled only at boot's deadline (${reason}): peer the fleet (bootAndPeer) before waiting on a boot`);
-  }
-  return settled;
+  return node.waitForEvent('boot:settled', () => true, timeout, opts);
 }
 
 // Boot anchor for log-asserting suites: the boot:settled EVENT is the

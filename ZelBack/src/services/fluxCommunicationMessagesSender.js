@@ -14,7 +14,6 @@ const globalState = require('./utils/globalState');
 const { Privilege, authOf } = require('./utils/privileges');
 const { declaredIntent } = require('./utils/messageRoutes');
 const { INTENT } = require('./utils/messageIntent');
-const bodyLimit = require('./utils/bodyLimit');
 
 const myMessageCache = cacheManager.tempMessageCache;
 
@@ -85,6 +84,7 @@ async function respondWithAppMessage(msgObj, peer) {
     }
 
     fluxEventBus.publish('hashRequest:received', { peer: peer.key, count: appsMessages.length });
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.HASH_REQUEST_BEFORE_ANSWER, peer.ip);
 
     let found = 0;
     // eslint-disable-next-line no-restricted-syntax
@@ -426,38 +426,31 @@ async function broadcastMessageFromUser(req, res) {
  * @param {object} res Response.
  */
 async function broadcastMessageFromUserPost(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      if (body === undefined || body === '') {
-        throw new Error('No message to broadcast attached.');
-      }
-      const processedBody = serviceHelper.ensureObject(body);
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-
-      let message;
-
-      if (authorized === true) {
-        await broadcastMessageToAll(processedBody);
-        message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
-      } else {
-        message = messageHelper.errUnauthorizedMessage();
-      }
-      res.json(message);
-    } catch (error) {
-      log.error(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      res.json(errorResponse);
+  try {
+    if (!req.bodyBytes) {
+      throw new Error('No message to broadcast attached.');
     }
-  });
+    const processedBody = req.body;
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+
+    let message;
+
+    if (authorized === true) {
+      await broadcastMessageToAll(processedBody);
+      message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
+    } else {
+      message = messageHelper.errUnauthorizedMessage();
+    }
+    res.json(message);
+  } catch (error) {
+    log.error(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    res.json(errorResponse);
+  }
 }
 
 /**

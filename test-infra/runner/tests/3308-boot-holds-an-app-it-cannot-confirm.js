@@ -230,7 +230,9 @@ describe('boot holds an app whose location it cannot read', function () {
     before(async function () {
       this.timeout(900000);
       step('taking the node down, its containers stopped and its location reads refused');
-      ({ anchors, release } = await rebootUnreadable([db, web, plain], { keep: [mixedApp, plainApp] }));
+      // The lapsed app's record is kept too: it stays installed for the expired-record
+      // case, and the announcement after boot settles puts its record back on the TTL.
+      ({ anchors, release } = await rebootUnreadable([db, web, plain], { keep: [mixedApp, plainApp, lapsedApp] }));
       // Held before boot's first read, which fails: the decision it holds comes at
       // least one retry interval after that. Only the app boot holds reaches it.
       const holdable = (await Promise.all([mixedApp, plainApp].map((appName) => holder.holdCheckpoint(BEFORE_DECISION, appName)

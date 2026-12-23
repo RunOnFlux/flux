@@ -2273,7 +2273,7 @@ async function streamChain(req, res) {
     let compress = false;
     let safe = true;
 
-    const processedBody = serviceHelper.ensureObject(req.body);
+    const processedBody = req.body;
 
     // use unsafe for the client end to illistrate that they should think twice before using
     // it, and use safe here for readability

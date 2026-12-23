@@ -52,8 +52,6 @@ describe('a running node applies late messages app by app', function () {
       hookCtx: this,
       nodes: NODES,
       deferredNodes: 1,
-      // the retry that finds the late log comes within a few blocks
-      configOverrides: { fluxapps: { hashSyncFallbackRecheckBlocks: 2 } },
     });
     await bootAndPeer(env);
     const base = env.initialHeight - 2000;

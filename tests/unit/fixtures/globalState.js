@@ -45,6 +45,12 @@ function resetGlobalState() {
     }
   }
   operationRegistry.clear();
+  // The local database answers and the app database is not yet synced: a node
+  // whose mongo is up, before its first sync.
+  globalState.appMessagesWritten.open('reset');
+  globalState.appDatabaseSynced.close('reset');
+  globalState.appDatabase.close('reset');
+  globalState.localDatabase.open('reset');
   return globalState;
 }
 

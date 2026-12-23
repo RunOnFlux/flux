@@ -1,5 +1,5 @@
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -53,6 +53,7 @@ describe('hwRequirements tests', () => {
       },
       '../../lib/log': logStub,
       config: {
+        fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
         fluxSpecifics: {
           cpu: {
             cumulus: 2,
@@ -240,6 +241,71 @@ describe('hwRequirements tests', () => {
     it('names nothing for a data centre below version 8, where it is not read', async () => {
       expect(await withNode({ classification: 'RESIDENTIAL' }).nodeKindShortfall({ ...dataCenterApp, version: 7 })).to.equal(null);
     });
+
+    describe('an enterprise app', () => {
+      const enterpriseApp = { name: 'testapp', version: 8, enterprise: 'sealed' };
+      let arcanePath;
+      beforeEach(() => { arcanePath = process.env.FLUXOS_PATH; });
+      afterEach(() => {
+        if (arcanePath === undefined) delete process.env.FLUXOS_PATH; else process.env.FLUXOS_PATH = arcanePath;
+      });
+
+      it('names a node not running ArcaneOS', async () => {
+        delete process.env.FLUXOS_PATH;
+        expect(await withNode().nodeKindShortfall(enterpriseApp)).to.equal('it is an enterprise app and this node does not run ArcaneOS');
+      });
+
+      it('names nothing on ArcaneOS', async () => {
+        process.env.FLUXOS_PATH = '/usr/local/fluxos';
+        expect(await withNode().nodeKindShortfall(enterpriseApp)).to.equal(null);
+      });
+    });
+
+    describe('a nodes list', () => {
+      const OWN = '203.0.113.10:16127';
+      const OUTPOINT = `${'aa'.repeat(32)}:0`;
+      const atNode = ({ address = OWN, collateral = { txhash: 'aa'.repeat(32), txindex: 0 } } = {}) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+        '../geolocationService': {
+          STATIC_IP_STATE: { STATIC: 'STATIC', DYNAMIC: 'DYNAMIC', UNKNOWN: 'UNKNOWN' },
+          getStaticIpState: sinon.stub().returns('STATIC'),
+          getNetworkClassification: sinon.stub().resolves(null),
+        },
+        '../generalService': {
+          obtainNodeCollateralInformation: collateral instanceof Error ? sinon.stub().rejects(collateral) : sinon.stub().resolves(collateral),
+        },
+        '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves(address) },
+        '../../lib/log': logStub,
+      });
+      const pinnedTo = (nodes) => ({ name: 'testapp', version: 8, nodes });
+
+      it('names a list that names other nodes', async () => {
+        expect(await atNode().nodeKindShortfall(pinnedTo(['198.51.100.7:16127']))).to.equal('its specification names other nodes');
+        expect(await atNode().pinState(pinnedTo(['198.51.100.7:16127']))).to.equal('elsewhere');
+      });
+
+      it('names nothing for a list naming this node by address or by collateral', async () => {
+        expect(await atNode().nodeKindShortfall(pinnedTo([OWN]))).to.equal(null);
+        expect(await atNode().nodeKindShortfall(pinnedTo([OUTPOINT]))).to.equal(null);
+        expect(await atNode().pinState(pinnedTo([OUTPOINT]))).to.equal('named');
+      });
+
+      it('names nothing for an empty list', async () => {
+        expect(await atNode().nodeKindShortfall(pinnedTo([]))).to.equal(null);
+        expect(await atNode().pinState(pinnedTo([]))).to.equal('unpinned');
+      });
+
+      it('names nothing while this node cannot read one of its identifiers', async () => {
+        const noCollateral = atNode({ collateral: new Error('daemon unreachable') });
+        expect(await noCollateral.nodeKindShortfall(pinnedTo(['198.51.100.7:16127']))).to.equal(null);
+        expect(await noCollateral.pinState(pinnedTo(['198.51.100.7:16127']))).to.equal('unknown');
+        const noAddress = atNode({ address: null });
+        expect(await noAddress.pinState(pinnedTo(['198.51.100.7:16127']))).to.equal('unknown');
+      });
+
+      it('a match stands on the identifier that made it while the other cannot be read', async () => {
+        expect(await atNode({ collateral: new Error('daemon unreachable') }).pinState(pinnedTo([OWN]))).to.equal('named');
+      });
+    });
   });
 
   describe('appGeolocationVerdict, for a node the table cannot place', () => {
@@ -379,6 +445,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -436,6 +503,7 @@ describe('hwRequirements tests', () => {
         '../appQuery/resourceQueryService': { appsResources },
         '../../lib/log': logStub,
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
             ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },
@@ -452,6 +520,137 @@ describe('hwRequirements tests', () => {
       }, { replacing: 'explorer' });
 
       sinon.assert.calledOnceWithExactly(appsResources, { excludeApp: 'explorer' });
+    });
+
+    describe('the swap pool\'s disk beyond what is paid', () => {
+      // 880 GB benchmarked leaves 836 for apps: 810 locked, and 10 more the swap
+      // pool holds while it gives a chunk back. The app takes 22: its 10, and the 12
+      // its volume and swap are counted at.
+      function withPoolHolding(swapPoolHddHeld) {
+        const appsResources = sinon.stub().resolves({
+          status: 'success',
+          data: {
+            appsCpusLocked: 0, appsRamLocked: 0, appsHddLocked: 810, swapPoolHddHeld,
+          },
+        });
+        return proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+          '../serviceHelper': serviceHelperStub,
+          '../benchmarkService': {
+            getBenchmarks: sinon.stub().resolves({ status: 'success', data: { cpucores: 8, ram: 16000, ssd: 880 } }),
+          },
+          '../generalService': { nodeTier: sinon.stub().resolves('stratus') },
+          '../appQuery/resourceQueryService': { appsResources },
+          '../../lib/log': logStub,
+          config: {
+            fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
+            fluxSpecifics: {
+              cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
+              ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },
+              hdd: { cumulus: 220, nimbus: 440, stratus: 880 },
+            },
+            lockedSystemResources: {
+              cpu: 0, ram: 0, hdd: 0, extrahdd: 0,
+            },
+          },
+        });
+      }
+      const app = {
+        cpu: 1, hdd: 10, ram: 1000, version: 3,
+      };
+
+      it('refuses a new install the pool\'s held disk leaves no room for', async () => {
+        const shortfall = await withPoolHolding(10).hwShortfall(app);
+
+        expect(shortfall).to.equal('Insufficient space on Flux Node to spawn an application');
+      });
+
+      it('admits the same install once the pool holds nothing beyond what is paid', async () => {
+        expect(await withPoolHolding(0).hwShortfall(app)).to.equal(null);
+      });
+
+      it('admits an update in the room the pool holds, as an update refused here removes the app', async () => {
+        expect(await withPoolHolding(10).hwShortfall(app, { replacing: 'explorer' })).to.equal(null);
+      });
+
+      it('counts the pool\'s disk for an install that names itself, as a first install does', async () => {
+        const shortfall = await withPoolHolding(10).hwShortfall(app, { replacing: 'explorer', newInstall: true });
+
+        expect(shortfall).to.equal('Insufficient space on Flux Node to spawn an application');
+      });
+    });
+
+    it('asks what the swap pool holds with a new install\'s components arriving, and an update\'s not', async () => {
+      const appsResources = sinon.stub().resolves({
+        status: 'success',
+        data: { appsCpusLocked: 0, appsRamLocked: 0, appsHddLocked: 0 },
+      });
+      const node = proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+        '../serviceHelper': serviceHelperStub,
+        '../benchmarkService': {
+          getBenchmarks: sinon.stub().resolves({ status: 'success', data: { cpucores: 8, ram: 16000, ssd: 880 } }),
+        },
+        '../generalService': { nodeTier: sinon.stub().resolves('stratus') },
+        '../appQuery/resourceQueryService': { appsResources },
+        '../../lib/log': logStub,
+        config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
+          lockedSystemResources: {
+            cpu: 0, ram: 0, hdd: 0, extrahdd: 0,
+          },
+        },
+      });
+      const twoComponents = { version: 8, compose: [1, 1].map((hdd) => ({ cpu: 1, ram: 100, hdd })) };
+
+      await node.hwShortfall(twoComponents);
+      await node.hwShortfall(twoComponents, { replacing: 'explorer' });
+
+      expect(appsResources.firstCall.args[0]).to.deep.equal({ excludeApp: undefined, arrivingComponents: 2 });
+      expect(appsResources.secondCall.args[0]).to.deep.equal({ excludeApp: 'explorer' });
+    });
+
+    describe('the disk an app is compared by', () => {
+      // 880 GB benchmarked leaves 836 for apps.
+      const onNode = (usage) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+        '../serviceHelper': serviceHelperStub,
+        '../benchmarkService': {
+          getBenchmarks: sinon.stub().resolves({ status: 'success', data: { cpucores: 8, ram: 16000, ssd: 880 } }),
+        },
+        '../generalService': { nodeTier: sinon.stub().resolves('stratus') },
+        '../appQuery/resourceQueryService': {
+          appsResources: sinon.stub().resolves({ status: 'success', data: { appsCpusLocked: 0, appsRamLocked: 0, ...usage } }),
+        },
+        '../../lib/log': logStub,
+        config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
+          lockedSystemResources: {
+            cpu: 0, ram: 0, hdd: 0, extrahdd: 0,
+          },
+        },
+      });
+      const threeComponents = (hdd) => ({
+        version: 8,
+        compose: [hdd, 10, 10].map((each) => ({ cpu: 1, ram: 100, hdd: each })),
+      });
+      const tooBig = 'Insufficient space on Flux Node to spawn an application';
+
+      it('is what it is counted at once admitted, each component\'s overhead included', async () => {
+        const node = onNode({ appsHddLocked: 0 });
+
+        expect(await node.hwShortfall(threeComponents(836 - 36 - 20))).to.equal(null);
+        expect(await node.hwShortfall(threeComponents(836 - 36 - 20 + 1))).to.equal(tooBig);
+      });
+
+      it('never leaves an installed app short of the disk it holds, on a node over its limit', async () => {
+        const node = onNode({ appsHddLocked: 800, excludedHdd: 66 });
+
+        expect(await node.hwShortfall(threeComponents(10), { replacing: 'explorer' })).to.equal(null);
+      });
+
+      it('refuses an installed app a specification that takes more than it holds and does not fit', async () => {
+        const node = onNode({ appsHddLocked: 800, excludedHdd: 66 });
+
+        expect(await node.hwShortfall(threeComponents(11), { replacing: 'explorer' })).to.equal(tooBig);
+      });
     });
 
     it('should throw error if there would be insufficient space on node for the app', async () => {
@@ -513,6 +712,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -615,6 +815,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -715,6 +916,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -804,6 +1006,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -885,6 +1088,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
             ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },

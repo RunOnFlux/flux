@@ -108,3 +108,52 @@ export async function heldFluxdRefusals(client) {
 export async function releaseFluxdRefusals(client) {
   return (await controlJson(`${CONTROL}/fluxd-refusals/hold/${client.ip}`, { method: 'DELETE' })).released;
 }
+
+/**
+ * The topics fluxd tells the node at `ip` it publishes (getzmqnotifications), of
+ * hashblock and hashblockheight, which the daemon stub publishes on every block.
+ * Read by the node when it waits for fluxd at boot.
+ * @param {string} ip
+ * @param {string[]} topics
+ */
+export async function setZmqTopics(ip, topics) {
+  const answer = await post(`/zmq-topics/${ip}`, { topics });
+  if (JSON.stringify(answer.topics) !== JSON.stringify(topics)) throw new Error(`setZmqTopics ${ip}: ${JSON.stringify(answer)}`);
+}
+
+/**
+ * The next `count` messages of `topic` are not sent, as a publisher whose queue
+ * overflowed drops them: a subscriber sees a gap in the topic's sequence.
+ * @param {string} topic
+ * @param {number} [count]
+ */
+export async function dropZmqMessages(topic, count = 1) {
+  return post('/zmq/drop', { topic, count });
+}
+
+/**
+ * Whether fluxd sends nothing on `topic`, which it goes on counting: it looks to a
+ * subscriber as a fluxd that stopped announcing, or that never publishes a topic it
+ * is set to.
+ * @param {string} topic
+ * @param {boolean} [muted]
+ */
+export async function muteZmqTopic(topic, muted = true) {
+  return post('/zmq/mute', { topic, muted });
+}
+
+/**
+ * Closes fluxd's publisher until restartZmqPublisher binds it again, as a fluxd that
+ * stopped looks to a subscriber.
+ */
+export async function stopZmqPublisher() {
+  return post('/zmq/stop');
+}
+
+/**
+ * Closes fluxd's publisher and binds it again with its sequences from zero, as a
+ * fluxd restart looks to a subscriber.
+ */
+export async function restartZmqPublisher() {
+  return post('/zmq/restart');
+}

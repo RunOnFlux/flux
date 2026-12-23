@@ -1047,6 +1047,7 @@ describe('appUninstaller tests', () => {
     // and unforced paths alike.
     let runtimeStateStub;
     let appSliceStub;
+    let swapPoolStub;
 
     function buildUninstaller(spec, constantOverrides = {}, dbOverrides = {}) {
       runtimeStateStub = {
@@ -1055,6 +1056,7 @@ describe('appUninstaller tests', () => {
         setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
       };
       appSliceStub = { release: sinon.stub().resolves() };
+      swapPoolStub = { reconcile: sinon.stub().resolves() };
       // The REAL departing tracker, taken fresh per test rather than
       // reimplemented here: a fake that counts differently from the module
       // would pass this suite over the defect the counting exists to prevent.
@@ -1063,7 +1065,7 @@ describe('appUninstaller tests', () => {
       // object to every module loaded after it, and globalState is a singleton
       // whose flags decide whether an operation may start at all.
       const {
-        departingApps, unconfirmedApps, keptApps, announceCycle: realAnnounceCycle,
+        departingApps, unconfirmedApps, announceCycle: realAnnounceCycle,
       } = proxyquire('../../ZelBack/src/services/utils/globalState', {});
       announceCycle = realAnnounceCycle;
       getLocalSocketAddressStub = sinon.stub().resolves(null);
@@ -1078,13 +1080,15 @@ describe('appUninstaller tests', () => {
       globalStateStub = {
         departingApps,
         unconfirmedApps,
-        keptApps,
         announceCycle,
         runningAppsCache: new Set(),
         receiveOnlySyncthingAppsCache: new Map(),
         seedMarks: new Map(),
       };
       return proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
+        // A node's crontab with no jobs.
+        crontab: { load: (callback) => callback(null, { jobs: () => [], remove: () => {}, save: (done) => done?.() }) },
+        './appSwapPoolService': swapPoolStub,
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
         '../appManagement/appPlacements': appPlacementsStub,
         '../utils/globalState': globalStateStub,
@@ -1177,7 +1181,6 @@ describe('appUninstaller tests', () => {
         },
         '../appManagement/appsRuntimeState': runtimeStateStub,
         './appSlice': appSliceStub,
-        'node-cmd': { run: sinon.stub().callsFake((cmd, cb) => cb(null, '', '')) },
       });
     }
 
@@ -1207,6 +1210,17 @@ describe('appUninstaller tests', () => {
     };
 
     const res = null; // exercised without a response stream
+
+    it('reconciles the swap pool once the app\'s row is deleted', async () => {
+      const deleteRow = sinon.stub().resolves();
+      const uninstaller = buildUninstaller(composedSpec, {}, { findOneAndDeleteInDatabase: deleteRow });
+
+      await uninstaller.removeAppLocally('testapp', res, true);
+
+      sinon.assert.calledOnce(deleteRow);
+      sinon.assert.calledOnce(swapPoolStub.reconcile);
+      sinon.assert.callOrder(deleteRow, swapPoolStub.reconcile);
+    });
 
     describe('a cleanup step that fails after the containers are gone', () => {
       // The app is part removed: it is held as departing - never started, never
@@ -1589,18 +1603,6 @@ describe('appUninstaller tests', () => {
         expect(
           globalStateStub.unconfirmedApps.has('testapp'),
           'still held after its uninstall, so boot\'s check would decide an install that came after it',
-        ).to.be.false;
-      });
-
-      it('ends the hold of an app boot kept when the app is uninstalled', async () => {
-        const uninstaller = buildUninstaller(v2Spec);
-        globalStateStub.keptApps.set('testapp', Symbol('testapp'));
-
-        await uninstaller.removeAppLocally('testapp', res, true, true, false);
-
-        expect(
-          globalStateStub.keptApps.has('testapp'),
-          'still kept after its uninstall, so its lapse would remove an install that came after it',
         ).to.be.false;
       });
 

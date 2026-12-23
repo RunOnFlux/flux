@@ -1,5 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 const proxyquire = require('proxyquire').noCallThru();
 const apicache = require('apicache');
 const { REGISTRY_CACHE_GROUP, registryWritten } = require('../../ZelBack/src/services/utils/registryCache');
@@ -37,6 +38,12 @@ class MemoryStage {
     this.discarded = false;
   }
 
+  static left = 0;
+
+  static async discardLeft() {
+    MemoryStage.left = 0;
+  }
+
   static async open(missing) {
     const stage = new MemoryStage(missing);
     MemoryStage.opened.push(stage);
@@ -59,6 +66,10 @@ class MemoryStage {
 
   unstagedHeights() {
     return [...this.missing.values()].filter((record) => !this.staged.has(record.hash)).map((record) => record.height).sort((a, b) => a - b);
+  }
+
+  unstagedHashes() {
+    return [...this.missing.keys()].filter((hash) => !this.staged.has(hash));
   }
 
   async* batches(size) {
@@ -92,6 +103,8 @@ describe('appHashSyncService tests', () => {
   let fluxBroadcastHelperStub;
   let peerManagerStub;
   let collectionStub;
+  let deterministicFluxListStub;
+  let openEphemeralConnectionStub;
   // The service's config: this node's own, with a copy of fluxapps a test may change.
   let serviceConfig;
 
@@ -101,7 +114,9 @@ describe('appHashSyncService tests', () => {
       ip,
       port,
       source,
-      send: sinon.stub(),
+      isAlive: true,
+      send: sinon.stub().returns(true),
+      close: sinon.stub(),
       toPeerInfo: () => ({ ip, port }),
     };
   }
@@ -196,6 +211,8 @@ describe('appHashSyncService tests', () => {
       ]),
     };
 
+    deterministicFluxListStub = sinon.stub().resolves([]);
+    openEphemeralConnectionStub = sinon.stub().resolves(null);
     serviceConfig = Object.create(config, { fluxapps: { value: { ...config.fluxapps } } });
     appHashSyncService = proxyquire('../../ZelBack/src/services/appMessaging/appHashSyncService', {
       config: serviceConfig,
@@ -218,8 +235,8 @@ describe('appHashSyncService tests', () => {
       '../nodeConfirmationService': { canSendMessages: sinon.stub().returns(true) },
       '../utils/enterpriseHelper': { checkAndDecryptAppSpecs: sinon.stub().callsFake((spec) => Promise.resolve(spec)) },
       '../utils/FluxPeerSocket': { CLOSE_CODES: { EPHEMERAL_DONE: 4020 } },
-      '../fluxCommunicationUtils': { deterministicFluxList: sinon.stub().resolves([]) },
-      '../fluxCommunication': { openEphemeralConnection: sinon.stub().resolves(null) },
+      '../fluxCommunicationUtils': { deterministicFluxList: deterministicFluxListStub },
+      '../fluxCommunication': { openEphemeralConnection: openEphemeralConnectionStub },
       '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves('10.0.0.99:16127') },
       './messageStage': { MessageStage: MemoryStage },
     });
@@ -393,6 +410,27 @@ describe('appHashSyncService tests', () => {
 
       expect(result.resolved).to.equal(0);
       expect(result.missing).to.equal(0);
+    });
+
+    it('discards what a stopped run left staged, though nothing is missing', async () => {
+      dbHelperStub.findInDatabase.resolves([]);
+      MemoryStage.left = 600;
+
+      await appHashSyncService.syncMissingHashes();
+
+      expect(MemoryStage.left).to.equal(0);
+    });
+
+    it('searches on when the database refuses to discard it, and discards it at the next search', async () => {
+      dbHelperStub.findInDatabase.resolves([]);
+      MemoryStage.left = 600;
+      sinon.stub(MemoryStage, 'discardLeft').onFirstCall().rejects(new Error('connection timed out')).callThrough();
+
+      expect(await appHashSyncService.syncMissingHashes()).to.deep.equal({ resolved: 0, missing: 0, unreachable: 0 });
+      expect(MemoryStage.left, 'fixture: it was refused').to.equal(600);
+      await appHashSyncService.syncMissingHashes();
+
+      expect(MemoryStage.left).to.equal(0);
     });
 
     it('should skip when already running', async () => {
@@ -1314,6 +1352,426 @@ describe('appHashSyncService tests', () => {
     // A hash whose message this node holds waits on no peer: the next pass writes its
     // registry row from the stored copy, so the ladder that spaces out asking peers
     // does not apply to it.
+    // The ladder spaces out asking for a message no node sent. A hash is put on it only once
+    // enough nodes were asked for it: asked of fewer, it is asked for again at the next block,
+    // of nodes not asked yet. The records are kept as the database keeps them, and each search
+    // takes what is due at its height.
+    describe('a missing message and the nodes it was asked of', () => {
+      const NEEDED = config.fluxapps.hashSyncReachedBeforeBackoff;
+      let records;
+      let peers;
+      let strangers;
+      let duringWait;
+      const missing = (hash, fields) => ({
+        hash, txid: `tx-${hash}`, height: 2554000, value: 10, message: false, syncAttempts: 1, retryFromHeight: 2554000, ...fields,
+      });
+      const row = (hash) => records.find((record) => record.hash === hash);
+      const isDue = (record, query) => !record.message
+        && (!query.$or || record.nextRetryHeight === undefined || record.nextRetryHeight <= query.$or[1].nextRetryHeight.$lte);
+      const some = (from, count) => Array.from({ length: count }, (_, i) => makePeer(`10.${from}.0.${i + 1}`, '16127'));
+      // The hashes each request to a node asked it for, in order.
+      const askedOf = (peer) => peer.send.args.map(([frame]) => frame);
+      const askedFor = (hash, nodes) => nodes.filter((peer) => askedOf(peer).some((hashes) => hashes.includes(hash)));
+
+      beforeEach(() => {
+        records = [];
+        peers = [];
+        strangers = [];
+        duringWait = () => {};
+        fluxBroadcastHelperStub.serialiseAndSignFluxBroadcast.callsFake(async ({ hashes }) => hashes);
+        dbHelperStub.findInDatabase.callsFake(async (_db, collection, query) => (collection === 'zelappshashes' || collection === config.database.daemon.collections.appsHashes
+          ? records.filter((record) => isDue(record, query)).map((record) => ({ ...record })) : []));
+        collectionStub.bulkWrite.callsFake(async (ops) => ops.forEach(({ updateOne: { filter, update } }) => Object.assign(row(filter.hash), update.$set)));
+        peerManagerStub.allValues.callsFake(() => peers);
+        deterministicFluxListStub.callsFake(async () => strangers.map((peer) => ({ ip: peer.key })));
+        openEphemeralConnectionStub.callsFake(async (key) => strangers.find((peer) => peer.key === key) ?? null);
+        let now = 1_000_000;
+        serviceHelperStub.delay.callsFake(async () => { now += 5000; duringWait(); });
+        sinon.stub(Date, 'now').callsFake(() => now);
+      });
+
+      const search = (currentHeight, options) => appHashSyncService.syncMissingHashes({ currentHeight, ...options });
+
+      it('climbs the ladder once five nodes were asked and none sent it', async () => {
+        records = [missing('scarce')];
+        peers = some(1, 6);
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555000 + 500 });
+      });
+
+      it('counts the nodes asked over temporary connections with the peers asked', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED - 2);
+        strangers = some(2, 2);
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555500 });
+      });
+
+      it('is asked for again at the next block, its attempts as they were, when fewer were asked', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED - 1);
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('does not count a node the request could not be sent to', async () => {
+        records = [missing('scarce')];
+        const cut = some(2, 4);
+        cut.forEach((peer) => peer.send.returns(false));
+        peers = [...some(1, NEEDED - 1), ...cut];
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('does not count a node whose connection closed before the wait for its answer was over', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED - 1);
+        strangers = some(2, 1);
+        duringWait = () => { strangers.filter((peer) => peer.send.called).forEach((peer) => { peer.isAlive = false; }); };
+
+        await search(2555000);
+
+        expect(askedFor('scarce', strangers), 'fixture: the node that closed was asked').to.have.length(1);
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('is asked at the next block only of nodes not asked, and counts them with those asked before', async () => {
+        records = [missing('scarce')];
+        const first = some(1, NEEDED - 2);
+        peers = first;
+        await search(2555000);
+        const joined = some(2, 1);
+        peers = [...first, ...joined];
+        strangers = [...first, ...some(3, 1)];
+
+        await search(2555001);
+
+        first.forEach((peer) => sinon.assert.calledOnce(peer.send));
+        expect(askedFor('scarce', [...joined, strangers.at(-1)])).to.have.length(2);
+        expect(row('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555001 + 500 });
+      });
+
+      it('asks a node that closed again, at the next block', async () => {
+        records = [missing('scarce')];
+        peers = some(1, 1);
+        duringWait = () => { peers[0].isAlive = false; };
+        await search(2555000);
+        duringWait = () => {};
+        peers[0].isAlive = true;
+
+        await search(2555001);
+
+        sinon.assert.calledTwice(peers[0].send);
+      });
+
+      it('starts over once it has asked every node there is, fewer than it needs', async () => {
+        records = [missing('scarce')];
+        peers = some(1, 2);
+        const asked = () => peers.map((peer) => peer.send.callCount);
+
+        await search(2555000);
+        expect(asked()).to.deep.equal([1, 1]);
+        await search(2555001);
+        expect(asked(), 'nobody left to ask').to.deep.equal([1, 1]);
+        await search(2555002);
+        expect(asked()).to.deep.equal([2, 2]);
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555003 });
+      });
+
+      it('may be asked of the same nodes again once it has backed off', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED);
+
+        await search(2555000);
+        await search(2555500);
+
+        peers.forEach((peer) => sinon.assert.calledTwice(peer.send));
+        expect(row('scarce').syncAttempts).to.equal(3);
+      });
+
+      it('is told apart from another: each counts the nodes it was asked of itself', async () => {
+        records = [missing('older')];
+        peers = some(1, NEEDED - 1);
+        await search(2555000);
+        records.push(missing('newer'));
+        const joined = some(2, 1);
+        peers = [...peers, ...joined];
+        const known = peers.slice(0, NEEDED - 1);
+
+        await search(2555001);
+
+        known.forEach((peer) => expect(askedOf(peer)).to.deep.equal([['older'], ['newer']]));
+        expect(askedOf(joined[0])).to.deep.equal([['older', 'newer']]);
+        expect(row('older')).to.include({ syncAttempts: 2 });
+        expect(row('newer')).to.include({ syncAttempts: 2 });
+      });
+
+      it('leaves one that went missing after the last node was asked as it was, and due', async () => {
+        records = [missing('older')];
+        peers = some(1, 6);
+        strangers = some(2, 3);
+        const late = missing('late', { syncAttempts: 0, nextRetryHeight: 2555000 });
+        delete late.retryFromHeight;
+        duringWait = () => { if (strangers.every((peer) => peer.send.called) && !row('late')) records.push({ ...late }); };
+
+        await search(2555000);
+
+        expect(row('late'), 'fixture: it went missing during the search').to.not.equal(undefined);
+        expect(askedFor('late', [...peers, ...strangers]), 'fixture: nobody was asked for it').to.deep.equal([]);
+        expect(row('older').nextRetryHeight).to.equal(2555500);
+        expect(row('late')).to.deep.equal(late);
+        expect(await appHashSyncService.hashesDue(2555001)).to.equal(true);
+      });
+
+      it('asks for one that went missing between two rounds in the next', async () => {
+        records = [missing('older')];
+        peers = some(1, 6);
+        duringWait = () => { if (!row('late')) records.push(missing('late', { syncAttempts: 0 })); };
+
+        await search(2555000);
+
+        expect(askedFor('late', peers)).to.have.length(3);
+        expect(row('late'), 'three nodes asked are too few').to.include({ syncAttempts: 0, nextRetryHeight: 2555001 });
+      });
+
+      it('does not count, at its retry, the nodes a check an operator asked for reached before', async () => {
+        records = [missing('waiting', { nextRetryHeight: 2555100 })];
+        peers = some(1, NEEDED - 1);
+        await search(2555000, { force: true });
+        peers.forEach((peer) => sinon.assert.calledOnce(peer.send));
+        expect(row('waiting'), 'the check moved its retry').to.include({ syncAttempts: 1, nextRetryHeight: 2555100 });
+
+        peers = [...peers, ...some(2, 1)];
+        await search(2555100);
+
+        peers.slice(0, -1).forEach((peer) => sinon.assert.calledTwice(peer.send));
+        expect(row('waiting')).to.include({ syncAttempts: 2 });
+      });
+
+      it('forgets the nodes asked for one that was found, should it go missing again', async () => {
+        records = [missing('found')];
+        peers = some(1, NEEDED - 1);
+        await search(2555000);
+        row('found').message = true;
+        expect(await appHashSyncService.hashesDue(2555001)).to.equal(false);
+        row('found').message = false;
+
+        await search(2555002);
+
+        peers.forEach((peer) => sinon.assert.calledTwice(peer.send));
+        expect(row('found')).to.include({ syncAttempts: 1, nextRetryHeight: 2555003 });
+      });
+
+      it('is still timed by its first look when no node could be asked', async () => {
+        records = [missing('alone', { syncAttempts: 0, retryFromHeight: undefined })];
+
+        await search(2555000);
+
+        expect(row('alone')).to.include({ syncAttempts: 0, nextRetryHeight: 2555001, retryFromHeight: 2555000 });
+      });
+
+      describe('with more missing than one request carries', () => {
+        const FIRST = 2555000;
+        let logs;
+        const hashes = (from, count) => Array.from({ length: count }, (_, i) => `hash${from + i}`);
+        const many = (from = 0, count = 600) => hashes(from, count).map((hash, i) => missing(hash, { txid: `tx${from + i}`, height: 1000 + from + i, value: 100 }));
+        const message = (record) => ({
+          type: 'fluxappregister', version: 1, hash: record.hash, timestamp: record.height, signature: 'sig',
+          appSpecifications: { name: `app${record.hash}`, version: 4, owner: 'alice' }, valueSat: 100, txid: record.txid, height: record.height,
+        });
+        // The peers whose logs were read since the last call, each named once per read.
+        const read = () => {
+          const urls = serviceHelperStub.axiosGet.args.map(([url]) => url);
+          serviceHelperStub.axiosGet.resetHistory();
+          return urls.map((url) => new URL(url).host).sort();
+        };
+        const keys = (nodes) => nodes.map((peer) => peer.key).sort();
+        // Searches at each of `count` blocks from `from`; the blocks after the first a log was read at.
+        const readAt = async (from, count) => {
+          const at = [];
+          for (let i = 0; i < count; i += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await search(from + i).catch(() => {});
+            if (read().length) at.push(i);
+          }
+          return at;
+        };
+
+        beforeEach(() => {
+          logs = new Map();
+          records = many();
+          serviceHelperStub.axiosGet.callsFake(async (url) => {
+            const log = logs.get(new URL(url).host) ?? [];
+            if (log instanceof Error) throw log;
+            return makeStreamResponse(log);
+          });
+        });
+
+        it('reads a log that holds none of them once, and goes on asking its node by hash', async () => {
+          peers = some(1, 2);
+
+          await search(FIRST);
+          expect(read()).to.deep.equal(keys(peers));
+          expect(await readAt(FIRST + 1, 6)).to.deep.equal([]);
+          peers.forEach((peer) => expect(askedOf(peer).length, 'requests by hash').to.be.above(2));
+          expect(records.every((record) => record.syncAttempts === 1 && record.nextRetryHeight === FIRST + 7)).to.equal(true);
+        });
+
+        it('reads the log of a node that joined since, and no other again', async () => {
+          peers = some(1, 1);
+          await search(FIRST);
+          read();
+          const joined = some(2, 1);
+          logs.set(joined[0].key, records.map(message));
+          peers = [...peers, ...joined];
+
+          await search(FIRST + 1);
+
+          expect(read()).to.deep.equal(keys(joined));
+          expect(records.filter((record) => !record.message)).to.deep.equal([]);
+        });
+
+        it('reads a log that keeps failing after 1, 2, 4 … blocks, at most 64', async () => {
+          peers = some(1, 1);
+          logs.set(peers[0].key, new Error('socket hang up'));
+
+          expect(await readAt(FIRST, 256)).to.deep.equal([0, 1, 3, 7, 15, 31, 63, 127, 191, 255]);
+        });
+
+        it('takes the messages from a log that failed once it can be read, and waits from the start at the next failure', async () => {
+          peers = some(1, 1);
+          logs.set(peers[0].key, new Error('socket hang up'));
+          expect(await readAt(FIRST, 7)).to.deep.equal([0, 1, 3]);
+          logs.set(peers[0].key, records.map(message));
+          await search(FIRST + 7);
+          expect(read()).to.deep.equal(keys(peers));
+          expect(records.filter((record) => !record.message)).to.deep.equal([]);
+
+          records = many(1000);
+          logs.set(peers[0].key, new Error('socket hang up'));
+          expect(await readAt(FIRST + 8, 4)).to.deep.equal([0, 1, 3]);
+        });
+
+        it('waits the same when the messages cannot be stored, and takes them once they can', async () => {
+          peers = some(1, 1);
+          logs.set(peers[0].key, records.map(message));
+          collectionStub.insertMany.rejects(new Error('no space left on device'));
+          expect(await readAt(FIRST, 7)).to.deep.equal([0, 1, 3]);
+
+          collectionStub.insertMany.resolves({ insertedCount: 600 });
+          expect(await readAt(FIRST + 7, 1)).to.deep.equal([0]);
+          expect(records.filter((record) => !record.message)).to.deep.equal([]);
+        });
+
+        it('waits the same when the search fails while it stores them', async () => {
+          peers = some(1, 1);
+          logs.set(peers[0].key, records.map(message));
+          sinon.stub(MemoryStage.prototype, 'batches').throws(new Error('connection timed out'));
+
+          expect(await readAt(FIRST, 8)).to.deep.equal([0, 1, 3, 7]);
+        });
+
+        it('is not kept from a node that holds them by one that sent messages no node accepts', async () => {
+          peers = some(1, 1);
+          logs.set(peers[0].key, records.map((record) => ({ ...message(record), appSpecifications: { name: 'forged', version: 4, owner: 'mallory' } })));
+          messageVerifierStub.verifyAppHash.callsFake(async ({ appSpecifications }) => { if (appSpecifications.owner === 'mallory') throw new Error('Invalid Flux App hash'); });
+          await search(FIRST);
+          expect(records.some((record) => record.message), 'fixture: a forged message was stored').to.equal(false);
+          const honest = some(2, 1);
+          logs.set(honest[0].key, records.map(message));
+          peers = honest;
+
+          await search(FIRST + 1);
+
+          expect(records.filter((record) => !record.message)).to.deep.equal([]);
+        });
+
+        it('reads the same logs again once they have backed off', async () => {
+          peers = some(1, 3);
+          strangers = some(2, NEEDED);
+          await search(FIRST);
+          expect(read()).to.deep.equal(keys(peers));
+          expect(records.every((record) => record.nextRetryHeight === FIRST + 500), 'fixture: they backed off').to.equal(true);
+
+          await search(FIRST + 500);
+
+          expect(read()).to.deep.equal(keys(peers));
+        });
+
+        it('reads the same logs again for as many others that go missing', async () => {
+          peers = some(1, 2);
+          await search(FIRST);
+          read();
+          records.push(...many(600));
+
+          await search(FIRST + 1);
+
+          expect(read()).to.deep.equal(keys(peers));
+        });
+
+        it('reads no log again for the few others that go missing', async () => {
+          peers = some(1, 2);
+          await search(FIRST);
+          read();
+          records.push(...many(600, 20));
+
+          await search(FIRST + 1);
+
+          expect(read()).to.deep.equal([]);
+          expect(askedFor('hash619', peers)).to.have.length(2);
+        });
+
+        // Blocks 0, 1 and 3 failed, so the next read waits for block 7; the shortage ends at 4.
+        [['was over', async () => { records = []; expect(await appHashSyncService.hashesDue(FIRST + 4)).to.equal(false); }],
+          ['was down to a few', async () => { records = many(600, 20); await search(FIRST + 4); }],
+        ].forEach(([ended, end]) => it(`waits for no earlier failure when many go missing after the shortage ${ended}`, async () => {
+          peers = some(1, 1);
+          logs.set(peers[0].key, new Error('socket hang up'));
+          expect(await readAt(FIRST, 4)).to.deep.equal([0, 1, 3]);
+          await end();
+          expect(read(), 'fixture: no log was read as it ended').to.deep.equal([]);
+          records.push(...many(1000));
+
+          await search(FIRST + 5);
+
+          expect(read()).to.deep.equal(keys(peers));
+        }));
+
+        it('reads the same logs again when an operator asks, whatever they lacked or failed at', async () => {
+          peers = some(1, 2);
+          logs.set(peers[0].key, new Error('socket hang up'));
+          await search(FIRST);
+          read();
+
+          await search(FIRST, { force: true });
+
+          expect(read()).to.deep.equal(keys(peers));
+        });
+      });
+
+      describe('hashesDue', () => {
+        it('goes by the height each record is next due at', async () => {
+          records = [missing('later', { nextRetryHeight: 2555010 })];
+
+          expect(await appHashSyncService.hashesDue(2555009)).to.equal(false);
+          expect(await appHashSyncService.hashesDue(2555010)).to.equal(true);
+        });
+
+        it('takes a record that names no height for due', async () => {
+          records = [missing('new')];
+          expect(await appHashSyncService.hashesDue(1)).to.equal(true);
+        });
+      });
+    });
+
     describe('a hash whose message is already stored', () => {
       const backedOff = (hash) => collectionStub.bulkWrite.getCalls().some((call) => call.args[0]
         .some((op) => op.updateOne?.filter?.hash === hash && op.updateOne.update.$set.syncAttempts !== undefined));
@@ -1375,7 +1833,7 @@ describe('appHashSyncService tests', () => {
     let localGlobalState;
 
     beforeEach(() => {
-      localGlobalState = { dbReady: true };
+      localGlobalState = { appDatabase: new AsyncGate(null, { open: true }) };
       localCollectionStub = {
         bulkWrite: sinon.stub().resolves({ ok: 1 }),
         insertMany: sinon.stub().resolves({ insertedCount: 0 }),
@@ -1524,7 +1982,7 @@ describe('appHashSyncService tests', () => {
       });
 
       it('leaves them to the full rebuild on a node whose registry is not built yet', async () => {
-        localGlobalState.dbReady = false;
+        localGlobalState.appDatabase.close('test');
         streamOne();
 
         await localModule.syncMissingHashes();

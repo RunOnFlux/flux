@@ -3,13 +3,14 @@ const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
+const { BLOCK_MS } = require('../utils/chainFacts');
 
 let currentDaemonHeight = 0;
 let currentDaemonHeader = config.daemon.initialHeaderFloor;
 let lastSuccessfulRpcCall = null; // Track last successful getBlockchainInfo call
-// Called with the daemon's height after each poll that reads it.
+// Called with the daemon's height each time it is read.
 const heightListeners = new Set();
-// Called when the daemon answers a poll after one it did not answer.
+// Called when the daemon answers a read after one it did not answer.
 const recoveredListeners = new Set();
 // The identity upgrade as fluxd last reported it: {activationHeight, active}, or
 // null where fluxd reports none, as every fluxd before the identity release.
@@ -92,36 +93,31 @@ async function fluxDaemonBlockchainInfo() {
   }
 }
 
+// Whether fluxd answered the last read of its height; null before the first.
+let daemonReachable = null;
+
 /**
- * To call the flux daemon blockchain info function at set intervals.
+ * Reads fluxd's height and headers, and tells the height listeners. When it is read
+ * is daemonHeightSource's to say.
+ * @returns {Promise<boolean>} Whether fluxd answered.
  */
-async function daemonBlockchainInfoService() {
-  let reachable = null;
-  async function pollAndEmit() {
-    const succeeded = await fluxDaemonBlockchainInfo();
-    if (reachable !== succeeded) {
-      const recovered = reachable === false;
-      reachable = succeeded;
-      fluxEventBus.publish(succeeded ? 'daemon:recovered' : 'daemon:unreachable', {});
-      if (recovered) {
-        recoveredListeners.forEach((listener) => {
-          Promise.resolve().then(() => listener()).catch((error) => log.error(error));
-        });
-      }
+async function refreshDaemonHeight() {
+  const succeeded = await fluxDaemonBlockchainInfo();
+  if (daemonReachable !== succeeded) {
+    const recovered = daemonReachable === false;
+    daemonReachable = succeeded;
+    fluxEventBus.publish(succeeded ? 'daemon:recovered' : 'daemon:unreachable', {});
+    if (recovered) {
+      recoveredListeners.forEach((listener) => {
+        Promise.resolve().then(() => listener()).catch((error) => log.error(error));
+      });
     }
   }
-  await pollAndEmit();
-  function scheduleNext() {
-    setTimeout(async () => {
-      await pollAndEmit();
-      scheduleNext();
-    }, config.fluxapps.daemonInfoIntervalMs ?? 30000);
-  }
-  scheduleNext();
+  return succeeded;
 }
 
 /**
- * Calls `listener` with the daemon's height after each poll that reads it.
+ * Calls `listener` with the daemon's height each time it is read.
  * @param {function(number): (void|Promise<void>)} listener
  * @returns {function(): void} Stops the calls.
  */
@@ -131,7 +127,7 @@ function onDaemonHeight(listener) {
 }
 
 /**
- * Calls `listener` when the daemon answers a poll after one it did not answer.
+ * Calls `listener` when the daemon answers a read after one it did not answer.
  * @param {function(): (void|Promise<void>)} listener
  * @returns {function(): void} Stops the calls.
  */
@@ -186,9 +182,6 @@ function setLastSuccessfulRpcCall(newValue) {
   lastSuccessfulRpcCall = newValue;
 }
 
-// A chain fact since the PON fork.
-const BLOCK_MS = 30 * 1000;
-
 /**
  * The chain's height now: while the daemon is synced to the chain's tip, the
  * height it last reported and a block for every BLOCK_MS since it reported it;
@@ -209,11 +202,11 @@ module.exports = {
   // == NON Daemon ==
   isDaemonSynced,
   chainHeight,
-  daemonBlockchainInfoService,
   onDaemonHeight,
   onDaemonRecovered,
   getIdentityUpgrade,
   getChainId,
+  refreshDaemonHeight,
 
   // exports for testing purposes
   fluxDaemonBlockchainInfo,

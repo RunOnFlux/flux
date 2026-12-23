@@ -1,6 +1,6 @@
 const zlib = require('node:zlib');
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const cidrUtils = require('../../ZelBack/src/services/utils/cidrUtils');

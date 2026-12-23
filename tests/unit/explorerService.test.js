@@ -21,11 +21,12 @@ const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
+const { UNTIL_WOKEN } = require('../../ZelBack/src/services/utils/fluxController');
 const proxyquire = require('proxyquire');
 const { networks, configWith } = require('./fixtures/networkConfig');
 
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 
 chai.use(chaiAsPromised);
@@ -37,6 +38,8 @@ describe('explorerService tests', () => {
   beforeEach(() => {
     explorerService.resetBlockCadenceForTests();
     explorerService.forgetScannedBlockForTests();
+    explorerService.forgetBootstrapRetryForTests();
+    explorerService.forgetRequestedPaymentsForTests();
   });
 
   before(requireMongo);
@@ -374,11 +377,11 @@ describe('explorerService tests', () => {
       daemonServiceMiscRpcsStub = sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced');
       daemonServiceBlockchainRpcsStub = sinon.stub(daemonServiceBlockchainRpcs, 'getBlock');
       logInfoSpy = sinon.spy(log, 'info');
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
     });
 
     afterEach(() => {
-      globalState.dbReady = false;
+      globalState.appDatabase.close('test');
       sinon.restore();
     });
 
@@ -393,7 +396,7 @@ describe('explorerService tests', () => {
 
       const result = await explorerService.processBlock(blockHeight);
 
-      expect(result).to.deep.equal({ next: explorerService.Step.block(blockHeight), waitMs: 2 * 60 * 1000 });
+      expect(result).to.deep.equal({ next: explorerService.Step.block(blockHeight), waitMs: UNTIL_WOKEN });
     });
 
     it('should update db if all parameters are passed correctly, block height == 695000', async () => {
@@ -812,6 +815,8 @@ describe('explorerService tests', () => {
 
           sinon.assert.calledOnce(dbHelper.replaceOneInDatabase);
           sinon.assert.notCalled(removeDocumentsStub);
+          const written = dbHelper.replaceOneInDatabase.firstCall.args.find((arg) => arg?.hash && arg.txid === 'paymentB');
+          expect(written.nextRetryHeight, 'hash sync looks for it beside the block\'s own request').to.equal(base + 2);
         });
 
         it('overwrites a record the chain does not hold', async () => {
@@ -823,28 +828,129 @@ describe('explorerService tests', () => {
           sinon.assert.calledOnce(dbHelper.replaceOneInDatabase);
         });
 
-        it('is requested at the tip, unless a reorganisation replaced it', async () => {
-          await explorerService.restoreDatabaseToBlockheightState(0);
+        // The query a block at the tip makes for the payments recorded since the last one.
+        const unresolvedQuery = sinon.match({ message: false, replaced: { $exists: false }, notOnChain: { $ne: true } });
+        const tipBlock = (height, hash, previousblockhash) => ({ ...blockAt(height, hash, previousblockhash), confirmations: 1 });
+        // The ranges the requests read, in order; `until(n)` resolves once n have been read.
+        function requestedRanges(records = []) {
+          const ranges = [];
+          sinon.stub(dbHelper, 'findInDatabase').callsFake(async (db, collection, query) => {
+            if (collection === 'zelappshashes' && unresolvedQuery.test(query)) {
+              ranges.push(query.height);
+              return records;
+            }
+            return [];
+          });
+          const until = async (n) => {
+            while (ranges.length < n) {
+              // eslint-disable-next-line no-await-in-loop
+              await new Promise((resolve) => { setTimeout(resolve, 2); });
+            }
+            return ranges;
+          };
+          return { ranges, until };
+        }
+        it('is requested by the next block at the tip, from the payment record', async () => {
           const request = sinon.stub(messageVerifier, 'checkAndRequestApp').resolves(true);
+          const requests = requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
           const requested = new Promise((resolve) => { request.callsFake(async () => { resolve(); return true; }); });
-          chain[base] = paymentBlock(base, 'a100', 'a099', 'paymentKept');
-          chain[base + 1] = paymentBlock(base + 1, 'a101', 'a100', 'paymentA');
+          chain[base] = paymentBlock(base, 'a100', 'a099', 'paymentA');
+          chain[base + 1] = tipBlock(base + 1, 'a101', 'a100');
           await explorerService.processBlock(base, true);
           await explorerService.processBlock(base + 1, true);
+
+          expect(await requests.until(1)).to.deep.equal([{ $gt: base - 1, $lte: base + 1 }]);
+          await requested;
+          sinon.assert.calledOnceWithExactly(request, 'hashA', 'paymentA', base, 200000000, 2);
+        });
+
+        it('is requested when its block is a multiple of 500 processed behind the tip', async () => {
+          const requests = requestedRanges();
+          chain[900500] = paymentBlock(900500, 'a500', 'a499', 'paymentA');
+          chain[900501] = tipBlock(900501, 'a501', 'a500');
+          await explorerService.processBlock(900500, true);
+          await explorerService.processBlock(900501, true);
+
+          expect(await requests.until(1)).to.deep.equal([{ $gt: 900499, $lte: 900501 }]);
+        });
+
+        it('is requested from the next block at the tip after the last, each block once', async () => {
+          const requests = requestedRanges();
+          chain[base] = tipBlock(base, 'a100', 'a099');
+          chain[base + 1] = blockAt(base + 1, 'a101', 'a100');
+          chain[base + 2] = tipBlock(base + 2, 'a102', 'a101');
+          await explorerService.processBlock(base, true);
+          await requests.until(1);
+          await explorerService.processBlock(base + 1, true);
+          await explorerService.processBlock(base + 2, true);
+
+          expect(await requests.until(2)).to.deep.equal([{ $gt: base - 1, $lte: base }, { $gt: base, $lte: base + 2 }]);
+        });
+
+        it('is requested again after a reorganisation replaces its block', async () => {
+          const requests = requestedRanges();
+          chain[base] = tipBlock(base, 'a100', 'a099');
+          chain[base + 1] = { ...paymentBlock(base + 1, 'a101', 'a100', 'paymentA'), confirmations: 1 };
+          await explorerService.processBlock(base, true);
+          await requests.until(1);
+          await explorerService.processBlock(base + 1, true);
+          await requests.until(2);
           chain[base + 2] = blockAt(base + 2, 'b102', 'b101');
           getBlockHashStub.callsFake(async ({ params }) => ({ status: 'success', data: { [base]: 'a100', [base + 1]: 'b101' }[params.index] }));
           getBlockHeaderStub.resolves({ status: 'success', data: { previousblockhash: 'a100' } });
           await explorerService.processBlock(base + 2, true);
-          chain[base + 1] = { ...blockAt(base + 1, 'b101', 'a100'), confirmations: 1 };
-          sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+          chain[base + 1] = tipBlock(base + 1, 'b101', 'a100');
 
           await explorerService.processBlock(base + 1, true);
-          // The request runs on a timer nothing awaits; a second payment would follow the first.
-          await requested;
-          await new Promise((resolve) => { setImmediate(resolve); });
-          await new Promise((resolve) => { setImmediate(resolve); });
 
-          expect(request.getCalls().map((call) => call.args[1])).to.deep.equal(['paymentKept']);
+          expect(await requests.until(3)).to.deep.equal([
+            { $gt: base - 1, $lte: base }, { $gt: base, $lte: base + 1 }, { $gt: base, $lte: base + 1 }]);
+        });
+
+        it('is left to hash sync when more than 500 blocks reach the tip at once', async () => {
+          const read = sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+          chain[base] = blockAt(base, 'a100', 'a099');
+          chain[base + 501] = tipBlock(base + 501, 'a601', 'a600');
+          await explorerService.processBlock(base, true);
+          explorerService.forgetScannedBlockForTests();
+
+          await explorerService.processBlock(base + 501, true);
+          // Past the timer the requests are made from.
+          await new Promise((resolve) => { setTimeout(resolve, 20); });
+
+          sinon.assert.neverCalledWithMatch(read, sinon.match.any, 'zelappshashes', unresolvedQuery);
+        });
+
+        it('is left to hash sync when the request fails', async () => {
+          const request = sinon.stub(messageVerifier, 'checkAndRequestApp').rejects(new Error('mongo went away'));
+          const requests = requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
+          chain[base] = tipBlock(base, 'a100', 'a099');
+          chain[base + 1] = tipBlock(base + 1, 'a101', 'a100');
+
+          await explorerService.processBlock(base, true);
+          await requests.until(1);
+          await explorerService.processBlock(base + 1, true);
+
+          // The failure ends that block's request alone; the payment is not asked for by the next.
+          expect(await requests.until(2)).to.deep.equal([{ $gt: base - 1, $lte: base }, { $gt: base, $lte: base + 1 }]);
+          sinon.assert.called(request);
+        });
+
+        it('is left to hash sync when the payment record cannot be read', async () => {
+          let read;
+          const firstRead = new Promise((resolve) => { read = resolve; });
+          sinon.stub(dbHelper, 'findInDatabase').callsFake(async (db, collection, query) => {
+            if (collection === 'zelappshashes' && unresolvedQuery.test(query)) {
+              read(query.height);
+              throw new Error('mongo went away');
+            }
+            return [];
+          });
+          chain[base] = tipBlock(base, 'a100', 'a099');
+
+          await explorerService.processBlock(base, true);
+
+          expect(await firstRead).to.deep.equal({ $gt: base - 1, $lte: base });
         });
 
         it('leaves a payment this node holds', async () => {
@@ -944,12 +1050,12 @@ describe('explorerService tests', () => {
         daemonServiceMiscRpcsStub.returns({ data: { synced: true, height: blockHeight } });
       });
 
-      it('is asked for again at the next poll, with nothing written, while fluxd\'s chain does not reach it', async () => {
+      it('is asked for again when fluxd\'s height is next read, with nothing written, while fluxd\'s chain does not reach it', async () => {
         daemonServiceBlockchainRpcsStub.resolves({ status: 'error', data: { code: -8, name: 'RPCError', message: 'Block height out of range' } });
 
         const step = await explorerService.processBlock(blockHeight);
 
-        expect(step).to.deep.equal({ next: explorerService.Step.poll(), waitMs: pollIntervalMs });
+        expect(step).to.deep.equal({ next: explorerService.Step.poll(), waitMs: UNTIL_WOKEN });
         sinon.assert.notCalled(dbStubUpdate);
       });
 
@@ -975,11 +1081,11 @@ describe('explorerService tests', () => {
   describe('the fluxnode address record', () => {
     beforeEach(async () => {
       await dbHelper.initiateDB();
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
     });
 
     afterEach(() => {
-      globalState.dbReady = false;
+      globalState.appDatabase.close('test');
       sinon.restore();
     });
 
@@ -1022,19 +1128,18 @@ describe('explorerService tests', () => {
       expect(restored.firstCall.args[1].client).to.equal(dbHelper.maintenanceConnection());
     });
 
-    it('is dropped for a scan from the start of the chain', async () => {
+    it('is emptied for a scan from the start of the chain', async () => {
       sinon.stub(dbHelper, 'dropCollection').resolves(true);
       sinon.stub(dbHelper, 'ensureIndexes').resolves();
-      const dropped = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
+      const emptied = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
 
       const changed = sinon.spy(pendingStoreChanges, 'changed');
 
       await explorerService.resetExplorerCollections();
 
-      sinon.assert.calledOnce(dropped);
+      sinon.assert.calledOnce(emptied);
       sinon.assert.calledOnce(changed);
       sinon.assert.callOrder(dbHelper.dropCollection.withArgs(sinon.match.object, 'zelappshashes'), changed);
-      expect(dropped.firstCall.args[0].client).to.equal(dbHelper.maintenanceConnection());
     });
   });
 
@@ -1488,6 +1593,12 @@ describe('explorerService tests', () => {
 
     const { Step } = explorerService;
     const runStep = (step) => explorerService.runStep(step);
+    // fluxd's height read, as fluxd answers it, and its listeners told.
+    async function heightRead(blocks) {
+      const asked = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { blocks, headers: blocks } });
+      await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
+      asked.restore();
+    }
 
     it('refuses a second start while one runs, and starts again once stopped', async () => {
       // fluxd not synced: the first step only waits
@@ -1523,9 +1634,67 @@ describe('explorerService tests', () => {
         await clock.tickAsync(1);
         expect(explorerService.initiateBlockProcessor(false, false)).to.equal(false);
         daemonServiceMiscRpcs.isDaemonSynced.returns({ data: { synced: true } });
-        await clock.tickAsync(config.fluxapps.explorerSyncRetryMs ?? 120000);
+        await heightRead(200000);
+        await clock.tickAsync(1);
 
         sinon.assert.calledWithMatch(logInfoSpy, 'Deep restoring of database...');
+      } finally {
+        await explorerService.stopBlockProcessor();
+        clock.restore();
+      }
+    });
+
+    it('a height read while a failed recovery waits leaves the wait to run out', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        getBlockCountStub.returns({ status: 'error', data: { message: 'message' } });
+        explorerService.setZelAppSpecsMigrationDone(true);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        findInDatabaseStub.returns({ generalScannedHeight: 1000 });
+        const restores = sinon.stub(dbHelper, 'removeDocumentsFromCollection').rejects(new Error('restore failed'));
+
+        explorerService.initiateBlockProcessor(false, false);
+        for (let tick = 0; tick < 50 && !restores.called; tick += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await clock.tickAsync(1);
+        }
+        sinon.assert.calledOnce(restores);
+
+        for (let block = 1; block <= 20; block += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await heightRead(1000 + block);
+          // eslint-disable-next-line no-await-in-loop
+          await clock.tickAsync(30000);
+        }
+        sinon.assert.calledOnce(restores);
+
+        await clock.tickAsync(config.fluxapps.explorerRecoveryRetryMs - 20 * 30000);
+        sinon.assert.calledTwice(restores);
+      } finally {
+        await explorerService.stopBlockProcessor();
+        clock.restore();
+      }
+    });
+
+    it('a height read wakes the explorer waiting at the tip, which looks for nothing between reads', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        getBlockCountStub.returns({ status: 'success', data: 1000 });
+        explorerService.setZelAppSpecsMigrationDone(true);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        sinon.stub(dbHelper, 'removeDocumentsFromCollection').resolves(true);
+        findInDatabaseStub.returns({ generalScannedHeight: 1000 });
+        daemonServiceMiscRpcs.isDaemonSynced.returns({ data: { synced: true, height: 1000 } });
+
+        explorerService.initiateBlockProcessor(false, false);
+        await clock.tickAsync(1000);
+        const looks = daemonServiceMiscRpcs.isDaemonSynced.callCount;
+        await clock.tickAsync(60 * 60 * 1000);
+        expect(daemonServiceMiscRpcs.isDaemonSynced.callCount, 'the explorer looked for a block by itself').to.equal(looks);
+
+        await heightRead(1000);
+        await clock.tickAsync(1);
+        expect(daemonServiceMiscRpcs.isDaemonSynced.callCount).to.equal(looks + 1);
       } finally {
         await explorerService.stopBlockProcessor();
         clock.restore();
@@ -1578,6 +1747,51 @@ describe('explorerService tests', () => {
       sinon.assert.calledWithMatch(dbHelper.updateOneInDatabase, sinon.match.object, 'scannedheight', sinon.match.object, { $set: { generalScannedHeight: 2000000 - fluxnodeAddressRecord.RECORD_BLOCKS } });
       expect(step).to.deep.equal({ next: Step.block(2000000 - fluxnodeAddressRecord.RECORD_BLOCKS + 1), waitMs: 0 });
       sinon.assert.notCalled(rebuildStub);
+    });
+
+    it('bootstraps from the block after its scanned height when it is further behind than the record\'s blocks, and starts the record again', async () => {
+      findInDatabaseStub.returns({ generalScannedHeight: 1000000 });
+      dropCollectionStub.resolves(true);
+      sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+      sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+      const collectionFake = sinon.fake.returns({
+        createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+        find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+      });
+      fakeDatabase(sinon.fake.returns({ collection: collectionFake }));
+      getBlockCountStub.returns({ status: 'success', data: 2000000 });
+      const executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: [] });
+      sinon.stub(daemonServiceUtils, 'executeBatchCall').resolves({ status: 'success', data: [] });
+      const dropStub = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
+
+      const step = await runStep(Step.init(false, false));
+
+      const bootstrapHeight = 2000000 - fluxnodeAddressRecord.RECORD_BLOCKS;
+      const asked = executeCallStub.getCalls().filter((call) => call.args[0] === 'getaddressdeltas').map((call) => call.args[1][0]);
+      expect(asked.length, 'the address index was not asked').to.be.greaterThan(0);
+      asked.forEach(({ start, end }) => expect([start, end]).to.deep.equal([1000001, bootstrapHeight]));
+      sinon.assert.calledOnce(dropStub);
+      expect(step).to.deep.equal({ next: Step.block(bootstrapHeight + 1), waitMs: 0 });
+    });
+
+    it('scans block by block an explorer within the record\'s blocks of the tip', async () => {
+      const scanned = 2000000 - fluxnodeAddressRecord.RECORD_BLOCKS;
+      findInDatabaseStub.returns({ generalScannedHeight: scanned });
+      sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+      sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+      fakeDatabase(sinon.fake.returns({
+        collection: sinon.fake.returns({
+          createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+          find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+        }),
+      }));
+      getBlockCountStub.returns({ status: 'success', data: 2000000 });
+      const executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: [] });
+
+      const step = await runStep(Step.init(false, false));
+
+      sinon.assert.neverCalledWith(executeCallStub, 'getaddressdeltas');
+      expect(step.next).to.deep.equal(Step.block(scanned + 1));
     });
 
     it('scans from epochstart a chain too short to bootstrap below the record\'s blocks', async () => {
@@ -1652,13 +1866,26 @@ describe('explorerService tests', () => {
         sinon.assert.calledOnceWithMatch(rebuildStub, 199500, sinon.match.func);
       });
 
-      it('is left to the catch-up when the explorer is further behind than the blocks it holds', async () => {
+      it('is emptied, and left to the catch-up, when the explorer is further behind than the blocks it holds', async () => {
         atHeight(199000);
         isBuiltStub.resolves(false);
+        const clearStub = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
 
         await runStep(Step.init(false, false));
 
         sinon.assert.notCalled(rebuildStub);
+        sinon.assert.calledOnce(clearStub);
+      });
+
+      it('is not emptied when the explorer is near the tip, where it is built', async () => {
+        atHeight(199500);
+        isBuiltStub.resolves(false);
+        const clearStub = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
+
+        await runStep(Step.init(false, false));
+
+        sinon.assert.notCalled(clearStub);
+        sinon.assert.calledOnce(rebuildStub);
       });
 
       it('is not built again once it holds the blocks', async () => {
@@ -1755,6 +1982,160 @@ describe('explorerService tests', () => {
       sinon.assert.callCount(executeCallStub.withArgs('getaddressdeltas'), 10);
       sinon.assert.calledWithMatch(logInfoSpy, 'Explorer has scanned nothing, bootstrapping again in 60s');
       sinon.assert.notCalled(daemonServiceBlockchainRpcs.getBlock);
+    });
+
+    describe('a bootstrap that fails on an explorer that has scanned blocks', () => {
+      const SCANNED = 1000000;
+      const TIP = 2000000;
+      let clock;
+      let executeCallStub;
+      let getBlockHashStub;
+      let published;
+
+      const scannedAt = (height) => findInDatabaseStub.returns({ generalScannedHeight: height });
+      const fluxdAnswers = (answers) => executeCallStub.resolves(answers
+        ? { status: 'success', data: [] }
+        : { status: 'error', data: { message: 'RPC unavailable' } });
+      const bootstrap = () => runStep(Step.init(false, false));
+      const block = (height) => {
+        daemonServiceBlockchainRpcs.getBlock.returns({
+          status: 'success', data: { tx: [], height, hash: `h${height}`, previousblockhash: `h${height - 1}`, confirmations: TIP - height + 1, time: 1700000000 },
+        });
+        return runStep(Step.block(height));
+      };
+      const retries = () => published.withArgs('explorer:bootstrapFailed').args.map(([, { retryMs }]) => retryMs);
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['performance'] });
+        sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        sinon.stub(dbHelper, 'updateInDatabase').resolves(true);
+        sinon.stub(dbHelper, 'removeDocumentsFromCollection').resolves(true);
+        sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
+        sinon.stub(fluxnodeAddressRecord, 'resumeAt');
+        sinon.stub(fluxnodeAddressRecord, 'recordBlock').resolves();
+        sinon.stub(serviceHelper, 'delay').resolves();
+        published = sinon.spy(fluxEventBus, 'publish');
+        fakeDatabase(sinon.fake.returns({
+          collection: sinon.fake.returns({
+            createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+            find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+          }),
+        }));
+        getBlockCountStub.returns({ status: 'success', data: TIP });
+        executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall');
+        sinon.stub(daemonServiceUtils, 'executeBatchCall').resolves({ status: 'success', data: [] });
+        getBlockHashStub = sinon.stub(daemonServiceBlockchainRpcs, 'getBlockHash').callsFake(async ({ params }) => ({ status: 'success', data: `h${params.index}` }));
+        fluxdAnswers(false);
+        scannedAt(SCANNED);
+      });
+
+      afterEach(() => clock.restore());
+
+      it('reads on at once from the block after its scanned height, restoring nothing', async () => {
+        expect(await bootstrap()).to.deep.equal({ next: Step.block(SCANNED + 1), waitMs: 0 });
+
+        sinon.assert.notCalled(dbHelper.removeDocumentsFromCollection);
+        sinon.assert.neverCalledWithMatch(dbHelper.updateOneInDatabase, sinon.match.object, 'scannedheight');
+        sinon.assert.calledWithMatch(published, 'explorer:bootstrapFailed', { scannedHeight: SCANNED, retryMs: 30000 });
+      });
+
+      it('is tried again at the first block that stores the scanned height once its wait is over', async () => {
+        await bootstrap();
+
+        clock.tick(29999);
+        expect((await block(SCANNED + 500)).next, 'before its wait is over').to.deep.equal(Step.block(SCANNED + 501));
+        clock.tick(1);
+        expect((await block(SCANNED + 501)).next, 'at a block that stores no height').to.deep.equal(Step.block(SCANNED + 502));
+        expect(await block(SCANNED + 1000)).to.deep.equal({ next: Step.init(false, false), waitMs: 0 });
+      });
+
+      it('goes on from the height the explorer has read to', async () => {
+        await bootstrap();
+        scannedAt(SCANNED + 1000);
+        fluxdAnswers(true);
+        executeCallStub.resetHistory();
+
+        const step = await bootstrap();
+
+        const bootstrapHeight = TIP - fluxnodeAddressRecord.RECORD_BLOCKS;
+        const asked = executeCallStub.args.filter(([rpc]) => rpc === 'getaddressdeltas').map(([, [{ start, end }]]) => [start, end]);
+        expect(asked.length, 'the address index was not asked').to.be.greaterThan(0);
+        asked.forEach((range) => expect(range).to.deep.equal([SCANNED + 1001, bootstrapHeight]));
+        expect(step).to.deep.equal({ next: Step.block(bootstrapHeight + 1), waitMs: 0 });
+        clock.tick(60 * 60 * 1000);
+        expect((await block(TIP - 500)).next, 'tried again after it succeeded').to.deep.equal(Step.block(TIP - 499));
+      });
+
+      it('waits twice as long after each failure, up to its limit', async () => {
+        for (let failure = 0; failure < 8; failure += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await bootstrap();
+        }
+
+        expect(retries()).to.deep.equal([30000, 60000, 120000, 240000, 480000, 960000, 1800000, 1800000]);
+      });
+
+      it('starts again from its first wait once a bootstrap has succeeded', async () => {
+        await bootstrap();
+        await bootstrap();
+        fluxdAnswers(true);
+        await bootstrap();
+        fluxdAnswers(false);
+        await bootstrap();
+
+        expect(retries()).to.deep.equal([30000, 60000, 30000]);
+      });
+
+      describe('and the last block it processed', () => {
+        const scannedBlock = (hash) => findInDatabaseStub.returns({ generalScannedHeight: SCANNED, generalScannedHash: hash });
+        const asksOfTheIndex = () => executeCallStub.args.filter(([rpc]) => rpc === 'getaddressdeltas').length;
+
+        beforeEach(() => fluxdAnswers(true));
+
+        it('is on the chain: it catches up, restoring nothing', async () => {
+          scannedBlock(`h${SCANNED}`);
+
+          const step = await bootstrap();
+
+          expect(step.next).to.deep.equal(Step.block(TIP - fluxnodeAddressRecord.RECORD_BLOCKS + 1));
+          sinon.assert.neverCalledWithMatch(published, 'explorer:reorganised');
+        });
+
+        it('was replaced: it restores to the fork before it asks the index for anything', async () => {
+          scannedBlock('stale');
+          sinon.stub(fluxnodeAddressRecord, 'restoreToHeight').resolves();
+          sinon.stub(daemonServiceBlockchainRpcs, 'getBlockHeader').resolves({ status: 'success', data: { previousblockhash: `h${SCANNED - 1}` } });
+
+          expect(await bootstrap()).to.deep.equal({ next: Step.init(false, false), waitMs: 0 });
+
+          sinon.assert.calledWithMatch(published, 'explorer:reorganised', { parentHeight: SCANNED, restoredTo: SCANNED - 1, forkFound: true });
+          expect(asksOfTheIndex()).to.equal(0);
+          sinon.assert.notCalled(fluxnodeAddressRecord.clear);
+        });
+
+        it('cannot be asked about: it reads on block by block and tries again later', async () => {
+          scannedBlock('stale');
+          getBlockHashStub.resolves({ status: 'error', data: { message: 'RPC unavailable' } });
+
+          expect(await bootstrap()).to.deep.equal({ next: Step.block(SCANNED + 1), waitMs: 0 });
+
+          expect(asksOfTheIndex()).to.equal(0);
+          expect(retries()).to.deep.equal([30000]);
+        });
+      });
+
+      it('is not tried again by an explorer that has read to within the record\'s blocks of the tip', async () => {
+        await bootstrap();
+        clock.tick(30000);
+        scannedAt(TIP - 500);
+        executeCallStub.resetHistory();
+
+        expect((await bootstrap()).next).to.deep.equal(Step.block(TIP - 499));
+        sinon.assert.neverCalledWith(executeCallStub, 'getaddressdeltas');
+        clock.tick(60 * 60 * 1000);
+        expect((await block(TIP - 500)).next).to.deep.equal(Step.block(TIP - 499));
+      });
     });
 
     describe('the recovery when fluxd fails', () => {
@@ -2398,6 +2779,43 @@ describe('explorerService tests', () => {
       expect(batchCalls).to.have.length(2);
     });
 
+    describe('from above epochstart', () => {
+      const from = 1000001;
+      let findOneStub;
+      let replaceOneStub;
+
+      beforeEach(() => {
+        findOneStub = sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
+        replaceOneStub = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves();
+      });
+
+      it('asks the address index for the payments and soft forks from that height only', async () => {
+        stubPayments([]);
+
+        await explorerService.bootstrapAppHashes(2579000, from);
+
+        const asked = executeCallStub.getCalls().filter((call) => call.args[0] === 'getaddressdeltas').map((call) => call.args[1][0]);
+        expect(asked.map(({ start, end }) => [start, end])).to.deep.equal([[from, 2579000], [from, 2579000]]);
+      });
+
+      it('records each payment as a scanned block does, a payment the node already holds standing', async () => {
+        stubPayments([{ txid: 'held', height: 1500000, txIndex: 1 }, { txid: 'new', height: 1500001, txIndex: 2 }]);
+        stubTransactions([
+          makeRpcTx('held', 1500000, config.fluxapps.address, 500000000, hashHex1),
+          makeRpcTx('new', 1500001, config.fluxapps.address, 500000000, hashHex2),
+        ]);
+        const heldHash = Buffer.from(hashHex1, 'hex').toString();
+        findOneStub.callsFake(async (_db, _collection, { hash }) => (hash === heldHash ? { txid: 'earlier', height: 900000 } : null));
+
+        await explorerService.bootstrapAppHashes(2579000, from);
+
+        sinon.assert.notCalled(insertManyStub);
+        expect(replaceOneStub.getCalls().map((call) => [call.args[3].txid, call.args[3].txIndex])).to.deep.equal([['new', 2]]);
+        const scanned = updateOneStub.getCalls().find((call) => call.args[1] === config.database.daemon.collections.scannedHeight);
+        expect(scanned.args[3].$set.generalScannedHeight).to.equal(2579000);
+      });
+    });
+
     it('should insert in chunks when exceeding threshold', async () => {
       const txs = Array.from({ length: 6000 }, (_, i) => {
         const hexHash = Buffer.from(`hash${String(i).padStart(60, '0')}`).toString('hex');
@@ -2747,11 +3165,15 @@ describe('explorerService tests', () => {
       const waiting = sinon.spy(log, 'info').withArgs(sinon.match('bootstrapping again in 60s'));
 
       explorerService.initiateBlockProcessor(false, false);
-      for (let tick = 0; tick < 20 && !waiting.called; tick += 1) {
+      // The recovery reaches its wait through real database reads, which the fake
+      // clock does not move: the clock moves a millisecond at a time, and the reads
+      // between, until it has.
+      while (!waiting.called) {
         // eslint-disable-next-line no-await-in-loop
         await clock.tickAsync(1);
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
       }
-      expect(waiting.called, 'the recovery reached its wait').to.equal(true);
 
       await explorerService.stopBlockProcessing({}, res);
       const stepsBeforeStop = synced.callCount;

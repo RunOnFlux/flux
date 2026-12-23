@@ -59,7 +59,7 @@ const ENTERPRISE_MAP = { '04harnessenterprisenodepubkey': [ENTERPRISE_OWNER] };
 // impossible, several rules past the one being tested. run-all.sh claims a per-run /24, so
 // a literal address is the wrong one on most runs; subnet-config knows which.
 //
-// nodeOutpoint reads the same fixture the daemon stub answers getzelnodestatus from, so
+// nodeOutpoint reads the same fixture the daemon stub answers getfluxnodestatus from, so
 // the outpoint form names the node the node agrees it is.
 const PIN_BY_ADDRESS = `${getSubnetConfig().nodeIp(1)}:16127`;
 const PIN_BY_OUTPOINT = nodeOutpoint(0);

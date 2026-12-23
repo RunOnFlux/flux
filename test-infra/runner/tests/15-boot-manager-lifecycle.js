@@ -1,9 +1,9 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { waitForDaemonReady, waitForBootSettled } from '../framework/wait.js';
+import { waitFor, waitForDaemonReady, waitForBootSettled } from '../framework/wait.js';
 import {
-  clearAllNodeStatus,
+  clearAllNodeStatus, clearNodeStatus, clearRpcFailures, failRpc, setNodeStatus,
 } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
@@ -187,6 +187,135 @@ describe('Boot manager: fluxd still loading its chain', function () {
     const { data: dos } = await env.clients[0].getDOSState();
     expect(dos.dosMessage).to.match(/^boot did not meet fluxd ready\b/);
     expect(dos.dosMessage, 'the collateral fluxd named').to.not.match(/collateral/);
+  });
+});
+
+// Suites 4c-4e: fluxd answers its chain, and not yet the node's status
+//
+// Boot asks fluxd whether it confirms the node only once fluxd answers its chain
+// calls. fluxd unanswered at that question, or answering LOADING_CHAIN (a fluxd
+// restarted in between), says nothing about the node: boot waits for a status,
+// up to its deadline. A status that comes inside the deadline lets boot keep
+// the apps; none by the deadline holds the node out of service.
+//
+// Each node is held before FluxOS starts, so the fault is in place for its first
+// question. `confirmation:polled` counts each question by what fluxd answered.
+
+const NODE_IP = subnet.nodeIp(1);
+// Room past a lone node's ~50 s settle for the status to come after the fault.
+const LATE_STATUS_DEADLINE = { system: { bootDeadlineMs: 120000 } };
+// More than the node can ask in a boot.
+const EVERY_CALL = 10000;
+
+async function failStatus() {
+  await failRpc(NODE_IP, 'getfluxnodestatus', { times: EVERY_CALL });
+}
+
+async function polledWith(client, answer) {
+  await waitFor(async () => (await client.getDecisionCount('confirmation:polled', 'status', answer)) > 0, {
+    timeout: 90000, interval: 500, label: `the node asks fluxd for its status and is answered ${answer}`,
+  });
+}
+
+describe('Boot manager: fluxd does not answer the node\'s status at first', function () {
+  let env;
+  let settled;
+  dumpLogsOnFailure(() => env);
+
+  before(async function () {
+    this.timeout(240000);
+    env = await createTestEnv({
+      hookCtx: this,
+      configOverrides: { ...PRODUCTION_EXPIRIES, ...LATE_STATUS_DEADLINE },
+      nodes: 1,
+      tickerAutostart: true,
+      bootContext: 'rebooted',
+      fluxosHeldNodes: [0],
+    });
+    await failStatus();
+    await env.releaseNode(0);
+    await polledWith(env.clients[0], 'unanswered');
+    await clearRpcFailures(NODE_IP);
+    settled = await waitForBootSettled(env.clients[0], 150000);
+  });
+
+  afterTeardown(async function () {
+    await clearRpcFailures(NODE_IP);
+    await env?.teardown();
+  });
+
+  it('keeps its apps once fluxd confirms the node', async function () {
+    expect(settled.data.decision).to.equal('reconciled');
+    const { data: dos } = await env.clients[0].getDOSState();
+    expect(dos.dosMessage || null, 'held out of service').to.equal(null);
+  });
+});
+
+describe('Boot manager: fluxd reports LOADING_CHAIN at the node\'s first status', function () {
+  let env;
+  let settled;
+  dumpLogsOnFailure(() => env);
+
+  before(async function () {
+    this.timeout(240000);
+    env = await createTestEnv({
+      hookCtx: this,
+      configOverrides: { ...PRODUCTION_EXPIRIES, ...LATE_STATUS_DEADLINE },
+      nodes: 1,
+      tickerAutostart: true,
+      bootContext: 'rebooted',
+      fluxosHeldNodes: [0],
+    });
+    await setNodeStatus(NODE_IP, 'LOADING_CHAIN');
+    await env.releaseNode(0);
+    await polledWith(env.clients[0], 'LOADING_CHAIN');
+    await clearNodeStatus(NODE_IP);
+    settled = await waitForBootSettled(env.clients[0], 150000);
+  });
+
+  afterTeardown(async function () {
+    await clearAllNodeStatus();
+    await env?.teardown();
+  });
+
+  it('keeps its apps once fluxd confirms the node', async function () {
+    expect(settled.data.decision).to.equal('reconciled');
+    const { data: dos } = await env.clients[0].getDOSState();
+    expect(dos.dosMessage || null, 'held out of service').to.equal(null);
+  });
+});
+
+describe('Boot manager: fluxd never answers the node\'s status', function () {
+  let env;
+  let settled;
+  dumpLogsOnFailure(() => env);
+
+  before(async function () {
+    this.timeout(240000);
+    env = await createTestEnv({
+      hookCtx: this,
+      configOverrides: PRODUCTION_EXPIRIES,
+      nodes: 1,
+      tickerAutostart: true,
+      bootContext: 'rebooted',
+      fluxosHeldNodes: [0],
+    });
+    await failStatus();
+    await env.releaseNode(0);
+    await polledWith(env.clients[0], 'unanswered');
+    settled = await waitForBootSettled(env.clients[0], 150000);
+  });
+
+  afterTeardown(async function () {
+    await clearRpcFailures(NODE_IP);
+    await env?.teardown();
+  });
+
+  it('is held out of service by its boot deadline, its apps undecided until then', async function () {
+    expect(settled.data.decision).to.equal('outOfService');
+    const { data: dos } = await env.clients[0].getDOSState();
+    expect(dos.dosMessage).to.match(/^boot did not meet fluxd naming this node's collateral\b/);
+    expect(dos.dosMessage, 'fluxd answers its chain').to.not.include('fluxd ready');
   });
 });
 

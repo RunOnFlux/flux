@@ -16,7 +16,6 @@ module.exports = {
   confirmation: {
     pollIntervalMs: 30000,
     daemonStaleMs: 7500000,
-    daemonExpiredMs: 19200000,
   },
   server: {
     allowedPorts: [11, 13, 16127, 16137, 16147, 16157, 16167, 16177, 16187, 16197],
@@ -156,6 +155,16 @@ module.exports = {
     rpcport: 16124,
     initialHeaderFloor: 1136836,
     chainSubdir: '',
+    zmqport: 16123,
+    subscriptions: {
+      receiveHighWaterMark: 400,
+      heartbeatIntervalMs: 5000,
+      heartbeatTimeoutMs: 20000,
+      reconnectIntervalMs: 500,
+      reconnectMaxIntervalMs: 15000,
+      connectTimeoutMs: 3000,
+      silenceThresholdMs: 120000,
+    },
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
   minimumFluxOSAllowedVersion: '8.0.0',
@@ -299,7 +308,6 @@ module.exports = {
     availabilityRecheckMs: 60000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
-    publicIpAsksBeforeDos: 48,
     appsPortCheck: {
       timeoutsMs: {
         default: 3600000, error: 60000, failure: 15000, dos: 300000, appError: 240000,
@@ -312,16 +320,7 @@ module.exports = {
     appSyncMinPeerUptime: 7500,
     appSyncFallbackMinutes: 125,
     installation: {
-      probability: 100, // 1%
       delay: 120, // in seconds
-    },
-    removal: {
-      probability: 25, // 4%
-      delay: 300,
-    },
-    redeploy: {
-      probability: 2, // 50%
-      composedDelay: 5,
     },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week
@@ -341,6 +340,7 @@ module.exports = {
     imageReapPeriod: 720, // every day remove the images nothing wants
     hddFileSystemMinimum: 10, // right now 10, to be decreased to a minimum of 5GB of free space on hdd for docker with v8 specs activation
     defaultSwap: 2, // 2gb swap memory minimum, this is in gb
+    swapPoolMaxAreas: 24, // swap areas the kernel switches on at once (MAX_SWAPFILES of the Arcane kernels)
     applyMinimumPriceOn3Instances: 1691000, // after this block we use the min. usd price on prices per 3 instances.
     applyMinimumForExtraInstances: 1890000,
     minHashSyncPeers: 12,
@@ -351,6 +351,8 @@ module.exports = {
     // next app's starts. A removal past it keeps running.
     appRemovalDeadlineMs: 5 * 60 * 1000,
     locationTtlS: 7500,
+    lapseMarginS: 15,
+    heldAppMessagesMaxBytes: 32 * 1024 * 1024,
     installingTtlS: 900,
     installErrorTtlS: 86400,
     tempMsgTtlS: 3600,
@@ -432,7 +434,9 @@ module.exports = {
     spawnDelayMultiplier: 1,
     daemonInfoIntervalMs: 30000,
     explorerPollIntervalMs: 5000,
-    explorerSyncRetryMs: 120000,
+    explorerRecoveryRetryMs: 900000,
+    explorerBootstrapRetryMs: 30000,
+    explorerBootstrapRetryMaxMs: 1800000,
     explorerDeepRestoreBlocks: 100,
     syncTimeoutMs: 120000,
     hashSyncMaxRetries: 3,
@@ -443,7 +447,8 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 5,
-    hashSyncFallbackRecheckBlocks: 100,
+    hashSyncReachedBeforeBackoff: 5,
+    hashSyncEphemeralInboundMax: 16,
     messageReaderIdleMs: 30000,
     syncResponseThrottleMs: 300000,
     wsHandshakeTimeoutMs: 10000,

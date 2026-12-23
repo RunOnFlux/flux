@@ -3,7 +3,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { startTicker, advanceBlock, setNodeStatus, clearNodeStatus } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForConfirmationKnown, waitForBlockProcessed,
   waitForPeersRemoved,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -15,7 +15,7 @@ const subnet = getSubnetConfig();
 async function bootAndPeer(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {
@@ -58,7 +58,7 @@ describe('Peers disconnect on confirmation loss (4019)', function () {
     const beforeLoss = client.getLastEventId();
 
     await setNodeStatus(nodeIp, 'EXPIRED');
-    await waitForNodeStatus(client, (d) => d.confirmed === false, 30000);
+    await waitForConfirmed(client, false, 30000);
 
     // Tight on purpose. Losing confirmation evicts each peer, so the count reaches zero
     // in the same turn as the decision rather than as each remote answers its close
@@ -78,10 +78,10 @@ describe('Inbound connections rejected when unconfirmed', function () {
 
     const nodeIp = subnet.nodeIp(1);
     await setNodeStatus(nodeIp, 'EXPIRED');
-    await waitForNodeStatus(env.clients[0], (d) => d.confirmed === false, 30000);
+    await waitForConfirmed(env.clients[0], false, 30000);
 
     await Promise.all(env.clients.map(
-      (c) => waitForNodeStatus(c, (d) => d.confirmed !== undefined, 30000),
+      (c) => waitForConfirmationKnown(c, 30000),
     ));
     await advanceBlock();
     for (const client of env.clients) {
@@ -142,14 +142,14 @@ describe('Full confirmation loss and regain lifecycle', function () {
     const beforeLoss = client.getLastEventId();
 
     await setNodeStatus(nodeIp, 'EXPIRED');
-    await waitForNodeStatus(client, (d) => d.confirmed === false, 30000);
+    await waitForConfirmed(client, false, 30000);
 
     await waitForPeersRemoved(client, (d) => d.total === 0, 30000, { afterId: beforeLoss });
 
     const beforeRegain = client.getLastEventId();
 
     await clearNodeStatus(nodeIp);
-    await waitForNodeStatus(client, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(client, true, 30000);
 
     // outbound is the count /flux/connectedpeers reports, and 4 is the peering
     // target the fleet boots to - so this is the node back to full strength,

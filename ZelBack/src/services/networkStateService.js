@@ -94,9 +94,12 @@ async function start(options = {}) {
     // the fleet to be, to the test-only bus: a test that changes the node list
     // otherwise has no way to know when this node has read the change, because
     // the endpoints that report one ask the daemon rather than this cache.
-    stateManager.on('updated', () => {
-      fluxEventBus.publish('networkstate:updated', { nodes: stateManager.nodeCount });
+    stateManager.on('updated', (blockHeight) => {
+      fluxEventBus.publish('networkstate:updated', { nodes: stateManager.nodeCount, blockHeight });
       listUpdates.emit('updated');
+    });
+    stateManager.on('deferred', (blockHeight) => {
+      fluxEventBus.publish('networkstate:deferred', { blockHeight });
     });
 
     setImmediate(() => stateManager.start());

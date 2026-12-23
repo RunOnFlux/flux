@@ -7,6 +7,7 @@ const dockerService = require('../dockerService');
 const volumeService = require('../utils/volumeService');
 const mountParser = require('../utils/mountParser');
 const globalState = require('../utils/globalState');
+const { Edge } = require('../utils/asyncGate');
 const operationRegistry = require('../utils/operationRegistry');
 const appInspector = require('../appManagement/appInspector');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
@@ -76,10 +77,16 @@ const operationDesired = new Map();
 // to know when a pass has finished, not merely that one is running.
 const inFlight = new Map(); // per-key single-flight
 const dirty = new Set(); // ids re-requested while in flight -> reconcile again
-const bootPending = new Set(); // ids enqueued before the boot gate opened
+const bootPending = new Set(); // ids enqueued while passes are held: before the boot gate opened, or for the database
 const backoffTimers = new Map(); // id -> scheduled retry timeout
 const unhandledFailures = new Map(); // id -> consecutive passes that threw
 let stopped = false; // set by stop(): nothing is enqueued or retried until start()
+// Set when the local database's loss is confirmed, and the apps are stopped for it:
+// no pass runs until the app database is current again, so nothing starts an app
+// before what the node holds of its apps is synced.
+let heldForDatabase = false;
+let stopDatabaseWatch = null;
+let stopReleaseWatch = null;
 
 // while an install/remove/redeploy/backup/restore or a deliberate stop owns a
 // container, defer and re-check shortly (the operation also re-enqueues on
@@ -435,13 +442,18 @@ async function passesActingOn(mainAppName, type) {
   await Promise.all(passes);
 }
 
-operationRegistry.onReleased((mainAppName) => {
+/**
+ * Passes again, on the next turn, the components that waited for the app's
+ * operation to end. Told by the operation registry while the reconciler runs.
+ * @param {string} mainAppName The app whose lease was released.
+ */
+function passReleased(mainAppName) {
   const identifiers = awaitingRelease.get(mainAppName);
   if (!identifiers) return;
   awaitingRelease.delete(mainAppName);
   // eslint-disable-next-line no-use-before-define
   setImmediate(() => identifiers.forEach((identifier) => enqueue(identifier)));
-});
+}
 
 /**
  * Whether another subsystem currently owns this container - an install, removal or
@@ -1453,13 +1465,14 @@ function runReconcile(identifier) {
 /**
  * Schedule a reconcile of one component. Coalesces: if a reconcile for the
  * same identifier is in flight, it re-runs once when that finishes. Held until
- * the boot gate opens so nothing actuates before daemon/DB are ready. Does
+ * the boot gate opens so nothing actuates before daemon/DB are ready, and from a
+ * confirmed loss of the local database until the app database is current. Does
  * nothing once the reconciler is stopped.
  */
 function enqueue(rawIdentifier) {
   if (stopped) return null;
   const identifier = canonical(rawIdentifier);
-  if (!globalState.bootContainerStateSettled) {
+  if (!globalState.bootContainerStateSettled || heldForDatabase) {
     bootPending.add(identifier);
     return null;
   }
@@ -1973,8 +1986,35 @@ async function start() {
   started = true;
   stopped = false;
   operationRegistry.setBeforeRun(passesActingOn);
+  stopReleaseWatch = operationRegistry.onReleased(passReleased);
+  const stopLoss = globalState.localDatabase.onEdge((edge) => {
+    if (edge === Edge.LOSS_CONFIRMED) heldForDatabase = true;
+  });
+  // Released once the database answers and the app database is current, in either order.
+  const releaseIfCurrent = () => {
+    if (!heldForDatabase || !globalState.localDatabase.ready || !globalState.appDatabase.ready) return;
+    heldForDatabase = false;
+    // eslint-disable-next-line no-use-before-define
+    drainPending();
+  };
+  const stopAnswering = globalState.localDatabase.onChange(releaseIfCurrent);
+  const stopCurrent = globalState.appDatabase.onChange(releaseIfCurrent);
+  stopDatabaseWatch = () => {
+    stopLoss();
+    stopAnswering();
+    stopCurrent();
+  };
   await globalState.waitForBootContainerStateSettled();
   // drain everything enqueued during boot now that daemon/DB are ready
+  drainPending();
+}
+
+/**
+ * Runs every pass held, unless passes are still held.
+ * @returns {void}
+ */
+function drainPending() {
+  if (!globalState.bootContainerStateSettled || heldForDatabase) return;
   const pending = [...bootPending];
   bootPending.clear();
   pending.forEach((id) => enqueue(id));
@@ -1988,12 +2028,18 @@ function stop() {
   started = false;
   stopped = true;
   operationRegistry.setBeforeRun(null);
+  stopReleaseWatch?.();
+  stopReleaseWatch = null;
+  awaitingRelease.clear();
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();
   inFlight.clear();
   dirty.clear();
   bootPending.clear();
+  stopDatabaseWatch?.();
+  stopDatabaseWatch = null;
+  heldForDatabase = false;
 }
 
 module.exports = {

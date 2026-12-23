@@ -5,12 +5,15 @@ const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
 const chai = require('chai');
 const sinon = require('sinon');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 
 const fluxdCredentials = require('../../ZelBack/src/services/daemonService/fluxdCredentials');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
+
+// Builds a named pipe to refuse.
+require('./realCommands').runsPrograms(__filename, ['mkfifo']);
 
 describe('fluxdCredentials tests', () => {
   let dir;

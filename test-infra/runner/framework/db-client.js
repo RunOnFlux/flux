@@ -313,6 +313,28 @@ export function dbClient(nodeNum) {
       };
     },
 
+    // What this node records of a component's volume image: its path, the
+    // filesystem UUID it made it with, a shrink's intent, and a size owed to it;
+    // null where the node has no runtime record of the component.
+    async volumeRecord(identifier) {
+      const localDb = await db('appsLocal');
+      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
+      return state ? {
+        path: state.volumeImagePath ?? null,
+        fsUuid: state.volumeFsUuid ?? null,
+        shrinkIntent: state.shrinkIntent ?? null,
+        resizeOwed: state.resizeOwed ?? null,
+      } : null;
+    },
+
+    // The version this node announces an app at while its update switches, or
+    // null when no switch of it is in progress.
+    async switchingFrom(appName) {
+      const localDb = await db('appsLocal');
+      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier: `switch:${appName}` });
+      return state?.switchingFrom ?? null;
+    },
+
     // Whether an unfinished restore holds the component: true, false, or null
     // where the node has no runtime record of it.
     async restoreUnfinished(identifier) {
@@ -751,4 +773,19 @@ export function dbClient(nodeNum) {
       await localDb.collection('policydocuments').deleteOne({ _id: 'networkPolicy' });
     },
   };
+}
+
+/**
+ * Sets the expiry of one node's location record of an app on every node of the fleet,
+ * as an announcement the whole network heard would: a record one node holds and the
+ * others do not is a state the network never reaches, and a node syncing from its
+ * peers takes theirs.
+ * @param {number} nodes How many nodes the fleet has.
+ * @param {string} appName
+ * @param {string} ip The holder's address (ip or ip:port).
+ * @param {number} ms From now.
+ * @returns {Promise<number[]>} The records matched on each node, by index.
+ */
+export async function extendAppLocationEverywhere(nodes, appName, ip, ms) {
+  return Promise.all(Array.from({ length: nodes }, (_, i) => dbClient(i + 1).extendAppLocation(appName, ip, ms)));
 }

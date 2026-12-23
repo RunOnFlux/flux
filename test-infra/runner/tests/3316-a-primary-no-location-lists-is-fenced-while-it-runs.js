@@ -30,7 +30,7 @@ import { sleepUnlessInfraDead } from '../framework/infra-death.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // The harness's syncthing monitor passes every 3s; this is several of them.
 const MONITOR_PASSES_MS = 30000;
 // Several election passes, each of which would start the app on the standby
@@ -64,7 +64,7 @@ describe('a primary no location lists is fenced while it runs', function () {
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
     primaryDevice = await getDeviceId(client(B));
     const startedAt = Date.now();
     await write(B, SAVE, SAVE_CONTENT);

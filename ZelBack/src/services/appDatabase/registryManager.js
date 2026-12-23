@@ -7,7 +7,6 @@ const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const globalState = require('../utils/globalState');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../utils/appSyncEvents');
 // Removed appsService to avoid circular dependency - will use dynamic require where needed
 const { checkAndDecryptAppSpecs, encryptEnterpriseFromSession, withoutEnterpriseSecrets } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
@@ -20,7 +19,7 @@ const signatureVerifier = require('../signatureVerifier');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
 const admissionQuorum = require('../appMessaging/admissionQuorum');
 const {
-  SIGTERM_EXPIRY_MS,
+  ABSENCE_GRACE_MS,
   globalAppsInformation,
   localAppsInformation,
   globalAppsMessages,
@@ -39,7 +38,6 @@ const { collateralOutpoint } = require('../utils/nodePinning');
 const {
   DEFAULT_API_PORT, extractIp, extractPort, ipsMatch, normalizeSocketAddress,
 } = require('../utils/socketAddressUtils');
-const bodyLimit = require('../utils/bodyLimit');
 const { callerAddress } = require('../utils/apiSocket');
 const { registryOperation, registryWritten } = require('../utils/registryCache');
 
@@ -721,7 +719,7 @@ async function appLocationFromEvents(options = {}) {
               $or: [
                 { $eq: ['$shutdown', null] },
                 { $gte: ['$report.at', '$shutdown.at'] },
-                { $and: [{ $eq: ['$shutdown.type', 'sigterm'] }, { $gt: [{ $add: ['$shutdown.at', SIGTERM_EXPIRY_MS] }, now] }] },
+                { $and: [{ $eq: ['$shutdown.type', 'sigterm'] }, { $gt: [{ $add: ['$shutdown.at', ABSENCE_GRACE_MS] }, now] }] },
               ],
             },
           ],
@@ -1062,9 +1060,13 @@ async function getAppInstallingLocation(req, res) {
 /**
  * Get global app specifications for a specific app
  * @param {string} appName - Application name
+ * @param {object} [options]
+ * @param {boolean} [options.sealedAsRegistered] An enterprise specification this
+ *   node cannot decrypt (it does not run ArcaneOS) is returned as registered, its
+ *   components sealed, rather than refused.
  * @returns {Promise<object|null>} App specifications
  */
-async function getApplicationGlobalSpecifications(appName) {
+async function getApplicationGlobalSpecifications(appName, { sealedAsRegistered = false } = {}) {
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.appsglobal.database);
 
@@ -1076,6 +1078,9 @@ async function getApplicationGlobalSpecifications(appName) {
   };
   const dbAppSpec = await dbHelper.findOneInDatabase(database, globalAppsInformation, query, projection);
 
+  if (sealedAsRegistered && dbAppSpec?.version >= 8 && dbAppSpec.enterprise && !process.env.FLUXOS_PATH) {
+    return dbAppSpec;
+  }
   // Decrypt and format specifications if needed
   let appSpec = await checkAndDecryptAppSpecs(dbAppSpec);
   if (appSpec && appSpec.version >= 8 && appSpec.enterprise) {
@@ -1790,9 +1795,9 @@ async function expireGlobalApplications() {
           locallyExpired.push(app);
         }
       });
-      // The installed record is only refreshed from a renewal or a transfer by
-      // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
-      // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
+      // The installed record takes a renewal or a transfer only once this node's update rollout
+      // writes it (updateRollout: at once for a change that restarts nothing, in the app's slot for
+      // one that does), so for a while after one it still carries the old expiry and owner. Ask the network before uninstalling: an app it holds in force
       // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
       // tenure only when that owner registered it after the installed term (a transfer is an
       // update, never a registration); that is the case the install is removed for.
@@ -1894,6 +1899,24 @@ async function isGoverningAppMessage(appName, hash) {
  *   reason: ('applied'|'notGoverning'|'notInForce'|'alreadyHeld'), governingHash: (string|null), atHeight: number}>}
  *   Rejects when a read or the write fails: the caller decides what an unwritten registry row costs it.
  */
+// Told the name of each app whose specification in force was written, and once after a
+// rebuild of the registry has swapped it in.
+let onSpecApplied = null;
+let onRegistryRebuilt = null;
+
+/**
+ * @param {{specApplied?: function(string): *, registryRebuilt?: function(): *}} hooks
+ */
+function setRegistryHooks({ specApplied = null, registryRebuilt = null } = {}) {
+  onSpecApplied = specApplied;
+  onRegistryRebuilt = registryRebuilt;
+}
+
+function tell(hook, ...args) {
+  if (!hook) return;
+  Promise.resolve().then(() => hook(...args)).catch((error) => log.error(`registryManager - a registry hook failed: ${error.message}`));
+}
+
 async function storeAppSpecificationInForce(appSpecs) {
   return withRegistryWrite(async () => {
     const decide = (reason, governingHash, atHeight) => {
@@ -1918,6 +1941,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });
+    tell(onSpecApplied, appSpecs.name);
     return decide('applied', governingHash, currentHeight);
   });
 }
@@ -1954,6 +1978,7 @@ async function rebuildRegistry() {
   );
 
   log.info('Reindexing of global application list finished.');
+  tell(onRegistryRebuilt);
 
   appsToRemove.forEach((appName) => {
     log.warn(`Application ${appName} is expired, removing`);
@@ -2029,7 +2054,6 @@ async function reconstructAppMessagesHashCollection() {
     const permHashSet = new Set(permanentMessages.map((m) => m.hash));
 
     const ops = [];
-    let markedMissing = 0;
     // eslint-disable-next-line no-restricted-syntax
     for (const appHash of appHashes) {
       const filter = { hash: appHash.hash, txid: appHash.txid };
@@ -2038,7 +2062,7 @@ async function reconstructAppMessagesHashCollection() {
       if (hasPermanent && (!appHash.message || appHash.messageNotFound)) {
         ops.push({ updateOne: { filter, update: { $set: { message: true, messageNotFound: false } } } });
       } else if (!hasPermanent && appHash.message) {
-        markedMissing += 1;
+        // Due at once: the next block's hash sync looks for it.
         ops.push({
           updateOne: {
             filter,
@@ -2057,9 +2081,6 @@ async function reconstructAppMessagesHashCollection() {
       const result = await databaseDaemon.collection(appsHashesCollection).bulkWrite(ops.slice(i, i + HASH_RECONSTRUCTION_BATCH), { ordered: false });
       changed += result.modifiedCount;
     }
-
-    // a message this node no longer holds is fetched from peers on the next block
-    if (markedMissing > 0) appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
 
     return { changed };
   } catch (error) {
@@ -2119,161 +2140,154 @@ async function registerAppGlobalyApi(req, res) {
 
   const isArcane = Boolean(process.env.FLUXOS_PATH);
 
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-      if (!authorized) {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        res.json(errMessage);
-        return;
-      }
-      // first check if this node is available for application registration
-      if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
-        throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application registration');
-      }
-      if (peerManager.inboundCount < config.fluxapps.minIncoming) {
-        throw new Error('Sorry, This Flux does not have enough incoming peers for safe application registration');
-      }
-      admissionQuorum.requireQuorum();
-      const processedBody = serviceHelper.ensureObject(body);
-      // Note. Actually signature, timestamp is not needed. But we require it only to verify that user indeed has access to the private key of the owner zelid.
-      // name and port HAVE to be unique for application. Check if they don't exist in global database
-      // first let's check if all fields are present and have proper format except tiered and tiered specifications and those can be omitted
-      let { appSpecification, timestamp, signature } = processedBody;
-      let messageType = processedBody.type; // determines how data is treated in the future
-      let typeVersion = processedBody.version; // further determines how data is treated in the future
-      if (!appSpecification || !timestamp || !signature || !messageType || !typeVersion) {
-        throw new Error('Incomplete message received. Check if appSpecification, type, version, timestamp and signature are provided.');
-      }
-      if (messageType !== 'zelappregister' && messageType !== 'fluxappregister') {
-        throw new Error('Invalid type of message');
-      }
-      if (typeVersion !== 1) {
-        throw new Error('Invalid version of message');
-      }
-      appSpecification = serviceHelper.ensureObject(appSpecification);
-      timestamp = serviceHelper.ensureNumber(timestamp);
-      signature = serviceHelper.ensureString(signature);
-      messageType = serviceHelper.ensureString(messageType);
-      typeVersion = serviceHelper.ensureNumber(typeVersion);
+  try {
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
+    if (!authorized) {
+      const errMessage = messageHelper.errUnauthorizedMessage();
+      res.json(errMessage);
+      return;
+    }
+    // first check if this node is available for application registration
+    if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
+      throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application registration');
+    }
+    if (peerManager.inboundCount < config.fluxapps.minIncoming) {
+      throw new Error('Sorry, This Flux does not have enough incoming peers for safe application registration');
+    }
+    admissionQuorum.requireQuorum();
+    const processedBody = req.body;
+    // Note. Actually signature, timestamp is not needed. But we require it only to verify that user indeed has access to the private key of the owner zelid.
+    // name and port HAVE to be unique for application. Check if they don't exist in global database
+    // first let's check if all fields are present and have proper format except tiered and tiered specifications and those can be omitted
+    let { appSpecification, timestamp, signature } = processedBody;
+    let messageType = processedBody.type; // determines how data is treated in the future
+    let typeVersion = processedBody.version; // further determines how data is treated in the future
+    if (!appSpecification || !timestamp || !signature || !messageType || !typeVersion) {
+      throw new Error('Incomplete message received. Check if appSpecification, type, version, timestamp and signature are provided.');
+    }
+    if (messageType !== 'zelappregister' && messageType !== 'fluxappregister') {
+      throw new Error('Invalid type of message');
+    }
+    if (typeVersion !== 1) {
+      throw new Error('Invalid version of message');
+    }
+    appSpecification = serviceHelper.ensureObject(appSpecification);
+    timestamp = serviceHelper.ensureNumber(timestamp);
+    signature = serviceHelper.ensureString(signature);
+    messageType = serviceHelper.ensureString(messageType);
+    typeVersion = serviceHelper.ensureNumber(typeVersion);
 
-      const timestampNow = Date.now();
-      if (timestamp < timestampNow - 1000 * 3600) {
-        throw new Error('Message timestamp is over 1 hour old, not valid. Check if your computer clock is synced and restart the registration process.');
-      } else if (timestamp > timestampNow + 1000 * 60 * 5) {
-        throw new Error('Message timestamp from future, not valid. Check if your computer clock is synced and restart the registration process.');
-      }
+    const timestampNow = Date.now();
+    if (timestamp < timestampNow - 1000 * 3600) {
+      throw new Error('Message timestamp is over 1 hour old, not valid. Check if your computer clock is synced and restart the registration process.');
+    } else if (timestamp > timestampNow + 1000 * 60 * 5) {
+      throw new Error('Message timestamp from future, not valid. Check if your computer clock is synced and restart the registration process.');
+    }
 
-      const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-      if (!syncStatus.data.synced) {
-        throw new Error('Daemon not yet synced.');
-      }
-      const daemonHeight = syncStatus.data.height;
+    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+    if (!syncStatus.data.synced) {
+      throw new Error('Daemon not yet synced.');
+    }
+    const daemonHeight = syncStatus.data.height;
 
-      verifyEncryptedSpec(appSpecification);
+    verifyEncryptedSpec(appSpecification);
 
-      const appSpecDecrypted = await checkAndDecryptAppSpecs(
-        appSpecification,
-        {
-          daemonHeight,
-          owner: appSpecification.owner,
-        },
-      );
+    const appSpecDecrypted = await checkAndDecryptAppSpecs(
+      appSpecification,
+      {
+        daemonHeight,
+        owner: appSpecification.owner,
+      },
+    );
 
-      const appSpecFormatted = await appUtilities.specificationFormatter(appSpecDecrypted);
+    const appSpecFormatted = await appUtilities.specificationFormatter(appSpecDecrypted);
 
-      // parameters are now proper format and assigned. Check for their validity, if they are within limits, have propper ports, repotag exists, string lengths, specs are ok
-      await appValidator.verifyAppSpecifications(appSpecFormatted, daemonHeight, true);
+    // parameters are now proper format and assigned. Check for their validity, if they are within limits, have propper ports, repotag exists, string lengths, specs are ok
+    await appValidator.verifyAppSpecifications(appSpecFormatted, daemonHeight, true);
 
-      // placement feasibility at the front door, while the spec is still
-      // decrypted: an impossible spec is rejected before it is paid for, a
-      // diversity-constrained one is accepted with a warning
-      await placementFeasibility.checkPlacementFeasibility(appSpecFormatted, 'registerAppGlobalyApi');
+    // placement feasibility at the front door, while the spec is still
+    // decrypted: an impossible spec is rejected before it is paid for, a
+    // diversity-constrained one is accepted with a warning
+    await placementFeasibility.checkPlacementFeasibility(appSpecFormatted, 'registerAppGlobalyApi');
 
-      if (appSpecFormatted.version === 7 && appSpecFormatted.nodes.length > 0) {
-        // eslint-disable-next-line no-restricted-syntax
-        for (const appComponent of appSpecFormatted.compose) {
-          if (appComponent.secrets) {
-            // eslint-disable-next-line no-await-in-loop
-            await imageManager.checkAppSecrets(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
-          }
-          if (appComponent.repoauth) {
-            // eslint-disable-next-line no-await-in-loop
-            await imageManager.checkAppRepoauth(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
-          }
+    if (appSpecFormatted.version === 7 && appSpecFormatted.nodes.length > 0) {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const appComponent of appSpecFormatted.compose) {
+        if (appComponent.secrets) {
+          // eslint-disable-next-line no-await-in-loop
+          await imageManager.checkAppSecrets(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
+        }
+        if (appComponent.repoauth) {
+          // eslint-disable-next-line no-await-in-loop
+          await imageManager.checkAppRepoauth(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
         }
       }
-
-      // check if name is not yet registered
-      await checkApplicationRegistrationNameConflicts(appSpecFormatted);
-
-      const isEnterprise = Boolean(
-        appSpecification.version >= 8 && appSpecification.enterprise,
-      );
-
-      const toVerify = isEnterprise
-        ? await appUtilities.specificationFormatter(appSpecification)
-        : appSpecFormatted;
-
-      // check if zelid owner is correct ( done in message verification )
-      // if signature is not correct, then specifications are not correct type or bad message received. Respond with 'Received message is invalid';
-      await messageVerifier.verifyAppMessageSignature(messageType, typeVersion, toVerify, timestamp, signature);
-
-      if (isEnterprise) {
-        appSpecFormatted.contacts = [];
-        appSpecFormatted.compose = [];
-      }
-
-      // if all ok, then sha256 hash of entire message = message + timestamp + signature. We are hashing all to have always unique value.
-      // If hashing just specificiations, if application goes back to previous specifications, it may pose some issues if we have indeed correct state
-      // We respond with a hash that is supposed to go to transaction.
-      const message = messageType + typeVersion + JSON.stringify(appSpecFormatted) + timestamp + signature;
-      const messageHASH = await generalService.messageHash(message);
-
-      // A message the network already holds is answered with its hash, before
-      // the allowance counts it a second time.
-      if (await admissionQuorum.alreadyAdmitted(messageHASH)) {
-        res.json(messageHelper.createDataMessage(messageHASH));
-        return;
-      }
-
-      const tag = await unpaidAdmission.tagSubmission(
-        { remoteAddress: callerAddress(req), headers: req.headers },
-        daemonHeight,
-      );
-
-      // As every node rebuilds it to check this node's signature on it.
-      const temporaryAppMessage = unpaidAdmission.admittedMessage({
-        type: messageType,
-        version: typeVersion,
-        appSpecifications: appSpecFormatted,
-        hash: messageHASH,
-        timestamp,
-        signature,
-        arcaneSender: isArcane,
-        ...tag,
-      });
-      await admissionQuorum.admit(temporaryAppMessage, { daemonHeight });
-      res.json(messageHelper.createDataMessage(messageHASH));
-    } catch (error) {
-      log.warn(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      // Another node may admit it: the status lets a client or balancer move on.
-      if (error instanceof admissionQuorum.AdmissionUnavailableError) res.status(503);
-      // No node of this kind ever admits it.
-      if (error instanceof admissionQuorum.AdmissionNotSupportedError) res.status(501);
-      res.json(errorResponse);
     }
-  });
+
+    // check if name is not yet registered
+    await checkApplicationRegistrationNameConflicts(appSpecFormatted);
+
+    const isEnterprise = Boolean(
+      appSpecification.version >= 8 && appSpecification.enterprise,
+    );
+
+    const toVerify = isEnterprise
+      ? await appUtilities.specificationFormatter(appSpecification)
+      : appSpecFormatted;
+
+    // check if zelid owner is correct ( done in message verification )
+    // if signature is not correct, then specifications are not correct type or bad message received. Respond with 'Received message is invalid';
+    await messageVerifier.verifyAppMessageSignature(messageType, typeVersion, toVerify, timestamp, signature);
+
+    if (isEnterprise) {
+      appSpecFormatted.contacts = [];
+      appSpecFormatted.compose = [];
+    }
+
+    // if all ok, then sha256 hash of entire message = message + timestamp + signature. We are hashing all to have always unique value.
+    // If hashing just specificiations, if application goes back to previous specifications, it may pose some issues if we have indeed correct state
+    // We respond with a hash that is supposed to go to transaction.
+    const message = messageType + typeVersion + JSON.stringify(appSpecFormatted) + timestamp + signature;
+    const messageHASH = await generalService.messageHash(message);
+
+    // A message the network already holds is answered with its hash, before
+    // the allowance counts it a second time.
+    if (await admissionQuorum.alreadyAdmitted(messageHASH)) {
+      res.json(messageHelper.createDataMessage(messageHASH));
+      return;
+    }
+
+    const tag = await unpaidAdmission.tagSubmission(
+      { remoteAddress: callerAddress(req), headers: req.headers },
+      daemonHeight,
+    );
+
+    // As every node rebuilds it to check this node's signature on it.
+    const temporaryAppMessage = unpaidAdmission.admittedMessage({
+      type: messageType,
+      version: typeVersion,
+      appSpecifications: appSpecFormatted,
+      hash: messageHASH,
+      timestamp,
+      signature,
+      arcaneSender: isArcane,
+      ...tag,
+    });
+    await admissionQuorum.admit(temporaryAppMessage, { daemonHeight });
+    res.json(messageHelper.createDataMessage(messageHASH));
+  } catch (error) {
+    log.warn(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    // Another node may admit it: the status lets a client or balancer move on.
+    if (error instanceof admissionQuorum.AdmissionUnavailableError) res.status(503);
+    // No node of this kind ever admits it.
+    if (error instanceof admissionQuorum.AdmissionNotSupportedError) res.status(501);
+    res.json(errorResponse);
+  }
 }
 
 /**
@@ -2516,7 +2530,7 @@ async function getPreviousAppSpecifications(specifications, beforeHeight, before
 
 /**
  * Nodes that have announced a shutdown and not come back: the newest state
- * event from each is a sigterm still inside SIGTERM_EXPIRY_MS, with no apprunning
+ * event from each is a sigterm still inside ABSENCE_GRACE_MS, with no apprunning
  * broadcast after it.
  *
  * @returns {Promise<string[]>} Their socket addresses
@@ -2524,7 +2538,7 @@ async function getPreviousAppSpecifications(specifications, beforeHeight, before
 async function shuttingDownNodes() {
   const db = dbHelper.databaseConnection();
   const events = db.db(config.database.appsglobal.database).collection(globalAppStateEvents);
-  const since = new Date(Date.now() - SIGTERM_EXPIRY_MS);
+  const since = new Date(Date.now() - ABSENCE_GRACE_MS);
   const sigterms = await events.find(
     { type: 'sigterm', broadcastedAt: { $gt: since } },
     { projection: { _id: 0, ip: 1, broadcastedAt: 1 } },
@@ -2543,6 +2557,7 @@ async function shuttingDownNodes() {
 }
 
 module.exports = {
+  setRegistryHooks,
   HASH_RECONSTRUCTION_BATCH,
   appsListedAt,
   shuttingDownNodes,

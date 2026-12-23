@@ -46,6 +46,39 @@ for i in $(seq 0 255); do
   [ -e "/dev/loop$i" ] || mknod -m660 "/dev/loop$i" b 7 "$i" 2>/dev/null || true
 done
 
+# A node whose app disk is a filesystem of its own, of FLUX_E2E_APP_DISK_GIB GiB:
+# a sparse XFS image on the node's volume, mounted over it at /mnt/appdata, so
+# app volume images, the node's docker and anything a suite writes there share a
+# disk of that size, as they share a node's /dat. Through a device-mapper device,
+# as a node's disk is: FluxOS places no image on a filesystem mounted from a loop
+# device. The device and its loop go with the last mount of them, when the node's
+# container does; a restarted node mounts the same image again.
+if [ -n "$FLUX_E2E_APP_DISK_GIB" ]; then
+  img=/mnt/appdata/.app-disk.img
+  name="flux-$(hostname)-appdisk"
+  [ -f "$img" ] || { truncate -s "${FLUX_E2E_APP_DISK_GIB}G" "$img" && mkfs.xfs -q "$img"; }
+  if ! findmnt -n -o SOURCE /mnt/appdata | grep -q "^/dev/mapper/$name"; then
+    loop="$(losetup -f --show "$img")"
+    dmsetup create --noudevsync "$name" --table "0 $(blockdev --getsz "$loop") linear $loop 0"
+    dmsetup mknodes "$name"
+    mount "/dev/mapper/$name" /mnt/appdata
+    dmsetup remove --deferred "$name"
+    losetup -d "$loop"
+  fi
+fi
+
+# A node that keeps the app swap pool, as an Arcane host does: /dat an XFS mount
+# and no container marker. Its swap chunks are the host kernel's swap devices, so
+# a suite with such a node runs alone (E2E_HOST_KERNEL=1). The image is sparse and
+# lives on the node's volume, so a restarted node mounts the same pool again.
+if [ "$FLUX_E2E_SWAP_POOL" = "true" ]; then
+  img=/mnt/appdata/dat-xfs.img
+  mkdir -p /mnt/appdata /dat
+  [ -f "$img" ] || { truncate -s 32G "$img" && mkfs.xfs -q "$img"; }
+  mountpoint -q /dat || mount -o loop "$img" /dat
+  rm -f /.dockerenv
+fi
+
 mkdir -p /dat/var/lib/fluxd \
          /dat/usr/lib/syncthing \
          /dat/usr/lib/fluxbenchd \
@@ -311,6 +344,20 @@ if [ -n "$FLUX_E2E_FLUXD_LOGIN" ]; then
   unset FLUX_E2E_FLUXD_LOGIN FLUX_E2E_NODE_KEY_FROM FLUX_E2E_FLUXD_RPCPORT
 fi
 
+# A node behind the front proxy (createTestEnv's proxiedNodes), as the node image runs
+# FluxOS: FluxOS serves on its socket, and fluxos-proxy serves its API port from it,
+# beginning at the node's own.
+if [ -n "$FLUX_E2E_FRONT_PROXY" ]; then
+  api=${FLUX_API_PORT:-16127}
+  mkdir -p /etc/flux-harness/front-proxy /etc/systemd/system/fluxos.service.d
+  printf '{"uiPort":%s,"apiPort":%s,"apiPortHttps":%s}\n' $((api - 1)) "$api" $((api + 1)) > /etc/flux-harness/front-proxy/ports.json
+  printf '[Unit]\nWants=fluxos-proxy.service\n[Service]\nRuntimeDirectory=fluxos\nRuntimeDirectoryPreserve=yes\nEnvironment=FLUXOS_API_SOCKET=/run/fluxos/api.sock\n' > /etc/systemd/system/fluxos.service.d/front-proxy.conf
+  # Syncthing listens two above the API port the proxy serves, as FluxOS moves it.
+  mkdir -p /etc/systemd/system/syncthing-forward.service.d
+  printf '[Unit]\nAfter=fluxos-proxy.service\n[Service]\nExecStart=\nExecStart=/bin/bash -c '"'"'exec socat TCP-LISTEN:$$(( $$(jq -r .apiPort /run/flux-config/fluxos-proxy/ports.json) + 2 )),fork,reuseaddr TCP:$${FLUX_SYNCTHING_HOST}:$${FLUX_SYNCTHING_PORT:-8384}'"'"'\n' > /etc/systemd/system/syncthing-forward.service.d/front-proxy.conf
+  unset FLUX_E2E_FRONT_PROXY
+fi
+
 # Container env does not cross into systemd services (the manager
 # environment arrives empty), so dump it for the
 # units' EnvironmentFile. node writes C-style-quoted values, which keeps
@@ -374,6 +421,11 @@ if [ -f /etc/flux-harness/node-key ]; then
 fi
 if [ -n "$FLUX_SYNCTHING_HOST" ]; then
   ln -sf /etc/systemd/system/syncthing-forward.service /etc/systemd/system/multi-user.target.wants/syncthing-forward.service
+fi
+# A node that runs fluxd as a legacy node does: zelcash.service and flux-cli.
+if [ "$FLUX_LEGACY_FLUXD" = "1" ]; then
+  ln -sf /flux/test-infra/legacy-fluxd/flux-cli /usr/local/bin/flux-cli
+  ln -sf /etc/systemd/system/zelcash.service /etc/systemd/system/multi-user.target.wants/zelcash.service
 fi
 if [ "$FLUX_SYNCTHING_MODE" = "binary" ]; then
   ln -sf /etc/systemd/system/flux-syncthing-metrics.service /etc/systemd/system/multi-user.target.wants/flux-syncthing-metrics.service

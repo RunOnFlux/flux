@@ -1,19 +1,18 @@
 process.env.NODE_CONFIG_DIR = `${process.cwd()}/ZelBack/config/`;
 
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const proxyquire = require('proxyquire');
+const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
 
 // Stubs for util.promisify
-const cmdAsyncStub = sinon.stub();
 const crontabLoadStub = sinon.stub();
 const utilFake = {
   promisify: (fn) => {
-    if (fn.name === 'runCommand' || fn.name === 'run') return cmdAsyncStub;
     if (fn.name === 'load') return crontabLoadStub;
     return sinon.stub();
   },
@@ -28,7 +27,6 @@ describe('volumeValidationService tests', () => {
   afterEach(() => {
     // Only reset global stubs, don't call sinon.restore() as it will restore
     // all stubs including those in nested beforeEach blocks
-    cmdAsyncStub.reset();
     crontabLoadStub.reset();
   });
 
@@ -267,19 +265,30 @@ describe('volumeValidationService tests', () => {
   });
 
   describe('unmountIncorrectVolume tests', () => {
+    const mountPoint = '/root/flux/ZelApps/myapp';
+    let runCommandStub;
+
+    beforeEach(() => {
+      runCommandStub = sinon.stub(serviceHelper, 'runCommand');
+    });
+
+    afterEach(() => {
+      runCommandStub.restore();
+    });
+
     it('should successfully unmount a volume', async () => {
-      const mountPoint = '/root/flux/ZelApps/myapp';
-      cmdAsyncStub.resolves({ stdout: '', stderr: '' });
+      runCommandStub.resolves({ error: null, stdout: '', stderr: '' });
 
       const result = await volumeValidationService.unmountIncorrectVolume(mountPoint);
 
       expect(result).to.be.true;
-      sinon.assert.calledWith(cmdAsyncStub, `sudo umount ${mountPoint}`);
+      sinon.assert.calledOnceWithExactly(runCommandStub, 'umount', {
+        runAsRoot: true, hostMountNamespace: true, logError: false, params: [mountPoint],
+      });
     });
 
     it('should handle unmount failure gracefully', async () => {
-      const mountPoint = '/root/flux/ZelApps/myapp';
-      cmdAsyncStub.rejects(new Error('Not mounted'));
+      runCommandStub.resolves({ error: new Error('Not mounted'), stdout: '', stderr: '' });
 
       const result = await volumeValidationService.unmountIncorrectVolume(mountPoint);
 

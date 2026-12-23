@@ -21,8 +21,10 @@ describe('AppSyncOrchestrator', () => {
   let removed;
   let logStub;
   let syncMissingHashesStub;
+  let hashesDueStub;
   let getMissingHashesStub;
   let reindexStub;
+  let droppedListeners = [];
   let globalStateStub;
   let checkAndNotifyStub;
   let startBroadcastingStub;
@@ -118,9 +120,14 @@ describe('AppSyncOrchestrator', () => {
     peerEmitter.emit('peerThresholdReached', count);
   }
 
+  // Every orchestrator a test makes, stopped after it: one left started goes on
+  // answering the shared gates it subscribes to.
+  let made = [];
+
   function makeOrchestrator(overrides = {}) {
     const orchestrator = new AppSyncOrchestrator({ blockEmitter, ...makePeerOptions(), ...overrides });
     orchestrator.onMessageCapabilityChange(true);
+    made.push(orchestrator);
     return orchestrator;
   }
 
@@ -134,12 +141,14 @@ describe('AppSyncOrchestrator', () => {
     removed = new Set();
 
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
-    syncMissingHashesStub = sinon.stub().resolves({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: null });
+    syncMissingHashesStub = sinon.stub().resolves({ resolved: 0, missing: 0, unreachable: 0 });
+    hashesDueStub = sinon.stub().resolves(false);
     getMissingHashesStub = sinon.stub().resolves([]);
     reindexStub = sinon.stub().resolves();
-    // The real module. dbReady stays closed - the assertions below are about the
+    // The real module. appDatabase stays closed - the assertions below are about the
     // orchestrator opening it - and only the boot-settled wait is spied, so a
     // test does not sit on a gate nothing here opens.
+    droppedListeners = [];
     globalStateStub = resetGlobalState();
     sinon.stub(globalStateStub, 'waitForBootContainerStateSettled').resolves();
     checkAndNotifyStub = sinon.stub().resolves();
@@ -166,8 +175,14 @@ describe('AppSyncOrchestrator', () => {
       'fs': { promises: { readFile: sinon.stub().resolves('test-boot-id-12345\n') } },
       '../../lib/log': logStub,
       '../dbHelper': dbHelperStub,
-      './appHashSyncService': { syncMissingHashes: syncMissingHashesStub, getMissingHashes: getMissingHashesStub, resetHashSyncForUpgrade: resetHashSyncForUpgradeStub },
+      './appHashSyncService': { syncMissingHashes: syncMissingHashesStub, hashesDue: hashesDueStub, getMissingHashes: getMissingHashesStub, resetHashSyncForUpgrade: resetHashSyncForUpgradeStub },
       './tempMessageHold': { drained: sinon.stub().resolves(), isEmpty: sinon.stub().returns(true) },
+      './heldAppMessages': {
+        onDropped: (listener) => {
+          droppedListeners.push(listener);
+          return () => droppedListeners.splice(droppedListeners.indexOf(listener), 1);
+        },
+      },
       './peerNotification': {
         checkAndNotifyPeersOfRunningApps: checkAndNotifyStub,
         startBroadcasting: startBroadcastingStub,
@@ -211,7 +226,9 @@ describe('AppSyncOrchestrator', () => {
     ({ AppSyncOrchestrator, STATES } = proxyquire('../../ZelBack/src/services/appMessaging/appSyncOrchestrator', proxyquireMap));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(made.map((orchestrator) => orchestrator.stop().catch(() => {})));
+    made = [];
     clock.restore();
     sinon.restore();
   });
@@ -257,13 +274,50 @@ describe('AppSyncOrchestrator', () => {
       expect(reindexStub.calledOnce).to.be.true;
     });
 
-    it('should set dbReady after sync', async () => {
+    it('should open appDatabase after sync', async () => {
       const orchestrator = makeOrchestrator();
       orchestrator.start(defaultBootContext);
 
       blockEmitter.emit('blocksProcessed', 2555000);
       await clock.tickAsync(0);
-      expect(globalStateStub.dbReady).to.be.true;
+      expect(globalStateStub.appDatabase.ready).to.be.true;
+    });
+
+    it('keeps the app database current while the local database does not answer, nothing being lost', async () => {
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      expect(globalStateStub.appDatabase.ready, 'fixture: synced').to.be.true;
+      const rebuilds = reindexStub.callCount;
+
+      globalStateStub.localDatabase.close('no answer');
+      globalStateStub.localDatabase.open('answered');
+      await clock.tickAsync(0);
+
+      expect(globalStateStub.appDatabase.ready).to.be.true;
+      expect(orchestrator.state).to.not.equal(STATES.DEGRADED);
+      expect(reindexStub.callCount, 'the app database was rebuilt').to.equal(rebuilds);
+      await orchestrator.stop();
+    });
+
+    it('syncs the app database again once app messages the database did not write are dropped', async () => {
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      const rebuilds = reindexStub.callCount;
+
+      droppedListeners.forEach((listener) => listener('the local database is lost'));
+      expect(globalStateStub.appDatabase.ready).to.be.false;
+      expect(orchestrator.state).to.equal(STATES.RESYNCING);
+      await clock.tickAsync(0);
+
+      expect(reindexStub.callCount, 'the app database was not rebuilt').to.be.above(rebuilds);
+      expect(globalStateStub.appDatabase.ready).to.be.true;
+      await orchestrator.stop();
     });
 
     it('should log DB ready after reindex', async () => {
@@ -2314,7 +2368,7 @@ describe('AppSyncOrchestrator', () => {
     const RETRY_MS = 10000;
     const MAX_RETRIES = 2;
     const failed = () => new Error('connection failed');
-    const done = { resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: null };
+    const done = { resolved: 0, missing: 0, unreachable: 0 };
 
     function startSyncing() {
       const mod = loadWithConfig({ hashSyncRetryMs: RETRY_MS, hashSyncMaxRetries: MAX_RETRIES });
@@ -2331,14 +2385,14 @@ describe('AppSyncOrchestrator', () => {
       startSyncing();
       await clock.tickAsync(0);
       expect(syncMissingHashesStub.callCount, 'the first attempt').to.equal(1);
-      expect(globalStateStub.dbReady, 'a failed attempt rebuilt the registry').to.not.equal(true);
+      expect(globalStateStub.appDatabase.ready, 'a failed attempt rebuilt the registry').to.not.equal(true);
 
       await clock.tickAsync(RETRY_MS - 1);
       expect(syncMissingHashesStub.callCount, 'retried before hashSyncRetryMs').to.equal(1);
 
       await clock.tickAsync(1);
       expect(syncMissingHashesStub.callCount, 'the retry').to.equal(2);
-      expect(globalStateStub.dbReady, 'the retry that succeeded rebuilt the registry').to.equal(true);
+      expect(globalStateStub.appDatabase.ready, 'the retry that succeeded rebuilt the registry').to.equal(true);
     });
 
     it('makes hashSyncMaxRetries attempts in all', async () => {
@@ -2377,7 +2431,7 @@ describe('AppSyncOrchestrator', () => {
       syncMissingHashesStub.resolves(done);
       await clock.tickAsync(RETRY_MS);
       expect(syncMissingHashesStub.callCount, 'the failed sync on recovery was retried').to.equal(MAX_RETRIES + 2);
-      expect(globalStateStub.dbReady).to.equal(true);
+      expect(globalStateStub.appDatabase.ready).to.equal(true);
     });
   });
 
@@ -2465,15 +2519,18 @@ describe('AppSyncOrchestrator', () => {
       blockEmitter.emit('blocksProcessed', 2555000);
       await clock.tickAsync(0);
       syncMissingHashesStub.callsFake(() => new Promise((resolve) => { finishRetry = resolve; }));
+      hashesDueStub.resolves(true);
+      blockEmitter.emit('blocksProcessed', 2555001);
+      await clock.tickAsync(0);
 
-      for (let i = 1; i <= 260; i += 1) {
+      for (let i = 2; i <= 260; i += 1) {
         blockEmitter.emit('blocksProcessed', 2555000 + i);
       }
       await clock.tickAsync(0);
       expect(finishRetry, 'no hash retry was under way, so nothing below was tested').to.be.a('function');
       expect(reindexStub.callCount, 'the DB rebuild ran beside a hash sync').to.equal(1);
 
-      finishRetry({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: null });
+      finishRetry({ resolved: 0, missing: 0, unreachable: 0 });
       await clock.tickAsync(0);
       blockEmitter.emit('blocksProcessed', 2555261);
       await clock.tickAsync(0);
@@ -2513,8 +2570,8 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
       expect(syncMissingHashesStub.getCalls().filter((c) => c.args[0].force), 'the check ran beside a hash sync').to.have.length(0);
 
-      syncMissingHashesStub.resolves({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: 9999999 });
-      finishSync({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: 9999999 });
+      syncMissingHashesStub.resolves({ resolved: 0, missing: 0, unreachable: 0 });
+      finishSync({ resolved: 0, missing: 0, unreachable: 0 });
       await clock.tickAsync(0);
       blockEmitter.emit('blocksProcessed', 2555001);
       await clock.tickAsync(0);
@@ -2523,8 +2580,8 @@ describe('AppSyncOrchestrator', () => {
     });
   });
 
-  describe('dbReady on fallback paths', () => {
-    it('should set dbReady after block timer fallback when hash sync fails', async () => {
+  describe('appDatabase on fallback paths', () => {
+    it('should open appDatabase after block timer fallback when hash sync fails', async () => {
       syncMissingHashesStub.rejects(new Error('failed'));
 
       const orchestrator = makeOrchestrator();
@@ -2540,10 +2597,10 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(STATES.READY);
-      expect(globalStateStub.dbReady).to.be.true;
+      expect(globalStateStub.appDatabase.ready).to.be.true;
     });
 
-    it('should set dbReady when too few sync peers and block timer fires', async () => {
+    it('should open appDatabase when too few sync peers and block timer fires', async () => {
       getEligibleSyncPeersStub = sinon.stub().returns([]);
 
       const orchestrator = makeOrchestrator();
@@ -2559,10 +2616,10 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(STATES.READY);
-      expect(globalStateStub.dbReady).to.be.true;
+      expect(globalStateStub.appDatabase.ready).to.be.true;
     });
 
-    it('should leave dbReady false when rebuildDb throws on fallback path', async () => {
+    it('should leave appDatabase closed when rebuildDb throws on fallback path', async () => {
       syncMissingHashesStub.rejects(new Error('failed'));
       reindexStub.rejects(new Error('reindex failed'));
 
@@ -2578,135 +2635,138 @@ describe('AppSyncOrchestrator', () => {
       }
       await clock.tickAsync(0);
 
-      expect(globalStateStub.dbReady).to.be.false;
+      expect(globalStateStub.appDatabase.ready).to.be.false;
       expect(orchestrator.state).to.not.equal(STATES.READY);
     });
   });
 
   describe('hash retry scheduling', () => {
-    it('should retry hash sync when block reaches nextRetryHeight', async () => {
-      syncMissingHashesStub.onFirstCall().resolves({ resolved: 5, missing: 2, unreachable: 0, nextRetryHeight: 2555200 });
-      syncMissingHashesStub.onSecondCall().resolves({ resolved: 2, missing: 0, unreachable: 0, nextRetryHeight: null });
-
+    // Started, its first hash sync done at block 2555000.
+    const synced = async () => {
       const orchestrator = makeOrchestrator();
       orchestrator.start(defaultBootContext);
-
-      // Initial sync sets nextRetryHeight to 2555200
       blockEmitter.emit('blocksProcessed', 2555000);
       await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledOnce).to.be.true;
-
-      // Block before retry height — should not trigger sync
-      blockEmitter.emit('blocksProcessed', 2555100);
+      expect(syncMissingHashesStub.callCount, 'fixture: the first hash sync').to.equal(1);
+      return orchestrator;
+    };
+    const block = async (height) => {
+      blockEmitter.emit('blocksProcessed', height);
       await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledOnce).to.be.true;
+    };
 
-      // Block at retry height — should trigger sync
-      blockEmitter.emit('blocksProcessed', 2555200);
+    it('asks at every block whether a message is due, and looks for none while none is', async () => {
+      await synced();
+      await block(2555001);
+      await block(2555002);
+
+      expect(hashesDueStub.args).to.deep.equal([[2555001], [2555002]]);
+      expect(syncMissingHashesStub.callCount).to.equal(1);
+    });
+
+    it('looks for the messages due at a block', async () => {
+      await synced();
+      hashesDueStub.withArgs(2555007).resolves(true);
+      for (let height = 2555001; height <= 2555008; height += 1) await block(height); // eslint-disable-line no-await-in-loop
+
+      expect(syncMissingHashesStub.callCount).to.equal(2);
+      expect(syncMissingHashesStub.secondCall.args[0]).to.deep.equal({ currentHeight: 2555007 });
+    });
+
+    // A message that goes missing while a search runs is found by the first block after it ends.
+    it('looks again at the first block after a search for what fell due while it ran', async () => {
+      await synced();
+      let finish;
+      hashesDueStub.resolves(true);
+      syncMissingHashesStub.onSecondCall().returns(new Promise((resolve) => { finish = resolve; }));
+      await block(2555001);
+      await block(2555002);
+      await block(2555003);
+      expect(syncMissingHashesStub.callCount, 'a second search ran beside the first').to.equal(2);
+
+      finish({ resolved: 0, missing: 1, unreachable: 0 });
       await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledTwice).to.be.true;
+      await block(2555004);
+
+      expect(syncMissingHashesStub.callCount).to.equal(3);
+      expect(syncMissingHashesStub.thirdCall.args[0]).to.deep.equal({ currentHeight: 2555004 });
+    });
+
+    it('looks at the block after the first hash sync for what fell due while it ran', async () => {
+      let finish;
+      syncMissingHashesStub.onFirstCall().returns(new Promise((resolve) => { finish = resolve; }));
+      await synced();
+      hashesDueStub.resolves(true);
+      await block(2555001);
+      expect(syncMissingHashesStub.callCount, 'a second search ran beside the first').to.equal(1);
+
+      finish({ resolved: 0, missing: 0, unreachable: 0 });
+      await clock.tickAsync(0);
+      await block(2555002);
+
+      expect(syncMissingHashesStub.callCount).to.equal(2);
+    });
+
+    it('starts one search when two blocks ask before either is answered', async () => {
+      await synced();
+      const answers = [];
+      hashesDueStub.callsFake(() => new Promise((resolve) => { answers.push(resolve); }));
+      syncMissingHashesStub.onSecondCall().returns(new Promise(() => {}));
+      blockEmitter.emit('blocksProcessed', 2555001);
+      blockEmitter.emit('blocksProcessed', 2555002);
+      await clock.tickAsync(0);
+      answers.forEach((answer) => answer(true));
+      await clock.tickAsync(0);
+
+      expect(answers).to.have.length(2);
+      expect(syncMissingHashesStub.callCount).to.equal(2);
+    });
+
+    it('asks again at the next block when a search, or the asking, fails', async () => {
+      await synced();
+      hashesDueStub.onFirstCall().rejects(new Error('no database'));
+      hashesDueStub.resolves(true);
+      syncMissingHashesStub.onSecondCall().rejects(new Error('no database'));
+      await block(2555001);
+      expect(syncMissingHashesStub.callCount, 'searched without knowing anything is due').to.equal(1);
+      await block(2555002);
+      await block(2555003);
+
+      expect(syncMissingHashesStub.callCount).to.equal(3);
     });
 
     // A retry's messages reach the registry as they are stored (appHashSyncService), so
     // the registry is rebuilt in full only on the way to ready.
     it('does not rebuild globalAppsInformation after a retry, whatever it resolved', async () => {
-      syncMissingHashesStub.onFirstCall().resolves({ resolved: 0, missing: 2, unreachable: 0, nextRetryHeight: 2555200 });
-      syncMissingHashesStub.onSecondCall().resolves({ resolved: 0, missing: 2, unreachable: 0, nextRetryHeight: 2555300 });
-      syncMissingHashesStub.onThirdCall().resolves({ resolved: 2, missing: 0, unreachable: 0, nextRetryHeight: null });
-
-      const orchestrator = makeOrchestrator();
-      orchestrator.start(defaultBootContext);
-
-      blockEmitter.emit('blocksProcessed', 2555000);
-      await clock.tickAsync(0);
+      await synced();
       const afterInitialSync = reindexStub.callCount;
+      hashesDueStub.resolves(true);
+      syncMissingHashesStub.onThirdCall().resolves({ resolved: 2, missing: 0, unreachable: 0 });
+      await block(2555001);
+      await block(2555002);
 
-      blockEmitter.emit('blocksProcessed', 2555200);
-      await clock.tickAsync(0);
-      blockEmitter.emit('blocksProcessed', 2555300);
-      await clock.tickAsync(0);
-
-      expect(syncMissingHashesStub.calledThrice, 'the retry that resolved messages never ran').to.equal(true);
+      expect(syncMissingHashesStub.callCount, 'the retry that resolved messages never ran').to.equal(3);
       expect(reindexStub.callCount).to.equal(afterInitialSync);
     });
 
-    it('should use fallback interval when no hashes are backed off', async () => {
-      syncMissingHashesStub.resolves({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: null });
-
-      const orchestrator = makeOrchestrator();
-      orchestrator.start(defaultBootContext);
-
-      blockEmitter.emit('blocksProcessed', 2555000);
-      await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledOnce).to.be.true;
-
-      // Fallback is 100 blocks — should not trigger before that
-      blockEmitter.emit('blocksProcessed', 2555050);
-      await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledOnce).to.be.true;
-
-      // At fallback threshold — should trigger
-      blockEmitter.emit('blocksProcessed', 2555100);
-      await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledTwice).to.be.true;
-    });
-
-    it('should schedule immediate check on HASH_UNRESOLVED event', async () => {
-      syncMissingHashesStub.onFirstCall().resolves({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: 2560000 });
-      syncMissingHashesStub.onSecondCall().resolves({ resolved: 1, missing: 0, unreachable: 0, nextRetryHeight: null });
-
-      const orchestrator = makeOrchestrator();
-      orchestrator.start(defaultBootContext);
-
-      blockEmitter.emit('blocksProcessed', 2555000);
-      await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledOnce).to.be.true;
-
-      // New unresolved hash — should schedule immediate check
-      appSyncEvents.emit(EVENTS.HASH_UNRESOLVED);
-
-      // Next block should trigger sync even though nextRetryHeight was 2560000
-      blockEmitter.emit('blocksProcessed', 2555001);
-      await clock.tickAsync(0);
-      expect(syncMissingHashesStub.calledTwice).to.be.true;
-    });
-
-    it('should keep retrying on blocks after the initial sync gives up', async () => {
+    it('goes on looking at each block after the initial sync gives up', async () => {
       syncMissingHashesStub.rejects(new Error('persistent failure'));
+      hashesDueStub.resolves(true);
 
       const orchestrator = makeOrchestrator();
       orchestrator.start(defaultBootContext);
 
-      blockEmitter.emit('blocksProcessed', 2555000);
-      await clock.tickAsync(0);
+      await block(2555000);
       await clock.tickAsync(300000);
+      await block(2555001);
+      expect(syncMissingHashesStub.callCount, 'a retry beside the initial sync\'s own').to.equal(2);
       await clock.tickAsync(300000);
       expect(syncMissingHashesStub.callCount).to.equal(3);
       expect(logStub.warn.calledWith(sinon.match('Hash sync retries exhausted'))).to.be.true;
 
-      syncMissingHashesStub.resolves({ resolved: 1, missing: 0, unreachable: 0, nextRetryHeight: null });
-
-      // not before the fallback interval
-      blockEmitter.emit('blocksProcessed', 2555050);
-      await clock.tickAsync(0);
-      expect(syncMissingHashesStub.callCount).to.equal(3);
-
-      blockEmitter.emit('blocksProcessed', 2555100);
-      await clock.tickAsync(0);
+      syncMissingHashesStub.resolves({ resolved: 1, missing: 0, unreachable: 0 });
+      await block(2555002);
       expect(syncMissingHashesStub.callCount).to.equal(4);
-    });
-
-    it('should ignore HASH_UNRESOLVED before initial sync completes', async () => {
-      syncMissingHashesStub.rejects(new Error('not ready'));
-
-      const orchestrator = makeOrchestrator();
-      orchestrator.start(defaultBootContext);
-
-      // Emit HASH_UNRESOLVED before any block (hashSyncComplete is false)
-      appSyncEvents.emit(EVENTS.HASH_UNRESOLVED);
-
-      // Should not crash or change state
-      expect(orchestrator.state).to.equal(STATES.INITIALIZING);
     });
   });
 

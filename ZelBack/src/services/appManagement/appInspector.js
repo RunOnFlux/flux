@@ -12,7 +12,6 @@ const cpuThrottleExemption = require('../utils/cpuThrottleExemption');
 const log = require('../../lib/log');
 const { getContainerStorage } = require('../utils/appUtilities');
 const { Privilege, authOf } = require('../utils/privileges');
-const bodyLimit = require('../utils/bodyLimit');
 
 const dosState = 0;
 const dosMessage = null;
@@ -715,82 +714,75 @@ function ensureAppMonitoring(appName) {
  * @returns {Promise<void>}
  */
 async function appExec(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const processedBody = serviceHelper.ensureObject(body);
+  try {
+    const processedBody = req.body;
 
-      if (!processedBody.appname) {
-        throw new Error('No Flux App specified');
-      }
-
-      if (!processedBody.cmd) {
-        throw new Error('No command specified');
-      }
-
-      const mainAppName = processedBody.appname.split('_')[1] || processedBody.appname;
-
-      // The container terminal's privilege: it reaches this component with more -
-      // an interactive session on a caller-named user - so a narrower gate here
-      // refuses nothing.
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-      if (authorized === true) {
-        let cmd = processedBody.cmd || [];
-        let env = processedBody.env || [];
-
-        cmd = serviceHelper.ensureObject(cmd);
-        env = serviceHelper.ensureObject(env);
-
-        const containers = await dockerService.dockerListContainers(true);
-        const myContainer = containers.find((container) => (container.Names[0] === dockerService.getAppDockerNameIdentifier(processedBody.appname) || container.Id === processedBody.appname));
-
-        // An owner may ask any node about their app, and most nodes do not run
-        // it. That is an ordinary answer, not a crash: without this the find
-        // returns undefined and the caller is told it cannot read Id.
-        if (!myContainer) {
-          throw new Error(`Application ${processedBody.appname} is not installed on this node`);
-        }
-
-        const dockerContainer = dockerService.getDockerContainer(myContainer.Id);
-
-        res.setHeader('Content-Type', 'application/json');
-
-        dockerService.dockerContainerExec(dockerContainer, cmd, env, res, (error) => {
-          if (error) {
-            log.error(error);
-            const errorResponse = messageHelper.createErrorMessage(
-              error.message || error,
-              error.name,
-              error.code,
-            );
-            // createErrorMessage returns an OBJECT and res.write takes only a
-            // string or a buffer, so the path that exists to report the failure
-            // threw while reporting it - from inside the same callback, which is
-            // an exit rather than a 500.
-            res.write(serviceHelper.ensureString(errorResponse));
-            res.end();
-          } else {
-            res.end();
-          }
-        });
-      } else {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        res.json(errMessage);
-      }
-    } catch (error) {
-      log.error(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      res.json(errorResponse);
+    if (!processedBody.appname) {
+      throw new Error('No Flux App specified');
     }
-  });
+
+    if (!processedBody.cmd) {
+      throw new Error('No command specified');
+    }
+
+    const mainAppName = processedBody.appname.split('_')[1] || processedBody.appname;
+
+    // The container terminal's privilege: it reaches this component with more -
+    // an interactive session on a caller-named user - so a narrower gate here
+    // refuses nothing.
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
+    if (authorized === true) {
+      let cmd = processedBody.cmd || [];
+      let env = processedBody.env || [];
+
+      cmd = serviceHelper.ensureObject(cmd);
+      env = serviceHelper.ensureObject(env);
+
+      const containers = await dockerService.dockerListContainers(true);
+      const myContainer = containers.find((container) => (container.Names[0] === dockerService.getAppDockerNameIdentifier(processedBody.appname) || container.Id === processedBody.appname));
+
+      // An owner may ask any node about their app, and most nodes do not run
+      // it. That is an ordinary answer, not a crash: without this the find
+      // returns undefined and the caller is told it cannot read Id.
+      if (!myContainer) {
+        throw new Error(`Application ${processedBody.appname} is not installed on this node`);
+      }
+
+      const dockerContainer = dockerService.getDockerContainer(myContainer.Id);
+
+      res.setHeader('Content-Type', 'application/json');
+
+      dockerService.dockerContainerExec(dockerContainer, cmd, env, res, (error) => {
+        if (error) {
+          log.error(error);
+          const errorResponse = messageHelper.createErrorMessage(
+            error.message || error,
+            error.name,
+            error.code,
+          );
+          // createErrorMessage returns an OBJECT and res.write takes only a
+          // string or a buffer, so the path that exists to report the failure
+          // threw while reporting it - from inside the same callback, which is
+          // an exit rather than a 500.
+          res.write(serviceHelper.ensureString(errorResponse));
+          res.end();
+        } else {
+          res.end();
+        }
+      });
+    } else {
+      const errMessage = messageHelper.errUnauthorizedMessage();
+      res.json(errMessage);
+    }
+  } catch (error) {
+    log.error(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    res.json(errorResponse);
+  }
 }
 
 /**

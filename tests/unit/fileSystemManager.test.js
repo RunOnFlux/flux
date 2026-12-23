@@ -135,7 +135,6 @@ describe('fileSystemManager tests', () => {
       './volumeSession': volumeSessionStub,
       './volumeExecutor': executorStub,
       '../utils/jobRegistry': jobRegistry,
-      archiver: sinon.stub(),
       stream: { PassThrough: sinon.stub() },
     });
   });
@@ -1025,7 +1024,6 @@ describe('fileSystemManager tests', () => {
       './volumeSession': volumeSessionStub,
       './volumeExecutor': executorStub,
       '../utils/jobRegistry': jobRegistry,
-      archiver: sinon.stub(),
       stream: { PassThrough: sinon.stub() },
     });
 
@@ -1154,7 +1152,6 @@ describe('fileSystemManager tests', () => {
           './volumeSession': volumeSessionStub,
           './volumeExecutor': executorStub,
           '../utils/jobRegistry': jobRegistry,
-          archiver: sinon.stub(),
           stream: { PassThrough: sinon.stub() },
         });
 
@@ -1219,7 +1216,7 @@ describe('fileSystemManager tests', () => {
     });
 
     it('names a non-ascii folder through attachment, so no raw header is built and nothing throws', async () => {
-      // A real directory with a non-ascii name and the real archiver, so the
+      // A real directory with a non-ascii name and a real zip, so the
       // whole stream runs: the header the buggy path builds from this name is
       // exactly the one Node refuses.
       tmpBase = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'flux-dl-'));
@@ -1228,7 +1225,6 @@ describe('fileSystemManager tests', () => {
       fs.writeFileSync(nodePath.join(realDir, 'a.txt'), 'hello');
 
       const subject = subjectWith({
-        archiver: require('archiver'),
         stream,
         '../utils/pathSecurity': { sanitizePath: () => realDir, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
       });
@@ -1243,19 +1239,19 @@ describe('fileSystemManager tests', () => {
       sinon.assert.calledOnceWithExactly(res.attachment, '文書.zip');
     });
 
-    it('handles an archiver error instead of letting it reach the process', async () => {
+    it('handles a zip error instead of letting it reach the process', async () => {
       const EventEmitter = require('events');
       const zip = new EventEmitter();
       zip.pipe = sinon.stub();
-      zip.directory = sinon.stub();
       zip.destroy = sinon.stub();
       // The error a folder-that-is-a-file produces arrives after the handler has
       // returned, so it is raised on a later tick, off the try/catch.
-      zip.finalize = sinon.stub().callsFake(() => {
+      const zipFolder = () => {
         setImmediate(() => zip.emit('error', Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' })));
-      });
+        return zip;
+      };
       const logStub = { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() };
-      const subject = subjectWith({ archiver: () => zip, stream, '../../lib/log': logStub });
+      const subject = subjectWith({ '../utils/folderZip': { zipFolder }, stream, '../../lib/log': logStub });
       const res = {
         attachment: sinon.stub(), destroy: sinon.stub(), on: sinon.stub(), json: sinon.stub(), write: sinon.stub(), end: sinon.stub(),
       };
@@ -1270,51 +1266,48 @@ describe('fileSystemManager tests', () => {
       sinon.assert.calledWith(logStub.error, sinon.match.instanceOf(Error));
     });
 
-    // A fake archiver that records what directory() was asked to add, so the
-    // reserved-name filter can be inspected without unzipping.
-    const EventEmitter = require('events');
-    const capturingZip = () => {
-      const z = new EventEmitter();
-      z.calls = [];
-      z.pipe = sinon.stub();
-      z.destroy = sinon.stub();
-      z.finalize = sinon.stub();
-      z.directory = sinon.stub().callsFake((dir, dest, data) => { z.calls.push({ dir, dest, data }); });
-      return z;
-    };
+    // Records what the zip was asked for, so the reserved-name filter can be
+    // inspected without unzipping.
+    const capturingZip = () => sinon.stub().callsFake(() => {
+      const zip = new (require('events'))();
+      zip.pipe = sinon.stub();
+      zip.destroy = sinon.stub();
+      return zip;
+    });
 
     // The volume root holds entries that are not the owner's data and that the
     // browse endpoint hides; a root download excludes them too.
     it('excludes reserved root entries from a root download', async () => {
-      const zip = capturingZip();
+      const zipFolder = capturingZip();
       const subject = subjectWith({
-        archiver: () => zip,
+        '../utils/folderZip': { zipFolder },
         stream,
         '../utils/pathSecurity': { sanitizePath: () => MOUNT, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
       });
 
       await subject.downloadAppsFolder({ params: {}, query: { appname: 'myapp', component: 'comp', folder: '.' } }, validatingRes());
 
-      const filter = zip.calls[0].data;
-      expect(filter, 'a root download passed no filter').to.be.a('function');
-      expect(filter({ name: '.stfolder' })).to.equal(false);
-      expect(filter({ name: '.stfolder/config.xml' })).to.equal(false);
-      expect(filter({ name: 'keep.txt' })).to.deep.equal({ name: 'keep.txt' });
+      const [folder, keep] = zipFolder.firstCall.args;
+      expect(folder).to.equal(MOUNT);
+      expect(keep, 'a root download passed no filter').to.be.a('function');
+      expect(keep('.stfolder')).to.equal(false);
+      expect(keep('.stfolder/config.xml')).to.equal(false);
+      expect(keep('keep.txt')).to.equal(true);
     });
 
     // Reserved at the root only: a file with one of these names inside a
     // subfolder is the owner's, so a subfolder download filters nothing.
     it('does not filter a subfolder download', async () => {
-      const zip = capturingZip();
+      const zipFolder = capturingZip();
       const subject = subjectWith({
-        archiver: () => zip,
+        '../utils/folderZip': { zipFolder },
         stream,
         '../utils/pathSecurity': { sanitizePath: () => `${MOUNT}/photos`, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
       });
 
       await subject.downloadAppsFolder({ params: {}, query: { appname: 'myapp', component: 'comp', folder: 'photos' } }, validatingRes());
 
-      expect(zip.calls[0].data, 'a subfolder download must not filter').to.equal(undefined);
+      sinon.assert.calledOnceWithExactly(zipFolder, `${MOUNT}/photos`, undefined);
     });
   });
 });

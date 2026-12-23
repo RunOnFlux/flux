@@ -50,8 +50,6 @@ describe('a late message whose registry row could not be written gets it on the 
       hookCtx: this,
       nodes: NODES,
       deferredNodes: 1,
-      // a pass comes every few blocks
-      configOverrides: { fluxapps: { hashSyncFallbackRecheckBlocks: 2 } },
     });
     await bootAndPeer(env);
     const base = env.initialHeight - 2000;

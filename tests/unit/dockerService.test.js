@@ -5,7 +5,7 @@ const chai = require('chai');
 const config = require('config');
 const net = require('node:net');
 const os = require('node:os');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const Dockerode = require('dockerode');
 const sinon = require('sinon');
 const path = require('path');
@@ -722,6 +722,8 @@ describe('dockerService tests', () => {
       const remove = sinon.stub(networkProto, 'remove').resolves();
       sinon.stub(Dockerode.prototype, 'listNetworks').resolves(listing('fluxDockerNetwork_gone'));
       answerReads(() => ({ Name: 'fluxDockerNetwork_gone', Containers: {} }));
+      // the container firewall applied afresh once the network has gone
+      sinon.stub(fluxNetworkHelper, 'applyContainerEgressRules').resolves(true);
 
       const reclaimed = await dockerService.reclaimAppNetworks(new Set());
 
@@ -1862,6 +1864,21 @@ describe('dockerService tests', () => {
       expect(dockerStub.firstCall.args[0].HostConfig.NanoCPUs).to.equal(100000000);
     });
 
+    it('lets the container swap exactly the GB of swap its component paid for', async () => {
+      const nodeApp = {
+        ...baseNodeApp,
+        containerPorts: [],
+        ports: [],
+        version: 3,
+      };
+
+      await dockerService.appDockerCreate(nodeApp, appName, true);
+
+      const { Memory, MemorySwap } = dockerStub.firstCall.args[0].HostConfig;
+      expect(Memory).to.equal(1800 * 1024 * 1024);
+      expect(MemorySwap - Memory).to.equal(config.fluxapps.defaultSwap * 1000 * 1000 * 1000);
+    });
+
     // The link the door approved is the link the fetch requests. Read by
     // splitting on the marker, a second occurrence of it inside the query
     // truncates the URL, and the node then asks for something nothing
@@ -2178,85 +2195,6 @@ describe('dockerService tests', () => {
       const loaded = await dockerService.loadImage(new PassThrough());
 
       expect(loaded).to.deep.equal({ ids: [], tags: [] });
-    });
-  });
-
-  describe('archiveNames tests', () => {
-    // Real archives on a real disk: what this reads is a tar's own bytes, and a
-    // stubbed reader would only prove the stub parses JSON.
-    const tar = require('tar');
-    const realFs = require('fs');
-    const nodeOs = require('os');
-    let dir;
-
-    const archiveOf = async (manifest) => {
-      if (manifest !== null) {
-        realFs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
-      }
-      realFs.writeFileSync(path.join(dir, 'layer.tar'), 'not really a layer');
-      const entries = manifest === null ? ['layer.tar'] : ['manifest.json', 'layer.tar'];
-      const file = path.join(dir, 'image.tar');
-      await tar.c({ file, cwd: dir }, entries);
-      return file;
-    };
-
-    beforeEach(() => { dir = realFs.mkdtempSync(path.join(nodeOs.tmpdir(), 'fluxarch-')); });
-    afterEach(() => { realFs.rmSync(dir, { recursive: true, force: true }); });
-
-    it('reports every name an archive declares', async () => {
-      const file = await archiveOf([
-        { Config: 'a.json', RepoTags: ['ghcr.io/x/y:v1'], Layers: ['layer.tar'] },
-        { Config: 'b.json', RepoTags: ['ghcr.io/x/z:v2', 'ghcr.io/x/z:latest'], Layers: ['layer.tar'] },
-      ]);
-
-      expect(await dockerService.archiveNames(file))
-        .to.deep.equal(['ghcr.io/x/y:v1', 'ghcr.io/x/z:v2', 'ghcr.io/x/z:latest']);
-    });
-
-    it('reports nothing for an archive addressed by id, which is what this node serves', async () => {
-      // docker save <id> writes RepoTags: null - that is the shape an honest
-      // peer sends, and the only shape the fetch accepts.
-      const file = await archiveOf([{ Config: 'a.json', RepoTags: null, Layers: ['layer.tar'] }]);
-
-      expect(await dockerService.archiveNames(file)).to.deep.equal([]);
-    });
-
-    it('refuses a compressed archive without reading it', async () => {
-      // node-tar inflates gzip transparently, so the ceiling a peer's archive is
-      // taken under would be counting the compressed bytes: 32MB of zeros at
-      // level 9 becomes about 34GB, which is a minute of inflate before anything
-      // is rejected. This node's serve path writes a plain tar, so an archive
-      // that arrives compressed is doing something we never do.
-      const plain = await archiveOf([{ Config: 'a.json', RepoTags: ['ghcr.io/x/y:v1'], Layers: ['layer.tar'] }]);
-      const compressed = path.join(dir, 'image.tar.gz');
-      realFs.writeFileSync(compressed, require('zlib').gzipSync(realFs.readFileSync(plain)));
-
-      // The same archive, so what is refused is the format rather than anything
-      // about its content.
-      expect(await dockerService.archiveNames(plain)).to.deep.equal(['ghcr.io/x/y:v1']);
-      await expect(dockerService.archiveNames(compressed)).to.be.rejectedWith(/compressed/);
-    });
-
-    it('refuses an archive with no manifest rather than calling it empty', async () => {
-      // Reported as a bad archive, not as "the peer did not have it": the
-      // second reads as an ordinary miss and sends the caller to another peer.
-      const file = await archiveOf(null);
-
-      await expect(dockerService.archiveNames(file)).to.be.rejectedWith(/no manifest/);
-    });
-
-    it('refuses a manifest too big to be describing one image', async () => {
-      // The archive around it is a file and bounded; this entry is read into
-      // memory, so it needs a ceiling of its own. A real manifest measures
-      // ~1.2KB, and the format's own limit puts a single image at ~10KB of
-      // layer paths, so nothing legitimate comes near this.
-      const file = await archiveOf([{
-        Config: 'a.json',
-        RepoTags: [`ghcr.io/x/${'y'.repeat(64 * 1024)}:v1`],
-        Layers: ['layer.tar'],
-      }]);
-
-      await expect(dockerService.archiveNames(file)).to.be.rejectedWith(/not describing one image/);
     });
   });
 

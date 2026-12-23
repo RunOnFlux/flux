@@ -13,7 +13,7 @@ let response = messageHelper.createErrorMessage();
  * @returns {object} Message.
  */
 async function getFluxNodeStatus() {
-  return daemonServiceUtils.executeCall('getzelnodestatus', [], { useCache: false });
+  return daemonServiceUtils.executeCall('getfluxnodestatus', [], { useCache: false });
 }
 
 async function getFluxNodeStatusApi(req, res) {
@@ -71,7 +71,7 @@ async function listFluxNodeConf(req, res) { // practically useless
     response = messageHelper.errUnauthorizedMessage();
     return res.json(response);
   }
-  const rpccall = 'listzelnodeconf'; // listfluxnodeconf
+  const rpccall = 'listfluxnodeconf';
   const rpcparameters = [];
   if (filter) {
     rpcparameters.push(filter);
@@ -91,7 +91,7 @@ async function listFluxNodeConf(req, res) { // practically useless
 async function createFluxNodeKey(req, res) { // practically useless
   const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
   if (authorized === true) {
-    const rpccall = 'createzelnodekey'; // createfluxnodekey
+    const rpccall = 'createfluxnodekey';
 
     response = await daemonServiceUtils.executeCall(rpccall);
   } else {
@@ -108,7 +108,7 @@ async function createFluxNodeKey(req, res) { // practically useless
  * @returns {object} Message.
  */
 async function getFluxNodeCount(req, res) {
-  const rpccall = 'getzelnodecount'; // getfluxnodecount
+  const rpccall = 'getfluxnodecount';
 
   response = await daemonServiceUtils.executeCall(rpccall);
 
@@ -231,7 +231,7 @@ async function getFluxNodeOutputs(req, res) {
     response = messageHelper.errUnauthorizedMessage();
     return res ? res.json(response) : response;
   }
-  const rpccall = 'getzelnodeoutputs'; // getfluxnodeoutputs
+  const rpccall = 'getfluxnodeoutputs';
   response = await daemonServiceUtils.executeCall(rpccall);
 
   return res ? res.json(response) : response;
@@ -250,7 +250,7 @@ async function startDeterministicFluxNode(req, res) {
   lockwallet = serviceHelper.ensureBoolean(lockwallet);
   const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
   if (authorized === true) {
-    const rpccall = 'startdeterministiczelnode'; // startdeterministicfluxnode
+    const rpccall = 'startdeterministicfluxnode';
     const rpcparameters = [];
     rpcparameters.push(alias);
     rpcparameters.push(lockwallet);
@@ -276,7 +276,7 @@ async function startFluxNode(req, res) {
   alias = alias || req.query.alias;
   const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
   if (authorized === true) {
-    const rpccall = 'startzelnode'; // startfluxnode
+    const rpccall = 'startfluxnode';
     const rpcparameters = [];
     rpcparameters.push(set);
     rpcparameters.push(lockwallet);
@@ -303,7 +303,7 @@ async function viewDeterministicFluxNodeList(req, res) {
   filter = filter || req.query.filter;
   useCache = (useCache || req.query.useCache) ?? false;
 
-  const rpccall = 'viewdeterministiczelnodelist'; // viewdeterministicfluxnodelist
+  const rpccall = 'viewdeterministicfluxnodelist';
   const rpcparameters = [];
   if (filter) {
     rpcparameters.push(filter);
@@ -321,7 +321,7 @@ async function viewDeterministicFluxNodeList(req, res) {
  * @returns {object} Message.
  */
 async function fluxNodeCurrentWinner(req, res) {
-  const rpccall = 'zelnodecurrentwinner'; // fluxnodecurrentwinner
+  const rpccall = 'fluxnodecurrentwinner';
 
   response = await daemonServiceUtils.executeCall(rpccall);
 

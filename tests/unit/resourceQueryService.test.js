@@ -10,6 +10,7 @@ const hwRequirements = require('../../ZelBack/src/services/appRequirements/hwReq
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const admissionControl = require('../../ZelBack/src/services/utils/admissionControl');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
+const appSwapPoolService = require('../../ZelBack/src/services/appLifecycle/appSwapPoolService');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 describe('resourceQueryService tests', () => {
@@ -169,6 +170,7 @@ describe('resourceQueryService tests', () => {
       // 30gb across the two components, plus the fixed overhead each one carries
       expect(result.data.appsHddLocked).to.equal(30 + 2 * (config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap));
       expect(result.data.unreadable).to.deep.equal([]);
+      expect(result.data.componentsLocked).to.equal(2);
     });
 
     // The whole point of reporting it: an app that contributes nothing because it
@@ -182,6 +184,7 @@ describe('resourceQueryService tests', () => {
 
       expect(result.data.unreadable).to.deep.equal(['EnterpriseApp']);
       expect(result.data.appsCpusLocked).to.equal(0);
+      expect(result.data.componentsLocked).to.equal(0);
     });
 
     it('does not publish that list to a caller outside the node', async () => {
@@ -252,6 +255,76 @@ describe('resourceQueryService tests', () => {
       expect(response.data.appsHddLocked).to.be.greaterThan(75); // Base HDD + filesystem overhead
     });
 
+    it('counts one component for each version 3 app, tiered or not', async () => {
+      const collection = config.database.appslocal.collections.appsInformation;
+      try {
+        await database.collection(collection).drop();
+      } catch (err) {
+        // Collection doesn't exist
+      }
+      await dbHelper.insertManyToDatabase(database, collection, [
+        {
+          name: 'Plain', version: 3, tiered: false, cpu: 1, ram: 1000, hdd: 10,
+        },
+        {
+          name: 'Tiered', version: 3, tiered: true, cpu: 1, ram: 1000, hdd: 10, cpustratus: 2, ramstratus: 2000, hddstratus: 20,
+        },
+      ]);
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+
+      const plainOnly = await resourceQueryService.appsResources({ excludeApp: 'Tiered' });
+      const tieredOnly = await resourceQueryService.appsResources({ excludeApp: 'Plain' });
+
+      expect(plainOnly.data.componentsLocked).to.equal(1);
+      expect(tieredOnly.data.componentsLocked).to.equal(1);
+    });
+
+    it('reports, apart from the disk locked, what the swap pool holds beyond the swap the counted components paid for', async () => {
+      const collection = config.database.appslocal.collections.appsInformation;
+      try {
+        await database.collection(collection).drop();
+      } catch (err) {
+        // Collection doesn't exist
+      }
+      await dbHelper.insertManyToDatabase(database, collection, [
+        {
+          name: 'Plain', version: 3, tiered: false, cpu: 1, ram: 1000, hdd: 10,
+        },
+      ]);
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+      const heldBeyondPaid = sinon.stub(appSwapPoolService, 'heldBeyondPaid').returns(3 * appSwapPoolService.GB);
+
+      const usage = await resourceQueryService.appsResources();
+
+      sinon.assert.calledOnceWithExactly(heldBeyondPaid, config.fluxapps.defaultSwap * appSwapPoolService.GB);
+      expect(usage.data.swapPoolHddHeld).to.equal(3);
+      expect(usage.data.appsHddLocked).to.equal(10 + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap);
+    });
+
+    // Swap the pool has to spare becomes the arriving app's, which its own footprint
+    // already charges it for.
+    it('counts the swap of the components arriving as paid for, in what the pool holds alone', async () => {
+      const collection = config.database.appslocal.collections.appsInformation;
+      try {
+        await database.collection(collection).drop();
+      } catch (err) {
+        // Collection doesn't exist
+      }
+      await dbHelper.insertManyToDatabase(database, collection, [
+        {
+          name: 'Plain', version: 3, tiered: false, cpu: 1, ram: 1000, hdd: 10,
+        },
+      ]);
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+      const heldBeyondPaid = sinon.stub(appSwapPoolService, 'heldBeyondPaid').returns(0);
+
+      const usage = await resourceQueryService.appsResources({ arrivingComponents: 2 });
+
+      sinon.assert.calledOnceWithExactly(heldBeyondPaid, 3 * config.fluxapps.defaultSwap * appSwapPoolService.GB);
+      expect(usage.data.componentsLocked).to.equal(1);
+      expect(usage.data.appsHddLocked).to.equal(10 + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap);
+    });
+
     describe('an app holding a reservation', () => {
       const collection = config.database.appslocal.collections.appsInformation;
       const rows = [
@@ -264,7 +337,9 @@ describe('resourceQueryService tests', () => {
       ];
       const reserve = async (name, cpu, ram) => {
         operationRegistry.acquire(name, 'redeploy', 'test');
-        await admissionControl.admit(name, async () => {}, async () => ({ cpu, ram, hdd: 10 }));
+        await admissionControl.admit(name, async () => {}, async () => ({
+          cpu, ram, hdd: 10, components: 3,
+        }));
       };
 
       beforeEach(async () => {
@@ -281,17 +356,38 @@ describe('resourceQueryService tests', () => {
         operationRegistry.clear();
       });
 
-      it('is counted by its reservation, not its row', async () => {
+      // The reservation takes more cpu and components than the row, and less ram and
+      // disk: until the operation writes the new row, the old one is still held.
+      it('is counted once, at the larger of its reservation and its row', async () => {
+        const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
         await reserve('App1', 5, 100);
 
         const { data } = await resourceQueryService.appsResources();
 
-        expect(data.appsCpusLocked).to.equal(6);
-        expect(data.appsRamLocked).to.equal(2100);
+        expect(data.appsCpusLocked).to.equal(5 + 1);
+        expect(data.appsRamLocked).to.equal(4000 + 2000);
+        expect(data.appsHddLocked).to.equal(50 + 25 + 2 * perVolume);
+        expect(data.componentsLocked).to.equal(3 + 1);
       });
 
       it('is counted while it has no row', async () => {
         await reserve('App3', 4, 1000);
+
+        const { data } = await resourceQueryService.appsResources();
+
+        expect(data.appsCpusLocked).to.equal(7);
+      });
+
+      // Its row is written after the rows are read, and its operation ends before the
+      // totals are added up.
+      it('is counted when its install ends while the rows are being read', async () => {
+        await reserve('App3', 4, 1000);
+        const readRows = dbHelper.findInDatabase;
+        sinon.stub(dbHelper, 'findInDatabase').callsFake(async (...args) => {
+          const read = await readRows(...args);
+          admissionControl.release('App3');
+          return read;
+        });
 
         const { data } = await resourceQueryService.appsResources();
 
@@ -334,6 +430,9 @@ describe('resourceQueryService tests', () => {
       expect(withoutApp1.data.appsCpusLocked).to.equal(1);
       expect(withoutApp1.data.appsRamLocked).to.equal(2000);
       expect(withoutApp1.data.appsHddLocked).to.be.lessThan(all.data.appsHddLocked - 49);
+      const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
+      expect(withoutApp1.data.excludedHdd, 'the disk the app left out holds').to.equal(50 + perVolume);
+      expect(all.data.excludedHdd, 'nothing was left out').to.equal(0);
     });
 
     it('should calculate resources for version 3 tiered apps', async () => {

@@ -117,6 +117,9 @@ ENTRY_POINTS.forEach(({ name, file }) => {
   });
 });
 
+// Starts node on each entry point, which is what it tests.
+require('./realCommands').runsPrograms(__filename, [process.execPath]);
+
 describe('a process that loads no entry point', function () {
   this.timeout(90000);
 

@@ -11,6 +11,7 @@ describe('peerSetStabilityService', () => {
   let service;
   let clock;
   let peerEmitter;
+  let expiredEmitter;
   let logStub;
   let nodeDosStateStub;
 
@@ -36,9 +37,16 @@ describe('peerSetStabilityService', () => {
     svc.start({
       onPeerEvent: (event, cb) => peerEmitter.on(event, cb),
       offPeerEvent: (event, cb) => peerEmitter.removeListener(event, cb),
+      onNodeExpired: (cb) => {
+        expiredEmitter.on('expired', cb);
+        return () => expiredEmitter.removeListener('expired', cb);
+      },
       isAboveThreshold: () => alreadyUp,
     });
   }
+
+  // fluxd reports the node expired, as nodeConfirmationService tells it.
+  const expire = () => expiredEmitter.emit('expired');
 
   // A collapse and a recovery, as FluxPeerManager emits them.
   function dipAndRecover(svc, { deliberate = false } = {}) {
@@ -49,6 +57,7 @@ describe('peerSetStabilityService', () => {
   beforeEach(() => {
     clock = sinon.useFakeTimers({ now: 1_600_000_000_000, shouldAdvanceTime: false });
     peerEmitter = new EventEmitter();
+    expiredEmitter = new EventEmitter();
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
     nodeDosStateStub = makeDosState();
     service = load({ peerSetDipDosThreshold: 5, peerSetDipWindowMinutes: 120 });
@@ -208,6 +217,57 @@ describe('peerSetStabilityService', () => {
     });
   });
 
+  describe('expiry ends it', () => {
+    // The DOS stops the node confirming. Once fluxd drops it from the list, the
+    // node is unconfirmed, holds no peers and can never show a peered window.
+    function dosTheNodeAndLoseItsPeers() {
+      startService(service, { alreadyUp: true });
+      for (let i = 0; i < 5; i += 1) dipAndRecover(service);
+      peerEmitter.emit('peersBelowThreshold', 0, { deliberate: true });
+      expect(service.isDosActive()).to.equal(true);
+    }
+
+    it('releases the DOS when fluxd reports the node expired', () => {
+      dosTheNodeAndLoseItsPeers();
+
+      expire();
+
+      expect(service.isDosActive(), 'an expired node was held out with nothing left to show').to.equal(false);
+      expect(stickyMessage()).to.equal(null);
+    });
+
+    it('starts the node it was released for with an empty tally', () => {
+      dosTheNodeAndLoseItsPeers();
+      expire();
+
+      peerEmitter.emit('peerThresholdReached', 12);
+      for (let i = 0; i < 4; i += 1) dipAndRecover(service);
+
+      expect(service.isDosActive(), 'collapses from before the expiry were counted again').to.equal(false);
+      dipAndRecover(service);
+      expect(service.isDosActive(), 'a node that collapses five times after its start is not taken out').to.equal(true);
+    });
+
+    it('releases only its own verdict', () => {
+      dosTheNodeAndLoseItsPeers();
+      nodeDosStateStub.holds.set(StickyDosOwner.RESIDENTIAL_DOS, 'Residential node not running ArcaneOS. Migrate this node.');
+
+      expire();
+
+      expect(heldByUs()).to.equal(false);
+      expect(stickyMessage(), 'dropped another owner\'s DOS on the floor').to.contain('Residential');
+    });
+
+    it('does nothing once stopped', () => {
+      dosTheNodeAndLoseItsPeers();
+      service.stop();
+
+      expire();
+
+      expect(stickyMessage(), 'a stopped service released a DOS').to.contain(service.DOS_MESSAGE_PREFIX);
+    });
+  });
+
   describe('one verdict per owner', () => {
     const OTHER = StickyDosOwner.RESIDENTIAL_DOS;
     const OTHER_REASON = 'Residential node not running ArcaneOS. Migrate this node.';
@@ -271,6 +331,16 @@ describe('peerSetStabilityService', () => {
 
       expect(service.isDosActive()).to.equal(false);
       expect(service.dipCount()).to.equal(0);
+    });
+
+    it('stops listening for expiry, and a start after it listens once', () => {
+      startService(service);
+      service.stop();
+      startService(service);
+      expect(expiredEmitter.listenerCount('expired'), 'listening once after a restart').to.equal(1);
+
+      service.stop();
+      expect(expiredEmitter.listenerCount('expired'), 'still listening after stop').to.equal(0);
     });
 
     // A node going down does not become stable by going down, and the slot it

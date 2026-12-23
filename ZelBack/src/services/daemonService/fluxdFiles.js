@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { Header } = require('tar/header');
+const { Header } = require('tar');
 
 const log = require('../../lib/log');
 

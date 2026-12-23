@@ -94,6 +94,32 @@ describe('FluxSocketServer tests', () => {
     sinon.assert.notCalled(handlerB);
   });
 
+  describe('the namespace', () => {
+    it('is the default one for a listener added without naming one', () => {
+      const ioServer = new io.FluxSocketIoServer(new Server());
+
+      ioServer.addListener('connection', handlerA);
+
+      expect(ioServer.io.of('/').listeners('connection')).to.have.lengthOf(1);
+    });
+
+    it('is the default one for a room asked for without naming one', () => {
+      const ioServer = new io.FluxSocketIoServer(new Server());
+
+      expect(ioServer.getRoom('room').adapter.nsp.name).to.equal('/');
+    });
+
+    it('is the one named', () => {
+      const ioServer = new io.FluxSocketIoServer(new Server());
+
+      ioServer.addListener('connection', handlerA, { namespace: 'a' });
+
+      expect(ioServer.getListenersByNamespace('a')).to.have.lengthOf(1);
+      expect(ioServer.io.of('/').listeners('connection')).to.have.lengthOf(0);
+      expect(ioServer.getRoom('room', { namespace: 'a' }).adapter.nsp.name).to.equal('/a');
+    });
+  });
+
   // socket.io calls a listener and throws its promise away, so a listener that
   // fails is an unhandled rejection, apiServer's uncaughtException handler, and
   // process.exit. Proven by removing the guard: each of these took the run down

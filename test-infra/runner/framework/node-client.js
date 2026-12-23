@@ -4,6 +4,9 @@ import { EventSource } from 'eventsource';
 import { getSubnetConfig } from './subnet-config.js';
 import { infraDeathError, offInfraDeath, onInfraDeath } from './infra-death.js';
 import { dbClient } from './db-client.js';
+import { RENAMED_EVENTS, currentName, refuseUnusedRows } from './renamed-events.js';
+
+refuseUnusedRows();
 
 export function nodeClient(nodeNum) {
   // Not constants: a node's address can change, and a client bound to where the
@@ -192,24 +195,32 @@ export function nodeClient(nodeNum) {
 
       for (const name of [
         'block:processed',
+        // the app swap pool covering a need, a chunk it made switched on, and a chunk
+        // it no longer needs gone or kept
+        'appSwapPool:covered',
+        'appSwapPool:chunkOn',
+        'appSwapPool:chunkRemoved',
+        'appSwapPool:chunkKept',
         'masterSlave:started',
         'masterSlave:operatorStartSettled',
         'stream:gap',
         'boot:settled',
+        'boot:deadline',
+        // boot's deadline passed with the local database not answering or no peer:
+        // nothing removed, the apps decided once the app database is current
+        'boot:awaitingAppDatabase',
         // an app boot could not confirm this node still holds, held stopped; and the
         // answer once its location record could be read
         'boot:appUnconfirmed',
         'boot:appConfirmed',
-        // an app boot kept whose location record lapsed before this node announced it
-        'boot:keptAppLapsed',
         'boot:removalPastDeadline',
-        // this node's address, learned and lost
-        'ownAddress:known',
-        'ownAddress:lost',
         // what an announcement names, and the installed apps it leaves out
         'app:snapshot',
-        'confirmation:changed',
         'daemon:polled',
+        'daemon:blockNotifications',
+        'daemon:heightMode',
+        'daemon:subscriptionsStarted',
+        'daemon:resync',
         'daemon:rpcAvailable',
         'daemon:recovered',
         'daemon:unreachable',
@@ -217,6 +228,10 @@ export function nodeClient(nodeNum) {
         'dosRecurrence:changed',
         'explorer:ready',
         'explorer:appPayment',
+        'explorer:bootstrapped',
+        'volume:resized',
+        'volume:resizeFailed',
+        'explorer:bootstrapFailed',
         'app:specApplied',
         'app:paidMessageNotHeld',
         // a block that did not follow the last processed one, and the height the records were restored to
@@ -225,13 +240,15 @@ export function nodeClient(nodeNum) {
         'firewall:adjusted',
         'firewall:locked',
         'firewall:purged',
+        // whether FluxOS gave node the file capability to bind privileged ports
+        'privilegedPorts:decided',
         'fluxadm:pass',
         'firewall:containerEgressApplied',
         'firewall:defaultsWritten',
         'fileops:recovered',
         'locations:moved',
-        'messageCapability:changed',
         'networkstate:updated',
+        'networkstate:deferred',
         'orchestrator:started',
         'orchestrator:stateChanged',
         'app:installed',
@@ -252,7 +269,16 @@ export function nodeClient(nodeNum) {
         'testrun:started',
         'testrun:ended',
         'testrun:swept',
-        'reinstall:passEnded',
+        // an update's rollout on this node: prepared and booked into its half's slot, switching,
+        // asked again later, or settled with nothing to switch
+        'update:ready',
+        // a volume an update shrinks copied while its app runs, an update waiting on
+        // that copy or on another holder's new version, and a switch announced as over
+        'volume:shrinkCopy', 'update:copying', 'update:asked', 'update:switchAnnounced', 'volume:resizeDeferred',
+        'update:switching',
+        'update:switched',
+        'update:retry',
+        'update:settled',
         'app:componentRedeployed',
         'app:specStored',
         'app:running',
@@ -294,6 +320,17 @@ export function nodeClient(nodeNum) {
         // a suite asserting on it would pass on the tampering enforcer's verdict
         // just as happily.
         'peerSetStability:dos',
+        // an announcement cycle that could not be heard; the apps removed as this
+        // node's own location records of them lapsed
+        'app:announcementUnheard', 'apps:ownLocationsLapsed',
+        // Every gate's edges (utils/asyncGate): opened, closed, closed for its
+        // grace (`network`: the network lost), and that grace forgotten.
+        ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
+          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase',
+          'appDatabaseSynced', 'appMessagesWritten']
+          .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
+        // App messages the local database did not write, dropped unwritten.
+        'appMessages:dropped',
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected
         // by two observers answering as other nodes, and clear again once one
@@ -345,6 +382,7 @@ export function nodeClient(nodeNum) {
         'upnpd:desiredSent',
         'collision:judged',
         'network:originatorNotListed',
+        'gossip:moveRefused',
         'syncthing:namesVisible',
         'syncthing:localChangesReverted',
         'syncthing:localChangesKept',
@@ -424,6 +462,7 @@ export function nodeClient(nodeNum) {
         'hashSync:bulkFetched',
         'hashSync:failed',
         'hashSync:ephemeralRound',
+        'hashSync:backoff',
         'hashRequest:received',
         'hashRequest:responded',
         'message:dispatched',
@@ -459,16 +498,18 @@ export function nodeClient(nodeNum) {
         // pass over an app CHANGING - excluded becoming a candidate, or the
         // reverse. That happens rarely, which is what makes it an event.
         'spawner:candidacy',
+        ...RENAMED_EVENTS.map((row) => row.name),
       ]) {
         eventSource.addEventListener(name, (e) => {
+          const data = JSON.parse(e.data);
           const entry = {
-            event: e.type,
-            data: JSON.parse(e.data),
+            event: currentName(e.type, data),
+            data,
             id: parseInt(e.lastEventId, 10) || 0,
           };
           eventBuffer.push(entry);
-          emitter.emit(e.type, entry);
-          subscribers.emit(e.type, entry);
+          emitter.emit(entry.event, entry);
+          subscribers.emit(entry.event, entry);
         });
       }
     });
@@ -633,6 +674,9 @@ export function nodeClient(nodeNum) {
     holdCheckpoint: (name, key) => checkpointControl({ name, key, action: 'hold' }),
     releaseCheckpoint: (name, key) => checkpointControl({ name, key, action: 'release' }),
     releaseAllCheckpoints: () => checkpointControl({ action: 'releaseAll' }),
+    // An app message this node drops on arrival, as one that never reached it, until released.
+    withholdMessage: (hash) => checkpointControl({ key: hash, action: 'withholdMessage' }),
+    releaseMessage: (hash) => checkpointControl({ key: hash, action: 'releaseMessage' }),
     getLastEventId,
     getEventBuffer: () => [...eventBuffer],
     getVersion: () => get('/flux/version'),
@@ -649,6 +693,8 @@ export function nodeClient(nodeNum) {
     getExplorerHeight: () => get('/explorer/scannedheight'),
     isExplorerSynced: () => get('/explorer/issynced'),
     getFluxInfo: () => get('/flux/info'),
+    // Whether the node is fit to serve, as FluxBench asks it.
+    getHealth: () => get('/flux/health'),
     // What /flux/dosstate answers, read now rather than from the route's cache.
     getDOSState: async () => ({ status: 'success', data: await getTestState('dos') }),
     // The node list as this node holds it now, each entry as the daemon lists it.

@@ -103,11 +103,16 @@ function release(key, token) {
 
 /**
  * Tells `listener` the app of every lease released, before the app's next
- * operation starts.
+ * operation starts, until the function it returns is called.
  * @param {function(string): void} listener
+ * @returns {function(): void} Stops telling `listener`.
  */
 function onReleased(listener) {
   releasedListeners.push(listener);
+  return () => {
+    const at = releasedListeners.indexOf(listener);
+    if (at !== -1) releasedListeners.splice(at, 1);
+  };
 }
 
 /**

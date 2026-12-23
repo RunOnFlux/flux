@@ -13,11 +13,11 @@ import { placeSilentPrimaryApp, A, B } from '../framework/silent-primary.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // A primary that announced its shutdown and has not come back is handed over
-// once the announcement has expired (sigtermExpiryS), and not before: until then
+// once the announcement has expired (absenceGraceS), and not before: until then
 // its closed connection is a reboot.
 
-const SIGTERM_EXPIRY_S = 120;
-const SIGTERM_EXPIRY_MS = SIGTERM_EXPIRY_S * 1000;
+const ABSENCE_GRACE_S = 120;
+const ABSENCE_GRACE_MS = ABSENCE_GRACE_S * 1000;
 // From the expiry to the standby running the app: a few election passes and a
 // container start.
 const TAKEOVER_MS = 4 * 60 * 1000;
@@ -30,7 +30,7 @@ describe('a primary gone past its shutdown announcement is handed over', functio
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
   });
 
   afterTeardown(async function () {
@@ -40,7 +40,7 @@ describe('a primary gone past its shutdown announcement is handed over', functio
   });
 
   it('starts on the standby once the announcement has expired, and not before', async function () {
-    this.timeout(SIGTERM_EXPIRY_MS + TAKEOVER_MS + 120000);
+    this.timeout(ABSENCE_GRACE_MS + TAKEOVER_MS + 120000);
     const restartingFrom = await fleet.verdicts(A, 'restarting');
     const standbyFrom = client(A).getLastEventId();
 
@@ -50,9 +50,9 @@ describe('a primary gone past its shutdown announcement is handed over', functio
     expect(sigterm, 'fixture: the standby heard the shutdown').to.not.equal(undefined);
     // The moment the standby decides: its promotion begins.
     await client(A).waitForEvent('primaryRole:changed', (d) => d.identifier === fleet.identifier && d.to === 'promoting',
-      SIGTERM_EXPIRY_MS + TAKEOVER_MS, { afterId: standbyFrom });
+      ABSENCE_GRACE_MS + TAKEOVER_MS, { afterId: standbyFrom });
     expect(Date.now() - sigterm.broadcastedAt.getTime(), 'the standby deciding before the announcement expired')
-      .to.be.at.least(SIGTERM_EXPIRY_MS);
+      .to.be.at.least(ABSENCE_GRACE_MS);
     await waitForUp(client(A), appName, 'the standby runs the app', { timeout: TAKEOVER_MS, interval: 3000 });
     expect(await fleet.verdicts(A, 'restarting'), 'the standby held by the announcement first').to.be.above(restartingFrom);
     expect(fleet.twoRan, 'moments when more than one node ran the component').to.deep.equal([]);

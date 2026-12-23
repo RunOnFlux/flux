@@ -5,9 +5,9 @@
 // faster - it inverts, and the suite that was written to prove it goes green
 // while proving the opposite.
 //
-// The give-up pass is a function of explorerPollIntervalMs - a block costs one
-// poll - so a knob written against "the pass" as a literal stops tracking it the
-// moment the poll moves.
+// The give-up pass is a function of daemonInfoIntervalMs - a block is processed
+// when the node next reads fluxd's height - so a knob written against "the pass"
+// as a literal stops tracking it the moment that interval moves.
 //
 // So the numbers below are derived from production's ratios and checked at
 // fleet boot, for every suite, against whatever that suite overrode.
@@ -42,7 +42,13 @@ export const PRODUCTION = Object.freeze({
   removeFluxAppsPeriod: 11,
   handbackTurnMs: 60 * 60 * 1000,
   locationTtlS: 7500,
-  sigtermExpiryS: 420,
+  lapseMarginS: 15,
+  absenceGraceS: 420,
+  // A node's discovery passes: how often one runs, and how soon one that failed is
+  // run again. The absence grace is the network-loss window, and what it has to
+  // outlast is the passes that reconnect a node that dropped its own peers.
+  discoveryRetryMs: 60000,
+  discoveryFailRetryMs: 120000,
   // The peer-flap DOS: how far back the tally looks, and how often the sweep
   // that releases it runs. One decision at two scales - a suite that shortens
   // the window without shortening the tick is measuring the tick.
@@ -67,7 +73,7 @@ export const PRODUCTION = Object.freeze({
  * must expire its locations exactly when a real node would, runs on these.
  */
 export const PRODUCTION_LOCATION_EXPIRIES = Object.freeze({
-  sigtermExpiryS: PRODUCTION.sigtermExpiryS,
+  absenceGraceS: PRODUCTION.absenceGraceS,
   locationTtlS: PRODUCTION.locationTtlS,
 });
 
@@ -178,21 +184,13 @@ export const BOOT_DRIFT_MS = 16000;
 // ratio - named anyway, because the pass interval is not readable without it.
 export const PON_SPEED_MULTIPLIER = 4;
 
-// A block costs at least one poll, and in practice more: processing, the
-// database write and the maintenance hung off it all land between polls.
-// Measured on cindy 2026-08-20 at explorerPollIntervalMs 833 - modelled pass
-// 13.3s, observed 15.9s over nine consecutive give-up passes. Applied so the
-// model is not optimistic, because optimism here derives a step that is too
-// SHORT, which is the direction that loses the property.
-export const BLOCK_COST_OVERHEAD = 1.2;
-
 /**
  * How long between two runs of the give-up pass.
  *
  * The pass runs every removeFluxAppsPeriod * PON_SPEED_MULTIPLIER blocks. What a
  * block COSTS is the only part that differs between production and the harness:
  * production waits out a real 30s block, the harness drives its own and pays one
- * explorer poll for each.
+ * read of fluxd's height for each.
  * @param {{removeFluxAppsPeriod: number}} fluxapps Effective app config.
  * @param {number} blockCostMs What one block costs to reach and process.
  * @returns {number} Milliseconds between passes.
@@ -201,9 +199,12 @@ export function giveUpPassMs(fluxapps, blockCostMs) {
   return fluxapps.removeFluxAppsPeriod * PON_SPEED_MULTIPLIER * blockCostMs;
 }
 
-/** What one block costs the harness: a poll, plus what processing adds. */
+/**
+ * What one block costs the harness: the node learns of it at its next read of
+ * fluxd's height and processes it there, inside the interval to the one after.
+ */
 export function harnessBlockCostMs(fluxapps) {
-  return fluxapps.explorerPollIntervalMs * BLOCK_COST_OVERHEAD;
+  return fluxapps.daemonInfoIntervalMs;
 }
 
 /**
@@ -233,26 +234,35 @@ export function productionTurnRatio() {
 export const DEPARTURE_ANNOUNCE_MS = 1500;
 
 // appConstants.js: a node announces ANNOUNCES_PER_EXPIRY times per location
-// lifetime, less ANNOUNCE_SLACK. Held here for the same reason PRODUCTION is;
+// lifetime less its lapse margin, less ANNOUNCE_SLACK. Held here for the same reason PRODUCTION is;
 // tests/unit/coupledKnobs.test.js pins them to the product's.
 export const ANNOUNCES_PER_EXPIRY = 2;
 export const ANNOUNCE_SLACK = 0.04;
 
 /**
- * How long a holder's announcement still has to run at the moment it is renewed.
+ * How often a node announces (appConstants ANNOUNCE_INTERVAL_MS).
  * @param {number} locationTtlS
+ * @param {number} lapseMarginS
  * @returns {number} Milliseconds.
  */
-export function announcementLeftAtRenewalMs(locationTtlS) {
-  const expiryMs = locationTtlS * 1000;
-  const intervalMs = Math.floor((expiryMs * (1 - ANNOUNCE_SLACK)) / ANNOUNCES_PER_EXPIRY / 1000) * 1000;
-  return expiryMs - intervalMs;
+export function announceIntervalMs(locationTtlS, lapseMarginS) {
+  return Math.floor((((locationTtlS - lapseMarginS) * 1000) * (1 - ANNOUNCE_SLACK)) / ANNOUNCES_PER_EXPIRY / 1000) * 1000;
+}
+
+/**
+ * How long a holder's announcement still has to run at the moment it is renewed.
+ * @param {number} locationTtlS
+ * @param {number} lapseMarginS
+ * @returns {number} Milliseconds.
+ */
+export function announcementLeftAtRenewalMs(locationTtlS, lapseMarginS) {
+  return locationTtlS * 1000 - announceIntervalMs(locationTtlS, lapseMarginS);
 }
 
 /**
  * The handback turn a suite should use, derived rather than chosen: production's
  * passes per turn at this fleet's pass.
- * @param {{removeFluxAppsPeriod: number, explorerPollIntervalMs: number}} fluxapps
+ * @param {{removeFluxAppsPeriod: number, daemonInfoIntervalMs: number}} fluxapps
  * @returns {number} handbackTurnMs, in milliseconds.
  */
 export function derivedTurnMs(fluxapps) {
@@ -286,7 +296,7 @@ export function assertTurnPacing(fluxapps) {
       'coupled-knobs: handbackTurnMs holds too few give-up passes.\n'
       + `  pass    ${Math.round(pass)}ms  (removeFluxAppsPeriod ${fluxapps.removeFluxAppsPeriod}`
       + ` x ${PON_SPEED_MULTIPLIER} blocks, each costing ${Math.round(blockCost)}ms`
-      + ` at explorerPollIntervalMs ${fluxapps.explorerPollIntervalMs})\n`
+      + ` at daemonInfoIntervalMs ${fluxapps.daemonInfoIntervalMs})\n`
       + `  turn    ${turn}ms  -> ${(turn / pass).toFixed(2)} passes\n`
       + `  needed  ${Math.round(pass * required)}ms  -> production's ${required.toFixed(2)} passes\n`
       + '  A holder acts only on the second pass of its turn. Use derivedTurnMs(fluxapps).',
@@ -304,7 +314,7 @@ export function assertTurnPacing(fluxapps) {
     );
   }
   const ttlS = fluxapps.locationTtlS ?? PRODUCTION.locationTtlS;
-  const left = announcementLeftAtRenewalMs(ttlS);
+  const left = announcementLeftAtRenewalMs(ttlS, fluxapps.lapseMarginS ?? PRODUCTION.lapseMarginS);
   if (turn >= left) {
     throw new Error(
       'coupled-knobs: handbackTurnMs outlasts a renewed announcement.\n'
@@ -329,7 +339,7 @@ export function assertTurnPacing(fluxapps) {
  * @throws {Error} When a ratio is below production's.
  */
 export function assertSigtermOrdering(fluxapps) {
-  const sigtermMs = (fluxapps.sigtermExpiryS ?? PRODUCTION.sigtermExpiryS) * 1000;
+  const sigtermMs = (fluxapps.absenceGraceS ?? PRODUCTION.absenceGraceS) * 1000;
   const runningMs = (fluxapps.locationTtlS ?? PRODUCTION.locationTtlS) * 1000;
 
   // appStartupManager: (cleanShutdown && downtime > sigterm) || downtime >
@@ -338,7 +348,7 @@ export function assertSigtermOrdering(fluxapps) {
   // holds 420s under 7500s.
   if (sigtermMs >= runningMs) {
     throw new Error(
-      'coupled-knobs: sigtermExpiryS is not below locationTtlS.\n'
+      'coupled-knobs: absenceGraceS is not below locationTtlS.\n'
       + `  sigterm ${sigtermMs}ms, running ${runningMs}ms\n`
       + '  appStartupManager expires on (cleanShutdown && downtime > sigterm) || downtime >\n'
       + '  running, so at this ordering the running expiry fires first and the clean-shutdown\n'
@@ -351,7 +361,7 @@ export function assertSigtermOrdering(fluxapps) {
   // never be tested from the inside, whatever the fixture pins.
   if (sigtermMs <= BOOT_DRIFT_MS) {
     throw new Error(
-      'coupled-knobs: sigtermExpiryS is at or below one node boot.\n'
+      'coupled-knobs: absenceGraceS is at or below one node boot.\n'
       + `  sigterm ${sigtermMs}ms, measured boot drift ${BOOT_DRIFT_MS}ms\n`
       + '  A fixture pinning any downtime is read by the node as that downtime PLUS a boot,\n'
       + '  so nothing can land inside this window. It is bounded by what it must outlive,\n'
@@ -362,6 +372,13 @@ export function assertSigtermOrdering(fluxapps) {
 
 // The daemon stub's block interval: test-env.js starts the stub with it.
 export const HARNESS_BLOCK_MS = 5000;
+
+// How often fluxd has a node confirm: 500 to 640 blocks after its last confirmation
+// (FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3, _EXPIRATION_HEIGHT_V4). A fleet in which a node
+// changes its address runs on it: fluxd takes a confirmation to another address only 5
+// blocks after the node's last, and FluxOS asks for one only then, so on the stub's
+// default of a confirmation every block no node FluxOS confirms ever moves.
+export const PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS = 600;
 
 /**
  * The node list refreshes on every block: its least time between fetches is under
@@ -376,6 +393,35 @@ export function assertListRefreshesEveryBlock(networkState, blockMs = HARNESS_BL
   if (!(networkState?.minFetchIntervalMs < blockMs)) {
     throw new Error(`coupled knobs: networkState.minFetchIntervalMs (${networkState?.minFetchIntervalMs} ms) must be under the block interval (${blockMs} ms), or the node list skips blocks`);
   }
+}
+
+/**
+ * The absence grace, the network-loss window, spans no more discovery passes than in
+ * production. A node that drops its own peers (an address move, a collateral change)
+ * is reconnected by its passes, and its loss is confirmed if none has reconnected it
+ * when the grace runs out. A harness that compressed the passes further than the
+ * grace would give them room production does not, and pass a margin that production
+ * misses. Fewer passes than production is fine: it only tightens the margin. Held by
+ * the shared fleet, which the network-loss suites run on; a suite that lengthens the
+ * grace for a shutdown or a standby's wait tests no loss margin.
+ * @param {object} fluxapps Effective fluxapps config for the fleet.
+ * @throws {Error} When the grace spans more passes, or failed passes, than in production.
+ */
+export function assertGraceSpansDiscovery(fluxapps) {
+  const graceMs = (fluxapps.absenceGraceS ?? PRODUCTION.absenceGraceS) * 1000;
+  const productionGraceMs = PRODUCTION.absenceGraceS * 1000;
+  [['discoveryRetryMs', PRODUCTION.discoveryRetryMs], ['discoveryFailRetryMs', PRODUCTION.discoveryFailRetryMs]].forEach(([knob, production]) => {
+    const passMs = fluxapps[knob] ?? production;
+    const passes = graceMs / passMs;
+    const productionPasses = productionGraceMs / production;
+    if (passes > productionPasses + 1e-9) {
+      throw new Error(
+        `coupled-knobs: absenceGraceS spans ${passes.toFixed(2)} passes of ${knob} `
+        + `(${graceMs}ms / ${passMs}ms); production spans ${productionPasses.toFixed(2)}.\n`
+        + `  Lengthen ${knob} to at least ${Math.ceil(graceMs / productionPasses)}ms.`,
+      );
+    }
+  });
 }
 
 /**

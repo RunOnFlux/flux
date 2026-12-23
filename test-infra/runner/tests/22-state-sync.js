@@ -7,7 +7,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { startTicker, advanceBlock, queueAppTx } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppInstalled, waitForOrchestratorState,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -20,7 +20,7 @@ async function bootAndPeer(env, nodeIndices) {
   const clients = nodeIndices.map((i) => env.clients[i]).filter(Boolean);
   for (const client of clients) await waitForDaemonReady(client);
   await Promise.all(clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of clients) {
@@ -87,7 +87,7 @@ describe('State sync: app running state (0x21)', function () {
     this.timeout(180000);
     const client = await env.startNode(10);
     await waitForDaemonReady(client);
-    await waitForNodeStatus(client, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(client, true, 30000);
     await waitForOrchestratorState(client, 'READY', 120000);
 
     const res = await client.getAppLocations(appName);
@@ -145,7 +145,7 @@ describe('State sync: hash resolution', function () {
     this.timeout(180000);
     const client = await env.startNode(10);
     await waitForDaemonReady(client);
-    await waitForNodeStatus(client, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(client, true, 30000);
     await waitForOrchestratorState(client, 'READY', 120000);
 
     const dc = dbClient(11);
@@ -233,7 +233,7 @@ describe('State sync: 3-peer ephemeral sync', function () {
     this.timeout(180000);
     const client = await env.startNode(10);
     await waitForDaemonReady(client);
-    await waitForNodeStatus(client, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(client, true, 30000);
 
     const reqEvent = await client.waitForEvent(
       'ephemeralSync:requested',

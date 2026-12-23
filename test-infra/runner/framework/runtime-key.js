@@ -2,9 +2,9 @@
 // (ZelBack/src/services/utils/runtimeCertificate.js): for suites that need a
 // certificate or a version 2 message no node made.
 import { readFileSync } from 'node:fs';
-import { signAsync, getPublicKey, utils } from '@noble/secp256k1';
+import { getPublicKey, utils } from '@noble/secp256k1';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { signBtcMessage } from '../auth.js';
+import { signDigest, signBtcMessage } from '../auth.js';
 
 const LABEL = Buffer.from('FLUXRTK1', 'ascii');
 // The chain the daemon stub reports and signs on.
@@ -15,8 +15,8 @@ const { chainId: CHAIN_ID } = JSON.parse(readFileSync(new URL('../../daemon-stub
  * @returns {{privkey: string, pubkey: string}}
  */
 export function freshKey() {
-  const privkey = Buffer.from(utils.randomPrivateKey()).toString('hex');
-  return { privkey, pubkey: Buffer.from(getPublicKey(privkey, true)).toString('hex') };
+  const secret = utils.randomSecretKey();
+  return { privkey: Buffer.from(secret).toString('hex'), pubkey: Buffer.from(getPublicKey(secret, true)).toString('hex') };
 }
 
 /**
@@ -37,10 +37,8 @@ export async function certificate({
     Buffer.from(txid, 'hex').reverse(), indexBytes, Buffer.from(runtimeKey, 'hex'), expiry,
   ]));
   const digest = sha256(sha256(Buffer.concat([LABEL, Buffer.from(CHAIN_ID, 'hex'), Buffer.from(covered)])));
-  const signature = await signAsync(digest, nodePrivkey);
-  return Buffer.concat([
-    expiry, Buffer.from([31 + signature.recovery]), Buffer.from(signature.toCompactRawBytes()),
-  ]).toString('base64');
+  const { recovery, compact } = await signDigest(digest, nodePrivkey);
+  return Buffer.concat([expiry, Buffer.from([31 + recovery]), compact]).toString('base64');
 }
 
 /**

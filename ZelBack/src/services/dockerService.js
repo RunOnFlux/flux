@@ -1,6 +1,4 @@
 const config = require('config');
-const fs = require('fs').promises;
-const tar = require('tar');
 const Docker = require('dockerode');
 const path = require('path');
 const { promisify } = require('util');
@@ -1354,7 +1352,9 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
     HostConfig: {
       NanoCPUs: nanoCpus,
       Memory: Math.round(appSpecifications.ram * 1024 * 1024),
-      MemorySwap: Math.round((appSpecifications.ram + (config.fluxapps.defaultSwap * 1000)) * 1024 * 1024), // default 2GB swap
+      // Memory plus exactly the swap the component paid for: defaultSwap GB, the
+      // disk admission locks for it and the app swap pool holds.
+      MemorySwap: Math.round(appSpecifications.ram * 1024 * 1024) + config.fluxapps.defaultSwap * 1000 * 1000 * 1000,
       // StorageOpt: { size: '5G' }, // root fs has max default 5G size, v8 is 5G + specified as per config.fluxapps.hddFileSystemMinimum
       Mounts: constructedVolumes, // Using modern Mount objects instead of legacy Binds
       Ulimits: [
@@ -1750,117 +1750,6 @@ async function loadImage(stream) {
   }
 
   return { ids: [...ids], tags: [...tags] };
-}
-
-/**
- * What a manifest can legitimately weigh.
- *
- * The archive holds ONE image - a peer packs a single id - and docker refuses
- * to build deeper than 125 layers, each listed as a path of about 80 bytes.
- * That is ~10KB of Layers, plus a config path and any tags; a real one measures
- * 1.2KB. 64KB is several times the format's own ceiling.
- *
- * It needs a ceiling at all because this entry is read into memory while the
- * archive around it is a file, bounded at PEER_IMAGE_MAX_BYTES. Nothing stops a
- * peer making the manifest the whole of that, and the reason the archive goes
- * to disk in the first place is not holding it in heap.
- */
-const MANIFEST_MAX_BYTES = 64 * 1024;
-
-/** What a gzip stream starts with, and the only two bytes needed to know. */
-const GZIP_MAGIC = Buffer.from([0x1f, 0x8b]);
-
-/**
- * Refuse an archive that arrives compressed.
- *
- * The ceiling a peer's archive is taken under counts the bytes on the wire, and
- * the reader below is node-tar, which inflates gzip transparently - so a
- * compressed archive is bounded at what it weighs rather than at what it
- * becomes. Measured at level 9 on zeros, that is 1029:1: the 32MB a peer may
- * send expands to about 34GB, which is a minute of inflate on a laptop and
- * longer on a node, on a threadpool thread the filesystem also wants.
- *
- * Refused by FORMAT rather than bounded by size, because this node never sends
- * one: the serve path exports with `docker save`, which writes a plain tar. An
- * archive that arrives compressed is doing something we do not do, so there is
- * nothing to weigh and no limit to choose - and the next peer is asked instead.
- *
- * @param {string} archivePath
- */
-async function refuseCompressedArchive(archivePath) {
-  const handle = await fs.open(archivePath, 'r');
-  try {
-    const head = Buffer.alloc(GZIP_MAGIC.length);
-    const { bytesRead } = await handle.read(head, 0, head.length, 0);
-    if (bytesRead === head.length && head.equals(GZIP_MAGIC)) {
-      throw new Error('the archive is compressed, which this node does not accept from a peer');
-    }
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * The names a docker image archive declares for what it carries.
- *
- * `docker load` applies these: an archive naming `some/app:v1` MOVES that name
- * onto whatever the archive holds, taking it off whatever the node had under it.
- * From a source this node does not control that is not a detail - it is the
- * sender choosing what this node's own images are called - so a caller has to be
- * able to look before loading rather than repair afterwards. Repairing is too
- * late: removing the stolen name does not give it back to the image that had it,
- * and that image is then nameless, which is to say dangling, which is to say the
- * next prune deletes it.
- *
- * Read from the archive rather than from the sender's word about it. Only
- * manifest.json is parsed; the layers are not touched, so this costs a scan of
- * the tar's headers.
- *
- * @param {string} archivePath - a docker image archive on disk
- * @returns {Promise<Array<string>>} every name the archive declares
- */
-async function archiveNames(archivePath) {
-  await refuseCompressedArchive(archivePath);
-
-  let manifest = '';
-  let taken = 0;
-  let found = false;
-  let oversize = false;
-
-  await tar.t({
-    file: archivePath,
-    onReadEntry(entry) {
-      if (entry.path !== 'manifest.json') {
-        entry.resume();
-        return;
-      }
-      found = true;
-      entry.on('data', (chunk) => {
-        taken += chunk.length;
-        // Past the ceiling the bytes are drained and dropped rather than kept:
-        // the entry still has to be walked to finish the scan, but nothing more
-        // of it is held.
-        if (taken > MANIFEST_MAX_BYTES) {
-          oversize = true;
-          return;
-        }
-        manifest += chunk.toString();
-      });
-      entry.resume();
-    },
-  });
-
-  // An archive with no manifest is not a docker image archive. Saying so here
-  // is better than letting the daemon report it as an empty load, which reads
-  // as "the peer did not have it" and sends the caller to another peer.
-  if (!found) throw new Error('the archive carries no manifest');
-
-  if (oversize) {
-    throw new Error(`the archive's manifest is over ${MANIFEST_MAX_BYTES} bytes, so it is not describing one image`);
-  }
-
-  const entries = JSON.parse(manifest);
-  return entries.flatMap((entry) => (entry && entry.RepoTags) || []);
 }
 
 /**
@@ -2576,7 +2465,6 @@ module.exports = {
   pullImage,
   exportImage,
   loadImage,
-  archiveNames,
   tagImage,
   appDockerKill,
   appDockerRemove,

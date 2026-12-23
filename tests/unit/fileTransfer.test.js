@@ -1,5 +1,5 @@
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const fs = require('fs');
 const fsPromises = fs.promises;
@@ -12,6 +12,9 @@ chai.use(chaiAsPromised);
 const { expect } = chai;
 
 const { sendFile } = require('../../ZelBack/src/services/utils/fileTransfer');
+
+// Builds a named pipe to refuse.
+require('./realCommands').runsPrograms(__filename, ['mkfifo']);
 
 describe('fileTransfer tests', () => {
   let directory;

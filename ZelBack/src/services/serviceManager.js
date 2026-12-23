@@ -7,6 +7,7 @@ const cacheManager = require('./utils/cacheManager').default;
 const log = require('../lib/log');
 const dbHelper = require('./dbHelper');
 const { untilSucceeds } = require('./utils/untilSucceeds');
+const fluxEventBus = require('./utils/fluxEventBus');
 const explorerService = require('./explorerService');
 const fluxCommunication = require('./fluxCommunication');
 const networkStateService = require('./networkStateService');
@@ -17,6 +18,12 @@ const hostStallService = require('./hostStallService');
 const appKill = require('./appLifecycle/appKill');
 // App modular services - replacing appsService
 const appInstaller = require('./appLifecycle/appInstaller');
+const installedSpecRecord = require('./appLifecycle/installedSpecRecord');
+const updateRollout = require('./appLifecycle/updateRollout');
+const volumeResizes = require('./appLifecycle/volumeResizes');
+const shrinkCopies = require('./appLifecycle/shrinkCopies');
+const volumeService = require('./utils/volumeService');
+const registryManager = require('./appDatabase/registryManager');
 const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
@@ -47,9 +54,12 @@ const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
 const bootDeadline = require('./utils/bootDeadline');
+const ownLocationLapse = require('./appLifecycle/ownLocationLapse');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
+const { ABSENCE_GRACE_MS } = require('./utils/appConstants');
+const { Edge } = require('./utils/asyncGate');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
@@ -57,8 +67,10 @@ const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const appQueryService = require('./appQuery/appQueryService');
+const daemonHeightSource = require('./daemonService/daemonHeightSource');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const daemonSubscriptionService = require('./daemonService/daemonSubscriptionService');
 const runtimeKey = require('./daemonService/runtimeKey');
 const paymentPositions = require('./migrations/paymentPositions');
 const placements = require('./migrations/placements');
@@ -308,6 +320,25 @@ async function prepareDatabaseSchema() {
  * it calls; the integration harness covers the sequence.
  */
 /**
+ * Has fluxd publish the ZMQ topics FluxOS follows (on a legacy node it may rewrite
+ * flux.conf and restart fluxd), then follows what fluxd publishes now.
+ * @returns {Promise<void>}
+ */
+async function ensureFluxdPublishes() {
+  const { daemon: { zmqport } } = config;
+  log.info(`Ensuring zmq is enabled for fluxd on port: ${zmqport}`);
+  try {
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.FLUXD_BEFORE_PUBLISHES);
+    if (!await systemService.enableFluxdZmq(`tcp://127.0.0.1:${zmqport}`)) return;
+    await daemonServiceUtils.waitForFluxd();
+    daemonHeightSource.followAnnouncements();
+    daemonSubscriptionService.start();
+  } catch (err) {
+    log.error(err);
+  }
+}
+
+/**
  * While the node maps through UPnP and has a router address, each read when the step is due:
  * its firewall rules for UPnP are written again every hour, against an operator removing them on
  * a legacy node, and from a minute after the start other nodes are asked every 8 minutes to call
@@ -343,6 +374,27 @@ async function startFluxFunctions() {
     // Before the dependencies are waited for: a stalled one is what this sees.
     // Awaited so a trip recorded in this boot holds the node before boot acts.
     await hostStallService.start();
+    // The local database is closed until it first answers: one closed for the absence
+    // grace has every app stopped and its folders receiving, and the node's
+    // announcements withdrawn, whatever else boot waits for. The reconciler decides
+    // each app again once the app database is current.
+    databaseHealthService.startLossWatch();
+    let appsStoppedForDatabase = false;
+    globalState.localDatabase.onEdge((edge) => {
+      if (edge !== Edge.LOSS_CONFIRMED) return;
+      appsStoppedForDatabase = true;
+      nodeStatusMonitor.stopAppsForLostDatabase().catch((err) => log.error(`stopping the apps on database loss: ${err.message}`));
+    });
+    // Every app is reconciled once the database answers and the app database is current,
+    // in either order, and announced at once: the stop withdrew the node's announcements.
+    const reconcileIfCurrent = () => {
+      if (!appsStoppedForDatabase || !globalState.localDatabase.ready || !globalState.appDatabase.ready) return;
+      appsStoppedForDatabase = false;
+      appReconciler.enqueueAll('appDatabaseCurrent').catch((err) => log.error(`reconciling after database loss: ${err.message}`));
+      peerNotification.announceNow('the apps stopped for a lost database run again');
+    };
+    globalState.localDatabase.onChange(reconcileIfCurrent);
+    globalState.appDatabase.onChange(reconcileIfCurrent);
     // Hard dependencies — nothing starts until these are confirmed.
     await dbHelper.waitForMongo();
     databaseHealthService.watch(dbHelper.databaseConnection(), 'main');
@@ -350,9 +402,10 @@ async function startFluxFunctions() {
     // As soon as MongoDB answers: a below-floor node stays up holding a sticky
     // DOS, so /flux/info names the version found and the version required.
     fluxNetworkHelper.checkMongoDbVersionAllowed(await dbHelper.getMongoDbVersion());
-    // A node over the limit on IP changes is out of service from its first
-    // moment with a database, before anything can ask whether it is fit, until
-    // the chain has passed its hold.
+    // A node over the limit on IP changes is out of service until the chain has
+    // passed its hold, from once the chain lists it at the address the hold moved
+    // it to: from its first moment with a database where its hold is in force.
+    fluxNetworkHelper.holdIpChangesOnceListed(nodeConfirmationService.listedHere);
     fluxNetworkHelper.startIpChangeHoldWatch();
     // A node that keeps going out of service is held out longer each time:
     // restored before anything can ask whether it is fit.
@@ -440,7 +493,7 @@ async function startFluxFunctions() {
 
     // Migrate existing containers from 'unless-stopped'/'always' to 'no' restart policy.
     // Non-destructive — doesn't stop containers, just prevents Docker from auto-starting
-    // them on future daemon restarts. FluxOS manages container startup after dbReady.
+    // them on future daemon restarts. FluxOS manages container startup after appDatabase.
     dockerService.migrateContainerRestartPolicies();
 
     // Start the reconcile workqueue (the single container actuator) and the
@@ -466,21 +519,22 @@ async function startFluxFunctions() {
     nodeStatusMonitor.initialize(appQueryService.installedApps, appUninstaller.removeAppLocally);
     // App startup manager owns all boot-time container lifecycle decisions:
     // Locations expired → remove all. Otherwise wait for daemon/DB, then reconcile.
-    // What boot needs by its deadline, beside fluxd naming this node's collateral.
-    // The router's ports only where FluxOS maps them itself (no flux-upnpd).
+    // What the node needs by boot's deadline to be in service, beside fluxd naming
+    // its collateral, and what it needs only to decide its apps (holds: false): one
+    // of those not met by then removes the apps (appStartupManager), and the node
+    // serves on without them. The router's ports only where FluxOS maps them itself
+    // (no flux-upnpd).
     const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
     bootDeadline.start([
       { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
-      // Only a node fluxd confirms serves apps, and only one confirmed gets the peers the
-      // app database is built from.
-      {
-        name: 'the app database ready',
-        isMet: () => globalState.dbReady === true,
-        whenMet: () => Promise.race([globalState.waitForDbReady(), nodeConfirmationService.whenNotConfirmed()]),
-      },
       { name: 'this node\'s address', isMet: () => fluxNetworkHelper.getKnownLocalSocketAddress() !== null, whenMet: () => fluxNetworkHelper.waitForLocalSocketAddress() },
       ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
-      { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
+      {
+        name: 'whether the chain confirms this node', holds: false, isMet: () => nodeConfirmationService.isConfirmationStatusKnown(), whenMet: () => nodeConfirmationService.waitForConfirmationStatus(),
+      },
+      {
+        name: 'the app database ready', holds: false, isMet: () => globalState.appDatabase.ready, whenMet: () => globalState.appDatabase.wait(),
+      },
     ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
       log.error(`App startup manager error: ${error.message}`);
@@ -505,7 +559,8 @@ async function startFluxFunctions() {
     // (above) is not awaited: it waits for fluxd itself, within boot's deadline.
     await daemonServiceUtils.waitForFluxd();
     // awaited so isDaemonSynced cache is populated before hash sync reads it
-    await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+    await daemonHeightSource.start();
+    daemonSubscriptionService.start();
     // Before daemonReady, so manageAppsOnBoot's wait for fluxd ends on the hold.
     const addressIndexed = fluxNetworkHelper.checkInsightExplorerAllowed(daemonServiceMiscRpcs.isInsightExplorer());
     globalState.daemonReady = true;
@@ -548,8 +603,14 @@ async function startFluxFunctions() {
     peerSetStabilityService.start({
       onPeerEvent: (event, cb) => peerManager.on(event, cb),
       offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
+      onNodeExpired: nodeConfirmationService.onNodeExpired,
       isAboveThreshold: () => peerManager.isAboveThreshold(),
     });
+
+    // The network is lost once the node has not held it for the absence grace.
+    // Only a node the chain lists at the address it holds can lose it: one listed
+    // elsewhere, or not at all, has no peers by design, and its loss is forgotten.
+    peerManager.network.setGrace(ABSENCE_GRACE_MS, { whileOpen: [nodeConfirmationService.listedHere] });
 
     // Whether this node's calls to other nodes reach them. Started beside the
     // peer-set watch because it draws its observer from the same network state,
@@ -616,10 +677,28 @@ async function startFluxFunctions() {
     // that stops exactly at the threshold has nothing left to re-trigger the decision.
     peerManager.on('peerThresholdReached', () => policyStore.noteThresholdReached());
     policyStore.start().catch((err) => log.error(`policyStore start error: ${err.message}`));
-    nodeConfirmationService.onMessageCapabilityChange((capable) => orchestrator.onMessageCapabilityChange(capable));
+    nodeConfirmationService.heard.onChange((capable) => orchestrator.onMessageCapabilityChange(capable));
     peerNotification.initialize();
+    // Removes the apps the network stops listing here, as their records lapse.
+    ownLocationLapse.start().catch((err) => log.error(`ownLocationLapse start error: ${err.message}`));
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    installedSpecRecord.setOnSpecWritten(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    updateRollout.setAnnounce(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    // An update starts from the event that changes what an installed app should run.
+    registryManager.setRegistryHooks({
+      specApplied: (appName) => updateRollout.evaluate(appName),
+      registryRebuilt: () => globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll()),
+    });
+    // An install makes the specification its caller read, and an update that came before the app
+    // was recorded here found nothing to update.
+    appInstaller.setOnInstalled((appName) => updateRollout.evaluate(appName));
+    explorerService.getBlockEmitter().on('blocksProcessed', (height) => updateRollout.onBlock(height));
+    explorerService.getBlockEmitter().on('blocksProcessed', (height) => volumeResizes.onBlock(height));
+    shrinkCopies.configure({ lastPassBudgetMs: updateRollout.lastPassBudgetMs, settled: updateRollout.copySettled });
+    explorerService.getBlockEmitter().on('blocksProcessed', () => shrinkCopies.onBlock());
+    globalState.waitForBootAppsDecided().then(() => updateRollout.start())
+      .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));
@@ -643,7 +722,6 @@ async function startFluxFunctions() {
     log.info('App Spawner initialized');
 
     fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
-    log.info('Node allowed to bind privileged ports');
     fluxCommunication.keepConnectionsAlive();
     log.info('Connections polling prepared');
     fluxNetworkHelper.initClockOffsetCache();
@@ -723,6 +801,11 @@ async function startFluxFunctions() {
     await fileOperationRecovery.recoverInterruptedFileOperations().catch((error) => {
       log.error(`File operation recovery error: ${error.message}`);
     });
+    // A shrink's copy is made by a job held in memory, so any found now was left by one that
+    // stopped.
+    await volumeService.removeShrinkLeftovers().catch((error) => {
+      log.error(`Shrink copy recovery error: ${error.message}`);
+    });
 
     // At boot, before anything installs: an app network is created per app and
     // removed only by the uninstaller, so an uninstall interrupted between the
@@ -780,7 +863,7 @@ async function startFluxFunctions() {
     // Services that read from zelappsinformation wait for the orchestrator
     // to finish rebuilding it rather than guessing a setTimeout delay.
     const startDbDependentServices = async () => {
-      await globalState.waitForDbReady();
+      await globalState.appDatabase.wait();
       log.info('DB ready - starting db-dependent services');
       // Interim until policyStore supersedes it at the userconfig rebase (see the
       // module header): keep the iplocation table fresh. The cached copy is
@@ -820,15 +903,7 @@ async function startFluxFunctions() {
     startDbDependentServices();
     log.info('Starting setting Node Geolocation');
     geolocationService.setNodeGeolocation();
-    setTimeout(() => {
-      const { daemon: { zmqport } } = config;
-      log.info(`Ensuring zmq is enabled for fluxd on port: ${zmqport}`);
-      try {
-        systemService.enableFluxdZmq(`tcp://127.0.0.1:${zmqport}`);
-      } catch (err) {
-        log.error(err);
-      }
-    }, bootDelay(20 * 60 * 1000));
+    setTimeout(ensureFluxdPublishes, bootDelay(20 * 60 * 1000));
     explorerService.initiateBlockProcessor(true, true);
     log.info('Flux Block Processing Service started');
     setTimeout(() => {
@@ -926,4 +1001,5 @@ module.exports = {
   prepareDatabaseSchema,
   // testing exports
   dosState,
+  ensureFluxdPublishes,
 };

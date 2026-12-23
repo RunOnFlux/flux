@@ -1,5 +1,5 @@
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -22,8 +22,8 @@ describe('fluxnodeAddressRecord', () => {
   // each test's blocks sit above every block recorded before it
   let base = 7_000_000;
 
-  const confirmation = (collateral, ip) => ({
-    version: 5, type: 'Confirming a fluxnode', txhash: collateral.txhash, outidx: collateral.outidx, ip,
+  const confirmation = (collateral, ip, sigtime = 1796000000) => ({
+    version: 5, type: 'Confirming a fluxnode', txhash: collateral.txhash, outidx: collateral.outidx, ip, sigtime,
   });
   const block = (height, txs, confirmations = 1) => fluxnodeAddressRecord.recordBlock({ height, confirmations, tx: txs });
   const recordOf = (collateral) => records.findOne({ _id: idOf(collateral) });
@@ -32,8 +32,8 @@ describe('fluxnodeAddressRecord', () => {
     await dbHelper.initiateDB();
     database = dbHelper.databaseConnection().db(config.database.daemon.database);
     records = database.collection(config.database.daemon.collections.fluxnodeAddresses);
-    // dropped, so the heights it has recorded go with it
-    await fluxnodeAddressRecord.drop(database);
+    // emptied, so the heights it has recorded go with it
+    await fluxnodeAddressRecord.clear();
     base += 10_000;
   });
 
@@ -75,6 +75,32 @@ describe('fluxnodeAddressRecord', () => {
     expect(await fluxnodeAddressRecord.movedBetween(idOf(A), '203.0.113.1', '203.0.113.2:16127')).to.equal(true);
     expect(await fluxnodeAddressRecord.movedBetween(idOf(A), '203.0.113.2:16127', '203.0.113.1:16127')).to.equal(false);
     expect(await fluxnodeAddressRecord.movedBetween(idOf(B), '203.0.113.1:16127', '203.0.113.2:16127')).to.equal(false);
+  });
+
+  it('keeps when the node signed its last confirmation, not when the block was made, and answers where and when that was', async () => {
+    await fluxnodeAddressRecord.recordBlock({
+      height: base, confirmations: 1, time: 1796000000, tx: [confirmation(A, '203.0.113.1:16127', 1795999990)],
+    });
+    await fluxnodeAddressRecord.recordBlock({
+      height: base + 5, confirmations: 1, time: 1796000600, tx: [confirmation(A, '203.0.113.2:16127', 1796000100)],
+    });
+
+    expect(await fluxnodeAddressRecord.lastConfirmation(idOf(A))).to.deep.equal({ ip: '203.0.113.2:16127', height: base + 5, signedAt: 1796000100 });
+    expect(await fluxnodeAddressRecord.lastConfirmation(idOf(B))).to.equal(null);
+  });
+
+  it('tells its listeners the collaterals each block it records confirmed', async () => {
+    const told = [];
+    const stop = fluxnodeAddressRecord.onConfirmed((collaterals) => told.push(collaterals));
+    try {
+      await block(base, [confirmation(A, '203.0.113.1:16127'), confirmation(B, '203.0.113.9:16127')]);
+      await block(base + 1, []);
+    } finally {
+      stop();
+    }
+    await block(base + 2, [confirmation(A, '203.0.113.1:16127')]);
+
+    expect(told).to.deep.equal([[idOf(A), idOf(B)]]);
   });
 
   it('records a block processed again once', async () => {
@@ -158,6 +184,14 @@ describe('fluxnodeAddressRecord', () => {
     // the indexes is the one test that checks them.
     beforeEach(() => {
       sinon.stub(dbHelper, 'ensureIndexes').resolves();
+    });
+
+    it('reads as not built while it holds no signing time', async () => {
+      await records.insertOne({
+        _id: idOf(A), ip: '203.0.113.1:16127', height: base, firstHeight: base, changes: [],
+      });
+
+      expect(await fluxnodeAddressRecord.isBuilt()).to.equal(false);
     });
 
     it('proves a move by a node that last confirmed before the explorer first kept the record', async () => {
@@ -438,14 +472,32 @@ describe('fluxnodeAddressRecord', () => {
     });
   });
 
-  it('is dropped whole, and rebuilt from the blocks recorded after', async () => {
+  it('is emptied whole, and rebuilt from the blocks recorded after', async () => {
     await block(base, [confirmation(A, '203.0.113.1:16127')]);
 
-    await fluxnodeAddressRecord.drop(database);
+    await fluxnodeAddressRecord.clear();
     expect(await records.countDocuments({})).to.equal(0);
-    expect(await fluxnodeAddressRecord.whenRecorded(base, 20), 'nothing is recorded once dropped').to.equal(false);
+    expect(await fluxnodeAddressRecord.whenRecorded(base, 20), 'nothing is recorded once emptied').to.equal(false);
 
     await block(base + 1, [confirmation(A, '203.0.113.1:16127')]);
     expect(await recordOf(A)).to.not.equal(null);
+  });
+
+  it('keeps its indexes once emptied, for the blocks recorded after', async () => {
+    // as FluxOS prepares the explorer's collections at start
+    await fluxnodeAddressRecord.ensureIndexes(database);
+    await block(base, [confirmation(A, '203.0.113.1:16127')]);
+
+    await fluxnodeAddressRecord.clear();
+    await block(base + 1, [confirmation(A, '203.0.113.1:16127')]);
+
+    const names = (await records.indexes()).map((index) => index.name);
+    expect(names).to.include.members([
+      'records by the block of their last confirmation',
+      'records by the block of their first confirmation',
+      'records by the blocks of their changes',
+      'records by the addresses their nodes left',
+      'records by the address their nodes are at',
+    ]);
   });
 });

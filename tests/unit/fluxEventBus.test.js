@@ -1,25 +1,25 @@
 process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 
+const { EventEmitter } = require('events');
 const { expect } = require('chai');
+const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 
 const { FluxEventBus } = fluxEventBus;
 
 // Drives sseHandler as express would: a resuming consumer sending Last-Event-ID,
-// and a close that clears the keepalive the handler starts.
+// a request whose body has been read and which has therefore closed, and a
+// response that closes when the consumer leaves.
 function openStream(bus, lastEventId) {
   const written = [];
-  let onClose = () => {};
-  const req = {
-    headers: { 'last-event-id': String(lastEventId) },
-    on(event, cb) { if (event === 'close') onClose = cb; },
-  };
-  const res = {
-    writeHead() {}, flushHeaders() {}, write(chunk) { written.push(chunk); },
-  };
+  const req = new EventEmitter();
+  req.headers = { 'last-event-id': String(lastEventId) };
+  req.emit('close');
+  const res = new EventEmitter();
+  Object.assign(res, { writeHead() {}, flushHeaders() {}, write(chunk) { written.push(chunk); } });
   bus.sseHandler(req, res);
-  return { written, close: () => onClose() };
+  return { written, close: () => res.emit('close') };
 }
 
 describe('FluxEventBus tests', () => {
@@ -299,6 +299,21 @@ describe('FluxEventBus tests', () => {
       expect(written.some((c) => c.includes('event: b'))).to.equal(true);
     });
 
+    it('stops sending to a consumer once it has left', () => {
+      const clock = sinon.useFakeTimers();
+      try {
+        const { written, close } = openStream(bus, 0);
+        close();
+        const sent = written.length;
+        bus.publish('after:leaving', {});
+        clock.tick(60000);
+        expect(bus.listenerCount('event'), 'a consumer that left still receives every event').to.equal(0);
+        expect(written.length, 'a consumer that left is still sent keepalives').to.equal(sent);
+      } finally {
+        clock.restore();
+      }
+    });
+
     it('should not throw when a listener errors', () => {
       bus.on('event', () => { throw new Error('boom'); });
       expect(() => bus.publish('safe:event', {})).to.not.throw();
@@ -430,6 +445,25 @@ describe('FluxEventBus tests', () => {
 
       it('is not served when disabled', () => {
         expect(call(new FluxEventBus(false), { name: POINT, action: 'hold' }).code).to.equal(404);
+      });
+
+      it('withholds an app message by its hash until it is released, or every hold is', () => {
+        const bus = new FluxEventBus(true);
+
+        call(bus, { key: 'h1', action: 'withholdMessage' });
+        call(bus, { key: 'h2', action: 'withholdMessage' });
+        expect([bus.isMessageWithheld('h1'), bus.isMessageWithheld('h2'), bus.isMessageWithheld('h3')]).to.deep.equal([true, true, false]);
+        call(bus, { key: 'h1', action: 'releaseMessage' });
+        expect(bus.isMessageWithheld('h1')).to.equal(false);
+        call(bus, { action: 'releaseAll' });
+        expect(bus.isMessageWithheld('h2')).to.equal(false);
+      });
+
+      it('withholds nothing when disabled', () => {
+        const bus = new FluxEventBus(false);
+
+        expect(call(bus, { key: 'h1', action: 'withholdMessage' }).code).to.equal(404);
+        expect(bus.isMessageWithheld('h1')).to.equal(false);
       });
 
       it('holds and releases, and reports what is paused', async () => {

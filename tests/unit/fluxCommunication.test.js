@@ -5,9 +5,10 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire');
 const config = require('config');
 const objectHash = require('object-hash');
+const http = require('node:http');
 const WebSocket = require('ws');
 const { expect } = require('chai');
-const { MongoNetworkTimeoutError } = require('mongodb');
+const { MongoNetworkTimeoutError, MongoServerError } = require('mongodb');
 const log = require('../../ZelBack/src/lib/log');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { FluxTTLCache } = require('../../ZelBack/src/services/utils/cacheManager');
@@ -23,6 +24,7 @@ const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunica
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const nodeConfirmationService = require('../../ZelBack/src/services/nodeConfirmationService');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
+const heldAppMessages = require('../../ZelBack/src/services/appMessaging/heldAppMessages');
 const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
 const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissionQuorum');
 const arcaneLink = require('../../ZelBack/src/services/arcaneLink');
@@ -31,6 +33,26 @@ const globalState = require('../../ZelBack/src/services/utils/globalState');
 const generalService = require('../../ZelBack/src/services/generalService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
+
+/**
+ * Where this node's fluxd lists it, and the node list updates on which a pending move
+ * of its own reads that: `listAt(address)` then `listUpdated()` lists it there.
+ * @returns {{listAt: function(string): void, listUpdated: function(): Promise<void>}}
+ */
+function stubOwnListing() {
+  let listed = null;
+  const listeners = new Set();
+  sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').callsFake(async () => ({ status: 'success', data: { ip: listed } }));
+  sinon.stub(networkStateService, 'onUpdated').callsFake((listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  });
+  return {
+    listAt: (address) => { listed = address; },
+    listUpdated: async () => { await Promise.all([...listeners].map((listener) => listener())); },
+  };
+}
 const verifyPool = require('../../ZelBack/src/services/utils/verifyPool');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
@@ -209,7 +231,7 @@ describe('fluxCommunication tests', () => {
     let disconnectAll;
 
     beforeEach(() => {
-      onConfirmationChange = sinon.stub(nodeConfirmationService, 'onConfirmationChange');
+      onConfirmationChange = sinon.stub(nodeConfirmationService.confirmed, 'onChange');
       onReady = sinon.stub(networkStateService, 'onReady');
       // eslint-disable-next-line global-require
       const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
@@ -331,7 +353,7 @@ describe('fluxCommunication tests', () => {
     const propose = (env = envelope) => fluxCommunication.handleAppProposal({ type: 'appproposal', envelope: { ...env, timestamp: Date.now() } }, peer);
 
     beforeEach(() => {
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
       peer = fakePeer(9001);
       broadcastHashStub = sinon.stub(peerManager, 'broadcastHash');
       sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.OK);
@@ -370,14 +392,14 @@ describe('fluxCommunication tests', () => {
     });
 
     it('holds no opinion while its registry is rebuilt, as its checks read it', async () => {
-      globalState.dbReady = false;
+      globalState.appDatabase.close('test');
       const store = sinon.stub(messageStore, 'storeAppTemporaryMessage');
 
       await propose();
 
       expect(receipts()).to.eql(['received', 'refused: its registry is not ready']);
       sinon.assert.notCalled(store);
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
     });
 
     it('should refuse, with why, a message admission does not take', async () => {
@@ -660,7 +682,7 @@ describe('fluxCommunication tests', () => {
 
       fluxCommunication.settleHeldAppMessage({ message: frame, from: '1.2.3.4:16127' }, new Error('refused'));
       expect(cacheManager.announcementStore.has(objectHash(data))).to.equal(false);
-      sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+      sinon.stub(fluxCommunicationUtils, 'mayRelay').returns(true);
       fluxCommunication.settleHeldAppMessage({ message: frame, from: '1.2.3.4:16127' }, true);
 
       expect(cacheManager.announcementStore.get(objectHash(data))).to.deep.equal({
@@ -757,6 +779,139 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.handleAppMessages(message, fromIp, port);
 
       sinon.assert.notCalled(broadcastHashSpy);
+    });
+  });
+
+  describe('a refused move', () => {
+    // eslint-disable-next-line global-require
+    const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
+    const peerSocket = {
+      ip: '127.0.0.8',
+      port: '16127',
+      key: '127.0.0.8:16127',
+      direction: 'outgoing',
+      badMessageTimestamps: [],
+      close: () => {},
+      closeCodes: {},
+      sendNak: () => {},
+    };
+    const COLLATERAL_ID = `${'ab'.repeat(32)}:2`;
+    let verify;
+    // the address record telling which nodes a block confirmed
+    let confirmed;
+
+    beforeEach(() => {
+      cacheManager.announcementSeen.clear();
+      verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.MOVE_REFUSED);
+      sinon.stub(fluxCommunicationUtils, 'moveSignerCollateral').resolves(COLLATERAL_ID);
+      confirmed = null;
+      sinon.stub(fluxnodeAddressRecord, 'onConfirmed').callsFake((listener) => {
+        confirmed = listener;
+        return () => { confirmed = null; };
+      });
+    });
+
+    afterEach(() => {
+      // the block that confirms the signer leaves no move of this test held
+      confirmed?.([COLLATERAL_ID]);
+      sinon.restore();
+    });
+
+    const copy = (broadcastedAt) => ({
+      version: 1,
+      pubKey: '0400',
+      timestamp: Date.now(),
+      signature: 'sig',
+      data: {
+        type: 'fluxipchanged', version: 1, oldIP: '203.0.113.7:16127', newIP: '203.0.113.8:16127', broadcastedAt,
+      },
+    });
+
+    it('is verified once: its copies are dropped while its node is not confirmed again', async () => {
+      const at = Date.now();
+
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      expect(verify.callCount).to.equal(1);
+    });
+
+    it('is judged again once the chain confirms its node, and no longer listened for', async () => {
+      const at = Date.now();
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      confirmed([`${'cd'.repeat(32)}:0`]);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      expect(verify.callCount, 'another node confirmed').to.equal(1);
+
+      confirmed([COLLATERAL_ID]);
+      expect(confirmed, 'listening').to.equal(null);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      expect(verify.callCount).to.equal(2);
+    });
+
+    it('is asked of no peer that announces it while it stands refused, and is asked once it no longer does', async () => {
+      // eslint-disable-next-line global-require
+      const announcementFetch = require('../../ZelBack/src/services/utils/announcementFetch');
+      const requested = sinon.stub(peerManager, 'sendHashRequest');
+      const at = Date.now();
+      const messageHash = objectHash(copy(at).data);
+      announcementFetch.reset();
+
+      announcementFetch.announced(messageHash, '127.0.0.9:16127');
+      announcementFetch.announced(messageHash, '127.0.0.11:16127');
+      expect(requested.callCount, 'asked before the move was refused').to.equal(1);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      announcementFetch.announced(messageHash, '127.0.0.10:16127');
+      expect(requested.callCount, 'asked while refused').to.equal(1);
+
+      confirmed([COLLATERAL_ID]);
+      announcementFetch.announced(messageHash, '127.0.0.10:16127');
+      expect(requested.callCount).to.equal(2);
+      announcementFetch.settled(messageHash);
+    });
+
+    it('is judged again once it is too old to be applied', async () => {
+      const at = Date.now() - messageStore.IP_CHANGED_VALIDITY_MS + 50;
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await new Promise((resolve) => { setTimeout(resolve, 100); });
+
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      expect(verify.callCount).to.equal(2);
+    });
+
+    Object.entries(fluxCommunicationUtils.VerifyResult)
+      .filter(([, result]) => ![fluxCommunicationUtils.VerifyResult.OK, fluxCommunicationUtils.VerifyResult.UNREADABLE, fluxCommunicationUtils.VerifyResult.MOVE_REFUSED].includes(result))
+      .forEach(([name, result]) => {
+        it(`holds nothing for a move refused as ${name}, which its node may not have signed`, async () => {
+          verify.resolves(result);
+          const at = Date.now();
+
+          await peerManager.messageDispatcher(copy(at), peerSocket);
+          await peerManager.messageDispatcher(copy(at), peerSocket);
+
+          expect(verify.callCount).to.equal(2);
+        });
+      });
+
+    it('is not counted against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+
+      await peerManager.messageDispatcher(copy(Date.now()), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps).to.have.length(0);
+    });
+
+    it('holds nothing for a move whose signer no address it names lists', async () => {
+      fluxCommunicationUtils.moveSignerCollateral.resolves(null);
+      const at = Date.now();
+
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      expect(verify.callCount).to.equal(2);
     });
   });
 
@@ -858,7 +1013,7 @@ describe('fluxCommunication tests', () => {
     // a forged copy of any announcement silencing the real one.
     it('gives the slot back when a message does not verify', async () => {
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 1,
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 1, osUptime: 1, staticIp: false,
       };
       verify.resolves(fluxCommunicationUtils.VerifyResult.NODE_NOT_FOUND);
 
@@ -874,7 +1029,7 @@ describe('fluxCommunication tests', () => {
     it('drops a misdated message without counting it against the peer that relayed it', async () => {
       peerSocket.badMessageTimestamps.length = 0;
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: Date.now() + 600000,
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: Date.now() + 600000, osUptime: 1, staticIp: false,
       };
       verify.resolves(fluxCommunicationUtils.VerifyResult.MISDATED);
 
@@ -887,7 +1042,7 @@ describe('fluxCommunication tests', () => {
     // A node whose fluxd sees the upgrade active a little sooner passes one on in good faith.
     it('drops a version 2 message before version 2 is in force, without counting it against the peer that relayed it', async () => {
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.6:16127', broadcastedAt: Date.now(),
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.6:16127', broadcastedAt: Date.now(), osUptime: 1, staticIp: false,
       };
       verify.resolves(fluxCommunicationUtils.VerifyResult.VERSION_NOT_IN_FORCE);
 
@@ -972,7 +1127,7 @@ describe('fluxCommunication tests', () => {
     // verification failing and not the filter having been switched off.
     it('keeps the slot for a message that verifies', async () => {
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 2,
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 2, osUptime: 1, staticIp: false,
       };
 
       await peerManager.messageDispatcher(envelope(data), peerSocket);
@@ -1725,11 +1880,13 @@ describe('fluxCommunication tests', () => {
           sinon.assert.calledOnceWithExactly(broadcastHash, objectHash(message.data), `${fromIp}:${port}`, undefined);
         });
 
-        it('does not relay a claim whose signed broadcast could not be stored', async () => {
+        it('does not relay a claim whose signed broadcast could not be stored, and gives the database\'s error to be held', async () => {
           const storeSignedStub = sinon.stub(messageStore, storeSigned).rejects(new MongoNetworkTimeoutError('connection timed out'));
 
-          await fluxCommunication[name](claim(type), fromIp, port);
+          let thrown = null;
+          await fluxCommunication[name](claim(type), fromIp, port).catch((error) => { thrown = error; });
 
+          expect(thrown).to.be.instanceOf(MongoNetworkTimeoutError);
           sinon.assert.calledOnce(storeSignedStub);
           sinon.assert.notCalled(broadcastHash);
         });
@@ -2468,6 +2625,109 @@ describe('fluxCommunication tests', () => {
       }
     });
 
+    it('marks a temporary connection as one and a peer connection not', async () => {
+      const marked = (wss) => new Promise((resolve) => {
+        wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-ephemeral']));
+      });
+      wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
+      const askedServer = new WebSocket.Server({ host: '127.0.0.3', port: 16127 });
+      try {
+        daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
+        const peerMark = marked(wsserver);
+        await fluxCommunication.initiateAndHandleConnection('127.0.0.2');
+        expect(await peerMark).to.equal(undefined);
+
+        const temporaryMark = marked(askedServer);
+        await fluxCommunication.openEphemeralConnection('127.0.0.3:16127');
+        expect(await temporaryMark).to.equal('1');
+      } finally {
+        askedServer.clients.forEach((client) => client.terminate());
+        askedServer.close();
+      }
+    });
+
+    describe('a temporary connection and its proof', () => {
+      const withProof = (proofFor) => loadFluxCommunication({
+        './ephemeralAdmission': { proofFor, PROOF_HEADER: 'x-flux-ephemeral-proof' },
+      });
+      // A node that answers the upgrade as `admit` says, and what it was sent.
+      const askingNode = async (host, admit) => {
+        const server = new WebSocket.Server({ noServer: true });
+        const httpServer = http.createServer();
+        const proofs = [];
+        httpServer.on('upgrade', (request, socket, head) => {
+          proofs.push(request.headers['x-flux-ephemeral-proof']);
+          if (admit(request)) server.handleUpgrade(request, socket, head, () => {});
+          else socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        });
+        await new Promise((resolve) => { httpServer.listen(16127, host, resolve); });
+        const shut = () => {
+          server.clients.forEach((client) => client.terminate());
+          httpServer.closeAllConnections();
+          httpServer.close();
+        };
+        return { proofs, shut };
+      };
+      // A node learns the port it serves on as it dials its first peer.
+      const dialledAPeer = async (loaded) => {
+        daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
+        wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
+        await loaded.mod.initiateAndHandleConnection('127.0.0.2');
+      };
+      const opened = async (proofFor, admit) => {
+        const loaded = withProof(proofFor);
+        const server = await askingNode('127.0.0.4', admit);
+        try {
+          await dialledAPeer(loaded);
+          const peer = await loaded.mod.openEphemeralConnection('127.0.0.4:16127');
+          return { peer, proofs: server.proofs, pending: peerManager.isPending('127.0.0.4:16127') };
+        } finally {
+          server.shut();
+          loaded.restore();
+        }
+      };
+
+      it('carries its proof in the upgrade, and is held once the node reached takes it', async () => {
+        const proofFor = sinon.stub().resolves('the-proof');
+        const { peer, proofs, pending } = await opened(proofFor, () => true);
+
+        sinon.assert.calledOnceWithExactly(proofFor, '127.0.0.4:16127');
+        expect(proofs).to.deep.equal(['the-proof']);
+        expect(peer, 'held').to.not.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('is none, and leaves the node free to be dialled again, when the upgrade is refused', async () => {
+        const { peer, proofs, pending } = await opened(async () => 'the-proof', () => false);
+
+        expect(proofs).to.have.length(1);
+        expect(peer).to.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('goes without a proof from a node that cannot sign, as a release that asks for none takes it', async () => {
+        const { peer, proofs } = await opened(async () => null, () => true);
+
+        expect(proofs).to.deep.equal([undefined]);
+        expect(peer).to.not.equal(null);
+      });
+
+      it('is none, and leaves the node free to be dialled again, when making its proof fails', async () => {
+        const { peer, proofs, pending } = await opened(async () => { throw new Error('no list'); }, () => true);
+
+        expect(proofs, 'dialled').to.deep.equal([]);
+        expect(peer).to.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('marks the node dialled as pending while it signs', async () => {
+        let whileSigning = null;
+        await opened(async (key) => { whileSigning = peerManager.isPending(key); return 'the-proof'; }, () => true);
+
+        expect(whileSigning).to.equal(true);
+      });
+    });
+
     it('offers the link on a peer connection and not on a temporary one', async () => {
       const offered = (wss) => new Promise((resolve) => {
         wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-capabilities'].split(',')));
@@ -3057,7 +3317,6 @@ describe('fluxCommunication tests', () => {
 
   describe('handleNodeSigtermMessage tests', () => {
     let broadcastHashSpy;
-    let findInDatabaseStub;
     let updateInDatabaseStub;
     let logInfoSpy;
 
@@ -3077,7 +3336,7 @@ describe('fluxCommunication tests', () => {
         }),
       };
       sinon.stub(dbHelper, 'databaseConnection').returns(mockDb);
-      findInDatabaseStub = sinon.stub(dbHelper, 'findInDatabase');
+      sinon.stub(dbHelper, 'findInDatabase');
       updateInDatabaseStub = sinon.stub(dbHelper, 'updateInDatabase').resolves();
       sinon.stub(messageStore, 'storeAppStateEvent');
       sinon.stub(registryManager, 'appLocationFromEvents').resolves([]);
@@ -3147,10 +3406,10 @@ describe('fluxCommunication tests', () => {
       sinon.assert.notCalled(broadcastHashSpy);
     });
 
-    it('should not rebroadcast when message timestamp is too old', async () => {
+    it('applies a sigterm too old to relay, and does not pass it on', async () => {
       const fromIp = '127.0.0.5';
       const port = '16127';
-      const broadcastedAt = Date.now() - (5 * 60 * 1000); // 5 minutes ago (exceeds 4 minute limit)
+      const broadcastedAt = Date.now() - fluxCommunicationUtils.BROADCAST_RELAY_MS - 1000;
       const message = {
         data: {
           type: 'fluxnodesigterm',
@@ -3160,11 +3419,29 @@ describe('fluxCommunication tests', () => {
         },
         timestamp: broadcastedAt,
       };
+      registryManager.appLocationFromEvents.resolves([{ name: 'app1', ip: '192.168.1.100:16127' }]);
 
       await fluxCommunication.handleNodeSigtermMessage(message, fromIp, port);
 
-      // Should not proceed to database lookup
-      sinon.assert.notCalled(findInDatabaseStub);
+      sinon.assert.calledOnce(updateInDatabaseStub);
+      sinon.assert.notCalled(broadcastHashSpy);
+    });
+
+    it('passes a database error up, so the sigterm is held and applied again', async () => {
+      const broadcastedAt = Date.now();
+      const message = {
+        data: {
+          type: 'fluxnodesigterm', ip: '192.168.1.100:16127', broadcastedAt, version: 1,
+        },
+        timestamp: broadcastedAt,
+      };
+      const lost = new Error('connection closed');
+      sinon.stub(dbHelper, 'isDatabaseError').callsFake((error) => error === lost);
+      registryManager.appLocationFromEvents.rejects(lost);
+
+      const handled = await fluxCommunication.handleNodeSigtermMessage(message, '127.0.0.5', '16127').then(() => null, (error) => error);
+
+      expect(handled).to.equal(lost);
       sinon.assert.notCalled(broadcastHashSpy);
     });
 
@@ -3258,10 +3535,99 @@ describe('fluxCommunication tests', () => {
       expireStub = sinon.stub(messageStore, 'expireLocationsForSigterm').resolves();
       removeStub = sinon.stub(messageStore, 'removeLocationForAppRemoved').resolves();
       sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({ collection: () => ({}) }) });
+      // the chain has recorded the senders' last confirmations, none of them after a move
+      // eslint-disable-next-line global-require
+      const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
+      sinon.stub(fluxnodeAddressRecord, 'whenRecorded').resolves(true);
+      sinon.stub(fluxnodeAddressRecord, 'lastConfirmation').resolves(null);
     });
 
     afterEach(() => {
       sinon.restore();
+    });
+
+    describe('a broadcast the database does not write', () => {
+      const socket = {
+        key: '1.2.3.4:16127', ip: '1.2.3.4', port: '16127', direction: 'inbound', closeCodes: {}, msgMap: new Map(), close: sinon.stub(), sendNak: sinon.stub(),
+      };
+      const removal = () => ({
+        ...envelope,
+        timestamp: Date.now(),
+        data: {
+          type: 'fluxappremoved', version: 1, ip: SENDER, appName: `app${removals += 1}`, broadcastedAt: Date.now(),
+        },
+      });
+      let holdStub;
+      let removals = 0;
+      // The handler runs off the dispatch, a few turns later.
+      const settled = async (done) => {
+        for (let turn = 0; turn < 50 && !done(); turn += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => { setImmediate(resolve); });
+        }
+      };
+
+      beforeEach(() => {
+        sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.OK);
+        sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+        holdStub = sinon.stub(heldAppMessages, 'hold');
+      });
+
+      it('is held to be handled again', async () => {
+        messageStore.storeAppStateEvent.rejects(new MongoNetworkTimeoutError('connection timed out'));
+        const message = removal();
+
+        await peerManager.messageDispatcher(message, socket);
+        await settled(() => holdStub.called);
+
+        sinon.assert.calledOnce(holdStub);
+        expect(holdStub.firstCall.args[0]).to.equal(message);
+        expect(holdStub.firstCall.args[2]).to.be.a('function');
+      });
+
+      it('a canary: one the database writes is not held', async () => {
+        await peerManager.messageDispatcher(removal(), socket);
+        await settled(() => messageStore.storeAppStateEvent.called);
+
+        sinon.assert.calledOnce(messageStore.storeAppStateEvent);
+        sinon.assert.notCalled(holdStub);
+      });
+
+      // Two upserts of one row racing: the database answers a duplicate key, and the
+      // write goes through when made again.
+      it('is handled again at once, and not held, when the database answered with an error and then writes it', async () => {
+        messageStore.storeAppStateEvent.onFirstCall().rejects(new MongoServerError({ message: 'E11000 duplicate key error', code: 11000 }));
+        messageStore.storeAppStateEvent.resolves();
+
+        await peerManager.messageDispatcher(removal(), socket);
+        await settled(() => messageStore.storeAppStateEvent.calledTwice);
+        await settled(() => false);
+
+        sinon.assert.calledTwice(messageStore.storeAppStateEvent);
+        sinon.assert.notCalled(holdStub);
+      });
+
+      it('is held when the database answers with an error twice', async () => {
+        messageStore.storeAppStateEvent.rejects(new MongoServerError({ message: 'E11000 duplicate key error', code: 11000 }));
+        const message = removal();
+
+        await peerManager.messageDispatcher(message, socket);
+        await settled(() => holdStub.called);
+
+        sinon.assert.calledTwice(messageStore.storeAppStateEvent);
+        sinon.assert.calledOnce(holdStub);
+        expect(holdStub.firstCall.args[0]).to.equal(message);
+      });
+
+      it('is held at once, not handled again, when the database did not answer in time', async () => {
+        messageStore.storeAppStateEvent.rejects(new MongoServerError({ message: 'operation exceeded time limit', code: 50, codeName: 'MaxTimeMSExpired' }));
+
+        await peerManager.messageDispatcher(removal(), socket);
+        await settled(() => holdStub.called);
+
+        sinon.assert.calledOnce(messageStore.storeAppStateEvent);
+        sinon.assert.calledOnce(holdStub);
+      });
     });
 
     describe('a signed broadcast that is not well formed', () => {
@@ -3293,6 +3659,44 @@ describe('fluxCommunication tests', () => {
         }), socket);
 
         expect(dropped()).to.have.length(0);
+      });
+
+      it('is dropped before anything acts on its verdict', async () => {
+        await peerManager.messageDispatcher(frame({ type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: { $add: [1, 2] } }), socket);
+        await new Promise((resolve) => { setImmediate(resolve); });
+
+        expect(dropped()).to.have.length(1);
+        sinon.assert.notCalled(expireStub);
+      });
+
+      it('a move with no broadcastedAt is dropped, not held, though the chain refuses it', async () => {
+        fluxCommunicationUtils.verifyFluxBroadcast.resolves(fluxCommunicationUtils.VerifyResult.MOVE_REFUSED);
+        const move = { type: 'fluxipchanged', version: 1, oldIP: '1.2.3.5:16127', newIP: SENDER };
+
+        await peerManager.messageDispatcher(frame(move), socket);
+
+        expect(dropped()).to.have.length(1);
+        expect(handled.getCalls().filter((call) => call.args[0] === 'gossip:moveRefused'), 'the move was refused and held').to.have.length(0);
+      });
+
+      it('drops a further copy unverified: it is the same data', async () => {
+        const data = { type: 'fluxappremoved', ip: SENDER, broadcastedAt: { $add: [3, 4] } };
+        await peerManager.messageDispatcher(frame(data), socket);
+
+        await peerManager.messageDispatcher(frame(data), { ...socket, key: '1.2.3.6:16127', ip: '1.2.3.6' });
+
+        sinon.assert.calledOnce(fluxCommunicationUtils.verifyFluxBroadcast);
+      });
+
+      it('ends the fetch for it, and keeps it seen', async () => {
+        const settled = sinon.spy(announcementFetch, 'settled');
+        const sigterm = { type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: 'soon' };
+
+        await peerManager.messageDispatcher(frame(sigterm), socket);
+
+        expect(dropped()).to.have.length(1);
+        sinon.assert.calledOnceWithExactly(settled, objectHash(sigterm));
+        expect(cacheManager.announcementSeen.has(objectHash(sigterm)), 'no slot held for it').to.equal(true);
       });
 
       it('drops an app message whose hash is a query before anything reads it', async () => {
@@ -3330,6 +3734,28 @@ describe('fluxCommunication tests', () => {
       }, PEER_SOCKET);
 
       sinon.assert.notCalled(expireStub);
+    });
+
+    it('verifies no signed event that is not well formed', async () => {
+      const verify = sinon.spy(fluxCommunicationUtils, 'verifyBroadcasts');
+      const malformed = { type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: { $add: [1, 2] } };
+      const wellFormedOne = { type: 'fluxnodesigterm', ip: '1.2.3.9:16127', broadcastedAt: Date.now() };
+
+      await fluxCommunication.handleAppRunningSyncResponse({
+        data: {
+          type: 'fluxapprunningsync',
+          messages: [{
+            type: 'sigterm', ip: SENDER, envelope: { ...envelope, data: malformed }, data: malformed,
+          }, {
+            type: 'sigterm', ip: '1.2.3.9:16127', envelope: { ...envelope, data: wellFormedOne }, data: wellFormedOne,
+          }],
+          done: true,
+        },
+      }, PEER_SOCKET);
+
+      const checked = verify.getCalls().flatMap((call) => call.args[0]).map((broadcast) => broadcast.data?.ip);
+      expect(checked, 'a canary: the well formed one is verified').to.include('1.2.3.9:16127');
+      expect(checked, 'the malformed one is verified').to.not.include(SENDER);
     });
 
     it('takes no eviction of an address that is not text', async () => {
@@ -3782,20 +4208,6 @@ describe('fluxCommunication tests', () => {
         });
       });
 
-      it('counts misdated broadcasts on their own, not as node lookup failures', async () => {
-        const { VerifyResult } = fluxCommunicationUtils;
-        fluxCommunicationUtils.verifyBroadcasts.callsFake(async () => [
-          { result: VerifyResult.MISDATED }, { result: VerifyResult.NODE_NOT_FOUND }, { result: VerifyResult.OK },
-        ]);
-        const info = sinon.stub(log, 'info');
-        const warn = sinon.stub(log, 'warn');
-
-        await respond('handleAppInstallingSyncResponse', 'fluxappinstallingsync', [broadcast(), broadcast(), broadcast()], true);
-
-        sinon.assert.calledWith(info, 'handleAppInstallingSyncResponse - Verified 1/3 broadcasts (1 node lookup failures, 1 misdated, 0 signature failures)');
-        sinon.assert.calledWith(warn, 'handleAppInstallingSyncResponse - 1 broadcasts failed node lookup');
-      });
-
       it('ends the appinstalling request when its store throws', async () => {
         messageStore.storeBatchAppInstallingMessages.rejects(new Error('operation exceeded time limit'));
 
@@ -4093,15 +4505,15 @@ describe('fluxCommunication tests', () => {
           version: 1, timestamp: AT, pubKey: '04own', signature: 'sig', data,
         }));
         drop = sinon.stub(peerManager, 'dropAllConnections').returns(0);
+        stubOwnListing();
       });
 
-      afterEach(() => {
-        peerManager.listeners('peerConnected').forEach((listener) => {
-          if (listener.name === 'sendOwnMovesTo') peerManager.off('peerConnected', listener);
-        });
-        fluxCommunication.noteOwnMoveHeardBack(objectHash({
-          type: 'fluxipchanged', version: 1, oldIP: OLD, newIP: NEW, broadcastedAt: AT,
-        }));
+      afterEach(async () => {
+        // the move is too old to be applied, so the next connection drops it: nothing is left pending
+        sinon.stub(peerManager, 'get').returns({ send: () => true });
+        peerManager.emit('peerConnected', '10.0.0.1:16127', 1);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        await new Promise((resolve) => { setImmediate(resolve); });
       });
 
       it('records and announces a move it has not recorded', async () => {
@@ -4113,18 +4525,25 @@ describe('fluxCommunication tests', () => {
         sinon.assert.calledOnce(drop);
       });
 
-      it('records a move as its address switches, and carries every row reported at the old address until then', async () => {
+      it('records a move as its address switches once, at the time it is given, which carries the rows reported before it', async () => {
         sinon.stub(registryManager, 'addressMovesFrom').resolves(new Map());
-        const before = Date.now();
 
         await fluxCommunication.recordOwnAddressMoveAtSwitch(OLD, NEW, AT);
 
         sinon.assert.calledOnce(storeEvent);
-        sinon.assert.calledTwice(storeMove);
-        expect(storeMove.firstCall.args[0].broadcastedAt, 'the move').to.equal(AT);
-        expect(storeMove.secondCall.args[0]).to.include({ oldIP: OLD, newIP: NEW });
-        expect(storeMove.secondCall.args[0].broadcastedAt, 'the rows until the switch').to.be.at.least(before);
+        sinon.assert.calledOnceWithExactly(storeMove, {
+          type: 'fluxipchanged', version: 1, oldIP: OLD, newIP: NEW, broadcastedAt: AT,
+        });
         sinon.assert.notCalled(drop);
+      });
+
+      it('records nothing again when the switch is repeated for a move it recorded', async () => {
+        sinon.stub(registryManager, 'addressMovesFrom').resolves(new Map([[OLD, { to: NEW, at: AT, signer: '04own' }]]));
+
+        await fluxCommunication.recordOwnAddressMoveAtSwitch(OLD, NEW, AT);
+
+        sinon.assert.notCalled(storeEvent);
+        sinon.assert.notCalled(storeMove);
       });
 
       it('announces a move recorded as its address switched, recording it no second time', async () => {
@@ -4255,6 +4674,7 @@ describe('fluxCommunication tests', () => {
     let drop;
     let peers;
     let clock;
+    let listing;
 
     // A peer that has just connected, and what it was sent.
     const connect = async (key) => {
@@ -4265,6 +4685,16 @@ describe('fluxCommunication tests', () => {
       return peers[key].send.getCalls().map((call) => JSON.parse(call.args[0]).data)
         .filter((data) => data.type === 'fluxipchanged')
         .map(({ oldIP: oldIp, newIP: newIp }) => `${oldIp}>${newIp}`);
+    };
+    // As many peers as the node must hold outgoing connections, each new to it.
+    const ENOUGH = config.fluxapps.minOutgoing;
+    const connectPeers = async (count) => {
+      const sent = [];
+      for (let i = 1; i <= count; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        sent.push(...await connect(`10.1.0.${i}:16127`));
+      }
+      return sent;
     };
     const sentData = (key) => JSON.parse(peers[key].send.firstCall.args[0]).data;
 
@@ -4282,18 +4712,26 @@ describe('fluxCommunication tests', () => {
       // eslint-disable-next-line global-require
       sinon.stub(require('../../ZelBack/src/services/utils/ownCollateral'), 'get').returns('tx-own:0');
       daemonNodeKey.take({ collateral: COLLATERAL });
+      listing = stubOwnListing();
+      listing.listAt(OLD);
     });
 
-    afterEach(() => {
+    afterEach(async () => {
+      // a move left pending by a test is dropped at the next connection once it is too old
+      clock.tick(messageStore.IP_CHANGED_VALIDITY_MS);
+      await connect('10.255.0.1:16127');
       daemonNodeKey.forget();
-      // a move left pending by a test would go on listening into the next one
       peerManager.listeners('peerConnected').forEach((listener) => {
         if (listener.name === 'sendOwnMovesTo') peerManager.off('peerConnected', listener);
       });
       sinon.restore();
     });
 
-    const heardBack = (key) => fluxCommunication.noteOwnMoveHeardBack(objectHash(sentData(key)));
+    const listedThere = async (address = NEW) => {
+      listing.listAt(address);
+      await listing.listUpdated();
+    };
+    const listening = () => peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo');
 
     it('drops every connection at once and sends the move to each peer as it connects', async () => {
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
@@ -4301,44 +4739,80 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnce(drop);
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
     });
 
-    it('stops once a peer announces the move back', async () => {
-      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
-      await connect('10.0.0.1:16127');
-
-      expect(heardBack('10.0.0.1:16127')).to.equal(true);
-
-      expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
-    });
-
-    it('stops once a peer relays the move itself back', async () => {
+    it('goes on sending the move while the chain lists the node where it was, whoever has relayed it', async () => {
       sinon.stub(messageStore, 'storeAppStateEvent').resolves();
       sinon.stub(messageStore, 'storeIPChangedMessage').resolves(true);
       sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(false);
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
       await connect('10.0.0.1:16127');
-
+      await connectPeers(ENOUGH);
       await fluxCommunication.handleIPChangedMessage({
         version: 1, timestamp: Date.now(), pubKey: '04own', signature: 'sig', data: sentData('10.0.0.1:16127'),
       }, '10.0.0.9', '16127');
 
-      expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
+      await listing.listUpdated();
+
+      expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
     });
 
-    it('stops once a peer announces the move\'s hash, the way gossip relays it', async () => {
-      sinon.stub(peerManager, 'sendHashRequest');
+    it('stops once its fluxd lists the node at the new address and enough peers have been sent the move, and stops listening', async () => {
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
-      await connect('10.0.0.1:16127');
-      const relayer = {
-        ip: '10.0.0.9', port: '16127', key: '10.0.0.9:16127', direction: 'outgoing', msgMap: new Map([['newHash', 0]]), close: () => {},
-      };
+      expect(await connectPeers(ENOUGH)).to.have.lengthOf(ENOUGH);
 
-      await peerManager.messageDispatcher({ messageHashPresent: objectHash(sentData('10.0.0.1:16127')) }, relayer);
-      await new Promise((resolve) => { setImmediate(resolve); });
+      await listedThere();
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
+      expect(listening()).to.equal(false);
+    });
+
+    it('goes on with a move the chain lists until enough peers have been sent it', async () => {
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+      await listedThere();
+
+      expect(await connectPeers(ENOUGH - 1)).to.have.lengthOf(ENOUGH - 1);
+      await listedThere();
+      expect(listening(), 'one peer short').to.equal(true);
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      expect(await connect('10.0.0.2:16127'), 'listed, and sent to enough').to.deep.equal([]);
+      expect(listening()).to.equal(false);
+    });
+
+    it('counts a peer that connects again once', async () => {
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+      await listedThere();
+      for (let i = 0; i < ENOUGH; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      }
+
+      expect(await connectPeers(ENOUGH)).to.have.lengthOf(ENOUGH - 1);
+      expect(listening()).to.equal(false);
+    });
+
+    it('does not count a peer the move could not be sent to', async () => {
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+      await listedThere();
+      await connectPeers(ENOUGH - 1);
+      peers['10.0.0.1:16127'] = { send: sinon.stub().returns(false) };
+      peerManager.emit('peerConnected', '10.0.0.1:16127', 1);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      expect(listening()).to.equal(false);
+    });
+
+    it('counts the peers of a move that replaces another from none', async () => {
+      const first = Date.now();
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, first);
+      await connectPeers(ENOUGH);
+
+      fluxCommunication.announceOwnAddressMove(NEW, OLD, first + 1000);
+      await listedThere(OLD);
+
+      expect(await connectPeers(ENOUGH + 1)).to.deep.equal(Array(ENOUGH).fill(`${NEW}>${OLD}`));
     });
 
     it('signs the move afresh once half the relay window has passed, keeping the time it was made', async () => {
@@ -4350,8 +4824,6 @@ describe('fluxCommunication tests', () => {
       const envelope = (key) => JSON.parse(peers[key].send.firstCall.args[0]);
       expect(envelope('10.0.0.2:16127').timestamp).to.be.above(envelope('10.0.0.1:16127').timestamp);
       expect(sentData('10.0.0.2:16127')).to.deep.equal(sentData('10.0.0.1:16127'));
-      expect(heardBack('10.0.0.2:16127')).to.equal(true);
-      expect(await connect('10.0.0.3:16127')).to.deep.equal([]);
     });
 
     it('stops sending a move once it is too old to be applied', async () => {
@@ -4360,49 +4832,69 @@ describe('fluxCommunication tests', () => {
       clock.tick(messageStore.IP_CHANGED_VALIDITY_MS);
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
-      expect(peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo')).to.equal(false);
+      expect(listening()).to.equal(false);
     });
 
-    it('sends each of two moves, and stops each on its own echo', async () => {
-      fluxCommunication.announceOwnAddressMove('10.0.0.1:16127', '10.0.0.2:16127', Date.now());
-      fluxCommunication.announceOwnAddressMove('10.0.0.2:16127', '10.0.0.3:16127', Date.now());
+    it('sends only its latest move: a move replaced by a later one is never sent again', async () => {
+      const first = Date.now();
+      fluxCommunication.announceOwnAddressMove('10.0.0.1:16127', '10.0.0.2:16127', first);
+      expect(await connect('10.9.0.1:16127')).to.deep.equal(['10.0.0.1:16127>10.0.0.2:16127']);
+      clock.tick(1000);
 
-      expect(await connect('10.9.0.1:16127')).to.deep.equal(['10.0.0.1:16127>10.0.0.2:16127', '10.0.0.2:16127>10.0.0.3:16127']);
-      fluxCommunication.noteOwnMoveHeardBack(objectHash(JSON.parse(peers['10.9.0.1:16127'].send.firstCall.args[0]).data));
+      fluxCommunication.announceOwnAddressMove('10.0.0.2:16127', '10.0.0.1:16127', Date.now());
 
-      expect(await connect('10.9.0.2:16127')).to.deep.equal(['10.0.0.2:16127>10.0.0.3:16127']);
-      fluxCommunication.noteOwnMoveHeardBack(objectHash(JSON.parse(peers['10.9.0.2:16127'].send.firstCall.args[0]).data));
+      expect(await connect('10.9.0.2:16127')).to.deep.equal(['10.0.0.2:16127>10.0.0.1:16127']);
+      await connectPeers(ENOUGH);
+      await listedThere('10.0.0.2:16127');
+      expect(await connect('10.9.0.3:16127'), 'listed where the replaced move went').to.deep.equal(['10.0.0.2:16127>10.0.0.1:16127']);
+    });
+
+    it('keeps the later of two moves when an earlier one is told after it', async () => {
+      const later = Date.now();
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, later);
+      fluxCommunication.announceOwnAddressMove('10.0.0.1:16127', OLD, later - 60000);
+
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
     });
 
     it('sends a port-only move like any other', async () => {
       fluxCommunication.announceOwnAddressMove('198.51.100.40:16127', '198.51.100.40:16157', Date.now());
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal(['198.51.100.40:16127>198.51.100.40:16157']);
-      heardBack('10.0.0.1:16127');
     });
 
-    it('at startup, sends the moves it signed to the address it holds now, as they were made, and no others', async () => {
+    it('at startup, sends the latest move it signed to the address it holds now, as it was made, and no other', async () => {
       const at = Date.now() - 60000;
       registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([
         [OLD, { to: NEW, at, signer: '04own' }],
-        ['72.89.45.237:16137', { to: NEW, at: at - 1000, signer: '04previous' }],
+        ['72.89.45.238:16137', { to: NEW, at: at - 30000, signer: '04own' }],
+        ['72.89.45.237:16137', { to: NEW, at: at + 1000, signer: '04previous' }],
       ]));
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       expect(sentData('10.0.0.1:16127').broadcastedAt).to.equal(at);
-      heardBack('10.0.0.1:16127');
+    });
+
+    it('at startup, sends a move the chain lists already to enough peers, and no more', async () => {
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
+      listing.listAt(NEW);
+
+      fluxCommunication.announceRecordedOwnMovesWhenConnected();
+
+      expect(await connectPeers(ENOUGH + 1)).to.deep.equal(Array(ENOUGH).fill(`${OLD}>${NEW}`));
+      expect(listening()).to.equal(false);
     });
 
     it('at startup, sends a move that is both recorded and pending once', async () => {
-      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
+      const at = Date.now() - 60000;
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at, signer: '04own' }]]));
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
-      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, at);
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
     });
 
     it('at startup, sends a recorded move this node signed in version 2, under its collateral', async () => {
@@ -4411,7 +4903,6 @@ describe('fluxCommunication tests', () => {
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
     });
 
     it('at startup, reads the recorded moves again on the next connection when the read fails', async () => {
@@ -4422,7 +4913,6 @@ describe('fluxCommunication tests', () => {
       await new Promise((resolve) => { setImmediate(resolve); });
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
     });
 
     it('at startup, reads nothing until fluxd\'s status says where the node key is', async () => {
@@ -4435,7 +4925,6 @@ describe('fluxCommunication tests', () => {
 
       daemonNodeKey.take({ collateral: COLLATERAL });
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.2:16127');
     });
 
     it('at startup, reads the recorded moves again once fluxd can sign with the node key', async () => {
@@ -4452,14 +4941,13 @@ describe('fluxCommunication tests', () => {
       await new Promise((resolve) => { setImmediate(resolve); });
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.2:16127');
     });
 
     it('at startup with nothing recorded, stops listening after the first connection', async () => {
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([]);
-      expect(peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo')).to.equal(false);
+      expect(listening()).to.equal(false);
     });
   });
 
@@ -4515,6 +5003,31 @@ describe('fluxCommunication tests', () => {
     afterEach(() => {
       announcementFetch.reset();
       sinon.restore();
+    });
+
+    describe('a request for a message this node announced', () => {
+      const stored = () => {
+        const message = envelope(data());
+        const hash = objectHash(message.data);
+        cacheManager.announcementStore.set(hash, message);
+        return hash;
+      };
+
+      it('is answered on the connection that asked, in binary', async () => {
+        const asking = peerOf('3.3.3.3');
+        peerManager.hashHandlers.handleHashRequest(asking, stored());
+        await waitFor(() => asking.send.called, 2000);
+
+        sinon.assert.calledOnce(asking.send);
+      });
+
+      it('is answered on the connection that asked, in JSON', async () => {
+        const asking = peerOf('3.3.3.3');
+        await peerManager.messageDispatcher({ requestMessageHash: stored() }, asking);
+        await waitFor(() => asking.send.called, 2000);
+
+        sinon.assert.calledOnce(asking.send);
+      });
     });
 
     it('asks one announcer, however many announce', async () => {

@@ -1,4 +1,3 @@
-const config = require('config');
 const sinon = require('sinon');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
@@ -293,6 +292,23 @@ describe('daemonServiceMiscRpcs tests', () => {
       }
     });
 
+    it('reads fluxd\'s height when asked to, as a poll does', async () => {
+      const listener = sinon.stub();
+      const stop = daemonServiceMiscRpcs.onDaemonHeight(listener);
+      try {
+        daemonServiceBlockchainRpcsStub.resolves({ status: 'success', data: { blocks: 123458, headers: 123458 } });
+
+        await daemonServiceMiscRpcs.refreshDaemonHeight();
+        await new Promise((resolve) => { setImmediate(resolve); });
+
+        expect(daemonServiceMiscRpcs.getCurrentDaemonHeight()).to.equal(123458);
+        sinon.assert.calledOnceWithExactly(listener, 123458);
+      } finally {
+        stop();
+        daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
+      }
+    });
+
     it('logs a height listener that fails and keeps polling', async () => {
       const logError = sinon.stub(log, 'error');
       const stop = daemonServiceMiscRpcs.onDaemonHeight(() => Promise.reject(new Error('listener failed')));
@@ -391,76 +407,71 @@ describe('daemonServiceMiscRpcs tests', () => {
     });
   });
 
-  describe('daemonBlockchainInfoService', () => {
-    const interval = config.fluxapps.daemonInfoIntervalMs ?? 30000;
+  describe('refreshDaemonHeight', () => {
     const answered = { status: 'success', data: { blocks: 100, headers: 100 } };
     const unanswered = { status: 'error', data: { message: 'Connection refused' } };
-    let clock;
     let executeCall;
+    let stop;
 
     beforeEach(() => {
-      clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
       executeCall = sinon.stub(daemonServiceUtils, 'executeCall');
       sinon.stub(log, 'info');
       sinon.stub(log, 'error');
+      stop = () => {};
     });
 
     afterEach(() => {
-      clock.restore();
+      stop();
       sinon.restore();
       daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
     });
 
-    it('calls each recovered listener when fluxd answers a poll after one it did not, and not for its first answer', async () => {
-      const listener = sinon.stub();
-      const stop = daemonServiceMiscRpcs.onDaemonRecovered(listener);
-      try {
-        executeCall.onCall(0).resolves(answered);
-        executeCall.onCall(1).resolves(unanswered);
-        executeCall.onCall(2).resolves(answered);
-        executeCall.onCall(3).resolves(answered);
-
-        await daemonServiceMiscRpcs.daemonBlockchainInfoService();
-        await clock.tickAsync(interval);
-        sinon.assert.notCalled(listener);
-
-        await clock.tickAsync(interval);
-        sinon.assert.calledOnce(listener);
-
-        await clock.tickAsync(interval);
-        sinon.assert.calledOnce(listener);
-      } finally {
-        stop();
+    // One read for each answer, its listeners told.
+    async function read(...answers) {
+      for (const answer of answers) {
+        executeCall.resolves(answer);
+        // eslint-disable-next-line no-await-in-loop
+        await daemonServiceMiscRpcs.refreshDaemonHeight();
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
       }
+    }
+
+    it('answers whether fluxd answered', async () => {
+      executeCall.resolves(answered);
+      expect(await daemonServiceMiscRpcs.refreshDaemonHeight()).to.equal(true);
+      executeCall.resolves(unanswered);
+      expect(await daemonServiceMiscRpcs.refreshDaemonHeight()).to.equal(false);
+    });
+
+    it('calls each recovered listener when fluxd answers a read after one it did not', async () => {
+      const listener = sinon.stub();
+      await read(answered);
+      stop = daemonServiceMiscRpcs.onDaemonRecovered(listener);
+
+      await read(answered, unanswered);
+      sinon.assert.notCalled(listener);
+      await read(answered);
+      sinon.assert.calledOnce(listener);
+      await read(answered);
+      sinon.assert.calledOnce(listener);
     });
 
     it('calls no listener once it is stopped', async () => {
       const listener = sinon.stub();
       daemonServiceMiscRpcs.onDaemonRecovered(listener)();
-      executeCall.onCall(0).resolves(unanswered);
-      executeCall.onCall(1).resolves(answered);
 
-      await daemonServiceMiscRpcs.daemonBlockchainInfoService();
-      await clock.tickAsync(interval);
+      await read(unanswered, answered);
 
       sinon.assert.notCalled(listener);
     });
 
-    it('logs a recovered listener that fails and keeps polling', async () => {
-      const stop = daemonServiceMiscRpcs.onDaemonRecovered(() => Promise.reject(new Error('listener failed')));
-      try {
-        executeCall.onCall(0).resolves(unanswered);
-        executeCall.resolves(answered);
+    it('logs a recovered listener that fails', async () => {
+      stop = daemonServiceMiscRpcs.onDaemonRecovered(() => Promise.reject(new Error('listener failed')));
 
-        await daemonServiceMiscRpcs.daemonBlockchainInfoService();
-        await clock.tickAsync(interval);
-        await clock.tickAsync(interval);
+      await read(unanswered, answered);
 
-        sinon.assert.calledWithMatch(log.error, sinon.match({ message: 'listener failed' }));
-        sinon.assert.callCount(executeCall, 3);
-      } finally {
-        stop();
-      }
+      sinon.assert.calledWithMatch(log.error, sinon.match({ message: 'listener failed' }));
     });
   });
 

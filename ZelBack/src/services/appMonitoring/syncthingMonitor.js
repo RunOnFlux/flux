@@ -8,6 +8,7 @@ const fluxNetworkHelper = require('../fluxNetworkHelper');
 const messageHelper = require('../messageHelper');
 const syncthingService = require('../syncthingService');
 const fluxEventBus = require('../utils/fluxEventBus');
+const globalState = require('../utils/globalState');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
 const {
@@ -78,15 +79,18 @@ const UNUSED_DEVICE_KEEP_MS = 24 * 60 * 60 * 1000;
  * @param {string} appFolder - App folder path
  * @param {boolean} sending - Whether syncthing currently holds this folder sendreceive
  * @param {string[]} unsyncedSubdirs - volume-root names the spec declared with ml:
- * @returns {Promise<{isSafe: boolean, reason: string, volumeFileMissing?: boolean}>} Result
- *  after any repair; volumeFileMissing when the mount found conclusively that the
- *  volume's image is not on this node
+ * @returns {Promise<{isSafe: boolean, reason: string, volumeFileMissing?: boolean, deferred?: boolean}>}
+ *  Result after any repair; volumeFileMissing when the mount found conclusively that
+ *  the volume's image is not on this node; deferred when FluxOS is shrinking the
+ *  volume, which leaves the folder for a later pass
  */
 async function verifyAppFolderMountWithRepair(appId, appFolder, sending, unsyncedSubdirs = []) {
   const verify = sending ? verifySendReceiveFolderSafety : verifyFolderMountSafety;
   let mountSafety = await verify(appId, appFolder, unsyncedSubdirs);
   if (!mountSafety.isSafe && !mountSafety.isMounted) {
     const mountAttempt = await volumeService.ensureAppVolumeMounted(appId);
+    // FluxOS is shrinking the volume and mounts it again itself: asked again on a later pass.
+    if (mountAttempt.reason === 'volume_reshaping') return { ...mountSafety, deferred: true };
     if (['volume_file_missing', 'volume_removed_by_fluxos', 'volume_owed'].includes(mountAttempt.reason)) {
       return { ...mountSafety, volumeFileMissing: true };
     }
@@ -147,6 +151,10 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
   const verifyOne = async (appId, appName, unsyncedSubdirs = []) => {
     const appFolder = `${appsFolder}${appId}`;
     const mountSafety = await verifyAppFolderMountWithRepair(appId, appFolder, sendingFolderIds.has(appId), unsyncedSubdirs);
+    if (mountSafety.deferred) {
+      fluxEventBus.count('syncthing:folderPass', appId, 'mountDeferred');
+      return;
+    }
     if (mountSafety.isSafe) {
       verifiedSafeIds.push(appId);
     } else {
@@ -532,6 +540,10 @@ async function logSyncState(foldersConfiguration, allFolders) {
 async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
   // Sync global state before checking
   getGlobalStateFn();
+
+  // Every pass reads the installed apps: none runs while the local database does
+  // not answer.
+  await globalState.localDatabase.wait();
 
   // Early return if operations in progress
   if (state.updateSyncthingRunning || state.shutdownInProgress) {

@@ -78,6 +78,18 @@ const appReconcilerMock = {
   enqueue: sinon.stub(),
   hasControllerOpinion: sinon.stub(),
   adoptControllerDesired: sinon.stub(),
+  dockerActual: sinon.stub(),
+};
+// The reconciler's reading of a container, from the inspect a test gives: a 404 is
+// a container that is not there, any other failure a docker that cannot say.
+const actualFromInspect = async (appId) => {
+  try {
+    const info = await dockerServiceMock.dockerContainerInspect(appId);
+    return { reachable: true, exists: true, running: !!info.State.Running };
+  } catch (error) {
+    if (error.statusCode === 404) return { reachable: true, exists: false, running: false };
+    return { reachable: false, exists: false, running: false };
+  }
 };
 const appUninstallerMock = { removeAppLocally: sinon.stub().resolves() };
 const appQueryServiceMock = { holdsComponent: sinon.stub() };
@@ -284,6 +296,8 @@ describe('syncthingFolderStateMachine tests', () => {
     syncthingServiceMock.systemResume.reset();
     syncthingServiceMock.systemResume.resolves({ status: 'success' });
     dockerServiceMock.dockerContainerInspect.reset();
+    appReconcilerMock.dockerActual.reset();
+    appReconcilerMock.dockerActual.callsFake(actualFromInspect);
     dockerServiceMock.appDockerStart.reset();
     dockerServiceMock.getAppIdentifier.reset();
     serviceHelperMock.delay.reset();
@@ -1225,6 +1239,33 @@ describe('syncthingFolderStateMachine tests', () => {
       });
     });
 
+    // A FluxOS restart between an update taking a container away and making its new
+    // one leaves the component with no container and this process with no opinion:
+    // asked to run, the reconciler makes it again.
+    describe('an r: component whose container is gone, on a syncing folder', () => {
+      beforeEach(() => {
+        mockParams.syncFolder = { type: 'sendreceive' };
+        dockerServiceMock.dockerContainerInspect.rejects(Object.assign(new Error('no such container'), { statusCode: 404 }));
+        appReconcilerMock.setControllerDesired.resetHistory();
+        appReconcilerMock.hasControllerOpinion.reset();
+        appReconcilerMock.hasControllerOpinion.returns(false);
+      });
+
+      it('is asked to run', async () => {
+        await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
+      });
+
+      it('is left for the next pass while docker cannot say whether it is there', async () => {
+        dockerServiceMock.dockerContainerInspect.rejects(new Error('docker unavailable'));
+
+        await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
+      });
+    });
+
     // An r: copy has caught up only while its folder sends: one whose folder receives
     // or is missing catches up before it runs, whatever its container is doing and
     // on every pass, the first included.
@@ -1896,7 +1937,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
     it('leaves a holder that announced a shutdown in the election until its expiry has passed', async () => {
       // A clean shutdown closes the holder's connection as surely as a death,
-      // and a node back from a reboot within SIGTERM_EXPIRY_MS keeps what it holds.
+      // and a node back from a reboot within ABSENCE_GRACE_MS keeps what it holds.
       mockParams.localSocketAddr = '10.0.0.2:16127';
       mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
         restarted: false,

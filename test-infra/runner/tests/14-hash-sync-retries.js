@@ -2,7 +2,7 @@ import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
   waitForPeerThreshold,
   waitFor,
@@ -16,7 +16,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 async function bootToReady(env) {
   await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-  await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+  await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
   await waitForExplorerReady(env.clients[0]);
   await waitForOrchestratorStarted(env.clients[0]);
   await advanceBlock();
@@ -55,9 +55,8 @@ describe('Hash sync: block-timer retry with unresolvable hash', function () {
 
   it('should trigger hash retry after enough blocks pass', async function () {
     this.timeout(60000);
-    // Advance past hashSyncFallbackRecheckBlocks (10 in test config)
-    // so checkHashRetry fires
-    await advanceBlocks(12);
+    // The payment is due to be looked for at the next block.
+    await advanceBlocks(2);
     await waitFor(
       () => env.nodeHasLog(0, 'Hash retry'),
       { timeout: 30000, interval: 2000, label: 'hash retry log' },

@@ -1,11 +1,13 @@
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
 
-const { prepareDatabaseSchema, dosState, startRouterAddressUpkeep } = require('../../ZelBack/src/services/serviceManager');
+const {
+  prepareDatabaseSchema, dosState, startRouterAddressUpkeep, ensureFluxdPublishes,
+} = require('../../ZelBack/src/services/serviceManager');
 const { untilSucceeds } = require('../../ZelBack/src/services/utils/untilSucceeds');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -19,6 +21,10 @@ const messageStore = require('../../ZelBack/src/services/appMessaging/messageSto
 const enterpriseRows = require('../../ZelBack/src/services/migrations/enterpriseRows');
 const upnpService = require('../../ZelBack/src/services/upnpService');
 const portManager = require('../../ZelBack/src/services/appNetwork/portManager');
+const systemService = require('../../ZelBack/src/services/systemService');
+const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
+const daemonHeightSource = require('../../ZelBack/src/services/daemonService/daemonHeightSource');
+const daemonSubscriptionService = require('../../ZelBack/src/services/daemonService/daemonSubscriptionService');
 
 describe('untilSucceeds', () => {
   afterEach(() => sinon.restore());
@@ -156,9 +162,9 @@ describe('serviceManager apps availability DOS state', () => {
   });
 
   it('reads the node\'s own message, whoever set it', () => {
-    nodeDosState.setDosMessage('Flux IP detection failed');
+    nodeDosState.setDosMessage('Flux is not available for outside communication');
 
-    chai.expect(dosState.dosMessage).to.equal('Flux IP detection failed');
+    chai.expect(dosState.dosMessage).to.equal('Flux is not available for outside communication');
   });
 });
 
@@ -214,5 +220,40 @@ describe('serviceManager router address upkeep', () => {
     upnp.returns(false);
     clock.tick(8 * 60 * 1000);
     sinon.assert.calledOnce(portManager.callOtherNodeToKeepUpnpPortsOpen);
+  });
+});
+
+describe('serviceManager ensureFluxdPublishes', () => {
+  beforeEach(() => {
+    sinon.stub(daemonServiceUtils, 'waitForFluxd').resolves(100);
+    sinon.stub(daemonHeightSource, 'followAnnouncements');
+    sinon.stub(daemonSubscriptionService, 'start').returns([]);
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('follows what fluxd publishes, asked again, once fluxd publishes the topics', async () => {
+    sinon.stub(systemService, 'enableFluxdZmq').resolves(true);
+
+    await ensureFluxdPublishes();
+
+    sinon.assert.callOrder(
+      systemService.enableFluxdZmq,
+      daemonServiceUtils.waitForFluxd,
+      daemonHeightSource.followAnnouncements,
+      daemonSubscriptionService.start,
+    );
+  });
+
+  it('follows nothing new when fluxd could not be made to publish the topics', async () => {
+    sinon.stub(systemService, 'enableFluxdZmq').resolves(false);
+
+    await ensureFluxdPublishes();
+
+    sinon.assert.notCalled(daemonServiceUtils.waitForFluxd);
+    sinon.assert.notCalled(daemonHeightSource.followAnnouncements);
+    sinon.assert.notCalled(daemonSubscriptionService.start);
   });
 });

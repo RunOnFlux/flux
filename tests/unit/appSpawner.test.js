@@ -56,7 +56,7 @@ describe('appSpawner tests', () => {
   // unrelated assertion.
   function createGlobalStateStub() {
     const state = resetGlobalState();
-    state.dbReady = true;
+    state.appDatabase.open('test');
     // Acquisition waits on the network policy the way it waits on the db. Open by
     // default here so every other case exercises what it means to; the gate's own
     // behaviour is asserted in 'policy gate' below.
@@ -2252,5 +2252,17 @@ describe('appSpawner tests', () => {
       const filtered = apps.filter((app) => !queue.includes((appAux) => appAux.appName === app.name));
       expect(filtered).to.have.lengthOf(2); // Bug: nothing filtered
     });
+  });
+
+  describe('the wait between its passes', () => {
+    // eslint-disable-next-line global-require
+    const path = require('path');
+    for (const [where, file] of [['production', '../../ZelBack/config/default.js'], ['the unit suite', 'globalconfig/default.js']]) {
+      it(`is in the ${where} configuration`, () => {
+        // eslint-disable-next-line global-require, import/no-dynamic-require
+        const { fluxapps } = require(path.join(__dirname, file));
+        expect(fluxapps.installation.delay).to.be.a('number').above(0);
+      });
+    }
   });
 });

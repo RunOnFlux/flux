@@ -17,6 +17,16 @@ const appTestRun = require('./appTestRun');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const { storeAppInstallingErrorMessage, storeSignedAppInstallingErrorBroadcast } = require('../appMessaging/messageStore');
 
+let onInstalled = null;
+/**
+ * Sets what is told the name of each app an install has put on this node, or put a component
+ * of, once the install no longer holds the app. Not awaited.
+ * @param {function(string): void} callback
+ */
+function setOnInstalled(callback) {
+  onInstalled = callback;
+}
+
 let onInstallComplete = null;
 function setOnInstallComplete(callback) {
   onInstallComplete = callback;
@@ -52,6 +62,7 @@ const volumeService = require('../utils/volumeService');
 const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
 const { Privilege, authOf } = require('../utils/privileges');
+const appSwapPoolService = require('./appSwapPoolService');
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -76,6 +87,8 @@ const supportedArchitectures = ['amd64', 'arm64'];
  * @returns {Promise<void>}
  */
 async function setupApplicationPorts(appSpecifications, appName, isComponent, res) {
+  // Whether the ports are mapped is the node's UPnP state, which flux-upnpd gives as it starts.
+  await upnpd.whenUpnpKnown();
   const portStatusInitial = {
     status: isComponent ? `Allowing component ${appSpecifications.name} of Flux App ${appName} ports...` : `Allowing Flux App ${appName} ports...`,
   };
@@ -455,7 +468,7 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
     // Room on the node for the app, reserved until the operation holding it ends;
     // an install that no longer fits touches nothing.
     try {
-      await hwRequirements.admitApp(appSpecs);
+      await hwRequirements.admitApp(appSpecs, { newInstall: !isComponent });
     } catch (error) {
       const rStatus = messageHelper.createErrorMessage(error.message);
       log.error(rStatus);
@@ -514,6 +527,8 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
         throw new Error(`CRITICAL: Failed to create database entry for ${appSpecifications.name}. Database insert returned undefined - likely duplicate key error or database failure. Aborting installation to prevent orphaned Docker containers.`);
       }
       log.info(`Database entry created for ${appSpecifications.name} BEFORE Docker container creation`);
+      // the swap pool covers every component the row names before any container exists
+      await appSwapPoolService.reconcile();
       // Installed from here: a peer deciding a cold-start seed waits on this node
       // until its monitor has measured what it holds.
       folderStates.installed(appSpecifications);
@@ -748,6 +763,7 @@ async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMess
     throw error;
   }
   announce(outcome);
+  if (outcome === InstallOutcome.INSTALLED && onInstalled) onInstalled(appSpecs.name);
   return outcome;
 }
 
@@ -1106,15 +1122,16 @@ async function installAppLocally(req, res) {
  * @param {boolean} skipStaticIp - Whether to skip static IP checks (useful for testing)
  * @param {boolean} skipHardware - Whether to skip hardware and nodes checks (useful for testing)
  * @param {object} [options]
- * @param {string} [options.replacing] - Name of an installed app this one replaces: a redeploy
- *   checks the new specification against the node without the old one's resources, which its
- *   database row still holds while its containers are being replaced.
+ * @param {string} [options.replacing] - Name of the installed app this one replaces, for an
+ *   operation about to take it down: the new specification is checked without the old one's
+ *   resources and its room reserved in the same step, until the operation ends.
  * @returns {Promise<boolean>} True if requirements are met
  */
 async function checkAppRequirements(appSpecs, skipGeolocation = false, skipStaticIp = false, skipHardware = false, options = {}) {
   // appSpecs has hdd, cpu and ram assigned to correct tier
   if (!skipHardware) {
-    await hwRequirements.checkAppHWRequirements(appSpecs, { replacing: options.replacing });
+    if (options.replacing) await hwRequirements.admitApp(appSpecs);
+    else await hwRequirements.checkAppHWRequirements(appSpecs);
   }
 
   if (!skipStaticIp) {
@@ -1353,5 +1370,6 @@ module.exports = {
   checkAppRequirements,
   testAppInstall,
   setOnInstallComplete,
+  setOnInstalled,
   setupApplicationPorts,
 };

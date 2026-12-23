@@ -43,7 +43,7 @@ const {
   INSTALLING_EXPIRY_MS,
   INSTALLING_ERRORS_EXPIRY_MS,
   EVICTED_EXPIRY_MS,
-  SIGTERM_EXPIRY_MS,
+  ABSENCE_GRACE_MS,
   INSTALL_ERROR_MAX_LENGTH,
 } = require('../utils/appConstants');
 
@@ -138,6 +138,11 @@ async function storeAppTemporaryMessage(message, options = {}) {
   */
   if (!message || typeof message !== 'object' || typeof message.type !== 'string' || typeof message.version !== 'number' || typeof message.signature !== 'string' || typeof message.timestamp !== 'number' || typeof message.hash !== 'string') {
     return new Error('Invalid Flux App message for storing');
+  }
+  // A message the harness withholds from this node is not taken, by whatever route it arrives.
+  if (fluxEventBus.isMessageWithheld(message.hash)) {
+    options.onRefusal?.('it is withheld from this node');
+    return false;
   }
   if (typeof message.appSpecifications !== 'object') {
     return new Error('Invalid Flux App message for storing');
@@ -665,7 +670,7 @@ async function expireLocationsForSigterm(signedAt, broadcastedAt) {
     database,
     globalAppsLocations,
     { ip, broadcastedAt: { $lt: new Date(broadcastedAt) } },
-    { $min: { expireAt: new Date(broadcastedAt + SIGTERM_EXPIRY_MS) } },
+    { $min: { expireAt: new Date(broadcastedAt + ABSENCE_GRACE_MS) } },
   );
 }
 

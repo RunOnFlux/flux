@@ -22,10 +22,9 @@ const { extractIp } = require('./utils/socketAddressUtils');
 const fluxEventBus = require('./utils/fluxEventBus');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
 const globalState = require('./utils/globalState');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
 const { Privilege, authOf } = require('./utils/privileges');
 const { BlockCadence } = require('./utils/blockCadence');
-const { FluxController } = require('./utils/fluxController');
+const { FluxController, UNTIL_WOKEN } = require('./utils/fluxController');
 const { registryOperation } = require('./utils/registryCache');
 const pendingStoreChanges = require('./appMessaging/pendingStoreChanges');
 
@@ -39,13 +38,17 @@ const appsMessagesCollection = config.database.appsglobal.collections.appsMessag
 // stop cancels the wait and, once the step in flight has finished, runs nothing
 // more. One loop at a time: a start while one runs or stops is refused.
 const processor = new FluxController();
+daemonServiceMiscRpcs.onDaemonHeight(() => processor.wake());
 let nextStep = null;
 let zelAppSpecsMigrationDone = false;
 let explorerReadyEmitted = false;
 let operationBlocked = false;
-// Payments whose messages are requested at the next block at the tip. They are only a prompt:
-// hash sync finds every payment without a message.
-let paymentsToRequest = [];
+// The height through which the payments recorded in processed blocks have been requested. Null
+// until this run processes a block.
+let paymentsRequestedThrough = null;
+// A block at the tip further than this past the last one requests nothing itself: hash sync
+// fetches what those blocks recorded.
+const PAYMENT_REQUEST_MAX_BLOCKS = 500;
 let isSynced = false;
 // Whether this run of the block processor has said it is at the tip (blocksProcessed).
 let tipReported = false;
@@ -53,12 +56,14 @@ let tipReported = false;
 // to it, so the next block must name its hash as parent. Null when no block has
 // been processed since the scanned height was last set without a hash.
 let lastScannedBlock = null;
+// When an explorer reading block by block after a bootstrap that failed tries the
+// bootstrap again: { waitMs, dueAt }, dueAt on performance.now()'s clock. Null when the
+// last one did not fail.
+let bootstrapRetry = null;
 
 // fluxd refuses a reorganisation of this many blocks or more (MAX_REORG_LENGTH, main.h).
 const MAX_REORG_BLOCKS = 40;
 
-// updateFluxAppsPeriod can be between every 4 to 9 blocks
-let updateFluxAppsPeriod = Math.floor(Math.random() * 6 + 4);
 // When the work below that is paced by the chain is due.
 let cadence = new BlockCadence();
 
@@ -106,26 +111,22 @@ async function getVerboseBlock(heightOrHash, verbosity = 2) {
 // full, so the bootstrap and the record's rebuild ask again before they give up.
 const DAEMON_ATTEMPTS = 5;
 const DAEMON_RETRY_MS = 2_000;
-// How long after a bootstrap fails it runs again.
+// How long after a bootstrap fails on an explorer that has scanned nothing it runs again.
 const BOOTSTRAP_RETRY_MS = 60_000;
 // How long after a recovery fails it runs again.
-const RECOVERY_RETRY_MS = 15 * 60 * 1000;
-// How long a block waits for fluxd to sync before it is asked for again.
-const BLOCK_SYNC_RETRY_MS = 2 * 60 * 1000;
-// How long the explorer waits before asking again whether the chain has moved,
-// and before it recovers from a block that failed, so a block fluxd keeps
+const RECOVERY_RETRY_MS = config.fluxapps.explorerRecoveryRetryMs;
+// How long after a step that failed the next one runs, so a block fluxd keeps
 // refusing is retried at this pace rather than as fast as fluxd answers.
-//
-// This is the floor on how fast a node can process blocks: a block is not looked
-// at until the next poll, so nothing downstream of block processing - expiring
-// app records, trimming surplus instances, the give-up pass - can run more often
-// than this however fast blocks are produced. Production wants 5s against a 30s
-// block; a harness driving its own chain sets it shorter.
-const POLL_INTERVAL_MS = config.fluxapps.explorerPollIntervalMs ?? 5000;
+const POLL_INTERVAL_MS = config.fluxapps.explorerPollIntervalMs;
 
 /**
  * The block processor's steps. Each step function answers `{ next, waitMs }`:
  * the step that runs next, and how long the processor waits before it.
+ *
+ * A step that waits on fluxd, for a block or to sync, waits UNTIL_WOKEN: what it
+ * waits for can only be learned from a read of fluxd's height, and each read wakes
+ * the processor. A step that waits after a failure waits its time out, whatever
+ * fluxd does meanwhile.
  */
 const Step = {
   init: (restoreDatabase, deepRestore) => ({ run: 'init', restoreDatabase, deepRestore }),
@@ -351,14 +352,13 @@ async function processInsight(blockDataVerbose, database) {
         if (decision.reason === 'payment') {
           const appTxRecord = {
             txid: tx.txid, height: blockDataVerbose.height, txIndex, hash: message, value: isFluxAppMessageValue, message: false, // message is boolean saying if we already have it stored as permanent message
-            syncAttempts: 0, nextRetryHeight: blockDataVerbose.height,
+            // This block's own request for its message comes first; hash sync looks for it from the next.
+            syncAttempts: 0, nextRetryHeight: blockDataVerbose.height + 1,
           };
           // A hash is paid once: a payment this node already holds stands.
           // eslint-disable-next-line no-await-in-loop
           recorded = await recordAppPayment(database, appTxRecord);
-          if (recorded) {
-            paymentsToRequest.push(appTxRecord);
-          } else {
+          if (!recorded) {
             log.error(`Hash ${message} already exists. Not adding at height ${blockDataVerbose.height}`);
           }
         }
@@ -437,19 +437,13 @@ async function insertTransactions(transactions, database) {
 async function requestAppHashes(apps) {
   try {
     const appsToRemove = [];
-    let hasUnresolved = false;
     // eslint-disable-next-line no-restricted-syntax
     for (const app of apps) {
       // eslint-disable-next-line no-await-in-loop
       const messageReceived = await messageVerifier.checkAndRequestApp(app.hash, app.txid, app.height, app.value, 2);
       if (messageReceived) {
         appsToRemove.push(app);
-      } else {
-        hasUnresolved = true;
       }
-    }
-    if (hasUnresolved) {
-      appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
     }
     const remaining = apps.filter((item) => !appsToRemove.includes(item));
     while (remaining.length > 500) {
@@ -463,6 +457,29 @@ async function requestAppHashes(apps) {
   } catch (error) {
     log.error(`Explorer - requestAppHashes - ${apps.length} app payments: ${error.message}`);
   }
+}
+
+/**
+ * Stores or requests the messages of the payments recorded above `after` and up to `through`
+ * that have none. Runs from a timer nothing awaits; what it leaves unresolved is found by hash
+ * sync.
+ * @param {number} after
+ * @param {number} through
+ * @returns {Promise<void>}
+ */
+async function requestRecordedPayments(after, through) {
+  if (through - after > PAYMENT_REQUEST_MAX_BLOCKS) return;
+  let payments;
+  try {
+    const database = dbHelper.databaseConnection().db(config.database.daemon.database);
+    payments = await dbHelper.findInDatabase(database, appsHashesCollection, {
+      message: false, height: { $gt: after, $lte: through }, replaced: { $exists: false }, notOnChain: { $ne: true },
+    }, { projection: { _id: 0, txid: 1, hash: 1, height: 1, value: 1 }, sort: { height: 1, txIndex: 1 } });
+  } catch (error) {
+    log.error(`Explorer - the payments recorded in blocks ${after + 1} to ${through} could not be read: ${error.message}`);
+    return;
+  }
+  if (payments.length) await requestAppHashes(payments);
 }
 
 /**
@@ -536,14 +553,14 @@ async function scheduleUpnpBench(tipBlock, period) {
 /**
  * The block processor's step for one block.
  * @param {number} blockHeight
- * @returns {Promise<{next: object, waitMs: number}>} The next block while fluxd
+ * @returns {Promise<{next: object, waitMs: (number|symbol)}>} The next block while fluxd
  *   holds one, the poll at the tip or while fluxd does not hold this block yet,
  *   the recovery when this block fails, after POLL_INTERVAL_MS.
  */
 async function processBlock(blockHeight) {
   try {
     const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-    if (!syncStatus.data.synced) return after(Step.block(blockHeight), BLOCK_SYNC_RETRY_MS);
+    if (!syncStatus.data.synced) return after(Step.block(blockHeight), UNTIL_WOKEN);
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.EXPLORER_BEFORE_BLOCK, blockHeight);
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.daemon.database);
@@ -554,8 +571,8 @@ async function processBlock(blockHeight) {
       blockDataVerbose = await getVerboseBlock(blockHeight, verbosity);
     } catch (error) {
       // fluxd's chain does not reach this height yet. Nothing has been written
-      // for the block, so there is nothing to restore: the poller asks again.
-      if (error?.code === -8) return after(Step.poll(), POLL_INTERVAL_MS);
+      // for the block, so there is nothing to restore.
+      if (error?.code === -8) return after(Step.poll(), UNTIL_WOKEN);
       throw error;
     }
     const parent = await scannedBlockAt(database, blockDataVerbose.height - 1);
@@ -572,6 +589,7 @@ async function processBlock(blockHeight) {
     if (skip) {
       return after(Step.block(skip.to));
     }
+    if (paymentsRequestedThrough === null) paymentsRequestedThrough = blockDataVerbose.height - 1;
     await processInsight(blockDataVerbose, database);
     await fluxnodeAddressRecord.recordBlock(blockDataVerbose);
     // After fork block, chain runs 4x faster, so multiply periods by 4
@@ -585,11 +603,10 @@ async function processBlock(blockHeight) {
       upsert: true,
     };
     // True when this block was still the chain tip at the moment it was fetched,
-    // which is NOT the same as "the node is synced". The tip is read from a
-    // cache refreshed every daemonInfoIntervalMs, and the branch at the end of
-    // this function chains straight into the next block whenever it is behind -
-    // so a burst of blocks arriving between two refreshes is processed back to
-    // back and only the LAST of them is processed at the tip. The work paced by
+    // which is NOT the same as "the node is synced". The branch at the end of
+    // this function chains straight into the next block whenever it is behind,
+    // so a burst of blocks arriving between two reads of fluxd's height is
+    // processed back to back and only the LAST of them is processed at the tip. The work paced by
     // the chain below asks the cadence whether it is due, so a period the burst
     // passed is run once, on that last block.
     isSynced = !(blockDataVerbose.confirmations >= 2);
@@ -597,7 +614,7 @@ async function processBlock(blockHeight) {
       tipReported = true;
       blockEmitter.emit('blocksProcessed', scannedHeight);
 
-      if (globalState.dbReady && blockDataVerbose.height >= config.fluxapps.epochstart) {
+      if (globalState.appDatabase.ready && blockDataVerbose.height >= config.fluxapps.epochstart) {
         if (blockWorkDue('expireGlobalApplications', blockHeight, 2 * speedMultiplier)) {
           await registryManager.expireGlobalApplications();
         }
@@ -618,10 +635,6 @@ async function processBlock(blockHeight) {
             log.error(`Give-up-an-app pass for ${dueHeight} not run: its block times could not be read: ${error?.message ?? error}`);
           }
         }
-        if (blockWorkDue('reinstallOldApplications', blockHeight, updateFluxAppsPeriod * speedMultiplier)) {
-          advancedWorkflows.reinstallOldApplications({ height: blockHeight });
-          updateFluxAppsPeriod = Math.floor(Math.random() * 6 + 4);
-        }
       }
       const benchPeriod = config.fluxapps.benchUpnpPeriod * speedMultiplier;
       if (blockWorkDue('benchUpnp', blockDataVerbose.height, benchPeriod)) {
@@ -630,19 +643,22 @@ async function processBlock(blockHeight) {
       if (blockWorkDue('imageReap', blockDataVerbose.height, config.fluxapps.imageReapPeriod * speedMultiplier)) {
         imageReaper.pruneUnusedImages().catch((error) => log.error(`imageReaper - ${error.message}`));
       }
-      if (paymentsToRequest.length) {
-        setTimeout(requestAppHashes, 1, paymentsToRequest);
-        paymentsToRequest = [];
-      }
+      setTimeout(requestRecordedPayments, 1, paymentsRequestedThrough, scannedHeight);
+      paymentsRequestedThrough = scannedHeight;
       await dbHelper.updateOneInDatabase(database, scannedHeightCollection, query, update, options);
       await settleReplacedPayments(database, scannedHeight);
       fluxEventBus.publish('block:processed', { height: scannedHeight });
     } else if (blockDataVerbose.height % 500 === 0) {
       await registryManager.expireGlobalApplications(); // in case node was shutdown for a while and it is started
-      paymentsToRequest = [];
       await dbHelper.updateOneInDatabase(database, scannedHeightCollection, query, update, options);
       fluxEventBus.publish('block:processed', { height: scannedHeight });
       blockEmitter.emit('syncProgress', scannedHeight);
+      // Here alone, as the scanned height is stored: the bootstrap goes on from the stored
+      // height, so started at another block it would lose the blocks read since.
+      if (bootstrapRetry && performance.now() >= bootstrapRetry.dueAt) {
+        lastScannedBlock = { height: scannedHeight, hash: blockDataVerbose.hash };
+        return after(Step.init(false, false));
+      }
     }
     lastScannedBlock = { height: scannedHeight, hash: blockDataVerbose.hash };
     if (blockDataVerbose.confirmations > 1) return after(Step.block(blockDataVerbose.height + 1));
@@ -752,7 +768,7 @@ async function resetExplorerCollections() {
     });
   }
   pendingStoreChanges.changed();
-  await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
+  await fluxnodeAddressRecord.clear();
   await prepareCollections();
   log.info('Preparation done');
 }
@@ -766,7 +782,7 @@ async function restoreDatabaseToBlockheightState(height) {
   if (!Number.isInteger(height) || height < 0) {
     throw new Error('No valid blockheight for restoring provided');
   }
-  paymentsToRequest = paymentsToRequest.filter((payment) => payment.height <= height);
+  if (paymentsRequestedThrough !== null) paymentsRequestedThrough = Math.min(paymentsRequestedThrough, height);
   // Whole-collection deletes and updates: they run on the maintenance client.
   const dbopen = dbHelper.databaseConnection();
   const database = dbHelper.onMaintenanceClient(dbopen.db(config.database.daemon.database));
@@ -869,12 +885,19 @@ function getPriceSpecForHeight(priceSpecs, height) {
   return priceSpecs[lo];
 }
 
-async function bootstrapSoftForks(currentDaemonHeight) {
+/**
+ * Stores the soft forks the foundation sent itself from `fromHeight` to a height,
+ * without scanning blocks.
+ * @param {number} currentDaemonHeight
+ * @param {number} [fromHeight] Defaults to `epochstart`.
+ * @returns {Promise<void>}
+ */
+async function bootstrapSoftForks(currentDaemonHeight, fromHeight = config.fluxapps.epochstart) {
   const multisigAddresses = [config.fluxapps.addressMultisig, config.fluxapps.addressMultisigB];
   const deltas = await askDaemon(async () => {
     const result = await daemonServiceUtils.executeCall('getaddressdeltas', [{
       addresses: multisigAddresses,
-      start: config.fluxapps.epochstart,
+      start: fromHeight,
       end: currentDaemonHeight,
     }], { useCache: false });
     if (result.status !== 'success') throw new Error(`getaddressdeltas failed: ${result.data?.message ?? result.data}`);
@@ -977,27 +1000,43 @@ function processBootstrapTx(tx, priceSpecs, seenHashes, hashBatch, txIndex) {
 }
 
 /**
- * Records every app payment from `epochstart` to a height without scanning
+ * Records every app payment from `fromHeight` to a height without scanning
  * blocks: each hash's first payment in chain order (height, then position in
- * the block).
+ * the block). From `epochstart` the collections are empty and the payments are
+ * inserted; from above it a payment this node already holds stands, as it does
+ * for a scanned block (recordAppPayment).
  * @param {number} currentDaemonHeight
+ * @param {number} [fromHeight] Defaults to `epochstart`.
  * @returns {Promise<void>} Rejects when fluxd fails a call every time it is
  *   asked; nothing is skipped, and the scanned height is written last.
  */
-async function bootstrapAppHashes(currentDaemonHeight) {
-  log.info(`Bootstrap: Fetching app payments from height ${config.fluxapps.epochstart} to ${currentDaemonHeight}`);
-  const positions = await askDaemon(() => appPaymentPositions(config.fluxapps.epochstart, currentDaemonHeight));
+async function bootstrapAppHashes(currentDaemonHeight, fromHeight = config.fluxapps.epochstart) {
+  log.info(`Bootstrap: Fetching app payments from height ${fromHeight} to ${currentDaemonHeight}`);
+  const positions = await askDaemon(() => appPaymentPositions(fromHeight, currentDaemonHeight));
   const allTxids = [...positions.keys()].sort((a, b) => positions.get(a).height - positions.get(b).height
     || positions.get(a).txIndex - positions.get(b).txIndex);
   log.info(`Bootstrap: ${allTxids.length} unique txids to process`);
 
-  await bootstrapSoftForks(currentDaemonHeight);
+  await bootstrapSoftForks(currentDaemonHeight, fromHeight);
   const priceSpecs = await chainUtilities.getChainParamsPriceUpdates();
 
   const seenHashes = new Set();
   let hashBatch = [];
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.daemon.database);
+  const record = fromHeight > config.fluxapps.epochstart
+    ? async (payments) => {
+      let recorded = 0;
+      for (const payment of payments) {
+        // eslint-disable-next-line no-await-in-loop
+        if (await recordAppPayment(database, payment)) recorded += 1;
+      }
+      return recorded;
+    }
+    : async (payments) => {
+      await insertTransactions(payments, database);
+      return payments.length;
+    };
 
   const BATCH_SIZE = 500;
   const INSERT_THRESHOLD = 5000;
@@ -1013,8 +1052,7 @@ async function bootstrapAppHashes(currentDaemonHeight) {
     if (hashBatch.length >= INSERT_THRESHOLD || i + BATCH_SIZE >= allTxids.length) {
       if (hashBatch.length > 0) {
         // eslint-disable-next-line no-await-in-loop
-        await insertTransactions(hashBatch, database);
-        totalHashes += hashBatch.length;
+        totalHashes += await record(hashBatch);
         hashBatch = [];
       }
     }
@@ -1028,17 +1066,17 @@ async function bootstrapAppHashes(currentDaemonHeight) {
   await setScannedHeight(database, currentDaemonHeight);
 
   log.info(`Bootstrap complete: ${totalHashes} app hashes, scanned to height ${currentDaemonHeight}`);
+  fluxEventBus.publish('explorer:bootstrapped', { from: fromHeight, to: currentDaemonHeight, recorded: totalHashes });
 }
 
 /**
- * How long a step that needs fluxd synced waits before it runs again.
- * @returns {number} 0 when fluxd is synced.
+ * Whether a step that needs fluxd synced can run.
+ * @returns {boolean}
  */
-function untilDaemonSyncedMs() {
-  if (daemonServiceMiscRpcs.isDaemonSynced().data.synced) return 0;
-  const retryMs = config.fluxapps.explorerSyncRetryMs ?? 120000;
-  log.info(`Explorer - Daemon not synced, retrying in ${retryMs / 1000}s`);
-  return retryMs;
+function daemonSynced() {
+  if (daemonServiceMiscRpcs.isDaemonSynced().data.synced) return true;
+  log.info('Explorer - Daemon not synced, waiting for it');
+  return false;
 }
 
 async function getScannedBlockHeightFromDb(database) {
@@ -1106,6 +1144,20 @@ async function forkPoint(block) {
     height -= 1;
   }
   return null;
+}
+
+/**
+ * Whether a processed block is on fluxd's active chain.
+ * @param {{height: number, hash: string}} block
+ * @returns {Promise<boolean>} Rejects when fluxd does not answer.
+ */
+async function onActiveChain({ height, hash }) {
+  const active = await askDaemon(async () => {
+    const result = await daemonServiceBlockchainRpcs.getBlockHash({ params: { index: height } });
+    if (result.status !== 'success') throw new Error(`getblockhash failed: ${result.data?.message ?? result.data}`);
+    return result.data;
+  });
+  return active === hash;
 }
 
 /**
@@ -1193,12 +1245,12 @@ async function rewindToFork(database, parent) {
 /**
  * The block processor's step at the tip: whether fluxd holds a block the
  * explorer has not processed, or a reorganisation moved the explorer back.
- * @returns {Promise<{next: object, waitMs: number}>}
+ * @returns {Promise<{next: object, waitMs: (number|symbol)}>}
  */
 async function pollForNewBlocks() {
   try {
     const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-    if (!syncStatus.data.synced) return after(Step.poll(), POLL_INTERVAL_MS);
+    if (!syncStatus.data.synced) return after(Step.poll(), UNTIL_WOKEN);
 
     const daemonHeight = syncStatus.data.height;
     const db = dbHelper.databaseConnection();
@@ -1214,7 +1266,7 @@ async function pollForNewBlocks() {
       isSynced = true;
       blockEmitter.emit('blocksProcessed', scannedBlockHeight);
     }
-    return after(Step.poll(), POLL_INTERVAL_MS);
+    return after(Step.poll(), UNTIL_WOKEN);
   } catch (error) {
     log.error(`Explorer poll error: ${error.message}`);
     return after(Step.poll(), POLL_INTERVAL_MS);
@@ -1226,12 +1278,11 @@ async function pollForNewBlocks() {
  * height it holds, then the block after it.
  * @param {boolean} restoreDatabase
  * @param {boolean} deepRestore Restore explorerDeepRestoreBlocks below the scanned height.
- * @returns {Promise<{next: object, waitMs: number}>} The setup again, after
+ * @returns {Promise<{next: object, waitMs: (number|symbol)}>} The setup again, after
  *   BOOTSTRAP_RETRY_MS, when nothing is scanned.
  */
 async function recoverAndRestart(restoreDatabase, deepRestore) {
-  const syncWaitMs = untilDaemonSyncedMs();
-  if (syncWaitMs) return after(Step.recover(restoreDatabase, deepRestore), syncWaitMs);
+  if (!daemonSynced()) return after(Step.recover(restoreDatabase, deepRestore), UNTIL_WOKEN);
   fluxEventBus.count('explorer:recovery');
   try {
     const db = dbHelper.databaseConnection();
@@ -1267,16 +1318,34 @@ async function recoverAndRestart(restoreDatabase, deepRestore) {
 }
 
 /**
+ * Has the explorer read block by block after a bootstrap that failed, and try it again
+ * while it is still that far behind: after explorerBootstrapRetryMs, doubled at each
+ * failure up to explorerBootstrapRetryMaxMs.
+ * @param {number} scannedHeight
+ * @param {Error} error Why the bootstrap failed.
+ * @returns {void}
+ */
+function retryBootstrapLater(scannedHeight, error) {
+  const { explorerBootstrapRetryMs, explorerBootstrapRetryMaxMs } = config.fluxapps;
+  const waitMs = bootstrapRetry
+    ? Math.min(bootstrapRetry.waitMs * 2, explorerBootstrapRetryMaxMs)
+    : explorerBootstrapRetryMs;
+  bootstrapRetry = { waitMs, dueAt: performance.now() + waitMs };
+  log.error(`Bootstrap failed, reading block by block from ${scannedHeight + 1} and trying it again in ${waitMs / 1000}s: ${error.message}`);
+  fluxEventBus.publish('explorer:bootstrapFailed', { scannedHeight, retryMs: waitMs });
+}
+
+/**
  * The block processor's first step: the collections and records the scan needs,
- * then the bootstrap from the address index when nothing is scanned.
+ * then the bootstrap from the address index when the explorer is further behind than
+ * the fluxnode address record's blocks.
  * @param {boolean} restoreDatabase
  * @param {boolean} deepRestore Restore explorerDeepRestoreBlocks below the scanned height.
- * @returns {Promise<{next: object, waitMs: number}>}
+ * @returns {Promise<{next: object, waitMs: (number|symbol)}>}
  */
 async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
   tipReported = false;
-  const syncWaitMs = untilDaemonSyncedMs();
-  if (syncWaitMs) return after(Step.init(restoreDatabase, deepRestore), syncWaitMs);
+  if (!daemonSynced()) return after(Step.init(restoreDatabase, deepRestore), UNTIL_WOKEN);
   try {
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.daemon.database);
@@ -1323,10 +1392,13 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
       }
     }
 
-    // An explorer further behind passes the record's blocks in order as it catches up.
+    // An explorer further behind passes the record's blocks in order as it catches up,
+    // from no record.
     if (await fluxnodeAddressRecord.isBuilt()) {
       fluxnodeAddressRecord.resumeAt(scannedBlockHeight);
-    } else if (daemonHeight - scannedBlockHeight < fluxnodeAddressRecord.RECORD_BLOCKS) {
+    } else if (daemonHeight - scannedBlockHeight >= fluxnodeAddressRecord.RECORD_BLOCKS) {
+      await fluxnodeAddressRecord.clear();
+    } else {
       log.info(`Building the fluxnode address record from the blocks up to ${scannedBlockHeight}`);
       try {
         await fluxnodeAddressRecord.rebuild(scannedBlockHeight, (height) => askDaemon(() => getVerboseBlock(height)), dbHelper.onMaintenanceClient(database));
@@ -1345,15 +1417,36 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
       return after(Step.poll());
     }
 
-    // The bootstrap stops the record's blocks short of the tip: processing them
-    // records them, with the app payments they carry.
+    // An explorer further behind than the record's blocks takes the app payments
+    // and soft forks up to them from fluxd's address index, and processes only the
+    // record's blocks: processing them records them, with the payments they carry.
     const bootstrapHeight = daemonHeight - fluxnodeAddressRecord.RECORD_BLOCKS;
-    if (scannedBlockHeight === 0 && bootstrapHeight >= config.fluxapps.epochstart) {
-      // A bootstrap that fails leaves nothing scanned, so the recovery runs it again.
+    const bootstrapFrom = Math.max(scannedBlockHeight + 1, config.fluxapps.epochstart);
+    if (bootstrapHeight < bootstrapFrom) {
+      bootstrapRetry = null;
+    } else {
       log.info('Bootstrap: Using address-index fast path');
-      await bootstrapAppHashes(bootstrapHeight);
-      log.info(`Bootstrap complete, processing the blocks from ${bootstrapHeight + 1}`);
-      return after(Step.block(bootstrapHeight + 1));
+      try {
+        // The bootstrap reads no block that names the last processed one as its parent, so
+        // whether a reorganisation replaced it is asked here.
+        const scannedBlock = await scannedBlockAt(database, scannedBlockHeight);
+        if (scannedBlock && !await onActiveChain(scannedBlock)) {
+          await rewindToFork(database, scannedBlock);
+          return after(Step.init(false, false));
+        }
+        // A record from before the blocks passed over would read each node's first
+        // confirmation after them as a change of address: it starts again.
+        if (scannedBlockHeight !== 0) await fluxnodeAddressRecord.clear();
+        await bootstrapAppHashes(bootstrapHeight, bootstrapFrom);
+        bootstrapRetry = null;
+        log.info(`Bootstrap complete, processing the blocks from ${bootstrapHeight + 1}`);
+        return after(Step.block(bootstrapHeight + 1));
+      } catch (error) {
+        // With nothing scanned there is no block to go on from: the recovery runs it again.
+        if (scannedBlockHeight === 0) throw error;
+        // The scanned height is where it was, and a payment already recorded stands.
+        retryBootstrapLater(scannedBlockHeight, error);
+      }
     }
     if (scannedBlockHeight < config.fluxapps.epochstart - 1) {
       scannedBlockHeight = config.fluxapps.epochstart - 1;
@@ -1375,7 +1468,7 @@ const STEPS = {
 /**
  * One step of the block processor, under the controller's lock so a stop waits
  * for it. Answers how long the loop waits before the next.
- * @returns {Promise<number>}
+ * @returns {Promise<number|symbol>}
  */
 async function runBlockProcessorStep() {
   await processor.lock.enable();
@@ -1814,6 +1907,8 @@ module.exports = {
   resetBlockCadenceForTests: () => { cadence = new BlockCadence(); },
   settleReplacedPayments,
   forgetScannedBlockForTests: () => { lastScannedBlock = null; },
+  forgetBootstrapRetryForTests: () => { bootstrapRetry = null; },
+  forgetRequestedPaymentsForTests: () => { paymentsRequestedThrough = null; },
   reindexExplorer,
   rescanExplorer,
   stopBlockProcessing,

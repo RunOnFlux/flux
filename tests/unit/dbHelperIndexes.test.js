@@ -6,7 +6,7 @@
 // passes when its key is the row's identity.
 
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 
 chai.use(chaiAsPromised);

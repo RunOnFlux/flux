@@ -1,8 +1,8 @@
 {
-  "image": "ghcr.io/runonflux/flux-volume-tools:v1.7.0",
-  "indexId": "sha256:d6168b841e22b41c0eba58238a72a385709a6099136786ffc257261d3f8fdb41",
+  "image": "ghcr.io/runonflux/flux-volume-tools:v1.9.0",
+  "indexId": "sha256:1405e82d2358bf66217f81fb259635068d465531fb1e127f840c2d1ffed4d632",
   "imageIds": {
-    "amd64": "sha256:102bffcf5054eaa9bdf0c45ebf5723ff7d4dfcbb03720be7febe2d3c845e504e",
-    "arm64": "sha256:36502866be1b76c927c6717934ec69ca2edf24a5b68f30de390dd5f2c0fe4223"
+    "amd64": "sha256:e84befec2bea016bf6615379f85909f4847a623f4793da4f9769711da4146541",
+    "arm64": "sha256:7534e9d93aa956ff843e099aaf84ac7f6a08501832c0f5ace5dfdffe5ae0c896"
   }
 }

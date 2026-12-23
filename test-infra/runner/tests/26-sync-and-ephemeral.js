@@ -13,7 +13,7 @@ import { bootAndPeer as bootAndPeerFleet } from '../framework/reconciler-suite.j
 import { buildAppSpec, registerAndConfirm } from '../framework/app-helper.js';
 import { nodeKey } from '../framework/keys.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppInstalled, waitForOrchestratorState, waitFor,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -23,7 +23,7 @@ async function bootAndPeer(env, nodeIndices) {
   const clients = nodeIndices.map((i) => env.clients[i]).filter(Boolean);
   for (const client of clients) await waitForDaemonReady(client);
   await Promise.all(clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of clients) {
@@ -72,7 +72,7 @@ describe('Signed sync completes on late-joining node', function () {
     this.timeout(180000);
     const client = await env.startNode(10);
     await waitForDaemonReady(client);
-    await waitForNodeStatus(client, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(client, true, 30000);
     await waitForOrchestratorState(client, 'READY', 120000);
 
     const res = await client.getAppLocations(appName);
@@ -102,7 +102,6 @@ describe('Ephemeral connections resolve hashes via stub peers', function () {
       tickerAutostart: false,
       configOverrides: {
         fluxapps: {
-          hashSyncFallbackRecheckBlocks: 2,
           hashSyncMaxRounds: 1,
           hashSyncEphemeralPeers: 5,
         },
@@ -131,12 +130,12 @@ describe('Ephemeral connections resolve hashes via stub peers', function () {
       }],
     });
 
-    const dc0 = dbClient(1);
-    await dc0.seedAppHash(app.hash, app.permanentMessage.height, false);
-
+    // The stubs hold it first: the node looks for a message at the next block it is missing.
     for (const [, stub] of env.stubPeerClients) {
       await stub.loadMessage(app.permanentMessage);
     }
+    const dc0 = dbClient(1);
+    await dc0.seedAppHash(app.hash, app.permanentMessage.height, false);
 
     await advanceBlocks(3);
 

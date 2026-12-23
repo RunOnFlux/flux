@@ -23,7 +23,7 @@ const deterministicList = JSON.parse(
  * A node's collateral outpoint, in the form a spec's `nodes` array uses.
  *
  * The other half of how a pin can name a node. It reads from the same fixture the daemon
- * stub answers getzelnodestatus from, so the value a suite pins with is the value the node
+ * stub answers getfluxnodestatus from, so the value a suite pins with is the value the node
  * will report for itself - restating it in a suite is how a pin silently matches nobody.
  * @param {number} index Node index, 0-based, as env.clients is indexed.
  * @returns {string} `<txhash>:<outidx>`
@@ -222,11 +222,13 @@ export async function buildTempMessages(count, ttlMs, { admittedBy }) {
  *
  * @param {object} app - what buildSeedableApp returned
  * @param {(spec: object) => void} mutate - changes the copy in place
- * @param {{height?: number, signer?: object}} opts - the block the update lands on, and the key
- *   that signs it (the app owner's by default)
+ * @param {{height?: number, signer?: object, timestamp?: number}} opts - the block the update lands
+ *   on, the key that signs it (the app owner's by default), and when it is signed (ms, now by default)
  * @returns {Promise<object>} the same shape buildSeedableApp returns
  */
-export async function buildSeedableUpdate(app, mutate, { height = null, signer = appOwnerKey() } = {}) {
+export async function buildSeedableUpdate(app, mutate, {
+  height = null, signer = appOwnerKey(), timestamp = harnessNow(),
+} = {}) {
   const ownerKey = signer;
 
   // hash and height are what the seeding added; the signature and the hash below
@@ -244,14 +246,31 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
   // a version 3 specification has no compose
   if (spec.compose) spec.compose = spec.compose.map((component) => ({ ...component }));
   mutate(spec);
+  // A component the update adds takes its host ports here, as the app's own took
+  // theirs when it was built: no node accepts a specification with fewer ports than
+  // container ports, and one delivered with them has no container that can be made.
+  let added = bare.compose?.length ?? 0;
+  (spec.compose ?? []).forEach((component) => {
+    if (!component.containerPorts?.length || component.ports?.length) return;
+    component.ports = component.containerPorts.map(() => {
+      added += 1;
+      return allocatePortFor(spec.name, added - 1);
+    });
+  });
 
   if (JSON.stringify(spec) === before) {
     throw new Error(`buildSeedableUpdate: mutate left ${spec.name} unchanged, so its hash is unchanged and the node has nothing to notice`);
   }
+  // Delivery seeds the message past the node's validation, and a container port with no host
+  // port fails the container's creation: a replaced component keeps the ports it was given.
+  (spec.compose ?? []).forEach((component) => {
+    if ((component.containerPorts ?? []).length > (component.ports ?? []).length) {
+      throw new Error(`buildSeedableUpdate: component ${component.name} of ${spec.name} has ${component.containerPorts.length} container ports for ${component.ports?.length ?? 0} ports`);
+    }
+  });
 
   const type = 'fluxappupdate';
   const version = 1;
-  const timestamp = harnessNow();
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
 
@@ -443,7 +462,7 @@ export async function buildSeedableSyncthingApp({
  * registry-helper.pushTestApp(name).
  */
 export async function buildSeedableTestApp({
-  name, exitCode = 0, exitAfterS = null, exitAfterMs = null, logEveryMs = null, ...rest
+  name, exitCode = 0, exitAfterS = null, exitAfterMs = null, logEveryMs = null, ports = [], ...rest
 }) {
   const environmentParameters = [`EXIT_CODE=${exitCode}`];
   if (exitAfterS != null) environmentParameters.push(`EXIT_AFTER_S=${exitAfterS}`);
@@ -458,7 +477,8 @@ export async function buildSeedableTestApp({
     name,
     description: 'configurable exit test container',
     repotag: `${REGISTRY_REPO_HOST}/${name}:v1`,
-    ports: [],
+    // a host port the suite names, below the allocator's range; none, and one is allocated
+    ports,
     domains: [''],
     environmentParameters,
     commands: [],

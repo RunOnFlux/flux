@@ -9,6 +9,12 @@ const verificationHelper = require('../../ZelBack/src/services/verificationHelpe
 const versionTwo = require('../../ZelBack/src/services/utils/versionTwo');
 const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const cacheManager = require('../../ZelBack/src/services/utils/cacheManager').default;
+const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
+const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
+const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
+// installs the dispatcher on the peer manager
+require('../../ZelBack/src/services/fluxCommunication');
 
 const { VerifyResult } = fluxCommunicationUtils;
 
@@ -93,6 +99,53 @@ describe('verifyBroadcasts, version 2', () => {
         sinon.assert.notCalled(networkStateService.getFluxnodeByCollateral);
       });
     }
+  });
+
+  // The dispatcher and the verification together: what one copy of a move does to the next.
+  describe('a forged copy of a move', () => {
+    const move = {
+      type: 'fluxipchanged', version: 1, oldIP: node.ip, newIP: '10.0.0.1:16197', broadcastedAt: NOW,
+    };
+    const peerSocket = {
+      ip: '10.0.0.7', port: '16127', key: '10.0.0.7:16127', direction: 'outbound', badMessageTimestamps: [], close: () => {}, sendNak: () => {},
+    };
+    let stored;
+
+    beforeEach(() => {
+      cacheManager.announcementSeen.clear();
+      stored = sinon.stub(messageStore, 'storeIPChangedMessage').resolves(false);
+      sinon.stub(messageStore, 'storeAppStateEvent').resolves();
+      sinon.stub(fluxnodeAddressRecord, 'whenRecorded').resolves(true);
+      sinon.stub(fluxnodeAddressRecord, 'lastConfirmation').resolves(null);
+      sinon.stub(fluxnodeAddressRecord, 'onConfirmed').returns(() => {});
+    });
+
+    afterEach(() => {
+      cacheManager.announcementSeen.clear();
+    });
+
+    async function receive(message) {
+      await peerManager.messageDispatcher(message, peerSocket);
+      for (let i = 0; i < 6; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+    }
+
+    [
+      ['under a collateral no node has', { from: `${'de'.repeat(32)}:0` }, 0],
+      ['under another node\'s collateral', { from: other.collateral }, 0],
+      ['under its node\'s collateral, with a signature of other bytes', { signedText: 'other bytes' }, 1],
+    ].forEach(([how, forged, signaturesChecked]) => {
+      it(`${how} leaves the move itself to be taken`, async () => {
+        await receive(broadcast(move, forged));
+        sinon.assert.notCalled(stored);
+        expect(checks.callCount, 'signatures checked for the forged copy').to.equal(signaturesChecked);
+
+        await receive(broadcast(move));
+        sinon.assert.calledOnceWithMatch(stored, { oldIP: move.oldIP, newIP: move.newIP });
+      });
+    });
   });
 
   describe('the node list, before any signature work', () => {

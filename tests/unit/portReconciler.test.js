@@ -1,6 +1,6 @@
 /* eslint-disable no-restricted-syntax */
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const natUpnp = require('@runonflux/nat-upnp');
 const sinon = require('sinon');
 const log = require('../../ZelBack/src/lib/log');

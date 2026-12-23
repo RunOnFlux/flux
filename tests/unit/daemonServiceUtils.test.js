@@ -1,7 +1,7 @@
 const os = require('node:os');
 const fs = require('node:fs/promises');
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 
 const { FluxTTLCache, default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');

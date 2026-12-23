@@ -1,6 +1,8 @@
 const idService = require('../services/idService');
 const paymentRelayService = require('../services/paymentRelayService');
 const { peerManager } = require('../services/utils/peerState');
+const ephemeralAdmission = require('../services/ephemeralAdmission');
+const { EPHEMERAL_HEADER } = require('../services/utils/FluxPeerSocket');
 
 // these need to be most specific first (on the same route)
 const socketHandlers = {
@@ -11,7 +13,7 @@ const socketHandlers = {
   '/ws/payment/:paymentid': paymentRelayService.wsRespondPayment,
 };
 
-const FLUX_PEER_ROUTE = /^\/ws\/flux(\/|$)/;
+const PEER_ROUTES = new Set(['/ws/flux/:port', '/ws/flux']);
 
 /**
  * Whether a websocket upgrade may complete, decided before the handshake does.
@@ -27,14 +29,18 @@ const FLUX_PEER_ROUTE = /^\/ws\/flux(\/|$)/;
  *
  * Only the peer routes. Browsers reach /ws/id, /ws/sign and /ws/payment, and
  * those have nothing to do with whether this node has peers yet.
+ *
+ * A temporary connection is admitted on its opener's proof (ephemeralAdmission).
  * @param {import('node:http').IncomingMessage} request
- * @returns {{status: number, message: string, reason: string}|null} null to admit.
+ * @param {{route: string, params: object}|null} matched The route the upgrade takes.
+ * @returns {{status: number, message: string, reason: string}|null
+ *   |Promise<{status: number, message: string, reason: string}|null>} null to admit.
  */
-function admitUpgrade(request) {
-  if (!FLUX_PEER_ROUTE.test(request?.url ?? '')) return null;
-  if (peerManager.acceptingConnections) return null;
-
-  return { status: 503, message: 'Service Unavailable', reason: 'node-not-accepting-connections' };
+function admitUpgrade(request, matched) {
+  if (!PEER_ROUTES.has(matched?.route)) return null;
+  if (!peerManager.acceptingConnections) return { status: 503, message: 'Service Unavailable', reason: 'node-not-accepting-connections' };
+  if (request.headers[EPHEMERAL_HEADER] !== '1') return null;
+  return ephemeralAdmission.admit(request, matched.params.port);
 }
 
 module.exports = { socketHandlers, admitUpgrade };

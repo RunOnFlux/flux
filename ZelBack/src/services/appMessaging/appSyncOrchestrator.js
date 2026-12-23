@@ -7,6 +7,7 @@ const appHashSyncService = require('./appHashSyncService');
 const peerNotification = require('./peerNotification');
 const tempMessageHold = require('./tempMessageHold');
 const registryManager = require('../appDatabase/registryManager');
+const heldAppMessages = require('./heldAppMessages');
 const globalState = require('../utils/globalState');
 const peerCodec = require('../utils/peerCodec');
 const { appSyncEvents, EVENTS } = require('../utils/appSyncEvents');
@@ -73,7 +74,6 @@ const MIN_SYNC_COMPLETIONS = config.fluxapps.appSyncMinCompletions ?? 3;
 const SYNC_TIMEOUT_MS = config.fluxapps.syncTimeoutMs ?? 120000;
 const HASH_SYNC_MAX_RETRIES = config.fluxapps.hashSyncMaxRetries ?? 3;
 const HASH_SYNC_RETRY_MS = config.fluxapps.hashSyncRetryMs ?? 300000;
-const FALLBACK_RECHECK_BLOCKS = config.fluxapps.hashSyncFallbackRecheckBlocks ?? 100;
 const FALLBACK_MINUTES = config.fluxapps.appSyncFallbackMinutes ?? 125;
 // A chain fact, not a policy: blocks are 30 seconds since the PON fork
 // (config.fluxapps.daemonPONFork), so two a minute. Not a knob - a node that
@@ -166,6 +166,9 @@ class AppSyncOrchestrator {
   #blockReceivedHandler = null;
   #peerThresholdHandler = null;
   #peersBelowHandler = null;
+  #stopLocalDatabaseWatch = null;
+
+  #stopDroppedWatch = null;
   #peerConnectedHandler = null;
   #peerDisconnectedHandler = null;
   #ephemeralSyncHandler = null;
@@ -175,7 +178,6 @@ class AppSyncOrchestrator {
   #ephemeralWriteFailedHandler = null;
   #ephemeralProgressHandler = null;
   #ephemeralBusyHandler = null;
-  #hashUnresolvedHandler = null;
 
   #hashCheckRequestedHandler = null;
 
@@ -229,7 +231,6 @@ class AppSyncOrchestrator {
   #reconcileAgain = false;
   #hashSyncAttempts = 0;
   #hashSyncRetryTimer = null;
-  #nextHashRetryHeight = 0;
   #lastBlockHeight = 0;
   #fluxVersion = null;
 
@@ -303,6 +304,12 @@ class AppSyncOrchestrator {
       this.#peersReady = false;
       this.#onPeersDegraded();
     };
+    this.#stopLocalDatabaseWatch?.();
+    this.#stopLocalDatabaseWatch = globalState.localDatabase.onChange((answering) => {
+      if (answering) this.#onLocalDatabaseBack();
+    });
+    this.#stopDroppedWatch?.();
+    this.#stopDroppedWatch = heldAppMessages.onDropped((why) => this.#onAppMessagesDropped(why));
     // Every join, because a peer arriving while the pool is short is what can
     // fill it. `peerThresholdReached` is a latched edge that fires once, so it
     // says nothing about a pool that has since lost a member; without this the
@@ -348,8 +355,6 @@ class AppSyncOrchestrator {
     this.#ephemeralBusyHandler = (peerKey) => this.#onEphemeralSyncBusy(peerKey);
     appSyncEvents.on(EVENTS.EPHEMERAL_SYNC_BUSY, this.#ephemeralBusyHandler);
 
-    this.#hashUnresolvedHandler = () => this.#onHashUnresolved();
-    appSyncEvents.on(EVENTS.HASH_UNRESOLVED, this.#hashUnresolvedHandler);
 
     this.#hashCheckRequestedHandler = () => {
       this.#hashCheckRequested = true;
@@ -931,11 +936,43 @@ class AppSyncOrchestrator {
   }
 
   #onPeersDegraded() {
+    this.#appDatabaseStale('Degraded, pausing spawner');
+  }
+
+  /**
+   * App messages the local database did not write were dropped (heldAppMessages): the app
+   * database has lost them, and is synced again, at once while the database answers and
+   * otherwise once it does.
+   * @param {string} why
+   * @returns {void}
+   */
+  #onAppMessagesDropped(why) {
+    this.#appDatabaseStale(`App messages dropped unwritten (${why}); synced again`, { resyncing: true });
+    if (globalState.localDatabase.ready) this.#onLocalDatabaseBack();
+  }
+
+  /**
+   * The local database answers again: the sync starts over, from peers or the
+   * block fallback.
+   * @returns {void}
+   */
+  #onLocalDatabaseBack() {
+    if (this.#state === STATES.DEGRADED) this.#tryStartSync();
+  }
+
+  /**
+   * The app database is no longer current: the sync starts over.
+   * @param {string} why Logged.
+   * @param {{resyncing?: boolean}} [options] `resyncing`: a resync under way starts
+   *   over too.
+   * @returns {void}
+   */
+  #appDatabaseStale(why, { resyncing = false } = {}) {
     // ZEROED, and before the state check, because this is not a state
     // transition - it is the counter losing its meaning. #blocksSinceSyncStarted
     // is a claim about time spent in a position to hear announcements, and the
-    // peer set has just gone, so credit earned before the gap does not add to
-    // credit earned after it. The state check below only admits READY and
+    // peer set has just gone, or the local database stopped storing what peers
+    // sent, so credit earned before the gap does not add to credit earned after it. The state check below only admits READY and
     // SYNCING; a node in RESYNCING that loses its peers again changes no state
     // at all and has exactly the same false credit to lose.
     //
@@ -946,15 +983,15 @@ class AppSyncOrchestrator {
     // appSyncDegradedThreshold (4 peers) was not hearing them, so answering
     // anyway served a view it no longer had. Everything else this method does
     // already takes that view - it drops #hashSyncComplete, #dbRebuilt,
-    // globalState.dbReady and #stateSyncComplete.
+    // globalState.appDatabase.ready and #stateSyncComplete.
     this.#blocksSinceSyncStarted = 0;
-    if (this.#state === STATES.READY || this.#state === STATES.SYNCING) {
+    if (this.#state === STATES.READY || this.#state === STATES.SYNCING || (resyncing && this.#state === STATES.RESYNCING)) {
       this.#setState(STATES.DEGRADED);
       this.#hashSyncComplete = false;
       this.#dbRebuilt = false;
-      globalState.dbReady = false;
+      globalState.appDatabaseSynced.close('not synced');
       this.#resetSyncState();
-      log.warn('AppSyncOrchestrator - Degraded, pausing spawner');
+      log.warn(`AppSyncOrchestrator - ${why}`);
     }
     this.#publishStateSyncAuthority();
   }
@@ -1043,32 +1080,34 @@ class AppSyncOrchestrator {
     }
   }
 
-  #onHashUnresolved() {
-    if (!this.#hashSyncComplete && !this.#hashSyncGaveUp) return;
-    // New unresolved hash — schedule immediate check on next block
-    this.#nextHashRetryHeight = 0;
-  }
-
+  /**
+   * Looks for the app messages that are due at a block. A block that comes while a search
+   * runs starts none; what it left due is found by the next.
+   * @param {number} blockHeight
+   * @returns {Promise<void>}
+   */
   async #checkHashRetry(blockHeight) {
     if (!this.#hashSyncComplete && !this.#hashSyncGaveUp) return;
     if (!this.#canSendMessages) return;
     if (this.#syncInProgress) return;
-    if (blockHeight < this.#nextHashRetryHeight) return;
 
-    this.#syncInProgress = true;
     try {
       if (!this.#upgradeResetDone) {
         await this.#checkVersionUpgrade();
         await this.#writeVersionMarker();
       }
-      const result = await appHashSyncService.syncMissingHashes({ currentHeight: this.#lastBlockHeight });
-      this.#nextHashRetryHeight = result.nextRetryHeight ?? (this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS);
-      if (result.missing > 0) {
-        log.info(`AppSyncOrchestrator - Hash retry: ${result.resolved} resolved, ${result.missing} remaining, next check at block ${this.#nextHashRetryHeight}`);
-      }
+      if (!await appHashSyncService.hashesDue(blockHeight)) return;
     } catch (error) {
       log.error(`AppSyncOrchestrator - Hash retry failed: ${error.message}`);
-      this.#nextHashRetryHeight = this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS;
+      return;
+    }
+    if (this.#syncInProgress) return;
+    this.#syncInProgress = true;
+    try {
+      const result = await appHashSyncService.syncMissingHashes({ currentHeight: this.#lastBlockHeight });
+      log.info(`AppSyncOrchestrator - Hash retry: ${result.resolved} resolved, ${result.missing} remaining`);
+    } catch (error) {
+      log.error(`AppSyncOrchestrator - Hash retry failed: ${error.message}`);
     } finally {
       this.#syncInProgress = false;
     }
@@ -1131,7 +1170,6 @@ class AppSyncOrchestrator {
         log.info('AppSyncOrchestrator - Hash sync complete');
       }
       this.#hashSyncComplete = true;
-      this.#nextHashRetryHeight = result.nextRetryHeight ?? (this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS);
       await this.#writeVersionMarker();
       await this.#rebuildDb();
       fluxEventBus.publish('hashSync:complete', { attempt: this.#hashSyncAttempts, missing: result.missing });
@@ -1148,7 +1186,6 @@ class AppSyncOrchestrator {
       } else {
         log.warn('AppSyncOrchestrator - Hash sync retries exhausted, falling back to block timer and block-driven hash retries');
         this.#hashSyncGaveUp = true;
-        this.#nextHashRetryHeight = this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS;
       }
     } finally {
       this.#syncInProgress = false;
@@ -1160,8 +1197,12 @@ class AppSyncOrchestrator {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPSYNC_BEFORE_REBUILD);
       log.info('AppSyncOrchestrator - Rebuilding globalAppsInformation');
       await registryManager.reindexGlobalAppsInformation();
+      if (!globalState.localDatabase.ready) {
+        this.#appDatabaseStale('Rebuilt while the local database does not answer; synced again once it answers', { resyncing: true });
+        return;
+      }
+      globalState.appDatabaseSynced.open('synced');
       this.#dbRebuilt = true;
-      globalState.dbReady = true;
       log.info('AppSyncOrchestrator - DB ready');
     } catch (error) {
       log.error(`AppSyncOrchestrator - DB rebuild failed: ${error.message}`);
@@ -1294,6 +1335,10 @@ class AppSyncOrchestrator {
 
       const machineRebooted = !currentBootId || !heartbeat || heartbeat.machineBootId !== currentBootId;
       const downtimeMs = heartbeat ? Date.now() - heartbeat.lastAlive : Infinity;
+      // True only when the previous process recorded 'sigterm': it stopped for a
+      // machine shutdown or reboot, told its peers (fluxnodesigterm) and shortened
+      // its own locations to ABSENCE_GRACE_MS. A stop of the service alone exits
+      // without recording a reason, so a clean restart reads false here.
       const cleanShutdown = heartbeat?.shutdownReason === 'sigterm';
 
       const ctx = {
@@ -1393,9 +1438,6 @@ class AppSyncOrchestrator {
       appSyncEvents.removeListener(EVENTS.EPHEMERAL_SYNC_UNVERIFIED, this.#ephemeralUnverifiedHandler);
       appSyncEvents.removeListener(EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, this.#ephemeralWriteFailedHandler);
     }
-    if (this.#hashUnresolvedHandler) {
-      appSyncEvents.removeListener(EVENTS.HASH_UNRESOLVED, this.#hashUnresolvedHandler);
-    }
     if (this.#hashCheckRequestedHandler) {
       appSyncEvents.removeListener(EVENTS.HASH_CHECK_REQUESTED, this.#hashCheckRequestedHandler);
     }
@@ -1405,6 +1447,10 @@ class AppSyncOrchestrator {
     if (this.#peerThresholdHandler) {
       this.#offPeerEvent('peerThresholdReached', this.#peerThresholdHandler);
     }
+    this.#stopLocalDatabaseWatch?.();
+    this.#stopLocalDatabaseWatch = null;
+    this.#stopDroppedWatch?.();
+    this.#stopDroppedWatch = null;
     if (this.#peersBelowHandler) {
       this.#offPeerEvent('peersBelowThreshold', this.#peersBelowHandler);
     }
@@ -1434,10 +1480,10 @@ class AppSyncOrchestrator {
 }
 
 // The state this node's running orchestrator is in now, where its state-sync attempt
-// stands, and whether its app registry is built (globalState.dbReady, which admitting an
+// stands, and whether its app registry is built (globalState.appDatabase.ready, which admitting an
 // app message needs) - harness-only, see fluxEventBus.js.
 fluxEventBus.snapshot('orchestrator', () => ({
-  state: globalState.appSyncState, attempt: running?.syncAttempt() ?? null, dbReady: globalState.dbReady,
+  state: globalState.appSyncState, attempt: running?.syncAttempt() ?? null, appDatabase: globalState.appDatabase.ready,
 }));
 
 module.exports = { AppSyncOrchestrator, STATES };

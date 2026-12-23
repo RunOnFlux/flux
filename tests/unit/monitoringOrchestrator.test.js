@@ -1,5 +1,5 @@
 const chai = require('chai');
-chai.use(require('chai-as-promised'));
+chai.use(require('chai-as-promised').default);
 
 const sinon = require('sinon');
 const monitoringOrchestrator = require('../../ZelBack/src/services/appMonitoring/monitoringOrchestrator');
