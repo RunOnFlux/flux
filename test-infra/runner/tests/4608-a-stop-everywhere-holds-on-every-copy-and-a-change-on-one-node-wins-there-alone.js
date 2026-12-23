@@ -115,8 +115,12 @@ describe('a stop everywhere holds on every copy', function () {
       const a = await instanceAt(A);
       return Boolean(a?.instructionsOverridden && a.instructionsOverridden > a.instructionsApplied);
     }, { timeout: 150000, interval: 3000, label: 'A reports a change on the node newer than the instructions it applied' });
+    // Each holder announces a spread of its own after it applied the stop, up to 30 s.
+    const applied = Number(/date=(\d+)/.exec(stop.line)[1]);
+    await waitFor(async () => (await instanceAt(B))?.instructionsApplied === applied, {
+      timeout: 60000, interval: 2000, label: 'B reports the stop applied',
+    });
     const b = await instanceAt(B);
-    expect(b.instructionsApplied, 'B reports the stop applied').to.equal(stop && Number(/date=(\d+)/.exec(stop.line)[1]));
     expect(b).to.not.have.property('instructionsOverridden');
     expect(b.ownerStopped, 'B reports its stopped component').to.be.an('array').that.is.not.empty;
   });
