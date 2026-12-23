@@ -329,7 +329,10 @@ export function nodeClient(nodeNum) {
         // grace (`network`: the network lost), and that grace forgotten.
         ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
           'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase',
-          'appDatabaseSynced', 'appMessagesWritten']
+          'appDatabaseSynced', 'appMessagesWritten',
+          // each app-state sync stream held or not (globalState.syncStream)
+          'apptempStream', 'apprunningStream', 'appinstallingStream', 'apperrorsStream',
+          'sessionrevocationsStream', 'appinstructionsStream']
           .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         // App messages the local database did not write, dropped unwritten.
         'appMessages:dropped',

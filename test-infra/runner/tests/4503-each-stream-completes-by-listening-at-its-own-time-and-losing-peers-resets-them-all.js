@@ -11,7 +11,8 @@
  * 2, 4, 6 and 8 blocks at two blocks a minute. Blocks are driven one at a time
  * after its peer set is up, and each step is read once the node has counted the
  * block (`heardBlocks` in its orchestrator snapshot), so a read cannot land
- * between a block arriving and the node counting it.
+ * between a block arriving and the node counting it. Each stream's gate reports one edge
+ * when it opens and one when it closes, with why (`<stream>Stream:back`, `:lost`).
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -28,6 +29,8 @@ import { listenEvery, peerDeathMs, PARTITION_PEERS } from '../framework/coupled-
 const UNDER_TEST = 1;
 const OTHERS = [0, 2];
 const NEVER = listenEvery(600);
+// Why a stream's gate closes when the peer set goes (appSyncOrchestrator).
+const PEERS_LOST = 'The peer set was lost: degraded, spawner paused';
 const STAGED = {
   appinstalling: 1, apptemp: 2, apprunning: 3, apperrors: 4,
 };
@@ -56,6 +59,10 @@ describe('each stream completes by listening at its own time', function () {
   dumpLogsOnFailure(() => env);
 
   const snapshot = () => node.getTestState('orchestrator');
+  // The edges of each stream's gate since `after`, by stream: [edge, reason] in order.
+  const edgesSince = (after) => Object.fromEntries(Object.keys(STAGED).map((stream) => [stream, node.getEventBuffer()
+    .filter((e) => e.id > after && (e.event === `${stream}Stream:back` || e.event === `${stream}Stream:lost`))
+    .map((e) => [e.event.split(':')[1], e.data.reason])]));
   const routeStatus = async (path) => (await node.request('GET', `${path}?_=${Date.now()}`)).status;
 
   before(async function () {
@@ -116,6 +123,11 @@ describe('each stream completes by listening at its own time', function () {
     expect(synced, 'fixture: a stream completed by sync, not by listening').to.deep.equal([]);
   });
 
+  it('opens each stream\'s gate once, saying how long it was heard', function () {
+    expect(edgesSince(0)).to.deep.equal(Object.fromEntries(Object.entries(STAGED)
+      .map(([stream, minutes]) => [stream, [['back', `heard for ${minutes} minutes`]]])));
+  });
+
   it('makes every stream incomplete when its peer set goes, and refuses every route', async function () {
     this.timeout(180000);
     const mark = node.getLastEventId();
@@ -126,6 +138,8 @@ describe('each stream completes by listening at its own time', function () {
 
     const { completeStreams } = await snapshot();
     expect(completeStreams, 'a stream stayed complete after the peer set went').to.deep.equal([]);
+    expect(edgesSince(mark), 'each gate closes once, saying the peers went')
+      .to.deep.equal(Object.fromEntries(Object.keys(STAGED).map((stream) => [stream, [['lost', PEERS_LOST]]])));
     for (const path of Object.values(ROUTES)) {
       expect(await routeStatus(path), path).to.equal(503);
     }
