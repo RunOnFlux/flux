@@ -22,6 +22,7 @@ const hwRequirements = require('../appRequirements/hwRequirements');
 const appUninstaller = require('./appUninstaller');
 const serviceHelper = require('../serviceHelper');
 const generalService = require('../generalService');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 const REMOVAL_DELAY = 5000; // 5 seconds between removals
 
@@ -74,6 +75,7 @@ async function performBootTimeHardwareValidation() {
       + `Apps removed: ${results.appsRemoved.length}, `
       + `Failed removals: ${results.appsFailed.length}`,
     );
+    fluxEventBus.publish('boot:hardwareValidated', results);
   }
 }
 
