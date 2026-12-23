@@ -1,5 +1,3 @@
-const verificationHelper = require('../../services/verificationHelper');
-const { Privilege } = require('../../services/utils/privileges');
 const dockerService = require('../../services/dockerService');
 const logFeed = require('../../services/utils/logFeed');
 const logCursor = require('../../services/utils/logCursor');
@@ -397,29 +395,15 @@ async function appLogsHandler(socket) {
   });
 
   socket.on('subscribe', async (zelidauth, nameOrId) => {
-    // Ahead of everything, because this namespace takes no middleware: both
-    // arguments are whatever an unauthenticated client serialised, and nothing
-    // upstream makes them strings the way node's http parser does for a header.
-    //
-    // zelidauth is refused here rather than at verifyPrivilege, which throws a
-    // TypeError for a non-string on purpose: that TypeError says our own code
-    // wired the call wrongly, and it cannot go on meaning that while any
-    // stranger can raise it on demand.
+    // The socket server has admitted the caller for the app nameOrId names
+    // (socketEventTable).
     if (typeof nameOrId !== 'string') {
       socket.emit('error', 'No container specified.');
       return;
     }
-    if (typeof zelidauth !== 'string') {
-      socket.emit('error', 'Not authorized.', nameOrId);
-      return;
-    }
-    // Refused before the signature is checked, so a connection at its limit
-    // cannot spend the node's verification on a subscribe that cannot be
-    // accepted. The passes still in setup count too: a pass reaches `following`
-    // only after the verification and the docker lookup, so counting the
-    // settled ones alone lets any number of subscribes arriving together run
-    // both of those in parallel and be refused afterwards - the cost this
-    // refusal exists to avoid, taken as many times as they were sent.
+    // The passes still in setup count too: a pass reaches `following` only after
+    // the docker lookup, so counting the settled ones alone lets any number of
+    // subscribes arriving together run it in parallel and be refused afterwards.
     //
     // A pass stays in `pending` until its setup ends, which is after it has taken
     // a container, so the two sets overlap. What this gate is owed is the
@@ -453,8 +437,6 @@ async function appLogsHandler(socket) {
     };
     pending.add(mine);
 
-    const mainAppName = nameOrId.split('_')[1] || nameOrId;
-
     // Gives up what this pass took, and only while the entry is still this
     // pass's. A pass abandoned mid-setup can be overtaken by a later subscribe
     // for the same container: releasing then would take the room and the feed
@@ -466,20 +448,6 @@ async function appLogsHandler(socket) {
     };
 
     try {
-      // Authorise BEFORE touching docker: the lookup below is a remote-controlled
-      // operation on an attacker-supplied name, and must not be reachable by an
-      // unauthenticated caller. Through verifyPrivilege like every other caller,
-      // so this stream carries a privilege a sweep can find.
-      const authorized = await verificationHelper.verifyPrivilege(
-        Privilege.APP_OWNER_OR_FLUX_TEAM,
-        zelidauth,
-        { appName: mainAppName },
-      );
-      if (authorized !== true) {
-        socket.emit('error', 'Not authorized.', nameOrId);
-        return;
-      }
-
       const container = await dockerService.getDockerContainerByIdOrName(nameOrId).catch((error) => {
         log.error(`appLogsHandler: container lookup failed for ${nameOrId}: ${error.message}`);
         return null;

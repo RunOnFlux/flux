@@ -13,6 +13,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { askToBeDialed } from '../framework/peer-topology.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { listenEvery } from '../framework/coupled-knobs.js';
 
 const subnet = getSubnetConfig();
 // nodeIp is 1-based and env.clients is 0-based, so the two are one apart. Suite
@@ -33,7 +34,7 @@ const ipOfIndex = (index) => subnet.nodeIp(index + 1);
 // anything false.
 //
 // The fleet here is built so that nobody can answer: every node boots together,
-// none has completed its own sync, and appSyncFallbackMinutes is set high
+// none has completed its own sync, and appSyncListenMinutes is set high
 // enough that no node can reach authority by waiting instead. The one node that
 // CAN answer is held back, so the moment it joins is observable.
 //
@@ -84,7 +85,7 @@ describe('a node that cannot answer a state sync declines it', function () {
           // 20 blocks, and this suite drives far fewer. Without it the harness
           // default of 1 minute lets every node reach authority on its own and
           // start answering, which is the opposite of the shape being built.
-          appSyncFallbackMinutes: 10,
+          appSyncListenMinutes: listenEvery(10),
           // THE PRODUCTION BUDGET, for the reason the second describe gives:
           // the per-peer deadlines derive from it, and at the harness default
           // of 30s the first-response deadline is 2.5s - shorter than two
@@ -185,6 +186,15 @@ describe('a node that cannot answer a state sync declines it', function () {
     );
 
     expect(setAside.data.peer).to.match(new RegExp(`^${unverifiableIp.replace(/\./g, '\\.')}:`));
+
+    // An answer that cannot be attributed cannot be attributed to a stream
+    // either, so every stream it was asked for ends with it.
+    const askedOfIt = new Set(env.clients[0].getEventBuffer()
+      .filter((e) => e.event === 'ephemeralSync:requested' && e.id < setAside.id)
+      .flatMap((e) => e.data.streams?.[setAside.data.peer] ?? []));
+    expect(askedOfIt.size, 'fixture: the stub was never asked for anything').to.be.greaterThan(0);
+    expect([...setAside.data.syncTypes].sort(), 'a stream asked of the unverifiable peer was left open')
+      .to.deep.equal([...askedOfIt].sort());
 
     // It was set aside, not credited. Nothing this peer sent counts toward a
     // completion, on any stream.
@@ -305,7 +315,7 @@ describe('a state sync at the production requirement completes on three distinct
           syncTimeoutMs: 120000,
           // High enough that no node reaches authority by waiting it out, so
           // every completion credited below came from a peer that answered.
-          appSyncFallbackMinutes: 10,
+          appSyncListenMinutes: listenEvery(10),
         },
       },
     });
@@ -345,8 +355,8 @@ describe('a state sync at the production requirement completes on three distinct
 
     await client.waitForEvent('ephemeralSync:requested', () => true, 180000);
 
-    // THE CAP IS HOW MANY REQUESTS ARE OPEN, and the node publishes that number
-    // rather than leaving it to be added up out here. Summing the peers named
+    // THE CAP IS HOW MANY REQUESTS ARE OPEN FOR EACH STREAM, and the node
+    // publishes those numbers rather than leaving them to be added up out here. Summing the peers named
     // across these events measures something else entirely and something the
     // branch is built to do: a peer that declines frees its slot and a
     // replacement is asked, so the peers asked over an attempt exceed the
@@ -356,8 +366,10 @@ describe('a state sync at the production requirement completes on three distinct
     const requested = client.getEventBuffer().filter((e) => e.event === 'ephemeralSync:requested');
     for (const event of requested) {
       expect(event.data.peerCount, 'one round asked more peers than the requirement').to.be.at.most(3);
-      expect(event.data.outstanding, 'the pool held more open requests than the answers it needs')
-        .to.be.at.most(3);
+      expect(Object.keys(event.data.outstanding), 'a stream\'s pool was not published').to.include.members(SYNC_TYPES);
+      for (const [stream, open] of Object.entries(event.data.outstanding)) {
+        expect(open, `the ${stream} pool held more open requests than the answers it needs`).to.be.at.most(3);
+      }
     }
   });
 
@@ -530,7 +542,7 @@ describe('a peer whose connection dies mid-sync has had its turn', function () {
           syncTimeoutMs: 1200000,
           // 20 blocks, and this suite drives far fewer, so no node reaches
           // authority on its own and starts answering.
-          appSyncFallbackMinutes: 10,
+          appSyncListenMinutes: listenEvery(10),
         },
       },
     });

@@ -22,11 +22,16 @@ const {
   cache,
   isDaemonUnavailable,
   limitConcurrent,
+  limitRate,
   rejectQueryParameters,
-  requireAppStateReady,
   requireBootSettled,
   requireDatabase,
   requireDatabaseFirst,
+  requireInstallErrorsReady,
+  requireInstallingLocationsReady,
+  requireInstructionsReady,
+  requireLocationsReady,
+  requireNetworkState,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
@@ -36,8 +41,10 @@ const {
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const bootDeadline = require('../../ZelBack/src/services/utils/bootDeadline');
 const upnpd = require('../../ZelBack/src/services/upnpd');
+const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
+const { holdStream } = require('./fixtures/globalState');
 
 // apicache.clear() with no target empties the store but leaves each entry's
 // expiry timer armed; clearing entry by entry stops both.
@@ -471,6 +478,42 @@ describe('routeGuards', () => {
     });
   });
 
+  describe('requireNetworkState', () => {
+    let app;
+    let handlerCalls;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      app = express();
+      app.post('/apps/folderrecords', requireNetworkState, (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success' });
+      });
+    });
+
+    afterEach(() => sinon.restore());
+
+    // A peer reads a request held open past its timeout as this node being gone.
+    it('answers 503 with a Retry-After at once, before the node list has arrived', async () => {
+      sinon.stub(networkStateService, 'isReady').returns(false);
+
+      const res = await request(app).post('/apps/folderrecords');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.match(/^\d+$/);
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('lets the request through once the node list has arrived', async () => {
+      sinon.stub(networkStateService, 'isReady').returns(true);
+
+      const res = await request(app).post('/apps/folderrecords');
+
+      expect(res.status).to.equal(200);
+      expect(handlerCalls).to.equal(1);
+    });
+  });
+
   describe('isDaemonUnavailable', () => {
     it('is true while the daemon loads its block index', () => {
       expect(isDaemonUnavailable({ code: -28, message: 'Loading block index...' })).to.equal(true);
@@ -576,27 +619,58 @@ describe('routeGuards', () => {
   // turns a booted node away for good. Asserted through the real cache, because
   // a closed gate must also win over an answer the cache remembered while it was
   // open.
+  const streamFlag = (stream) => ({
+    read: () => globalState.syncStream(stream).ready,
+    write: (value) => holdStream(stream, value),
+  });
   [
     {
+      name: 'requireRegistryReady',
       guard: requireRegistryReady,
-      read: () => globalState.appDatabase.ready,
-      set: (open) => (open ? globalState.appDatabase.open('test') : globalState.appDatabase.close('test')),
+      flag: {
+        read: () => globalState.appDatabase.ready,
+        write: (open) => (open ? globalState.appDatabase.open('test') : globalState.appDatabase.close('test')),
+      },
       path: '/apps/globalappsspecifications',
       names: /registry/i,
       notNames: /location/i,
     },
     {
-      guard: requireAppStateReady,
-      read: () => globalState.appStateAuthoritative,
-      set: (value) => { globalState.appStateAuthoritative = value; },
+      name: 'requireLocationsReady (apprunning)',
+      guard: requireLocationsReady,
+      flag: streamFlag('apprunning'),
       path: '/apps/locations',
-      names: /location/i,
-      notNames: /registry/i,
+      names: /application locations/i,
+      notNames: /registry|installing|errors/i,
+    },
+    {
+      name: 'requireInstallingLocationsReady (appinstalling)',
+      guard: requireInstallingLocationsReady,
+      flag: streamFlag('appinstalling'),
+      path: '/apps/installinglocations',
+      names: /installing locations/i,
+      notNames: /registry|errors/i,
+    },
+    {
+      name: 'requireInstallErrorsReady (apperrors)',
+      guard: requireInstallErrorsReady,
+      flag: streamFlag('apperrors'),
+      path: '/apps/installingerrorslocations',
+      names: /install errors/i,
+      notNames: /registry|locations/i,
+    },
+    {
+      name: 'requireInstructionsReady (appinstructions)',
+      guard: requireInstructionsReady,
+      flag: streamFlag('appinstructions'),
+      path: '/apps/instructions/x',
+      names: /application instructions/i,
+      notNames: /registry|locations|errors/i,
     },
   ].forEach(({
-    guard, read, set, path, names, notNames,
+    name, guard, flag, path, names, notNames,
   }) => {
-    describe(guard.name, () => {
+    describe(name, () => {
       let app;
       let server;
       let handlerCalls;
@@ -604,8 +678,8 @@ describe('routeGuards', () => {
 
       beforeEach(() => {
         clearCache();
-        flagBefore = read();
-        set(false);
+        flagBefore = flag.read();
+        flag.write(false);
         handlerCalls = 0;
         app = express();
         app.get(path, guard, cache('30 seconds'), (req, res) => {
@@ -615,7 +689,7 @@ describe('routeGuards', () => {
       });
 
       afterEach(async () => {
-        set(flagBefore);
+        flag.write(flagBefore);
         clearCache();
         if (server) { await closeServer(server); server = null; }
       });
@@ -641,17 +715,17 @@ describe('routeGuards', () => {
 
       it('answers from the handler once the store is ready, not from a remembered refusal', async () => {
         await get();
-        set(true);
+        flag.write(true);
         const res = await get();
         expect(res.status).to.equal(200);
         expect(handlerCalls).to.equal(1);
       });
 
       it('refuses again when the store stops being ready, over an answer the cache remembered', async () => {
-        set(true);
+        flag.write(true);
         const open = await get();
         expect(open.status).to.equal(200);
-        set(false);
+        flag.write(false);
         const res = await get();
         expect(res.status).to.equal(503);
         expect(handlerCalls).to.equal(1);
@@ -954,6 +1028,59 @@ describe('routeGuards', () => {
     it('stands ahead of every route the API serves', () => {
       const { FluxServer } = require('../../ZelBack/src/lib/fluxServer');
       expect(FluxServer.defaultMiddlewares).to.include(requireDatabaseFirst);
+    });
+  });
+
+  describe('limitRate', () => {
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    /** Calls the limit as express would, from `ip`; resolves to the status, or 'next' when it passed. */
+    function call(limit, ip) {
+      const res = {
+        headers: {},
+        statusCode: null,
+        setHeader(name, value) { this.headers[name] = value; },
+        status(code) { this.statusCode = code; return this; },
+        json(body) { this.body = body; return this; },
+      };
+      let passed = false;
+      limit({ ip, socket: { remoteAddress: ip }, headers: {} }, res, () => { passed = true; });
+      return passed ? 'next' : res;
+    }
+
+    it('admits as many requests from one address as the limit allows in a window, and answers the next 429', () => {
+      const limit = limitRate(3, 60000, 'Too many');
+      expect([1, 2, 3].map(() => call(limit, '203.0.113.1'))).to.deep.equal(['next', 'next', 'next']);
+      const refused = call(limit, '203.0.113.1');
+      expect(refused.statusCode).to.equal(429);
+      expect(refused.body.data.message).to.equal('Too many');
+      expect(refused.headers['Retry-After']).to.equal('60');
+    });
+
+    it('counts each address alone', () => {
+      const limit = limitRate(1, 60000, 'Too many');
+      expect(call(limit, '203.0.113.1')).to.equal('next');
+      expect(call(limit, '203.0.113.2')).to.equal('next');
+      expect(call(limit, '203.0.113.1').statusCode).to.equal(429);
+    });
+
+    it('admits an address again once the window that started with its first request has passed', () => {
+      const limit = limitRate(1, 60000, 'Too many');
+      expect(call(limit, '203.0.113.1')).to.equal('next');
+      clock.tick(30000);
+      const refused = call(limit, '203.0.113.1');
+      expect(refused.statusCode, 'a refused request restarted the window').to.equal(429);
+      expect(refused.headers['Retry-After']).to.equal('30');
+      clock.tick(30001);
+      expect(call(limit, '203.0.113.1')).to.equal('next');
     });
   });
 

@@ -76,6 +76,7 @@ module.exports = {
         activeLoginPhrases: 'activeloginphrases',
         activeSignatures: 'activesignatures',
         loginSignatures: 'loginsignatures',
+        sessionReplay: 'sessionreplay',
         geolocation: 'geolocation',
         policyDocuments: 'policydocuments', // last-known-good network policy documents, so an unreachable source does not drop enforcement
         benchmark: 'benchmark',
@@ -102,6 +103,7 @@ module.exports = {
         appsInformation: 'zelappsinformation',
         appsRuntimeState: 'zelappsruntimestate',
         appsPlacements: 'zelappsplacements',
+        appsInstructionsApplied: 'zelappsinstructionsapplied',
       },
     },
     appsglobal: {
@@ -118,6 +120,8 @@ module.exports = {
         appStateEvents: 'appstateevents',
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts',
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts',
+        sessionRevocations: 'sessionrevocations',
+        appInstructions: 'appinstructions',
       },
     },
     chainparams: {
@@ -168,6 +172,9 @@ module.exports = {
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
   minimumFluxOSAllowedVersion: '8.0.0',
+  sessionGrantsFrom: '8.28.0',
+  appNeighboursFrom: '8.28.0',
+  sessionRevocationsFromHeight: 2000000,
   minimumNodeJsAllowedVersion: '24.14.1',
   minimumSyncthingAllowedVersion: '1.27.6',
   minimumDockerAllowedVersion: '28.1.1',
@@ -318,9 +325,23 @@ module.exports = {
     appSyncDegradedThreshold: 4,
     appSyncMinCompletions: 3,
     appSyncMinPeerUptime: 7500,
-    appSyncFallbackMinutes: 125,
+    appSyncListenMinutes: {
+      apptemp: 60,
+      apprunning: 125,
+      appinstalling: 15,
+      apperrors: 1440,
+    },
     installation: {
       delay: 120, // in seconds
+    },
+    appTurns: {
+      sharePercent: 10,
+      budget: 1,
+      stopAt: 2,
+      slotMsPerComponent: 30 * 1000,
+      switchMsPerComponent: 20 * 1000,
+      quietMs: 60 * 1000,
+      inPlaceShrinkMs: 60 * 60 * 1000,
     },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week

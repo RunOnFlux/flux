@@ -3,12 +3,17 @@
 // before it acts on one, whether it arrived alone or in a sync answer.
 
 const config = require('config');
-const { APP_NAME_REGEX, MAX_APP_NAME_LENGTH } = require('./appConstants');
+const {
+  APP_NAME_REGEX, MAX_APP_NAME_LENGTH, MAX_COMPONENT_NAME_LENGTH, MAX_APP_COMPONENTS,
+} = require('./appConstants');
 const { parseSocketAddress } = require('./socketAddressUtils');
 
 // The fields of the fixed-size broadcasts, an address, an app name and a time, come
 // to under 200 bytes.
 const FIXED_SIZE_MAX_BYTES = 1024;
+// An app instruction with a delegate's delegation: two signed lines of a few hundred
+// bytes each and their signatures.
+const INSTRUCTION_MAX_BYTES = 4096;
 const MAX_APPS_PER_NODE = config.fluxapps.maxAppsPerNode;
 
 const isText = (value) => typeof value === 'string' && value.length > 0;
@@ -29,16 +34,30 @@ function hasExactly(data, fields) {
 
 const APP_RUNNING_FIELDS = ['type', 'version', 'apps', 'ip', 'broadcastedAt', 'osUptime', 'staticIp'];
 const APP_RUNNING_ENTRY_FIELDS = ['name', 'hash', 'runningSince'];
+// What a node reports of the app instructions it follows (appInstructions), each
+// present only when it says something: the date of the newest instruction it has
+// applied, the date of a change made on the node itself that it follows instead, and
+// the components its owner has stopped there.
+const APP_RUNNING_INSTRUCTION_FIELDS = Object.freeze({
+  instructionsApplied: (value) => Number.isSafeInteger(value) && value > 0,
+  instructionsOverridden: (value) => Number.isSafeInteger(value) && value > 0,
+  ownerStopped: (value) => Array.isArray(value) && value.length > 0 && value.length <= MAX_APP_COMPONENTS
+    && new Set(value).size === value.length
+    && value.every((component) => typeof component === 'string' && component.length <= MAX_COMPONENT_NAME_LENGTH && APP_NAME_REGEX.test(component)),
+});
 
 /**
- * Whether an app a running message names is exactly an app's name, its
- * specification's hash and when its node took it.
+ * Whether an app a running message names is an app's name, its specification's
+ * hash and when its node took it, and at most what the node reports of the app's
+ * instructions.
  * @param {*} entry
  * @returns {boolean}
  */
 function isAppRunningEntry(entry) {
-  return entry !== null && typeof entry === 'object' && !Array.isArray(entry)
-    && hasExactly(entry, APP_RUNNING_ENTRY_FIELDS)
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const reported = Object.keys(entry).filter((field) => !APP_RUNNING_ENTRY_FIELDS.includes(field));
+  return APP_RUNNING_ENTRY_FIELDS.every((field) => Object.hasOwn(entry, field))
+    && reported.every((field) => Object.hasOwn(APP_RUNNING_INSTRUCTION_FIELDS, field) && APP_RUNNING_INSTRUCTION_FIELDS[field](entry[field]))
     && isAppName(entry.name) && isSpecHash(entry.hash) && isIsoTime(entry.runningSince);
 }
 
@@ -89,6 +108,18 @@ const SHAPES = Object.freeze({
   fluxappremoved: appRemovedShape,
   fluxnodesigterm: fixedSize((data) => isText(data.ip)),
   fluxipchanged: fixedSize((data) => isText(data.oldIP) && isText(data.newIP)),
+  // A session revocation: a wallet-signed line and its signature (sessionGrants/sessionRevocations.js).
+  fluxsessionrevoke: fixedSize((data) => data.version === 1
+    && hasExactly(data, ['type', 'version', 'line', 'sig', 'broadcastedAt'])
+    && isText(data.line) && isText(data.sig)),
+  // An app instruction: a wallet-signed line and its signature, and a delegate's
+  // delegation and its signature (appInstructions/appInstructions.js).
+  fluxappinstruction: (data) => data.version === 1
+    && (hasExactly(data, ['type', 'version', 'line', 'sig', 'broadcastedAt'])
+      || (hasExactly(data, ['type', 'version', 'line', 'sig', 'delegation', 'delegation-sig', 'broadcastedAt'])
+        && isText(data.delegation) && isText(data['delegation-sig'])))
+    && isText(data.line) && isText(data.sig)
+    && JSON.stringify(data).length <= INSTRUCTION_MAX_BYTES,
 });
 
 /**

@@ -1,7 +1,6 @@
 const sinon = require('sinon');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const daemonServiceControlRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceControlRpcs');
 
 const generateResponse = () => {
@@ -65,7 +64,6 @@ describe('daemonServiceControlRpcs tests', () => {
 
   describe('getInfo tests', () => {
     let daemonServiceUtilsStub;
-    let verifyPrivilegeStub;
 
     beforeEach(() => {
       daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall').returns({
@@ -74,7 +72,6 @@ describe('daemonServiceControlRpcs tests', () => {
           balance: '1234',
         },
       });
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
     });
 
     afterEach(() => {
@@ -95,7 +92,6 @@ describe('daemonServiceControlRpcs tests', () => {
     });
 
     it('should trigger rpc, response passed, user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
       const req = {};
       const expectedResult = {
         data: {
@@ -110,98 +106,6 @@ describe('daemonServiceControlRpcs tests', () => {
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
       sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getInfo');
     });
-
-    it('should trigger rpc, response passed, user is an admin', async () => {
-      verifyPrivilegeStub.returns(true);
-      const req = {};
-      const expectedResult = {
-        data: {
-          test: 'test1',
-          balance: '1234',
-        },
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceControlRpcs.getInfo(req, res);
-
-      expect(result).to.equal(`Response: ${expectedResult}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getInfo');
-    });
   });
 
-  describe('stop tests', () => {
-    let daemonServiceUtilsStub;
-    let verifyPrivilegeStub;
-
-    beforeEach(() => {
-      daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
-    });
-
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should throw error if user is unauthorized, no response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceControlRpcs.stop();
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
-    it('should throw error if user is unauthorized, response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceControlRpcs.stop(res);
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
-    it('should trigger rpc, no response passed', async () => {
-      verifyPrivilegeStub.returns(true);
-      daemonServiceUtilsStub.returns('success');
-
-      const expectedResponse = 'success';
-
-      const result = await daemonServiceControlRpcs.stop();
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'stop');
-    });
-
-    it('should trigger rpc, response passed', async () => {
-      verifyPrivilegeStub.returns(true);
-      daemonServiceUtilsStub.returns('success');
-
-      const expectedResponse = 'success';
-      const res = generateResponse();
-
-      const result = await daemonServiceControlRpcs.stop(undefined, res);
-
-      expect(result).to.equal(`Response: ${expectedResponse}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'stop');
-    });
-  });
 });

@@ -316,14 +316,6 @@ function drained() {
 }
 
 /**
- * Whether anything is known to be waiting to be checked.
- * @returns {boolean}
- */
-function isEmpty() {
-  return !backlog;
-}
-
-/**
  * Pick up what a previous run held, and check as soon as the registry is ready.
  * @param {function({message: object, from: string}, (boolean|Error)): void} relayMessage
  * Told what a gossiped message's check came to.
@@ -351,7 +343,6 @@ async function stop() {
 module.exports = {
   drained,
   hold,
-  isEmpty,
   isPaidAndMissing,
   rowKey,
   start,

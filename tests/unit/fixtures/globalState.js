@@ -1,5 +1,6 @@
 const globalState = require('../../../ZelBack/src/services/utils/globalState');
 const operationRegistry = require('../../../ZelBack/src/services/utils/operationRegistry');
+const { STREAMS } = require('../../../ZelBack/src/services/utils/syncStreams');
 
 /**
  * The real globalState, reset.
@@ -45,6 +46,7 @@ function resetGlobalState() {
     }
   }
   operationRegistry.clear();
+  STREAMS.forEach((stream) => globalState.syncStream(stream).close('reset'));
   // The local database answers and the app database is not yet synced: a node
   // whose mongo is up, before its first sync.
   globalState.appMessagesWritten.open('reset');
@@ -54,4 +56,14 @@ function resetGlobalState() {
   return globalState;
 }
 
-module.exports = { globalState, resetGlobalState };
+/**
+ * Opens or closes the gate of one app-state sync stream.
+ * @param {string} stream utils/syncStreams name
+ * @param {boolean} held Whether this node holds all of it.
+ */
+function holdStream(stream, held) {
+  if (held) globalState.syncStream(stream).open('test');
+  else globalState.syncStream(stream).close('test');
+}
+
+module.exports = { globalState, holdStream, resetGlobalState };

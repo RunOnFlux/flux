@@ -5,7 +5,9 @@ const cacheGroups = require('./cacheGroups');
 
 const messageHelper = require('../messageHelper');
 const dbHelper = require('../dbHelper');
+const networkStateService = require('../networkStateService');
 const globalState = require('./globalState');
+const TTLCache = require('@isaacs/ttlcache');
 const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
@@ -248,26 +250,43 @@ function requireRegistryReady(req, res, next) {
 }
 
 /**
- * Refuse a read of where applications run, install or fail before this node's
- * view of that is complete.
+ * Refuse a call that needs the deterministic node list before this node has it.
  *
- * Locations are what other nodes have announced to this one. After a restart
- * the store holds whatever outlived the outage until the orchestrator's state
- * sync has heard the network, and an answer drawn from it reads the same as one
- * from a node that knows.
- *
- * Keyed on appStateAuthoritative, the orchestrator's verdict on that store.
- * Named separately from the registry guard: the two stores are filled by
- * different syncs and come up at different times.
+ * Identifying a Flux node caller reads the list, and its accessors wait for it to
+ * arrive. A peer asks on its own monitor pass and reads a request held open past its
+ * timeout as this node being gone, so it is told now that this node is starting.
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
  * @returns {*} next(), or a 503 carrying a Retry-After
  */
-function requireAppStateReady(req, res, next) {
-  if (globalState.appStateAuthoritative) return next();
-  return serviceUnavailable(res, 'Node has not yet synchronised application locations', BOOT_RETRY_AFTER_SECONDS);
+function requireNetworkState(req, res, next) {
+  if (networkStateService.isReady()) return next();
+  return serviceUnavailable(res, 'Network state is not ready', BOOT_RETRY_AFTER_SECONDS);
 }
+
+/**
+ * A guard refusing a read of one app-state stream before this node holds all of it.
+ *
+ * Where applications run, install or failed is what other nodes have announced
+ * to this one. After a restart the store holds whatever outlived the outage
+ * until the stream is synced or heard for its lifetime, and an answer drawn
+ * from it reads the same as one from a node that knows.
+ * @param {string} stream utils/syncStreams name
+ * @param {string} refusal The 503's message
+ * @returns {function(object, object, Function): *} next(), or a 503 carrying a Retry-After
+ */
+function requireSyncStream(stream, refusal) {
+  return function requireSyncStreamComplete(req, res, next) {
+    if (globalState.syncStream(stream).ready) return next();
+    return serviceUnavailable(res, refusal, BOOT_RETRY_AFTER_SECONDS);
+  };
+}
+
+const requireLocationsReady = requireSyncStream('apprunning', 'Node has not yet synchronised application locations');
+const requireInstallingLocationsReady = requireSyncStream('appinstalling', 'Node has not yet synchronised application installing locations');
+const requireInstallErrorsReady = requireSyncStream('apperrors', 'Node has not yet synchronised application install errors');
+const requireInstructionsReady = requireSyncStream('appinstructions', 'Node has not yet synchronised application instructions');
 
 /**
  * Whether `error` says the daemon cannot answer yet: it is still loading
@@ -414,6 +433,36 @@ function limitConcurrent(maxConcurrent, busyMessage, { limited = everyRequest, p
   };
 }
 
+// The callers a rate limit remembers at once. Past it, the caller whose window
+// ends soonest is forgotten first.
+const RATE_LIMIT_CALLERS = 10000;
+
+/**
+ * Admit at most `limit` of a route's requests from one caller address in each
+ * window of `windowMs`, the address read as resolveClientIp reads it, and answer
+ * any more 429 with a Retry-After for what is left of that caller's window. A
+ * caller's window starts at its first request.
+ * @param {number} limit
+ * @param {number} windowMs
+ * @param {string} message what a caller turned away is told
+ * @returns {Function} express middleware
+ */
+function limitRate(limit, windowMs, message) {
+  const counts = new TTLCache({ max: RATE_LIMIT_CALLERS, ttl: windowMs });
+
+  // Named for what the route table shows, as limitConcurrent is.
+  return function limitRate(req, res, next) {
+    const { ip: caller } = resolveClientIp(callerAddress(req), req.headers);
+    const count = counts.get(caller) ?? 0;
+    if (count >= limit) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(counts.getRemainingTTL(caller) / 1000))));
+      return res.status(429).json(messageHelper.createErrorMessage(message, 'TooManyRequests', 429));
+    }
+    counts.set(caller, count + 1, { noUpdateTTL: count > 0 });
+    return next();
+  };
+}
+
 /**
  * Hand a route handler's promise to express.
  *
@@ -529,11 +578,16 @@ module.exports = {
   cache,
   isDaemonUnavailable,
   limitConcurrent,
+  limitRate,
   rejectQueryParameters,
-  requireAppStateReady,
   requireBootSettled,
   requireDatabase,
   requireDatabaseFirst,
+  requireInstallErrorsReady,
+  requireInstallingLocationsReady,
+  requireLocationsReady,
+  requireInstructionsReady,
+  requireNetworkState,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
