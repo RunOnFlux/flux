@@ -64,6 +64,7 @@ const AnswerPurpose = Object.freeze({
   UPDATE_STATE: 'fluxnodeUpdateState',
   HOLDER_ENTRIES: 'fluxnodeHolderEntries',
   APP_NEIGHBOUR: 'fluxnodeAppNeighbour',
+  FOLDER_GENERATION: 'fluxnodeFolderGeneration',
 });
 
 /**

@@ -30,7 +30,10 @@ const { AsyncGate } = require('../utils/asyncGate');
 //
 // {
 //   name, placedAt: Date, leaving: null | { since: Date, reason },
-//   update: { switchingFrom: null | hash, doing: null | 'switching' | 'shrinking' }, updatedAt,
+//   update: { switchingFrom: null | hash, doing: null | 'switching' | 'shrinking' },
+//   fenced: null | { since: Date },
+//   generation: null | { n, by, members: [socket address], opening? }, resetIn: null | { n, by },
+//   updatedAt,
 //   components: {
 //     <name>: {
 //       identifier,
@@ -1389,6 +1392,147 @@ async function leavingApps() {
 }
 
 /**
+ * Marks that this node fenced the app's g: components: it lost its peer set while
+ * running them, and holds them stopped with their folders paused until it can
+ * tell whether another holder took them over. Outlives a FluxOS restart, so a
+ * node still cut off does not start them again. A marked app keeps its time.
+ * Rejects when the write fails.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function setFenced(name) {
+  await upsertApp(name, [{
+    $set: {
+      name,
+      updatedAt: Date.now(),
+      fenced: { $ifNull: ['$fenced', { since: '$$NOW' }] },
+    },
+  }]);
+}
+
+/**
+ * Ends the app's fence: its folders no longer hold anything another holder could
+ * be given in place of its own.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function clearFenced(name) {
+  await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name },
+    { $set: { fenced: null, updatedAt: Date.now() } },
+  );
+}
+
+/**
+ * The app's fence, or null. Rejects when the read fails: an unread fence is not
+ * an absent one.
+ * @param {string} name App name.
+ * @returns {Promise<{since: Date}|null>}
+ */
+async function fencedOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, fenced: 1 } });
+  return doc?.fenced || null;
+}
+
+/**
+ * Whether the app a component belongs to is fenced. Rejects when the read fails.
+ * @param {string} identifier
+ * @returns {Promise<boolean>}
+ */
+async function isFenced(identifier) {
+  return (await fencedOf(locate(identifier).app)) !== null;
+}
+
+/**
+ * The generation of the app's g: folders this node holds, or null: the holders it
+ * shares the folders with (folderGeneration). Rejects when the read fails: an
+ * unread generation is not an absent one.
+ * @param {string} name App name.
+ * @returns {Promise<{n: number, by: string, members: string[]}|null>}
+ */
+async function generationOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, generation: 1 } });
+  return doc?.generation ?? null;
+}
+
+/**
+ * Records the generation of the app's g: folders this node holds, or none.
+ * `opening` is kept while this node, having opened it, has not started on it.
+ * Rejects when the write fails.
+ * @param {string} name App name.
+ * @param {{n: number, by: string, members: string[], opening?: object}|null} generation
+ * @returns {Promise<void>}
+ */
+async function setGeneration(name, generation) {
+  const stored = generation ? {
+    n: generation.n, by: generation.by, members: [...generation.members], ...(generation.opening ? { opening: generation.opening } : {}),
+  } : null;
+  await upsertApp(name, { $set: { name, updatedAt: Date.now(), generation: stored } });
+}
+
+/**
+ * Records that this node, outside the given generation of the app's g: folders and
+ * running none of its g: components, is ready to be admitted to it: its copy is
+ * kept until it enters, and emptied then (folderGeneration).
+ * @param {string} name App name.
+ * @param {{n: number, by: string}|null} generation
+ * @returns {Promise<void>}
+ */
+async function recordReady(name, generation) {
+  await upsertApp(name, { $set: { name, updatedAt: Date.now(), readyIn: generation ? { n: generation.n, by: generation.by } : null } });
+}
+
+/**
+ * The generation this node is ready to be admitted to, or null. Rejects when the
+ * read fails.
+ * @param {string} name App name.
+ * @returns {Promise<{n: number, by: string}|null>}
+ */
+async function readyGenerationOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, readyIn: 1 } });
+  return doc?.readyIn ?? null;
+}
+
+/**
+ * Per app, the generation of its g: folders this node holds - its number, its
+ * opener, its members, and the generation it was opened from while its opener has
+ * not started on it - and the one this node is ready to be admitted to:
+ * { generation: { name: {n, by, members, opening?: {previous}} }, ready: { name: {n, by} } }.
+ * @returns {Promise<{generation: object, ready: object}>}
+ */
+async function generationAnswers() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { $or: [{ generation: { $type: 'object' } }, { readyIn: { $type: 'object' } }] },
+    { projection: { _id: 0, name: 1, generation: 1, readyIn: 1 } },
+  );
+  const generation = {};
+  const ready = {};
+  docs.forEach((doc) => {
+    if (doc.generation) generation[doc.name] = answeredGeneration(doc.generation);
+    if (doc.readyIn) ready[doc.name] = { n: doc.readyIn.n, by: doc.readyIn.by };
+  });
+  return { generation, ready };
+}
+
+/**
+ * A stored generation as another holder is told it.
+ * @param {{n: number, by: string, members: string[], opening?: {previous: object|null}}} generation
+ * @returns {{n: number, by: string, members: string[], opening?: {previous: object|null}}}
+ */
+function answeredGeneration(generation) {
+  return {
+    n: generation.n,
+    by: generation.by,
+    members: [...(generation.members ?? [])],
+    ...(generation.opening ? { opening: { previous: generation.opening.previous ?? null } } : {}),
+  };
+}
+
+/**
  * Moves each per-component document of the earlier layout onto its app's
  * document, and the earlier placement records with them.
  *
@@ -1616,6 +1760,15 @@ module.exports = {
   leavingOf,
   leavingApps,
   LeavingReason,
+  setFenced,
+  clearFenced,
+  fencedOf,
+  isFenced,
+  generationOf,
+  setGeneration,
+  recordReady,
+  readyGenerationOf,
+  generationAnswers,
   FIELD_PATHS,
   BACKOFF_DELAYS_MS,
   STABLE_RUN_MS,
