@@ -278,7 +278,7 @@ function requireNetworkState(req, res, next) {
  */
 function requireSyncStream(stream, refusal) {
   return function requireSyncStreamComplete(req, res, next) {
-    if (globalState.isSyncStreamComplete(stream)) return next();
+    if (globalState.syncStream(stream).ready) return next();
     return serviceUnavailable(res, refusal, BOOT_RETRY_AFTER_SECONDS);
   };
 }

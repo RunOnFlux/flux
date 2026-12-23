@@ -35,13 +35,13 @@ describe('grant-authenticated socket.io connections', () => {
     sinon.stub(sessionStores, 'revocationCutoff').resolves(null);
     sinon.stub(sessionStores, 'isDelegationRevoked').resolves(false);
     sinon.stub(sessionLog, 'logStart').resolves(0);
-    globalState.setSyncStreamComplete('sessionrevocations', true);
+    globalState.syncStream('sessionrevocations').open('test');
   });
 
   afterEach(() => {
     sockets.forEach((socket) => socket.emitDisconnect());
     sinon.restore();
-    globalState.setSyncStreamComplete('sessionrevocations', false);
+    globalState.syncStream('sessionrevocations').close('test');
   });
 
   // A handshake as socket.io hands it to a namespace's middleware.
@@ -103,7 +103,7 @@ describe('grant-authenticated socket.io connections', () => {
   });
 
   it('refuses a grant while this node does not hold the revocation log', async () => {
-    globalState.setSyncStreamComplete('sessionrevocations', false);
+    globalState.syncStream('sessionrevocations').close('test');
     const error = await connect(socketWith(await handshake()));
     expect(error.message).to.equal('Node is not yet ready to accept session grants');
   });

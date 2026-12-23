@@ -103,7 +103,7 @@ async function recordInstruction(given, { posted = false } = {}) {
   if (!parsed) return { outcome: 'refused', message: 'Not an app instruction line' };
   const app = await registeredApp(parsed.fields.app);
   if (!app) return { outcome: 'refused', message: `This node holds no registered app ${parsed.fields.app}` };
-  if (signed.delegation !== undefined && !globalState.isSyncStreamComplete('sessionrevocations')) {
+  if (signed.delegation !== undefined && !globalState.syncStream('sessionrevocations').ready) {
     return { outcome: 'unready', message: 'This node does not yet hold every session revocation' };
   }
   const verified = await verifyAppInstruction(signed, {

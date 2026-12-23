@@ -137,9 +137,9 @@ describe('AppSyncOrchestrator', () => {
 
   const LISTENING = ['apptemp', 'apprunning', 'appinstalling', 'apperrors'];
   const STREAMS = [...LISTENING, 'sessionrevocations', 'appinstructions'];
-  const everyStreamComplete = () => STREAMS.every((stream) => globalStateStub.isSyncStreamComplete(stream));
-  const everyListeningStreamComplete = () => LISTENING.every((stream) => globalStateStub.isSyncStreamComplete(stream));
-  const anyStreamComplete = () => STREAMS.some((stream) => globalStateStub.isSyncStreamComplete(stream));
+  const everyStreamComplete = () => STREAMS.every((stream) => globalStateStub.syncStream(stream).ready);
+  const everyListeningStreamComplete = () => LISTENING.every((stream) => globalStateStub.syncStream(stream).ready);
+  const anyStreamComplete = () => STREAMS.some((stream) => globalStateStub.syncStream(stream).ready);
   // The same listening time for every stream.
   const listenEvery = (minutes) => ({
     appSyncListenMinutes: Object.fromEntries(LISTENING.map((stream) => [stream, minutes])),
@@ -197,7 +197,7 @@ describe('AppSyncOrchestrator', () => {
       '../../lib/log': logStub,
       '../dbHelper': dbHelperStub,
       './appHashSyncService': { syncMissingHashes: syncMissingHashesStub, hashesDue: hashesDueStub, getMissingHashes: getMissingHashesStub, resetHashSyncForUpgrade: resetHashSyncForUpgradeStub },
-      './tempMessageHold': { drained: sinon.stub().resolves(), isEmpty: sinon.stub().returns(true) },
+      './tempMessageHold': { drained: sinon.stub().resolves() },
       './heldAppMessages': {
         onDropped: (listener) => {
           droppedListeners.push(listener);
@@ -961,8 +961,8 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state, 'a peer was credited after its request had ended').to.equal(STATES.SYNCING);
-      expect(globalStateStub.isSyncStreamComplete('apprunning'), 'apprunning counted the ended request').to.equal(false);
-      expect(globalStateStub.isSyncStreamComplete('appinstalling'), 'a failure on apprunning held back appinstalling').to.equal(true);
+      expect(globalStateStub.syncStream('apprunning').ready, 'apprunning counted the ended request').to.equal(false);
+      expect(globalStateStub.syncStream('appinstalling').ready, 'a failure on apprunning held back appinstalling').to.equal(true);
     });
 
     it('a canary: the same completions with every request open complete the sync', async () => {
@@ -996,7 +996,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(STATES.READY);
-      expect(globalStateStub.isSyncStreamComplete('apperrors')).to.equal(false);
+      expect(globalStateStub.syncStream('apperrors').ready).to.equal(false);
       expect(orchestrator.syncAttempt(), 'the attempt ended with apperrors still short').to.equal('open');
     });
 
@@ -1042,7 +1042,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
       return { mod, orchestrator };
     }
-    const holds = () => globalStateStub.isSyncStreamComplete('sessionrevocations');
+    const holds = () => globalStateStub.syncStream('sessionrevocations').ready;
 
     it('is held once a confirmed node with its peers sees a tip below the height', async () => {
       await nodeAt();
@@ -1050,7 +1050,7 @@ describe('AppSyncOrchestrator', () => {
       blockEmitter.emit('blocksProcessed', FROM - 1);
       await clock.tickAsync(0);
       expect(holds()).to.equal(true);
-      expect(globalStateStub.isSyncStreamComplete('appinstructions'), 'the instructions, also empty below the height, were not held').to.equal(true);
+      expect(globalStateStub.syncStream('appinstructions').ready, 'the instructions, also empty below the height, were not held').to.equal(true);
       blockEmitter.emit('blocksProcessed', FROM + 5);
       await clock.tickAsync(0);
       expect(holds(), 'the log was let go as the chain passed the height').to.equal(true);
@@ -1100,7 +1100,7 @@ describe('AppSyncOrchestrator', () => {
       peersUp();
       await clock.tickAsync(0);
       expect(holds()).to.equal(true);
-      expect(globalStateStub.isSyncStreamComplete('appinstructions')).to.equal(true);
+      expect(globalStateStub.syncStream('appinstructions').ready).to.equal(true);
     });
 
     it('is not held when the peer set comes up on a network whose log has a height, until a tip below it', async () => {
@@ -1395,7 +1395,7 @@ describe('AppSyncOrchestrator', () => {
       completeAllTypes(3, ['appinstalling']);
       await clock.tickAsync(0);
 
-      expect(STREAMS.filter((stream) => globalStateStub.isSyncStreamComplete(stream))).to.deep.equal(['appinstalling']);
+      expect(STREAMS.filter((stream) => globalStateStub.syncStream(stream).ready)).to.deep.equal(['appinstalling']);
     });
 
     it('goes false again when the peers go and the sync is reset', async () => {
@@ -1487,7 +1487,7 @@ describe('AppSyncOrchestrator', () => {
         completeAllTypes(3, ['appinstructions']);
         await clock.tickAsync(0);
         expect(authorityHolds()).to.equal(STREAMS.length);
-        expect(globalStateStub.isSyncStreamComplete('appinstructions'), 'authoritative while held').to.equal(false);
+        expect(globalStateStub.syncStream('appinstructions').ready, 'authoritative while held').to.equal(false);
 
         release();
         await clock.tickAsync(0);
@@ -1682,7 +1682,8 @@ describe('AppSyncOrchestrator', () => {
     });
 
     it('completes apptemp by listening only once what is held has been checked', async () => {
-      proxyquireMap['./tempMessageHold'].isEmpty = sinon.stub().returns(false);
+      let checked;
+      proxyquireMap['./tempMessageHold'].drained = sinon.stub().returns(new Promise((resolve) => { checked = resolve; }));
       const mod = loadWithConfig(listenEvery(2));
       getEligibleSyncPeersStub = sinon.stub().returns([]);
       const orchestrator = new mod.AppSyncOrchestrator({
@@ -1697,15 +1698,51 @@ describe('AppSyncOrchestrator', () => {
       for (let i = 1; i <= 4; i += 1) blockEmitter.emit('blocksProcessed', 2555000 + i);
       await clock.tickAsync(0);
       expect(orchestrator.state, 'ready with messages unchecked').to.not.equal(mod.STATES.READY);
-      expect(globalStateStub.isSyncStreamComplete('apptemp'), 'apptemp complete with messages unchecked').to.equal(false);
-      expect(globalStateStub.isSyncStreamComplete('apprunning'), 'the held messages held back apprunning').to.equal(true);
+      expect(globalStateStub.syncStream('apptemp').ready, 'apptemp complete with messages unchecked').to.equal(false);
+      expect(globalStateStub.syncStream('apprunning').ready, 'the held messages held back apprunning').to.equal(true);
 
-      proxyquireMap['./tempMessageHold'].isEmpty.returns(true);
-      blockEmitter.emit('blocksProcessed', 2555005);
+      checked();
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(mod.STATES.READY);
       expect(everyListeningStreamComplete()).to.equal(true);
+    });
+
+    it('leaves apptemp closed when the peers go while what is held is being checked', async () => {
+      let checked;
+      proxyquireMap['./tempMessageHold'].drained = sinon.stub().returns(new Promise((resolve) => { checked = resolve; }));
+      const mod = loadWithConfig(listenEvery(2));
+      const orchestrator = new mod.AppSyncOrchestrator({ blockEmitter, ...makePeerOptions() });
+      orchestrator.onMessageCapabilityChange(true);
+      await orchestrator.start(defaultBootContext);
+      peersUp();
+      for (let i = 0; i <= 4; i += 1) blockEmitter.emit('blocksProcessed', 2555000 + i);
+      await clock.tickAsync(0);
+      expect(globalStateStub.syncStream('apprunning').ready, 'fixture: the listening time was not reached').to.equal(true);
+
+      peerEmitter.emit('peersBelowThreshold', 2);
+      checked();
+      await clock.tickAsync(0);
+
+      expect(LISTENING.filter((stream) => globalStateStub.syncStream(stream).ready)).to.deep.equal([]);
+    });
+
+    it('tells a stream\'s subscribers once when it is held and once when the peers go, and why', async () => {
+      const mod = loadWithConfig(listenEvery(2));
+      const orchestrator = new mod.AppSyncOrchestrator({ blockEmitter, ...makePeerOptions() });
+      orchestrator.onMessageCapabilityChange(true);
+      await orchestrator.start(defaultBootContext);
+      const edges = [];
+      const unsubscribe = globalStateStub.syncStream('apprunning').onChange((held, why) => edges.push([held, why]));
+      peersUp();
+      for (let i = 0; i <= 8; i += 1) blockEmitter.emit('blocksProcessed', 2555000 + i);
+      await clock.tickAsync(0);
+
+      peerEmitter.emit('peersBelowThreshold', 2);
+      await clock.tickAsync(0);
+      unsubscribe();
+
+      expect(edges).to.deep.equal([[true, 'heard for 2 minutes'], [false, 'The peer set was lost: degraded, spawner paused']]);
     });
   });
 
@@ -1726,7 +1763,7 @@ describe('AppSyncOrchestrator', () => {
       for (let i = 0; i < count; i += 1) blockEmitter.emit('blocksProcessed', from + i);
       await clock.tickAsync(0);
     }
-    const complete = () => LISTENING.filter((stream) => globalStateStub.isSyncStreamComplete(stream));
+    const complete = () => LISTENING.filter((stream) => globalStateStub.syncStream(stream).ready);
 
     it('completes each stream when it has been heard for its own minutes', async () => {
       await listeningNode({
@@ -1741,7 +1778,7 @@ describe('AppSyncOrchestrator', () => {
       expect(complete()).to.deep.equal(['apptemp', 'apprunning', 'appinstalling']);
       await driveBlocks(2555006, 2);
       expect(complete()).to.deep.equal(LISTENING);
-      expect(globalStateStub.isSyncStreamComplete('sessionrevocations'), 'the session log was held by listening').to.equal(false);
+      expect(globalStateStub.syncStream('sessionrevocations').ready, 'the session log was held by listening').to.equal(false);
     });
 
     it('is ready once the spawner\'s streams are heard, with apperrors still short', async () => {
@@ -1752,7 +1789,7 @@ describe('AppSyncOrchestrator', () => {
       await driveBlocks(2555000, 4);
 
       expect(orchestrator.state).to.equal(mod.STATES.READY);
-      expect(globalStateStub.isSyncStreamComplete('apperrors')).to.equal(false);
+      expect(globalStateStub.syncStream('apperrors').ready).to.equal(false);
     });
 
     it('a canary: is not ready while a spawner stream is still short', async () => {
@@ -2298,7 +2335,7 @@ describe('AppSyncOrchestrator', () => {
         const said = () => logStub.info.getCalls().map((c) => String(c.args[0])).join();
         expect(logStub.warn.getCalls().map((c) => String(c.args[0])).join(), 'the budget ended a sync already answered').to.not.include('Sync timeout');
         expect(said(), 'complete before what it brought was checked').to.not.include('All state syncs complete');
-        expect(globalStateStub.isSyncStreamComplete('apptemp'), 'apptemp complete with messages unchecked').to.equal(false);
+        expect(globalStateStub.syncStream('apptemp').ready, 'apptemp complete with messages unchecked').to.equal(false);
 
         drained();
         await clock.tickAsync(0);

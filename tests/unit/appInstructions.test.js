@@ -45,7 +45,7 @@ describe('app instructions', () => {
     registry = { MyApp: { name: 'MyApp', owner: owner.address } };
     sinon.stub(sessionAuth, 'grantsSwitchedOn').returns(true);
     sinon.stub(sessionLog, 'logStart').resolves(0);
-    sinon.stub(globalState, 'isSyncStreamComplete').returns(true);
+    globalState.syncStream('sessionrevocations').open('test');
     sinon.stub(sessionStores, 'isDelegationRevoked').resolves(false);
     sinon.stub(sessionStores, 'delegationRevokedAt').resolves(null);
     sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
@@ -119,11 +119,11 @@ describe('app instructions', () => {
 
     it('records a delegate\'s instruction with its delegation, once this node holds every session revocation', async () => {
       const signed = delegated();
-      globalState.isSyncStreamComplete.withArgs('sessionrevocations').returns(false);
+      globalState.syncStream('sessionrevocations').close('test');
       expect((await appInstructions.recordInstruction(signed)).outcome).to.equal('unready');
       sinon.assert.notCalled(appInstructionStore.recordInstruction);
 
-      globalState.isSyncStreamComplete.withArgs('sessionrevocations').returns(true);
+      globalState.syncStream('sessionrevocations').open('test');
       expect(await appInstructions.recordInstruction(signed)).to.deep.equal({ outcome: 'recorded' });
       const [verified, kept] = appInstructionStore.recordInstruction.firstCall.args;
       expect(verified.role).to.equal('delegate');

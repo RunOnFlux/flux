@@ -166,7 +166,11 @@ describe('session revocations', () => {
 
   describe('GET /session/revocation/:fluxid', () => {
     beforeEach(() => {
-      sinon.stub(globalState, 'isSyncStreamComplete').withArgs('sessionrevocations').returns(true);
+      globalState.syncStream('sessionrevocations').open('test');
+    });
+
+    afterEach(() => {
+      globalState.syncStream('sessionrevocations').close('test');
     });
 
     it('answers the latest grant revocation this node holds for the Flux ID, line and signature', async () => {
@@ -185,7 +189,7 @@ describe('session revocations', () => {
     });
 
     it('answers 503 while this node is still taking revocations from its peers, and reads nothing', async () => {
-      globalState.isSyncStreamComplete.withArgs('sessionrevocations').returns(false);
+      globalState.syncStream('sessionrevocations').close('test');
       sinon.stub(sessionStores, 'grantRevocation').resolves(null);
       const res = response();
       await sessionRevocations.getGrantRevocation({ params: { fluxid: owner.address } }, res);

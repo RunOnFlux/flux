@@ -139,7 +139,7 @@ async function postRevocation(req, res) {
  */
 async function getGrantRevocation(req, res) {
   try {
-    if (!globalState.isSyncStreamComplete('sessionrevocations')) {
+    if (!globalState.syncStream('sessionrevocations').ready) {
       res.status(503).json(messageHelper.createErrorMessage('This node does not yet hold every session revocation', 'ServiceUnavailable', 503));
       return;
     }

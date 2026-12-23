@@ -483,8 +483,8 @@ async function respondWithTempMessages(peer, sinceTimestamp = 0) {
     // registrations and cannot say which ones it is missing; the asker cannot
     // tell a short set from the whole one, so this node refuses until it holds
     // the whole stream.
-    if (!globalState.isSyncStreamComplete('apptemp')) {
-      log.info(`respondWithTempMessages - Refusing ${peer.key}: this node does not yet hold every pending message`);
+    if (!globalState.syncStream('apptemp').ready) {
+      log.info(`respondWithTempMessages - Refusing ${peer.key}: this node does not hold every pending message (${globalState.syncStream('apptemp').reason ?? 'not yet synced'})`);
       await sendSignedMessage({ type: 'fluxapptempsync', version: 1, messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: 'fluxapptempsync', peer: peer.key });
       return;
@@ -537,8 +537,8 @@ async function streamBatchedSync(peer, {
     // three fields on the wire, so three booting nodes answering with what they
     // have could tell the asker the network was empty without one of them
     // saying anything false. Decided per stream, at the moment of asking.
-    if (!globalState.isSyncStreamComplete(stream)) {
-      log.info(`${label} - Refusing ${peer.key}: this node does not yet hold all of ${stream}`);
+    if (!globalState.syncStream(stream).ready) {
+      log.info(`${label} - Refusing ${peer.key}: this node does not hold all of ${stream} (${globalState.syncStream(stream).reason ?? 'not yet synced'})`);
       await sendSignedMessage({ type: messageType, messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: messageType, peer: peer.key });
       return;
@@ -644,8 +644,8 @@ async function respondWithSessionRevocations(peer, sinceTimestamp = 0) {
  */
 async function respondWithAppInstructions(peer, sinceTimestamp = 0) {
   try {
-    if (!globalState.isSyncStreamComplete('appinstructions')) {
-      log.info(`respondWithAppInstructions - Refusing ${peer.key}: this node does not yet hold all of appinstructions`);
+    if (!globalState.syncStream('appinstructions').ready) {
+      log.info(`respondWithAppInstructions - Refusing ${peer.key}: this node does not hold all of appinstructions (${globalState.syncStream('appinstructions').reason ?? 'not yet synced'})`);
       await sendSignedMessage({ type: 'fluxappinstructionssync', messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: 'fluxappinstructionssync', peer: peer.key });
       return;

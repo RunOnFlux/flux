@@ -44,6 +44,7 @@ const upnpd = require('../../ZelBack/src/services/upnpd');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
+const { holdStream } = require('./fixtures/globalState');
 
 // apicache.clear() with no target empties the store but leaves each entry's
 // expiry timer armed; clearing entry by entry stops both.
@@ -619,8 +620,8 @@ describe('routeGuards', () => {
   // a closed gate must also win over an answer the cache remembered while it was
   // open.
   const streamFlag = (stream) => ({
-    read: () => globalState.isSyncStreamComplete(stream),
-    write: (value) => globalState.setSyncStreamComplete(stream, value),
+    read: () => globalState.syncStream(stream).ready,
+    write: (value) => holdStream(stream, value),
   });
   [
     {

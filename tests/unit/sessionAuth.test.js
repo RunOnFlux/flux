@@ -52,12 +52,12 @@ describe('the session grant route guard', () => {
     sinon.stub(sessionStores, 'recordApproval').resolves(true);
     sinon.stub(sessionStores, 'revocationCutoff').resolves(null);
     sinon.stub(sessionLog, 'logStart').resolves(0);
-    globalState.setSyncStreamComplete('sessionrevocations', true);
+    globalState.syncStream('sessionrevocations').open('test');
   });
 
   afterEach(() => {
     sinon.restore();
-    globalState.setSyncStreamComplete('sessionrevocations', false);
+    globalState.syncStream('sessionrevocations').close('test');
   });
 
   const grantFor = (wallet) => {
@@ -98,9 +98,9 @@ describe('the session grant route guard', () => {
     serviceHelper.semverAtLeast.returns(false);
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(401);
     serviceHelper.semverAtLeast.returns(true);
-    globalState.setSyncStreamComplete('sessionrevocations', false);
+    globalState.syncStream('sessionrevocations').close('test');
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(503);
-    globalState.setSyncStreamComplete('sessionrevocations', true);
+    globalState.syncStream('sessionrevocations').open('test');
     fluxNetworkHelper.getKnownLocalSocketAddress.returns(null);
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(503);
   });

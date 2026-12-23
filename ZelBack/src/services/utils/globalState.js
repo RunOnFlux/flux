@@ -1,6 +1,7 @@
 const { AsyncGate } = require('./asyncGate');
 const { AsyncLock } = require('./asyncLock');
 const operationRegistry = require('./operationRegistry');
+const { STREAMS } = require('./syncStreams');
 
 // Global state variables for apps service
 // These need to be shared across all modules to maintain the original business logic
@@ -28,7 +29,8 @@ function readAppDatabase() {
 appDatabaseSyncedGate.onChange(readAppDatabase);
 appMessagesWrittenGate.onChange(readAppDatabase);
 const policyReadyGate = new AsyncGate();
-const completeSyncStreams = new Set();
+// One gate per app-state sync stream: open while this node holds everything still alive in it.
+const syncStreamGates = new Map(STREAMS.map((stream) => [stream, new AsyncGate(`${stream}Stream`)]));
 let appSyncState = 'INITIALIZING';
 let updateSyncthingRunning = false;
 let syncthingAppsFirstRun = true;
@@ -242,20 +244,16 @@ module.exports = {
   set policyReady(value) { if (value) policyReadyGate.open(); else policyReadyGate.close(); },
   waitForPolicyReady() { return policyReadyGate.wait(); },
 
-  // Whether this node holds everything still alive in one app-state sync stream
-  // (utils/syncStreams): it synced that stream from enough peers, or has heard
-  // its gossip, with its peer set up, for the stream's lifetime. Read by the sync
-  // responder, the route guards and the spawner's readiness; NOT appDatabase, which
-  // is about globalAppsInformation.
+  // The gate of one app-state sync stream (utils/syncStreams), open while this node
+  // holds everything still alive in it. NOT appDatabase, which is about
+  // globalAppsInformation.
   //
-  // Held here because the responder and the route guards cannot require the
-  // orchestrator without a cycle. The orchestrator owns the values and mirrors
-  // them; nothing else writes them.
-  get completeSyncStreams() { return completeSyncStreams; },
-  isSyncStreamComplete(stream) { return completeSyncStreams.has(stream); },
-  setSyncStreamComplete(stream, complete) {
-    if (complete) completeSyncStreams.add(stream);
-    else completeSyncStreams.delete(stream);
+  // Held here because its readers cannot require the orchestrator without a cycle.
+  // The orchestrator alone opens and closes it.
+  syncStream(stream) {
+    const gate = syncStreamGates.get(stream);
+    if (!gate) throw new Error(`${stream} is not an app-state sync stream`);
+    return gate;
   },
 
   // The app sync orchestrator's state (INITIALIZING, SYNCING, READY, DEGRADED,

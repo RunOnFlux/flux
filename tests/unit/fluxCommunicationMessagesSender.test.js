@@ -21,6 +21,7 @@ const verificationHelper = require('../../ZelBack/src/services/verificationHelpe
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const { PEER_SOURCE } = require('../../ZelBack/src/services/utils/FluxPeerSocket');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
+const { holdStream } = require('./fixtures/globalState');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 
 chai.use(chaiAsPromised);
@@ -329,7 +330,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
     const sent = () => peer.sendAsync.getCalls().map((c) => JSON.parse(c.args[0]).data);
 
     beforeEach(() => {
-      wasComplete = STREAMS.filter((stream) => globalState.isSyncStreamComplete(stream));
+      wasComplete = STREAMS.filter((stream) => globalState.syncStream(stream).ready);
       senderConfig = Object.create(config, { fluxapps: { value: { ...config.fluxapps } } });
       sender = proxyquire('../../ZelBack/src/services/fluxCommunicationMessagesSender', { config: senderConfig });
       peer = { key: '198.51.100.9:16127', sendAsync: sinon.stub().resolves(), send: sinon.stub(), remoteClockOffsetMs: 0 };
@@ -341,11 +342,11 @@ describe('fluxCommunicationMessagesSender tests', () => {
 
     afterEach(() => {
       sinon.restore();
-      STREAMS.forEach((stream) => globalState.setSyncStreamComplete(stream, wasComplete.includes(stream)));
+      STREAMS.forEach((stream) => holdStream(stream, wasComplete.includes(stream)));
     });
 
     const completeOnly = (streams) => STREAMS
-      .forEach((stream) => globalState.setSyncStreamComplete(stream, streams.includes(stream)));
+      .forEach((stream) => holdStream(stream, streams.includes(stream)));
 
     // The temp stream carries a payload `version` on the wire and the other
     // three do not, so each responder brings the rest of its own envelope. The
@@ -445,7 +446,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
     });
 
     beforeEach(() => {
-      wasComplete = globalState.isSyncStreamComplete('appinstructions');
+      wasComplete = globalState.syncStream('appinstructions').ready;
       peer = { key: '198.51.100.9:16127', sendAsync: sinon.stub().resolves(), send: sinon.stub(), remoteClockOffsetMs: 0 };
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
       sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
@@ -459,11 +460,11 @@ describe('fluxCommunicationMessagesSender tests', () => {
 
     afterEach(() => {
       sinon.restore();
-      globalState.setSyncStreamComplete('appinstructions', wasComplete);
+      holdStream('appinstructions', wasComplete);
     });
 
     it('sends every instruction each record holds, as signed and without its date, however old', async () => {
-      globalState.setSyncStreamComplete('appinstructions', true);
+      globalState.syncStream('appinstructions').open('test');
 
       await fluxCommunicationMessagesSender.respondWithAppInstructions(peer, 0);
 
@@ -483,7 +484,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
     });
 
     it('reads only the records changed after the asked time', async () => {
-      globalState.setSyncStreamComplete('appinstructions', true);
+      globalState.syncStream('appinstructions').open('test');
 
       await fluxCommunicationMessagesSender.respondWithAppInstructions(peer, 1793351627000);
 
@@ -491,7 +492,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
     });
 
     it('refuses while this node does not hold every instruction, and reads nothing', async () => {
-      globalState.setSyncStreamComplete('appinstructions', false);
+      globalState.syncStream('appinstructions').close('test');
 
       await fluxCommunicationMessagesSender.respondWithAppInstructions(peer, 0);
 
@@ -514,8 +515,8 @@ describe('fluxCommunicationMessagesSender tests', () => {
     });
 
     beforeEach(() => {
-      wasComplete = globalState.isSyncStreamComplete('apptemp');
-      globalState.setSyncStreamComplete('apptemp', true);
+      wasComplete = globalState.syncStream('apptemp').ready;
+      globalState.syncStream('apptemp').open('test');
       peer = { key: '198.51.100.9:16127', sendAsync: sinon.stub().resolves(), send: sinon.stub(), remoteClockOffsetMs: 0 };
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
       sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
@@ -529,7 +530,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
 
     afterEach(() => {
       sinon.restore();
-      globalState.setSyncStreamComplete('apptemp', wasComplete);
+      holdStream('apptemp', wasComplete);
     });
 
     it('sends a stored client cap as it is, and none where none was stored', async () => {

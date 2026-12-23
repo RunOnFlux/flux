@@ -234,8 +234,9 @@ class AppSyncOrchestrator {
   // Streams whose completion is paused at the authority checkpoint, so later
   // answers do not pause a second completion of the same stream behind it.
   #completionHeld = new Set();
-  // apptemp heard for its lifetime is complete once what was held is checked.
-  #timerHoldChecked = false;
+  // The sync (#streams) in which apptemp, heard for its lifetime, waits for the messages
+  // held for the registry to be checked.
+  #heldCheckOf = null;
   // Peers whose chunks this node is working through, so no clock runs against them.
   #workingOn = new Set();
   #syncTimeout = null;
@@ -414,7 +415,7 @@ class AppSyncOrchestrator {
     }
     // Before any block arrives, because a node that listens 0 minutes to a stream
     // is complete for it from the moment it starts and a peer may ask it first.
-    this.#publishStreamCompleteness();
+    this.#openHeardStreams();
 
     // #peersReady may already be true here (live edge during the network-state
     // wait, or the latched-level check above), so always attempt the start.
@@ -513,7 +514,7 @@ class AppSyncOrchestrator {
   #completeStream(stream) {
     const sync = this.#streams[stream];
     sync.synced = true;
-    this.#publishStreamCompleteness();
+    globalState.syncStream(stream).open(`synced from ${sync.answered.size} peers`);
     const outstanding = sync.requests.settleAll('timedOut');
     if (outstanding) {
       log.info(`AppSyncOrchestrator - ${outstanding} ${stream} ${outstanding === 1 ? 'request was' : 'requests were'} still outstanding when the stream completed`);
@@ -970,7 +971,7 @@ class AppSyncOrchestrator {
   }
 
   #onPeersDegraded() {
-    this.#appDatabaseStale('Degraded, pausing spawner');
+    this.#appDatabaseStale('The peer set was lost: degraded, spawner paused');
   }
 
   /**
@@ -1027,7 +1028,9 @@ class AppSyncOrchestrator {
       this.#resetSyncState();
       log.warn(`AppSyncOrchestrator - ${why}`);
     }
-    this.#publishStreamCompleteness();
+    // What was heard is no longer all of a stream; what was synced stands until the
+    // sync starts over.
+    STREAMS.filter((stream) => !this.#streams[stream].synced).forEach((stream) => globalState.syncStream(stream).close(why));
   }
 
   #resetSyncState() {
@@ -1036,10 +1039,8 @@ class AppSyncOrchestrator {
     // try again rather than one to skip.
     STREAMS.forEach((stream) => this.#streams[stream].requests.discardAll());
     this.#workingOn.clear();
-    this.#timerHoldChecked = false;
     this.#syncBudgetSpent = false;
     this.#streams = freshStreams();
-    this.#publishStreamCompleteness();
     this.#hashSyncAttempts = 0;
     this.#hashSyncGaveUp = false;
     if (this.#syncTimeout) {
@@ -1089,7 +1090,7 @@ class AppSyncOrchestrator {
         log.warn('AppSyncOrchestrator - Readiness budget not advancing: the peer set is below appSyncPeerThreshold, so this node cannot reach READY');
       }
       this.#holdLogBeforeItStarts(blockHeight);
-      this.#publishStreamCompleteness();
+      this.#openHeardStreams();
       this.#checkReadiness();
       this.#checkHashRetry(blockHeight);
     }
@@ -1287,54 +1288,52 @@ class AppSyncOrchestrator {
     unheld.forEach((stream) => {
       const sync = this.#streams[stream];
       sync.synced = true;
+      globalState.syncStream(stream).open('the session log has not started');
       sync.requests.settleAll('timedOut');
       fluxEventBus.publish('ephemeralSync:streamComplete', { syncType: stream, completions: 0, held: true });
     });
     log.info(Number.isSafeInteger(from)
       ? `AppSyncOrchestrator - the session log starts above block ${height}, so this node holds all of ${unheld.join(' and ')}`
       : `AppSyncOrchestrator - this network has no session log, so this node holds all of ${unheld.join(' and ')}`);
-    this.#publishStreamCompleteness();
     if (this.#allStreamsSynced()) fluxEventBus.publish('ephemeralSync:allComplete', this.#completionCounts());
   }
 
   /**
-   * Whether this node holds everything still alive in a stream: synced it, or
-   * heard it for its lifetime. Pending registrations heard that long count once
-   * what was held for the registry has been checked.
-   * @param {string} stream
-   * @returns {boolean}
+   * Opens the gate of each stream this node has heard for its lifetime.
+   * @returns {void}
    */
-  #isStreamComplete(stream) {
-    if (this.#streams[stream].synced) return true;
-    if (!this.#heardFor(stream)) return false;
-    if (stream !== 'apptemp') return true;
-    this.#timerHoldChecked ||= tempMessageHold.isEmpty();
-    return this.#timerHoldChecked;
+  #openHeardStreams() {
+    STREAMS.filter((stream) => !globalState.syncStream(stream).ready && this.#heardFor(stream)).forEach((stream) => {
+      if (stream === 'apptemp') this.#openHeardAppTempOnceChecked();
+      else globalState.syncStream(stream).open(`heard for ${listenMinutes(stream)} minutes`);
+    });
+  }
+
+  /**
+   * Opens apptemp, heard for its lifetime, once the pending registrations held for the
+   * registry by now have been checked. A sync started over meanwhile opens nothing: what
+   * was heard before it is no longer all of the stream.
+   * @returns {Promise<void>}
+   */
+  async #openHeardAppTempOnceChecked() {
+    const attempt = this.#streams;
+    if (this.#heldCheckOf === attempt) return;
+    this.#heldCheckOf = attempt;
+    await tempMessageHold.drained();
+    if (this.#heldCheckOf === attempt) this.#heldCheckOf = null;
+    if (!this.#started || this.#streams !== attempt || !this.#heardFor('apptemp')) return;
+    globalState.syncStream('apptemp').open(`heard for ${listenMinutes('apptemp')} minutes`);
+    this.#checkReadiness();
   }
 
   #spawnerStreamsComplete() {
-    return SPAWNER_STREAMS.every((stream) => this.#isStreamComplete(stream));
+    return SPAWNER_STREAMS.every((stream) => globalState.syncStream(stream).ready);
   }
 
   // The spawner's streams heard for their lifetimes stand in for the hash sync
   // and registry rebuild the node never completed.
   #isBlockTimerExpired() {
     return SPAWNER_STREAMS.every((stream) => this.#heardFor(stream));
-  }
-
-  /**
-   * Mirror each stream's completeness where the sync responder and the route
-   * guards read it.
-   *
-   * Called wherever an input to #isStreamComplete moves, so the values never
-   * disagree with the rule. A peer asking this node for a stream gets a refusal
-   * while the stream is incomplete, because an empty answer from a node that
-   * does not yet know is indistinguishable from an empty answer from one that
-   * does - and the asker counts both as a delivered stream.
-   * @returns {void}
-   */
-  #publishStreamCompleteness() {
-    STREAMS.forEach((stream) => globalState.setSyncStreamComplete(stream, this.#isStreamComplete(stream)));
   }
 
   async #checkReadiness() {
@@ -1560,7 +1559,7 @@ class AppSyncOrchestrator {
     // Completeness belongs to a running orchestrator. It is this node's claim to
     // know each stream, and the responders and route guards read it - so leaving
     // it set serves a survey drawn from state nothing is maintaining any more.
-    STREAMS.forEach((stream) => globalState.setSyncStreamComplete(stream, false));
+    STREAMS.forEach((stream) => globalState.syncStream(stream).close('stopped'));
   }
 }
 
@@ -1572,7 +1571,7 @@ fluxEventBus.snapshot('orchestrator', () => ({
   state: globalState.appSyncState,
   attempt: running?.syncAttempt() ?? null,
   heardBlocks: running?.heardBlocks() ?? null,
-  completeStreams: STREAMS.filter((stream) => globalState.isSyncStreamComplete(stream)),
+  completeStreams: STREAMS.filter((stream) => globalState.syncStream(stream).ready),
   appDatabase: globalState.appDatabase.ready,
 }));
 

@@ -61,7 +61,7 @@ async function grantReadiness() {
   }
   const ownTarget = normalizeSocketAddress(fluxNetworkHelper.getKnownLocalSocketAddress());
   const issuedFrom = await sessionLog.logStart().catch(() => null);
-  if (!globalState.isSyncStreamComplete('sessionrevocations') || !ownTarget || issuedFrom === null) {
+  if (!globalState.syncStream('sessionrevocations').ready || !ownTarget || issuedFrom === null) {
     return { ready: false, status: 503, message: 'Node is not yet ready to accept session grants' };
   }
   return { ready: true, ownTarget, issuedFrom };
