@@ -24,6 +24,13 @@ function setInstructedStop(callback) {
   instructedStop = callback;
 }
 
+// Told that this node is taking an app, before its volumes are created: the copy it makes is
+// newer than every instruction the node holds.
+let onTaking = async () => {};
+function setOnTaking(callback) {
+  onTaking = callback;
+}
+
 let onInstalled = null;
 /**
  * Sets what is told the name of each app an install has put on this node, or put a component
@@ -542,6 +549,8 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
       // install that went on without it would leave any earlier record of the
       // app standing, dated before this volume existed.
       await appPlacements.recordPlacement(appSpecifications.name);
+      await onTaking(appSpecifications.name)
+        .catch((error) => log.error(`registerAppLocally - ${appSpecifications.name}: the instructions given before this copy were not settled: ${error.message}`));
       onRecorded?.();
       const hddTier = `hdd${tier}`;
       const ramTier = `ram${tier}`;
@@ -1356,6 +1365,7 @@ module.exports = {
   testAppInstall,
   pendingMessageSignerOf,
   setInstructedStop,
+  setOnTaking,
   setOnInstallComplete,
   setOnInstalled,
   setupApplicationPorts,

@@ -10972,6 +10972,107 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
 
 // A hard redeploy writes the app's row again; the row's hash and height are what
 // the expiry sweep and the node's announcements read.
+// What a redeploy tells the app's instructions of (setOnRenewed): what it replaced, once the old
+// is down, and nothing where it replaced nothing.
+describe('a redeploy tells of what it replaced', () => {
+  /* eslint-disable global-require */
+  const generalService = require('../../ZelBack/src/services/generalService');
+  const fluxosTrial = require('../../ZelBack/src/services/utils/fluxosTrial');
+  const globalState = require('../../ZelBack/src/services/utils/globalState');
+  const upnpd = require('../../ZelBack/src/services/upnpd');
+  /* eslint-enable global-require */
+  const component = (name) => ({
+    name,
+    description: `${name} component`,
+    repotag: `runonflux/${name}:latest`,
+    ports: [],
+    domains: [],
+    environmentParameters: [],
+    commands: [],
+    containerPorts: [],
+    containerData: '/data',
+    cpu: 0.1,
+    ram: 100,
+    hdd: 1,
+    tiered: false,
+  });
+  const row = () => ({
+    version: 4, name: 'twoparts', description: 'an app of two', owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', compose: [component('web'), component('db')], instances: 3, nodes: [],
+  });
+  let told;
+
+  beforeEach(() => {
+    resetGlobalState();
+    globalState.policyReady = true;
+    told = sinon.stub().resolves();
+    advancedWorkflows.setOnRenewed(told);
+    sinon.stub(serviceHelper, 'delay').resolves();
+    sinon.stub(hwRequirements, 'admitApp').resolves();
+    sinon.stub(hwRequirements, 'pinState').resolves(hwRequirements.PinState.UNPINNED);
+    sinon.stub(fluxosTrial, 'settled').resolves();
+    sinon.stub(generalService, 'nodeTier').resolves('cumulus');
+    sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+    sinon.stub(dbHelper, 'findOneInDatabase').resolves(row());
+    sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
+    sinon.stub(upnpd, 'upnpKnown').returns(true);
+    sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+    sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
+    sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
+    sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
+    sinon.stub(appInstaller, 'ensureAppDockerNetwork').resolves();
+    sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
+    sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
+    sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+    sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
+    sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
+  });
+
+  afterEach(() => {
+    advancedWorkflows.setOnRenewed(async () => {});
+    sinon.restore();
+    resetGlobalState();
+  });
+
+  const KINDS = {
+    'a redeploy of the app': [() => advancedWorkflows.softRedeploy('twoparts', null), ['twoparts', null, 'redeploy'], 'softUninstallComponent', 'installApplicationSoft'],
+    'a redeploy of a component': [() => advancedWorkflows.softRedeployComponent('twoparts', 'web', null), ['twoparts', 'web', 'redeploy'], 'softUninstallComponent', 'installApplicationSoft'],
+    'a reinstall of a component': [() => advancedWorkflows.hardRedeployComponent('twoparts', 'web', null), ['twoparts', 'web', 'reinstall'], 'hardUninstallComponent', 'registerAppLocally'],
+  };
+  Object.entries(KINDS).forEach(([title, [run, renewed, takesDown, putsBack]]) => {
+    it(`${title}: once the old is down and before the new is made`, async () => {
+      await run();
+      expect(told.args).to.deep.equal([renewed]);
+      expect(told.firstCall.calledAfter(appUninstaller[takesDown].lastCall), 'told before the old was down').to.equal(true);
+      expect(told.firstCall.calledBefore(appInstaller[putsBack].firstCall), 'told after the new was made').to.equal(true);
+    });
+
+    it(`${title}: nothing when an image cannot be had`, async () => {
+      appInstaller.verifyAndPullImage.rejects(new Error('no such image'));
+      await run().catch(() => {});
+      sinon.assert.notCalled(appUninstaller[takesDown]);
+      sinon.assert.notCalled(told);
+    });
+
+    it(`${title}: nothing while the network policy is not held`, async () => {
+      globalState.policyReady = false;
+      await run();
+      sinon.assert.notCalled(told);
+    });
+
+    it(`${title}: nothing when the old could not be taken down`, async () => {
+      appUninstaller[takesDown].rejects(new Error('docker did not answer'));
+      await run().catch(() => {});
+      sinon.assert.notCalled(told);
+    });
+
+    it(`${title}: goes on when what is told fails`, async () => {
+      told.rejects(new Error('the database did not answer'));
+      await run();
+      sinon.assert.called(appInstaller[putsBack]);
+    });
+  });
+});
+
 describe('a hard redeploy keeps the app\'s hash and height', () => {
   afterEach(() => {
     sinon.restore();

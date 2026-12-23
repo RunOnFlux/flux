@@ -730,6 +730,8 @@ async function startFluxFunctions() {
     // starts it; an instruction new to this node is carried out here; and at boot
     // every installed app is brought to what it holds
     appInstaller.setInstructedStop((appName, id) => instructionApplier.holdIfInstructedStopped(appName, id));
+    appInstaller.setOnTaking((appName) => instructionApplier.settleHeld(appName));
+    advancedWorkflows.setOnRenewed((appName, component, kind) => instructionApplier.settle(appName, { component, kind }));
     appInstructions.setOnRecorded((appName) => instructionApplier.applyInstructionsSoon(appName));
     // a delegation revocation cancels the delegate's instructions dated the grace after
     // it or later; each app whose record lost one is brought to what it holds now

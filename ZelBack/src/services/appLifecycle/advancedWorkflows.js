@@ -1260,6 +1260,23 @@ async function installedSpecification(appName) {
   return { ...specificationFormatter(decrypted), hash, height };
 }
 
+// Told that a redeploy has replaced an app's containers, or one component's: the old ones are
+// down, and what comes up is newer than anything asked of them until now. `kind` is `redeploy`
+// where the volumes stay and `reinstall` where they went too. A reinstall of the whole app is an
+// install, which appInstaller tells of.
+let onRenewed = async () => {};
+/**
+ * Sets what is told of a renewal. It is awaited, and does not fail the redeploy.
+ * @param {function(string, string|null, string): Promise<void>} callback (appName, component, kind)
+ */
+function setOnRenewed(callback) {
+  onRenewed = callback;
+}
+async function renewed(appName, component, kind) {
+  await onRenewed(appName, component, kind)
+    .catch((error) => log.error(`advancedWorkflows - ${appName}: its ${kind} was not recorded against its instructions: ${error.message}`));
+}
+
 /**
  * Runs a redeploy of the app as it is installed: its installed specification is
  * read once the redeploy holds the app. A redeploy never changes the app's
@@ -1356,6 +1373,7 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
     } else {
       await softUninstallSimpleApp(appSpecs, appSpecs.name, dockerService.getAppIdentifier(appSpecs.name), res);
     }
+    await renewed(appSpecs.name, null, 'redeploy');
     const appRedeployResponse = messageHelper.createSuccessMessage('Application softly removed. Awaiting installation...');
     log.info(appRedeployResponse);
     tell(appRedeployResponse);
@@ -1512,6 +1530,7 @@ async function softRedeployOneComponent(appSpecifications, componentName, res, o
       // sampling a container that was gone.
       await appUninstaller.softUninstallComponent(appName, componentAppId, componentSpec, res, stopAppMonitoring);
       componentRemoved = true;
+      await renewed(appName, componentName, 'redeploy');
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} softly removed. Awaiting installation...`);
@@ -1655,6 +1674,7 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
       // reconciler, which installs it on one.
       await appUninstaller.hardUninstallComponent(appName, dockerService.getAppIdentifier(fullComponentName), componentSpec, res, stopAppMonitoring, false, { owesVolume: true });
       componentRemoved = true;
+      await renewed(appName, componentName, 'reinstall');
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} removed. Awaiting installation...`);
       log.info(appRedeployResponse);
@@ -5769,6 +5789,7 @@ module.exports = {
   softRedeploy,
   softRedeployOntoTaggedImages,
   SoftRedeployOutcome,
+  setOnRenewed,
   softRedeployComponent,
   hardRedeployComponent,
   redeployAPI,

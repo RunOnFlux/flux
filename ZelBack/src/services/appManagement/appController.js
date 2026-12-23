@@ -297,6 +297,9 @@ function asOwnerAction(appname, action) {
  * @param {boolean} [options.awaitPass] hold until the reconcile pass has run
  * @param {boolean} [options.force] a stop is a hard kill, not a graceful stop
  * @param {boolean} [options.alsoRestart] raise the restart generation with the lock
+ * @param {boolean} [options.acceptsData] whether a start accepts the component's data as it
+ *   is, a folder a restore left half-replaced included; a start that is part of a restart
+ *   does not
  * @param {number} [options.at] when the owner made the change, ms; this node's clock
  *   when the command is to this node (appsRuntimeState.setOperatorStopped)
  * @returns {Promise<{ids: string[], actuated: boolean, appName: string}>}
@@ -306,7 +309,7 @@ function setAppOperatorStopped(appname, stopped, options = {}) {
 }
 
 async function writeOperatorStopped(appname, stopped, {
-  awaitPass = false, force = false, alsoRestart = false, at = Date.now(),
+  awaitPass = false, force = false, alsoRestart = false, acceptsData = !alsoRestart, at = Date.now(),
 } = {}) {
   const { ids, appName, electedIds } = await operatorTargetIds(appname);
   // Components come up in compose order and go down in the reverse of it, so a
@@ -344,7 +347,7 @@ async function writeOperatorStopped(appname, stopped, {
       // A start is the owner accepting the component's data as it is, including
       // a folder a restore left half-replaced. A restart is not: it is what a
       // restore sends every other instance, and it accepts nothing.
-      if (!stopped && !alsoRestart && await appsRuntimeState.isRestoreUnfinished(id)) {
+      if (!stopped && acceptsData && await appsRuntimeState.isRestoreUnfinished(id)) {
         await appsRuntimeState.setRestoreUnfinished(id, false);
       }
       // Raised inside the same slot as the lock, so a pass cannot read one

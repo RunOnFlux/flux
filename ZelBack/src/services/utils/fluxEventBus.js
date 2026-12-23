@@ -140,6 +140,9 @@ const Checkpoint = Object.freeze({
   // A redeploy has taken its app's containers, or its component's, down and has
   // not yet created them again. Keyed by the app's name.
   REDEPLOY_AFTER_TEARDOWN: 'redeploy:afterTeardown',
+  // Before a node brings an app to the instructions it holds, none of them read
+  // (keyed by the app).
+  INSTRUCTIONS_BEFORE_PASS: 'instructions:beforePass',
   // An in-place update has taken down the components it drops or replaces and
   // has not yet written the app's new row. Keyed by the app's name.
   UPDATE_AFTER_TEARDOWN: 'update:afterTeardown',

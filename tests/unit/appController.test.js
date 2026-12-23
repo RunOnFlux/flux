@@ -108,6 +108,16 @@ describe('appController tests', () => {
       sinon.assert.calledOnceWithExactly(appsRuntimeState.setRestoreUnfinished, 'TestApp', false);
     });
 
+    it('leaves an unfinished restore unfinished when the start accepts nothing', async () => {
+      stubInstalledApp({ name: 'TestApp', version: 3 });
+      appsRuntimeState.isRestoreUnfinished.resolves(true);
+
+      await appController.setAppOperatorStopped('TestApp', false, { acceptsData: false });
+
+      sinon.assert.calledOnce(appsRuntimeState.setOperatorStopped);
+      sinon.assert.notCalled(appsRuntimeState.setRestoreUnfinished);
+    });
+
     it('dates the owner\'s start by this node\'s clock, the time an app instruction dated earlier does not override', async () => {
       sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
       verificationHelperStub.resolves(true);

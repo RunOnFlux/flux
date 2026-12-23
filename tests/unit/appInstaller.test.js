@@ -2092,6 +2092,19 @@ describe('appInstaller tests', () => {
         expect(onRecorded.calledBefore(dockerService.appDockerCreate), 'told only after a container was made').to.equal(true);
       });
 
+      it('settles the instructions given before this copy once its placement is written, before any container is made', async () => {
+        const dockerService = makeDockerServiceStub();
+        const installer = buildSucceedingInstaller(dockerService);
+        const taking = sinon.stub().rejects(new Error('the database did not answer'));
+        installer.setOnTaking(taking);
+
+        await installer.registerAppLocally(appSpec, false, null, true);
+
+        sinon.assert.calledOnceWithExactly(taking, 'testapp');
+        expect(taking.calledAfter(appPlacementsStub.recordPlacement), 'settled before the placement was written').to.equal(true);
+        expect(taking.calledBefore(dockerService.appDockerCreate), 'the install did not go on, or settled only after a container was made').to.equal(true);
+      });
+
       it('is not told when the install gave up before the app\'s row', async () => {
         const onRecorded = sinon.stub();
 

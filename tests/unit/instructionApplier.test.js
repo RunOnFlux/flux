@@ -16,6 +16,7 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const { OperationRefusedError } = require('../../ZelBack/src/services/utils/operationRegistry');
 const instructionApplier = require('../../ZelBack/src/services/appInstructions/instructionApplier');
 const appTurns = require('../../ZelBack/src/services/appNeighbours/appTurns');
+const globalState = require('../../ZelBack/src/services/utils/globalState');
 
 const REGISTRATION = 'a'.repeat(64);
 const OWNER = '0x2cfd8a12c3c2f71cf05ebdee6a8e57f99f4e6393';
@@ -30,8 +31,10 @@ const slot = (change, date, { component, force } = {}) => {
 describe('instructionApplier', () => {
   let record;
   let locks;
+  let stoppedHere;
 
   beforeEach(() => {
+    stoppedHere = new Set();
     record = {
       name: 'MyApp', registration: REGISTRATION, owner: OWNER, app: {}, components: {},
     };
@@ -39,7 +42,7 @@ describe('instructionApplier', () => {
     sinon.stub(appInstructions, 'registeredApp').resolves({ name: 'MyApp', owner: OWNER, registration: REGISTRATION });
     sinon.stub(appInstructionStore, 'instructionRecord').callsFake(async () => record);
     sinon.stub(appController, 'operatorTargetIds').resolves({ ids: ['web_MyApp', 'db_MyApp'], appName: 'MyApp', electedIds: [] });
-    sinon.stub(appsRuntimeState, 'getState').callsFake(async (id) => (locks[id] === undefined ? null : { operatorChangedAt: locks[id] }));
+    sinon.stub(appsRuntimeState, 'getState').callsFake(async (id) => (locks[id] === undefined ? null : { operatorChangedAt: locks[id], operatorStopped: stoppedHere.has(id) }));
     sinon.stub(appController, 'setAppOperatorStopped').resolves({});
     sinon.stub(appliedInstructions, 'markApplied').resolves();
   });
@@ -56,8 +59,8 @@ describe('instructionApplier', () => {
       locks = { 'web_MyApp': 1000 };
       expect(await instructionApplier.applyRunState('myapp')).to.deep.equal({ applied: 2 });
       expect(changed()).to.deep.equal([
-        ['web_MyApp', true, { at: 2000, force: true, alsoRestart: false }],
-        ['db_MyApp', true, { at: 2000, force: true, alsoRestart: false }],
+        ['web_MyApp', true, { at: 2000, force: true, acceptsData: true }],
+        ['db_MyApp', true, { at: 2000, force: true, acceptsData: true }],
       ]);
       sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'runState', 2000);
     });
@@ -67,8 +70,8 @@ describe('instructionApplier', () => {
       record.components.web = { runState: slot('running', 3000, { component: 'web' }) };
       await instructionApplier.applyRunState('MyApp');
       expect(changed()).to.deep.equal([
-        ['web_MyApp', false, { at: 3000, force: false, alsoRestart: false }],
-        ['db_MyApp', true, { at: 2000, force: false, alsoRestart: false }],
+        ['web_MyApp', false, { at: 3000, force: false, acceptsData: true }],
+        ['db_MyApp', true, { at: 2000, force: false, acceptsData: true }],
       ]);
       sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'web', 'runState', 3000);
     });
@@ -81,19 +84,19 @@ describe('instructionApplier', () => {
       sinon.assert.notCalled(appliedInstructions.markApplied);
     });
 
-    it('starts and restarts a component whose newest instruction is a restart, and records the restart', async () => {
+    it('lets a component run whose newest instruction is a restart, leaving the restart owed', async () => {
       record.app.runState = slot('stopped', 2000);
       record.app.restart = slot('restart', 3000);
       await instructionApplier.applyRunState('MyApp');
-      expect(changed()[0]).to.deep.equal(['web_MyApp', false, { at: 3000, force: false, alsoRestart: true }]);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'restart', 3000);
+      expect(changed()[0], 'a restart accepted the data as it is').to.deep.equal(['web_MyApp', false, { at: 3000, force: false, acceptsData: false }]);
+      sinon.assert.notCalled(appliedInstructions.markApplied);
     });
 
     it('keeps a component stopped by a stop newer than a restart', async () => {
       record.app.restart = slot('restart', 2000);
       record.app.runState = slot('stopped', 3000);
       await instructionApplier.applyRunState('MyApp');
-      expect(changed()[0]).to.deep.equal(['web_MyApp', true, { at: 3000, force: false, alsoRestart: false }]);
+      expect(changed()[0]).to.deep.equal(['web_MyApp', true, { at: 3000, force: false, acceptsData: true }]);
     });
 
     it('changes an app of one component by the whole app\'s instructions alone', async () => {
@@ -101,7 +104,7 @@ describe('instructionApplier', () => {
       record.app.runState = slot('stopped', 2000);
       record.components.web = { runState: slot('running', 3000, { component: 'web' }) };
       await instructionApplier.applyRunState('MyApp');
-      expect(changed()).to.deep.equal([['MyApp', true, { at: 2000, force: false, alsoRestart: false }]]);
+      expect(changed()).to.deep.equal([['MyApp', true, { at: 2000, force: false, acceptsData: true }]]);
     });
 
     it('does nothing for an app not installed here, one with no instructions, or a record of another registration', async () => {
@@ -132,57 +135,108 @@ describe('instructionApplier', () => {
     });
   });
 
+  // This node's copy of the app: when it was taken, what has been settled for it, and redeploys
+  // that tell the applier of what they replaced, as the real ones do (serviceManager's wiring).
+  function onThisNode({ placedAt = 1000 } = {}) {
+    const node = { done: { app: {}, components: {} }, placedAt, renews: () => true };
+    sinon.stub(appPlacements, 'placementsOf').callsFake(async () => new Map(node.placedAt === null ? [] : [['MyApp', new Date(node.placedAt)]]));
+    sinon.stub(appliedInstructions, 'appliedFor').callsFake(async () => structuredClone(node.done));
+    appliedInstructions.markApplied.callsFake(async (name, registration, component, kind, date) => {
+      const part = component === null ? node.done.app : (node.done.components[component] ??= {});
+      part[kind] = Math.max(part[kind] ?? 0, date);
+    });
+    sinon.stub(appController, 'restartUnlessStopped').resolves({});
+    const renewing = (component, kind) => async () => {
+      if (!node.renews(component, kind)) return;
+      if (component === null && kind === 'reinstall') {
+        node.placedAt = Date.now();
+        await instructionApplier.settleHeld('MyApp');
+      } else {
+        await instructionApplier.settle('MyApp', { component, kind });
+      }
+    };
+    sinon.stub(advancedWorkflows, 'softRedeploy').callsFake(() => renewing(null, 'redeploy')().then(() => true));
+    sinon.stub(advancedWorkflows, 'hardRedeploy').callsFake(() => renewing(null, 'reinstall')().then(() => true));
+    sinon.stub(advancedWorkflows, 'softRedeployComponent').callsFake((name, component) => renewing(component, 'redeploy')().then(() => true));
+    sinon.stub(advancedWorkflows, 'hardRedeployComponent').callsFake((name, component) => renewing(component, 'reinstall')().then(() => true));
+    sinon.stub(appUninstaller, 'removeHere').callsFake(async () => { node.placedAt = null; return RemovalOutcome.REMOVED; });
+    globalState.syncStream('appinstructions').open('test');
+    sinon.stub(appTurns, 'inForce').returns(true);
+    node.takesTurns = sinon.stub(appTurns, 'takesTurns').resolves(true);
+    node.decide = sinon.stub(appTurns, 'decide').resolves({ go: true, why: 'clear', askAt: 900000 });
+    node.goingDown = sinon.stub(appTurns, 'goingDown').resolves(true);
+    node.backUp = sinon.stub(appTurns, 'backUp').resolves(1);
+    // Everything done to the app, in order.
+    node.operations = () => [
+      ...appController.restartUnlessStopped.getCalls().map((call) => [call, `bounce ${call.args[0]}`]),
+      ...advancedWorkflows.softRedeploy.getCalls().map((call) => [call, 'redeploy app']),
+      ...advancedWorkflows.hardRedeploy.getCalls().map((call) => [call, 'reinstall app']),
+      ...advancedWorkflows.softRedeployComponent.getCalls().map((call) => [call, `redeploy ${call.args[1]}`]),
+      ...advancedWorkflows.hardRedeployComponent.getCalls().map((call) => [call, `reinstall ${call.args[1]}`]),
+      ...appUninstaller.removeHere.getCalls().map((call) => [call, 'remove app']),
+    ].sort(([a], [b]) => a.callId - b.callId).map(([, what]) => what);
+    return node;
+  }
+
   describe('applyOneOffs', () => {
-    let done;
+    let node;
 
     beforeEach(() => {
-      done = { app: {}, components: {} };
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
-      sinon.stub(appliedInstructions, 'appliedFor').callsFake(async () => done);
-      sinon.stub(appController, 'restartUnlessStopped').resolves({});
+      node = onThisNode();
     });
 
-    const bounced = () => appController.restartUnlessStopped.getCalls().map((call) => call.args[0]);
+    const component = (name, change, date) => ({ [change]: slot(change, date, { component: name }) });
 
-    it('bounces what runs, once, for a restart or bounce not yet carried out, and records each', async () => {
+    it('restarts each component once for a restart of the app and a bounce of one of its components', async () => {
       record.app.restart = slot('restart', 2000);
-      record.components.web = { bounce: slot('bounce', 3000, { component: 'web' }) };
+      record.components.web = component('web', 'bounce', 3000);
       expect(await instructionApplier.applyOneOffs('myapp')).to.deep.equal({ applied: 2, retryAt: null });
-      expect(bounced()).to.deep.equal(['MyApp', 'web_MyApp']);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'restart', 2000);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'web', 'bounce', 3000);
+      expect(node.operations()).to.deep.equal(['bounce MyApp']);
+      expect(node.done).to.deep.equal({ app: { restart: 2000 }, components: { web: { bounce: 3000 } } });
+      await instructionApplier.applyOneOffs('MyApp');
+      expect(node.operations(), 'carried out again').to.have.length(1);
     });
 
-    it('restarts and bounces at once, without waiting for the nodes before it', async () => {
-      const now = Date.now();
-      appPlacements.placementsOf.resolves(new Map([['MyApp', new Date(now - 60000)]]));
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
-      record.app.restart = slot('restart', now - 1000);
-      record.app.bounce = slot('bounce', now - 500);
-      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 2, retryAt: null });
+    it('restarts one component alone when only it is asked', async () => {
+      record.components.db = component('db', 'bounce', 2000);
+      await instructionApplier.applyOneOffs('MyApp');
+      expect(node.operations()).to.deep.equal(['bounce db_MyApp']);
     });
 
-    it('does not carry out again what it has carried out', async () => {
-      record.app.restart = slot('restart', 2000);
-      record.app.bounce = slot('bounce', 3000);
-      done.app = { restart: 2000, bounce: 3500 };
-      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: null });
-      sinon.assert.notCalled(appController.restartUnlessStopped);
-      sinon.assert.notCalled(appliedInstructions.markApplied);
+    [
+      ['a reinstall, whichever was signed first', { app: { reinstall: 2000, redeploy: 3000, restart: 4000, bounce: 5000 } }, ['reinstall app']],
+      ['a reinstall signed after the rest', { app: { redeploy: 2000, bounce: 3000, reinstall: 4000 } }, ['reinstall app']],
+      ['a redeploy with a later bounce', { app: { redeploy: 2000, bounce: 3000 } }, ['redeploy app']],
+      ['a remove signed before a redeploy and a component\'s reinstall', { app: { remove: 2000, redeploy: 3000 }, web: { reinstall: 4000 } }, ['remove app']],
+      ['each component\'s own, in one turn', { app: { redeploy: 3000 }, web: { reinstall: 2000 } }, ['reinstall web', 'redeploy db']],
+      ['the reinstall of every component as the app\'s', { web: { reinstall: 2000 }, db: { reinstall: 3000 } }, ['reinstall app']],
+      ['one component replaced and the other restarted', { app: { bounce: 3000 }, web: { redeploy: 2000 } }, ['redeploy web', 'bounce db_MyApp']],
+    ].forEach(([title, owed, expected]) => {
+      it(`settles everything with ${title}`, async () => {
+        Object.entries(owed).forEach(([part, kinds]) => {
+          const named = part === 'app' ? undefined : part;
+          const slots = Object.fromEntries(Object.entries(kinds).map(([kind, date]) => [kind, slot(kind, date, { component: named })]));
+          if (named) record.components[named] = slots;
+          else record.app = slots;
+        });
+        expect((await instructionApplier.applyOneOffs('MyApp')).retryAt).to.equal(null);
+        expect(node.operations()).to.deep.equal(expected);
+        expect(node.goingDown.callCount, 'told it was down more than once').to.be.at.most(1);
+        await instructionApplier.applyOneOffs('MyApp');
+        expect(node.operations(), 'something was still owed').to.deep.equal(expected);
+      });
     });
 
-    it('records as done, without carrying out, a one-off given before this node took the app, or for a component it does not have', async () => {
+    it('records as settled, without carrying out, a one-off given before this node took the app, or for a component it does not have', async () => {
       record.app.bounce = slot('bounce', 900);
-      record.components.cache = { restart: slot('restart', 2000, { component: 'cache' }) };
+      record.components.cache = component('cache', 'restart', 2000);
       expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: null });
-      sinon.assert.notCalled(appController.restartUnlessStopped);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'bounce', 900);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'cache', 'restart', 2000);
+      expect(node.operations()).to.deep.equal([]);
+      expect(node.done).to.deep.equal({ app: { bounce: 900 }, components: { cache: { restart: 2000 } } });
     });
 
     it('does nothing for an app this node has no record of taking', async () => {
-      appPlacements.placementsOf.resolves(new Map());
+      node.placedAt = null;
       record.app.bounce = slot('bounce', 2000);
       expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: null });
       sinon.assert.notCalled(appliedInstructions.markApplied);
@@ -191,14 +245,145 @@ describe('instructionApplier', () => {
     it('passes on a refusal while another operation holds the app, and records nothing', async () => {
       record.app.bounce = slot('bounce', 2000);
       appController.restartUnlessStopped.rejects(new OperationRefusedError('MyApp', 'redeploy'));
-      let thrown;
-      try {
-        await instructionApplier.applyOneOffs('MyApp');
-      } catch (error) {
-        thrown = error;
-      }
+      const thrown = await instructionApplier.applyOneOffs('MyApp').then(() => null, (error) => error);
       expect(thrown).to.be.instanceOf(OperationRefusedError);
       sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+
+    describe('while its turn has not come', () => {
+      beforeEach(() => {
+        node.decide.resolves({ go: false, why: 'the budget is spent', askAt: 900000 });
+      });
+
+      it('records nothing of a redeploy, and looks again at its group\'s next turn', async () => {
+        record.app.redeploy = slot('redeploy', 2000);
+        expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: 900000 });
+        expect(node.operations()).to.deep.equal([]);
+        sinon.assert.notCalled(node.goingDown);
+        sinon.assert.notCalled(appliedInstructions.markApplied);
+      });
+
+      it('restarts and bounces at once, whatever waits', async () => {
+        record.app.reinstall = slot('reinstall', 2000);
+        record.components.web = component('web', 'bounce', 3000);
+        expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 1, retryAt: 900000 });
+        expect(node.operations()).to.deep.equal(['bounce web_MyApp']);
+        expect(node.done).to.deep.equal({ app: {}, components: { web: { bounce: 3000 } } });
+      });
+
+      it('removes at once', async () => {
+        record.app.redeploy = slot('redeploy', 3000);
+        record.app.remove = slot('remove', 2000);
+        expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 2, retryAt: null });
+        expect(node.operations()).to.deep.equal(['remove app']);
+      });
+
+      it('waits when no neighbour took its down entry', async () => {
+        node.decide.resolves({ go: true, why: 'clear', askAt: 900000 });
+        node.goingDown.resolves(false);
+        record.app.redeploy = slot('redeploy', 2000);
+        expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(0);
+        expect(node.operations()).to.deep.equal([]);
+        sinon.assert.notCalled(node.backUp);
+      });
+    });
+
+    it('goes down in its group\'s turn as the strongest it owes, and says it is up after', async () => {
+      record.app.redeploy = slot('redeploy', 3000);
+      record.components.web = component('web', 'reinstall', 2000);
+      await instructionApplier.applyOneOffs('MyApp');
+      expect(node.decide.args).to.deep.equal([['MyApp', 'short', 'reinstall:2000']]);
+      expect(node.goingDown.args).to.deep.equal([['MyApp', 'short', 'reinstall:2000']]);
+      sinon.assert.callOrder(node.goingDown, advancedWorkflows.hardRedeployComponent, advancedWorkflows.softRedeployComponent, node.backUp);
+      sinon.assert.calledOnce(node.backUp);
+    });
+
+    it('takes no turn for an app that takes none, and tells nobody', async () => {
+      node.takesTurns.resolves(false);
+      record.app.reinstall = slot('reinstall', 2000);
+      await instructionApplier.applyOneOffs('MyApp');
+      expect(node.operations()).to.deep.equal(['reinstall app']);
+      sinon.assert.notCalled(node.decide);
+      sinon.assert.notCalled(node.backUp);
+    });
+
+    describe('an operation that replaced nothing', () => {
+      it('leaves what it was for owed, and is tried again after longer each time', async () => {
+        sinon.useFakeTimers({ now: 1796126400000, toFake: ['Date'] });
+        node.renews = () => false;
+        record.app.redeploy = slot('redeploy', 2000);
+        const waits = [];
+        for (let i = 0; i < 8; i += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          const { applied, retryAt } = await instructionApplier.applyOneOffs('MyApp');
+          expect(applied).to.equal(0);
+          waits.push((retryAt - Date.now()) / 30000);
+        }
+        expect(waits).to.deep.equal([1, 2, 4, 8, 16, 32, 64, 64]);
+        sinon.assert.notCalled(appliedInstructions.markApplied);
+        sinon.assert.callCount(node.backUp, 8);
+
+        node.renews = () => true;
+        expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 1, retryAt: null });
+        node.renews = () => false;
+        record.app.redeploy = slot('redeploy', 9000);
+        expect((await instructionApplier.applyOneOffs('MyApp')).retryAt - Date.now(), 'the waits start over once one is settled').to.equal(30000);
+      });
+
+      it('does not hold back the other components, nor replace them again', async () => {
+        record.app.redeploy = slot('redeploy', 3000);
+        record.components.web = component('web', 'reinstall', 2000);
+        const settling = advancedWorkflows.hardRedeployComponent;
+        settling.onFirstCall().rejects(new Error('its image could not be pulled'));
+        const first = await instructionApplier.applyOneOffs('MyApp');
+        expect(first.retryAt).to.be.a('number');
+        expect(node.operations()).to.deep.equal(['reinstall web', 'redeploy db']);
+        expect(node.done.app, 'the redeploy of the app counted as done with web left').to.deep.equal({});
+        await instructionApplier.applyOneOffs('MyApp');
+        expect(node.operations()).to.deep.equal(['reinstall web', 'redeploy db', 'reinstall web']);
+        expect((await instructionApplier.applyOneOffs('MyApp')).retryAt).to.equal(null);
+      });
+
+      it('records a removal another operation holds back, which runs once the app is free, and not one that failed', async () => {
+        record.app.remove = slot('remove', 2000);
+        appUninstaller.removeHere.callsFake(async () => RemovalOutcome.FAILED);
+        expect((await instructionApplier.applyOneOffs('MyApp')).retryAt).to.be.a('number');
+        sinon.assert.notCalled(appliedInstructions.markApplied);
+        appUninstaller.removeHere.callsFake(async () => RemovalOutcome.PENDING);
+        expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(1);
+        expect(node.done.app).to.deep.equal({ remove: 2000 });
+      });
+    });
+  });
+
+  describe('settle', () => {
+    let node;
+
+    beforeEach(() => {
+      node = onThisNode();
+      record.app = { redeploy: slot('redeploy', 2000), reinstall: slot('reinstall', 3000) };
+    });
+
+    it('settles, for a redeploy nobody instructed, what asks no more of what it replaced', async () => {
+      expect(await instructionApplier.settle('MyApp', { component: 'web', kind: 'redeploy' })).to.equal(1);
+      expect(node.done).to.deep.equal({ app: {}, components: { web: { redeploy: 2000 } } });
+      expect(await instructionApplier.settle('MyApp', { component: null, kind: 'redeploy' })).to.equal(1);
+      expect(node.done.app, 'a redeploy settled a reinstall').to.deep.equal({ redeploy: 2000 });
+    });
+
+    it('settles nothing twice', async () => {
+      await instructionApplier.settle('MyApp', { component: null, kind: 'reinstall' });
+      expect(await instructionApplier.settle('MyApp', { component: null, kind: 'reinstall' })).to.equal(0);
+    });
+
+    it('settles everything held for an app this node is taking, one dated ahead of its clock included', async () => {
+      const ahead = Date.now() + 4 * 60 * 1000;
+      record.app.remove = slot('remove', ahead);
+      node.placedAt = Date.now();
+      await instructionApplier.settleHeld('MyApp');
+      expect(node.done.app).to.deep.equal({ redeploy: 2000, reinstall: 3000, remove: ahead });
+      await instructionApplier.applyOneOffs('MyApp');
+      expect(node.operations(), 'the copy was taken away again').to.deep.equal([]);
     });
   });
 
@@ -240,161 +425,6 @@ describe('instructionApplier', () => {
     });
   });
 
-  describe('applyOneOffs, a redeploy or reinstall', () => {
-    beforeEach(() => {
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
-      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
-      ['softRedeploy', 'hardRedeploy', 'softRedeployComponent', 'hardRedeployComponent']
-        .forEach((fn) => sinon.stub(advancedWorkflows, fn).resolves(true));
-    });
-
-    it('redeploys or reinstalls the whole app or a component in its turn, and records each', async () => {
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([]);
-      record.app.redeploy = slot('redeploy', 2000);
-      record.components.web = { reinstall: slot('reinstall', 3000, { component: 'web' }) };
-      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 2, retryAt: null });
-      sinon.assert.calledOnceWithExactly(advancedWorkflows.softRedeploy, 'MyApp', null);
-      sinon.assert.calledOnceWithExactly(advancedWorkflows.hardRedeployComponent, 'MyApp', 'web', null);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'redeploy', 2000);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'web', 'reinstall', 3000);
-    });
-
-    it('reinstalls the whole app as a hard redeploy', async () => {
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([]);
-      record.app.reinstall = slot('reinstall', 2000);
-      await instructionApplier.applyOneOffs('MyApp');
-      sinon.assert.calledOnceWithExactly(advancedWorkflows.hardRedeploy, 'MyApp', null);
-      sinon.assert.notCalled(advancedWorkflows.softRedeploy);
-    });
-
-    it('waits, recording nothing, while its turn has not come, and says when to look again', async () => {
-      const now = Date.now();
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
-      record.app.redeploy = slot('redeploy', now);
-      const result = await instructionApplier.applyOneOffs('MyApp');
-      expect(result.applied).to.equal(0);
-      expect(result.retryAt).to.be.within(now + 14000, now + 16000);
-      sinon.assert.notCalled(advancedWorkflows.softRedeploy);
-      sinon.assert.notCalled(appliedInstructions.markApplied);
-    });
-
-    it('records nothing for a redeploy another operation refused, and looks again later', async () => {
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([]);
-      advancedWorkflows.softRedeploy.resolves(false);
-      record.app.redeploy = slot('redeploy', 2000);
-      const before = Date.now();
-      const result = await instructionApplier.applyOneOffs('MyApp');
-      expect(result.applied).to.equal(0);
-      expect(result.retryAt).to.be.within(before + 29000, Date.now() + 31000);
-      sinon.assert.notCalled(appliedInstructions.markApplied);
-    });
-  });
-
-  describe('applyOneOffs, a redeploy or reinstall once app neighbours are in force', () => {
-    let decide;
-    let goingDown;
-    let backUp;
-    let takesTurns;
-
-    beforeEach(() => {
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
-      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
-      ['softRedeploy', 'hardRedeploy', 'softRedeployComponent', 'hardRedeployComponent']
-        .forEach((fn) => sinon.stub(advancedWorkflows, fn).resolves(true));
-      sinon.stub(appTurns, 'inForce').returns(true);
-      takesTurns = sinon.stub(appTurns, 'takesTurns').resolves(true);
-      decide = sinon.stub(appTurns, 'decide').resolves({ go: true, why: 'clear', askAt: 900000 });
-      goingDown = sinon.stub(appTurns, 'goingDown').resolves(true);
-      backUp = sinon.stub(appTurns, 'backUp').resolves(1);
-      sinon.stub(registryManager, 'appLocation').rejects(new Error('report turns are not read'));
-    });
-
-    it('redeploys in its group\'s turn once a neighbour took its down entry, and says it is up after', async () => {
-      record.app.redeploy = slot('redeploy', 2000);
-      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 1, retryAt: null });
-      expect(decide.args[0]).to.deep.equal(['MyApp', 'short', 'redeploy:2000']);
-      expect(goingDown.args[0]).to.deep.equal(['MyApp', 'short', 'redeploy:2000']);
-      sinon.assert.calledOnce(advancedWorkflows.softRedeploy);
-      sinon.assert.calledOnce(backUp);
-      sinon.assert.callOrder(goingDown, advancedWorkflows.softRedeploy, backUp);
-    });
-
-    it('waits for its group\'s next turn, recording nothing, while its table does not let it go', async () => {
-      decide.resolves({ go: false, why: 'the budget is spent', askAt: 900000 });
-      record.app.redeploy = slot('redeploy', 2000);
-      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: 900000 });
-      sinon.assert.notCalled(advancedWorkflows.softRedeploy);
-      sinon.assert.notCalled(goingDown);
-      sinon.assert.notCalled(appliedInstructions.markApplied);
-    });
-
-    it('waits when no neighbour took its down entry', async () => {
-      goingDown.resolves(false);
-      record.app.redeploy = slot('redeploy', 2000);
-      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(0);
-      sinon.assert.notCalled(advancedWorkflows.softRedeploy);
-      sinon.assert.notCalled(backUp);
-    });
-
-    it('takes no turn for an app that takes none, and tells nobody', async () => {
-      takesTurns.resolves(false);
-      record.app.reinstall = slot('reinstall', 2000);
-      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(1);
-      sinon.assert.notCalled(decide);
-      sinon.assert.notCalled(backUp);
-    });
-  });
-
-  describe('applyOneOffs, a remove', () => {
-    // Dates near now, so a turn's deadline has not passed.
-    const NOW = Date.now();
-    const PLACED = NOW - 60000;
-    const AFTER = NOW - 1000;
-    const BEFORE = NOW - 120000;
-
-    beforeEach(() => {
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(PLACED)]]));
-      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
-      sinon.stub(appUninstaller, 'removeHere').resolves(RemovalOutcome.REMOVED);
-      // Second in address order, with the node before it not reporting: a remove that
-      // took turns would wait here.
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
-    });
-
-    it('removes the app from this node and tells the network, at once, when it took the app before the remove', async () => {
-      record.app.remove = slot('remove', AFTER);
-      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 1, retryAt: null });
-      sinon.assert.calledOnceWithExactly(appUninstaller.removeHere, 'MyApp');
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'remove', AFTER);
-    });
-
-    it('leaves a copy it took after the remove', async () => {
-      record.app.remove = slot('remove', BEFORE);
-      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(0);
-      sinon.assert.notCalled(appUninstaller.removeHere);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'remove', BEFORE);
-    });
-
-    it('records a removal another operation holds back, which runs once the app is free', async () => {
-      appUninstaller.removeHere.resolves(RemovalOutcome.PENDING);
-      record.app.remove = slot('remove', AFTER);
-      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(1);
-      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'remove', AFTER);
-    });
-
-    it('records nothing for a removal that failed part way, and looks again', async () => {
-      appUninstaller.removeHere.resolves(RemovalOutcome.FAILED);
-      record.app.remove = slot('remove', AFTER);
-      expect((await instructionApplier.applyOneOffs('MyApp')).retryAt).to.be.a('number');
-      sinon.assert.notCalled(appliedInstructions.markApplied);
-    });
-  });
-
   describe('holdIfInstructedStopped', () => {
     beforeEach(() => {
       sinon.stub(appsRuntimeState, 'setOperatorStopped').resolves();
@@ -432,12 +462,11 @@ describe('instructionApplier', () => {
 
   describe('applyInstructions and applyInstructionsSoon', () => {
     let clock;
+    let node;
 
     beforeEach(() => {
       clock = sinon.useFakeTimers({ now: 1796126400000, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
-      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
-      sinon.stub(appController, 'restartUnlessStopped').resolves({});
+      node = onThisNode();
     });
 
     it('brings the run state, then the one-offs, to the instructions', async () => {
@@ -445,6 +474,40 @@ describe('instructionApplier', () => {
       record.app.bounce = slot('bounce', 2100);
       await instructionApplier.applyInstructions('MyApp');
       sinon.assert.callOrder(appController.setAppOperatorStopped, appController.restartUnlessStopped);
+    });
+
+    it('replaces nothing until it holds every instruction, restarting at once meanwhile, and then goes once', async () => {
+      globalState.syncStream('appinstructions').close('test');
+      record.app.redeploy = slot('redeploy', 2000);
+      record.app.bounce = slot('bounce', 3000);
+      await instructionApplier.applyInstructions('MyApp');
+      await instructionApplier.applyInstructions('MyApp');
+      expect(node.operations()).to.deep.equal(['bounce MyApp']);
+      sinon.assert.notCalled(node.decide);
+      record.app.reinstall = slot('reinstall', 1500);
+      globalState.syncStream('appinstructions').open('test');
+      await clock.tickAsync(0);
+      expect(node.operations()).to.deep.equal(['bounce MyApp', 'reinstall app']);
+    });
+
+    it('restarts nothing it replaces: a restart signed after a redeploy is settled by it', async () => {
+      record.app.redeploy = slot('redeploy', 2000);
+      record.app.restart = slot('restart', 3000);
+      await instructionApplier.applyInstructions('MyApp');
+      expect(changed().map(([id, stopped]) => [id, stopped])).to.deep.equal([['web_MyApp', false], ['db_MyApp', false]]);
+      expect(node.operations()).to.deep.equal(['redeploy app']);
+      expect(node.done.app).to.deep.equal({ redeploy: 2000, restart: 3000 });
+    });
+
+    it('starts a stopped component once for a restart, its start being the restart, and restarts the one that ran', async () => {
+      locks = { web_MyApp: 1500, db_MyApp: 1500 };
+      stoppedHere.add('web_MyApp');
+      record.app.restart = slot('restart', 3000);
+      record.components.web = { bounce: slot('bounce', 2000, { component: 'web' }) };
+      await instructionApplier.applyInstructions('MyApp');
+      expect(changed().map(([id, stopped]) => [id, stopped])).to.deep.equal([['web_MyApp', false], ['db_MyApp', false]]);
+      expect(node.operations()).to.deep.equal(['bounce db_MyApp']);
+      expect(node.done.components).to.deep.equal({ web: { restart: 3000, bounce: 2000 }, db: { restart: 3000 } });
     });
 
     it('runs again after another operation refused it', async () => {
@@ -457,9 +520,8 @@ describe('instructionApplier', () => {
     });
 
     it('runs again when a one-off asked to be looked at later', async () => {
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
-      sinon.stub(registryManager, 'appLocation').resolves([]);
-      const softRedeploy = sinon.stub(advancedWorkflows, 'softRedeploy').resolves(false);
+      node.renews = () => false;
+      const { softRedeploy } = advancedWorkflows;
       record.app.redeploy = slot('redeploy', 2000);
       await instructionApplier.applyInstructions('MyApp');
       sinon.assert.calledOnce(softRedeploy);
