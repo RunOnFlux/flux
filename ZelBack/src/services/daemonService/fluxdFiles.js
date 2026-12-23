@@ -157,21 +157,24 @@ async function* directoryEntries(base, name, fluxdUid) {
 }
 
 /**
- * A tar of `folders` under `base`, each file read from the descriptor that was
- * checked. A link, or with `fluxdUid` an entry not fluxd's, is left out and
- * logged.
+ * A tar of `folders`, each file read from the descriptor that was checked. A
+ * folder is a name under `base`, or `{ name, base }` for one kept elsewhere; it is
+ * archived under its name either way. A link, or with `fluxdUid` an entry not
+ * fluxd's, is left out and logged.
  * @param {string} base
- * @param {string[]} folders in archive order.
+ * @param {Array<string|{name: string, base: string}>} folders in archive order.
  * @param {number|null} fluxdUid
  * @returns {Readable}
  */
 function chainTar(base, folders, fluxdUid) {
   async function* archive() {
     for (const folder of folders) {
+      const name = typeof folder === 'string' ? folder : folder.name;
+      const from = typeof folder === 'string' ? base : folder.base;
       // eslint-disable-next-line no-await-in-loop
-      const stats = await fs.stat(path.join(base, folder));
-      yield header(folder, stats, 'Directory');
-      yield* directoryEntries(base, folder, fluxdUid);
+      const stats = await fs.stat(path.join(from, name));
+      yield header(name, stats, 'Directory');
+      yield* directoryEntries(from, name, fluxdUid);
     }
     yield Buffer.alloc(BLOCK * 2);
   }
