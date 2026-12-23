@@ -1,12 +1,14 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const { totalAppHWRequirements } = require('../../ZelBack/src/services/appRequirements/hwRequirements');
 
 describe('hardwareValidationService tests', () => {
   let hardwareValidationService;
   let logStub;
   let configStub;
   let registryManagerStub;
+  let appQueryServiceStub;
   let hwRequirementsStub;
   let appUninstallerStub;
   let serviceHelperStub;
@@ -40,6 +42,11 @@ describe('hardwareValidationService tests', () => {
       getApplicationGlobalSpecifications: sinon.stub(),
     };
 
+    // App query service stub: every installed app is readable as it is stored
+    appQueryServiceStub = {
+      decryptEnterpriseApps: sinon.stub().callsFake(async (apps) => ({ readable: apps, unreadable: [], inPlace: apps })),
+    };
+
     // Hardware requirements stub
     hwRequirementsStub = {
       getNodeSpecs: sinon.stub(),
@@ -66,6 +73,7 @@ describe('hardwareValidationService tests', () => {
       '../../lib/log': logStub,
       config: configStub,
       '../appDatabase/registryManager': registryManagerStub,
+      '../appQuery/appQueryService': appQueryServiceStub,
       '../appRequirements/hwRequirements': hwRequirementsStub,
       './appUninstaller': appUninstallerStub,
       '../serviceHelper': serviceHelperStub,
@@ -118,7 +126,6 @@ describe('hardwareValidationService tests', () => {
       });
 
       registryManagerStub.getInstalledApps.resolves(installedApps);
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
 
       // Each app needs 1 CPU, 1GB RAM, 5GB HDD - both fit
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 1024, hdd: 5 });
@@ -161,7 +168,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 1024, hdd: 5 });
 
       const result = await hardwareValidationService.validateAppsCumulatively(installedApps);
@@ -181,7 +187,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'bigApp' });
       // App needs 5 CPUs = 50 units > 30 available
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 5, ram: 1024, hdd: 5 });
 
@@ -204,7 +209,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'bigApp' });
       // App needs 7GB RAM = 7168MB > 6192 available
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 7168, hdd: 5 });
 
@@ -227,7 +231,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'bigApp' });
       // App needs 80GB + 5GB filesystem + 2GB swap = 87GB > 85GB available
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 1024, hdd: 80 });
 
@@ -251,7 +254,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
       // Each app needs 2 CPUs = 20 units, total = 40 units > 30 available
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 2, ram: 1024, hdd: 5 });
 
@@ -275,7 +277,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
       // Each app needs 4GB = 4096MB, total = 8192MB > 6192 available
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 4096, hdd: 5 });
 
@@ -299,7 +300,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
       // Each app needs 30GB + 7GB overhead = 37GB, total = 74GB but first app 37GB leaves 48GB for second
       // Actually this should fit... let me recalculate
       // App1: 30 + 5 + 2 = 37GB, cumulative = 37GB (fits)
@@ -328,7 +328,6 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
       // Each app needs 1.5 CPUs = 15 units
       // App1 (oldest): 15 units, cumulative = 15 (fits)
       // App2 (middle): 15 units, cumulative = 30 (fits)
@@ -354,35 +353,12 @@ describe('hardwareValidationService tests', () => {
         ssdStorage: 100,
       });
 
-      registryManagerStub.getApplicationGlobalSpecifications.resolves({ name: 'testApp' });
       hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 1024, hdd: 5 });
 
       const result = await hardwareValidationService.validateAppsCumulatively(installedApps);
 
       expect(result).to.have.length(0);
       // Should process app1 first (height 0) then app2 (height 1000)
-    });
-
-    it('should skip app if spec is not found', async () => {
-      const installedApps = [
-        { name: 'app1', height: 1000 },
-        { name: 'app2', height: 2000 },
-      ];
-
-      hwRequirementsStub.getNodeSpecs.resolves({
-        cpuCores: 4,
-        ram: 8192,
-        ssdStorage: 100,
-      });
-
-      registryManagerStub.getApplicationGlobalSpecifications.onFirstCall().resolves(null); // No spec for app1
-      registryManagerStub.getApplicationGlobalSpecifications.onSecondCall().resolves({ name: 'app2' });
-      hwRequirementsStub.totalAppHWRequirements.returns({ cpu: 1, ram: 1024, hdd: 5 });
-
-      const result = await hardwareValidationService.validateAppsCumulatively(installedApps);
-
-      expect(result).to.have.length(0);
-      expect(logStub.warn.calledWith('hardwareValidationService - No spec found for app1, skipping')).to.equal(true);
     });
 
     it('should return empty array if storage is 0', async () => {
@@ -400,6 +376,88 @@ describe('hardwareValidationService tests', () => {
 
       expect(result).to.have.length(0);
       expect(logStub.error.calledWith(sinon.match(/No storage detected/))).to.equal(true);
+    });
+  });
+
+  describe('the size an installed app is judged at', () => {
+    const component = (cpu) => ({
+      name: 'web', cpu, ram: 1000, hdd: 5, tiered: false,
+    });
+    const spec = (name, cpu, height = 1000) => ({
+      version: 8, name, height, hash: `${name}-${cpu}`, compose: [component(cpu)],
+    });
+
+    beforeEach(() => {
+      hwRequirementsStub.totalAppHWRequirements.callsFake(totalAppHWRequirements);
+      // 8 cores, 7 of them for apps
+      hwRequirementsStub.getNodeSpecs.resolves({ cpuCores: 8, ram: 32000, ssdStorage: 400 });
+      appUninstallerStub.removeAppLocally.resolves();
+    });
+
+    it('keeps an app that fits as installed when its registered specification does not fit', async () => {
+      registryManagerStub.getInstalledApps.resolves([spec('grown', 5)]);
+      registryManagerStub.getApplicationGlobalSpecifications.resolves(spec('grown', 14.8, 2000));
+
+      const result = await hardwareValidationService.performBootTimeHardwareValidation();
+
+      expect(result).to.deep.equal({ appsChecked: 1, appsRemoved: [], appsFailed: [] });
+      expect(appUninstallerStub.removeAppLocally.called).to.equal(false);
+    });
+
+    it('removes an app that does not fit as installed when its registered specification fits', async () => {
+      registryManagerStub.getInstalledApps.resolves([spec('shrunk', 14.8)]);
+      registryManagerStub.getApplicationGlobalSpecifications.resolves(spec('shrunk', 5, 2000));
+
+      const result = await hardwareValidationService.performBootTimeHardwareValidation();
+
+      expect(result.appsRemoved).to.deep.equal(['shrunk']);
+    });
+
+    it('counts each app at its installed size towards the total', async () => {
+      registryManagerStub.getInstalledApps.resolves([spec('grown', 4, 1000), spec('second', 3, 2000)]);
+      registryManagerStub.getApplicationGlobalSpecifications.withArgs('grown').resolves(spec('grown', 6, 3000));
+      registryManagerStub.getApplicationGlobalSpecifications.withArgs('second').resolves(spec('second', 3, 2000));
+
+      const result = await hardwareValidationService.performBootTimeHardwareValidation();
+
+      expect(result.appsRemoved).to.deep.equal([]);
+    });
+
+    it('sizes an enterprise app by the components its installed record decrypts to', async () => {
+      const sealed = (name, height) => ({
+        version: 8, name, height, hash: `${name}-sealed`, compose: [], enterprise: 'sealed',
+      });
+      const installed = [sealed('fits', 1000), sealed('tooBig', 2000)];
+      registryManagerStub.getInstalledApps.resolves(installed);
+      registryManagerStub.getApplicationGlobalSpecifications.withArgs('fits').resolves(spec('fits', 14.8, 3000));
+      registryManagerStub.getApplicationGlobalSpecifications.withArgs('tooBig').resolves(spec('tooBig', 1, 3000));
+      const opened = { fits: spec('fits', 5, 1000), tooBig: spec('tooBig', 14.8, 2000) };
+      appQueryServiceStub.decryptEnterpriseApps.callsFake(async (apps) => {
+        const readable = apps.map((app) => opened[app.name]);
+        return { readable, unreadable: [], inPlace: readable };
+      });
+
+      const result = await hardwareValidationService.performBootTimeHardwareValidation();
+
+      expect(result.appsRemoved).to.deep.equal(['tooBig']);
+    });
+
+    it('leaves an app whose installed record cannot be read, and judges the rest', async () => {
+      const unreadable = {
+        version: 8, name: 'unreadable', height: 1000, compose: [], enterprise: 'sealed',
+      };
+      const tooBig = spec('tooBig', 14.8, 2000);
+      registryManagerStub.getInstalledApps.resolves([unreadable, tooBig]);
+      registryManagerStub.getApplicationGlobalSpecifications.withArgs('unreadable').rejects(new Error('Error decrypting AES key.'));
+      registryManagerStub.getApplicationGlobalSpecifications.withArgs('tooBig').resolves(tooBig);
+      appQueryServiceStub.decryptEnterpriseApps.resolves({
+        readable: [tooBig], unreadable: [unreadable], inPlace: [unreadable, tooBig],
+      });
+
+      const result = await hardwareValidationService.performBootTimeHardwareValidation();
+
+      expect(result.appsChecked).to.equal(2);
+      expect(result.appsRemoved).to.deep.equal(['tooBig']);
     });
   });
 

@@ -5,6 +5,10 @@
  * specifications during boot. Apps that no longer meet CPU/RAM/HDD requirements
  * (due to VM downsizing or other hardware changes) are automatically removed.
  *
+ * An app is sized by the specification installed on this node. One that has registered a
+ * larger specification than the node can hold is handed back by advancedWorkflows
+ * (GiveUpReason.OUTGROWN).
+ *
  * Uses cumulative resource validation to handle scenarios where multiple apps
  * collectively exceed capacity. Apps are kept in order of installation (oldest first,
  * based on blockchain height) and newer apps are removed when capacity is exceeded.
@@ -13,10 +17,12 @@
 const log = require('../../lib/log');
 const config = require('config');
 const registryManager = require('../appDatabase/registryManager');
+const appQueryService = require('../appQuery/appQueryService');
 const hwRequirements = require('../appRequirements/hwRequirements');
 const appUninstaller = require('./appUninstaller');
 const serviceHelper = require('../serviceHelper');
 const generalService = require('../generalService');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 const REMOVAL_DELAY = 5000; // 5 seconds between removals
 
@@ -69,12 +75,15 @@ async function performBootTimeHardwareValidation() {
       + `Apps removed: ${results.appsRemoved.length}, `
       + `Failed removals: ${results.appsFailed.length}`,
     );
+    fluxEventBus.publish('boot:hardwareValidated', results);
   }
 }
 
 /**
  * Validate apps cumulatively against node resources
- * Keeps oldest apps (by blockchain height) and removes newer apps when capacity exceeded
+ * Keeps oldest apps (by blockchain height) and removes newer apps when capacity exceeded.
+ * An enterprise app whose record cannot be decrypted has no known size: it is neither
+ * counted nor removed.
  * @param {Array} installedApps - Array of installed app records
  * @returns {Promise<Array>} Array of {name, reason, height} objects to remove
  */
@@ -102,8 +111,10 @@ async function validateAppsCumulatively(installedApps) {
 
     log.info(`hardwareValidationService - Available resources: CPU=${useableCpuOnNode / 10}, RAM=${useableRamOnNode}MB, HDD=${useableSpaceOnNode}GB`);
 
+    const { readable } = await appQueryService.decryptEnterpriseApps(installedApps, { formatSpecs: false });
+
     // Sort apps by height (oldest first) - lower height = older
-    const sortedApps = installedApps.sort((a, b) => (a.height || 0) - (b.height || 0));
+    const sortedApps = readable.sort((a, b) => (a.height || 0) - (b.height || 0));
 
     // Track cumulative resources
     let cumulativeCpu = 0;
@@ -113,16 +124,8 @@ async function validateAppsCumulatively(installedApps) {
     // Process each app in order (oldest to newest)
     for (const app of sortedApps) {
       try {
-        // Get full app spec (handles enterprise decryption)
-        const appSpec = await registryManager.getApplicationGlobalSpecifications(app.name);
-
-        if (!appSpec) {
-          log.warn(`hardwareValidationService - No spec found for ${app.name}, skipping`);
-          continue;
-        }
-
         // Calculate resources needed by this app
-        const appResources = hwRequirements.totalAppHWRequirements(appSpec, tier);
+        const appResources = hwRequirements.totalAppHWRequirements(app, tier);
         const appCpu = appResources.cpu * 10;
         const appRam = appResources.ram;
         const appHdd = appResources.hdd + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;

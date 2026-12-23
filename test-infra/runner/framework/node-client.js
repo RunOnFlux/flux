@@ -206,6 +206,7 @@ export function nodeClient(nodeNum) {
         'stream:gap',
         'boot:settled',
         'boot:deadline',
+        'boot:hardwareValidated',
         // boot's deadline passed with the local database not answering or no peer:
         // nothing removed, the apps decided once the app database is current
         'boot:awaitingAppDatabase',
