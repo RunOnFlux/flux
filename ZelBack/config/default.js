@@ -252,11 +252,11 @@ module.exports = {
   // The first release that accepts session grants. A node accepts them, and the
   // revocation messages, once minimumFluxOSAllowedVersion is at least this, so every
   // node a revocation must reach relays it (sessionGrants/sessionAuth.js).
-  sessionGrantsFrom: '8.27.0',
+  sessionGrantsFrom: '8.28.0',
   // The first release whose nodes pass app holders' entries over app neighbours. An app's
   // holders take turns from them once minimumFluxOSAllowedVersion is at least this, so every
   // neighbour a holder sends to answers (appNeighbours/appTurns.js).
-  appNeighboursFrom: '8.27.0',
+  appNeighboursFrom: '8.28.0',
   sessionRevocationsFromHeight: net.sessionRevocationsFromHeight,
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
