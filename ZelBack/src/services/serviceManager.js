@@ -65,6 +65,7 @@ const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
 const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
+const teamHoldService = require('./teamHoldService');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const appQueryService = require('./appQuery/appQueryService');
 const daemonHeightSource = require('./daemonService/daemonHeightSource');
@@ -371,6 +372,12 @@ async function startFluxFunctions() {
     // one it decides on: a container node stays up holding a sticky DOS while
     // the policy says so, and /flux/info reports it either way.
     await containerRuntimeService.start();
+    // Before the policy bundle is restored, so the restored bundle is the first one
+    // it decides on. Not awaited: its decision reads fluxd, which may not answer yet,
+    // and the next height fluxd reports decides again.
+    teamHoldService.start({ installedAppsFn: appQueryService.installedApps }).catch((err) => {
+      log.error(`teamHold start error: ${err.message}`);
+    });
     // Before the dependencies are waited for: a stalled one is what this sees.
     // Awaited so a trip recorded in this boot holds the node before boot acts.
     await hostStallService.start();

@@ -54,6 +54,7 @@ const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
+const teamHoldService = require('../teamHoldService');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
@@ -3475,7 +3476,8 @@ async function unrunnableImageNow(appName, unrunnable) {
  *
  * Five reasons, one answer. SURPLUS: the app runs on more nodes than it needs
  * and this node holds the junior instance. EVACUATION: the node is shedding what
- * it holds because it is no longer fit to serve, and this app's turn has come.
+ * it holds because it is no longer fit to serve or the Flux team holds it, and
+ * this app's turn has come.
  * MISPLACED: the published location table places this node outside the app's
  * geolocation, and this app's turn has come. OUTGROWN: the app's registered
  * specification asks for more cpu, ram or disk than this node can give it, and
@@ -3597,6 +3599,21 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
         detail: `${detail} but the newest copy could not be confirmed to hold ${writer} (${newestState}); nothing is trimmed`,
       };
     }
+  }
+
+  // A team hold paces by the turns alone: the node is breaking what it holds.
+  if (teamHoldService.isHeld()) {
+    const verdict = teamHoldService.mayEvacuateApp(deps.turn.holders, deps.turn.own, minInstances, deps.turn.pass);
+    if (verdict.ok) {
+      return {
+        giveUp: true,
+        reason: GiveUpReason.EVACUATION,
+        detail: 'node is held by the Flux team and is handing its apps back',
+      };
+    }
+    return {
+      giveUp: false, reason: GiveUpReason.EVACUATION, code: verdict.code, detail: verdict.reason,
+    };
   }
 
   if (residentialNodeDosService.isEvacuating()) {
@@ -3793,7 +3810,7 @@ async function checkAndRemoveApplicationInstance({
       if (!heldNames.has(name)) giveUpRefusals.delete(name);
     }
     unrunnableSpecifications.keepOnly(heldNames);
-    const evacuating = residentialNodeDosService.isEvacuating();
+    const evacuating = teamHoldService.isHeld() || residentialNodeDosService.isEvacuating();
     // The GLOBAL spec, the same authority the safety gate reads: an owner's
     // geolocation change this node has not yet reinstalled from must not move
     // the app on the strength of the spec it is about to replace. Only the
@@ -4174,7 +4191,7 @@ async function checkAndRemoveApplicationInstance({
           leavingCopy.removed(attempted);
           attempted = null;
         }
-        if (decision.reason === GiveUpReason.EVACUATION) {
+        if (decision.reason === GiveUpReason.EVACUATION && !teamHoldService.isHeld()) {
           residentialNodeDosService.noteEvacuated(installedApp.name);
         }
         // One per pass. Removing a second here would take two instances off the

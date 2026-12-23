@@ -42,6 +42,9 @@ const StickyDosOwner = Object.freeze({
   DOS_RECURRENCE: 'dosRecurrence',
   // Boot did not meet what it needs within its deadline (utils/bootDeadline).
   BOOT: 'boot',
+  // A team hold whose group takes the node out of service, once it runs no app
+  // (teamHoldService).
+  TEAM_HOLD: 'teamHold',
 });
 
 // owner -> reason, rather than one slot. A single slot cannot express two

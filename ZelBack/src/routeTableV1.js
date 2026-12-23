@@ -54,6 +54,7 @@ const generalService = require('./services/generalService');
 const upnpService = require('./services/upnpService');
 const syncthingService = require('./services/syncthingService');
 const fluxNetworkHelper = require('./services/fluxNetworkHelper');
+const teamHoldService = require('./services/teamHoldService');
 const portManager = require('./services/appNetwork/portManager');
 const peerIdentityService = require('./services/peerIdentityService');
 const outboundPathService = require('./services/outboundPathService');
@@ -155,6 +156,7 @@ module.exports = [
   { method: 'get', path: '/flux/dosstate', cache: '30 seconds', module: fluxNetworkHelper, fn: 'getDOSState' },
   { method: 'get', path: '/flux/health', guards: ['rejectQueryParameters'], cache: { duration: '30 seconds', group: HEALTH_CACHE_GROUP }, module: nodeHealthService, fn: 'nodeHealth' },
   { method: 'post', path: '/flux/dosstate', module: fluxNetworkHelper, fn: 'setDOSStateApi' },
+  { method: 'get', path: '/flux/teamhold', module: teamHoldService, fn: 'getTeamHoldApi' },
   // New peer endpoints
   { method: 'get', path: '/flux/peers/:filter?', cache: '30 seconds', module: fluxCommunication, fn: 'getPeers' },
   { method: 'get', path: '/flux/unstablenodes', cache: '30 seconds', module: fluxCommunication, fn: 'getUnstableNodes' },

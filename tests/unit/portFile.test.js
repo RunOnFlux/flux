@@ -181,7 +181,9 @@ describe('portFile tests', () => {
       process.env.FLUXOS_PATH = '/usr/lib/fluxos';
       let arcanePortFile;
       try {
-        arcanePortFile = proxyquire('../../ZelBack/src/services/utils/portFile', { '../serviceHelper': { runCommand } });
+        arcanePortFile = proxyquire('../../ZelBack/src/services/utils/portFile', {
+          './runFile': proxyquire('../../ZelBack/src/services/utils/runFile', { '../serviceHelper': { runCommand } }),
+        });
       } finally {
         if (saved === undefined) delete process.env.FLUXOS_PATH;
         else process.env.FLUXOS_PATH = saved;
