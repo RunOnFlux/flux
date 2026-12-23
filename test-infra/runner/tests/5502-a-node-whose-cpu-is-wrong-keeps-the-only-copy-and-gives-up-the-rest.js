@@ -54,6 +54,7 @@ describe('the only copy on a node whose CPU is wrong', function () {
         fluxapps: {
           minOutgoing: 1,
           minIncoming: 1,
+          daemonInfoIntervalMs: 1000,
           removeFluxAppsPeriod: PASS_PERIOD_BLOCKS,
           handbackTurnMs: RESIDENTIAL_PACING.handbackTurnMs,
         },
