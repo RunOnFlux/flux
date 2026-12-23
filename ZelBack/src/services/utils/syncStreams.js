@@ -11,17 +11,25 @@ const config = require('config');
  *   It is the lifetime of the stream's messages (`fluxapps.appSyncListenMinutes`).
  *
  * SPAWNER_STREAMS are the streams the spawner reads before placing an app.
+ *
+ * LOG_STREAMS are never held by listening, since their entries outlive any time
+ * a node stays up: a node holds one only by syncing it, or by having been running
+ * since before it could hold anything and keeping its peer set since. The session
+ * revocations are one (sessionGrants/sessionLog.js).
  */
-const STREAMS = Object.freeze(['apptemp', 'apprunning', 'appinstalling', 'apperrors']);
+const STREAMS = Object.freeze(['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations']);
 
 const RESPONSE_TYPES = Object.freeze({
   apptemp: 'fluxapptempsync',
   apprunning: 'fluxapprunningsync',
   appinstalling: 'fluxappinstallingsync',
   apperrors: 'fluxappinstallingerrorssync',
+  sessionrevocations: 'fluxsessionrevocationssync',
 });
 
 const SPAWNER_STREAMS = Object.freeze(['apprunning', 'appinstalling', 'apptemp']);
+
+const LOG_STREAMS = Object.freeze(['sessionrevocations']);
 
 /**
  * How long a node must hear a stream, with its peer set up, to hold all of it.
@@ -37,6 +45,7 @@ function listenMinutes(stream) {
 }
 
 module.exports = {
+  LOG_STREAMS,
   RESPONSE_TYPES,
   SPAWNER_STREAMS,
   STREAMS,

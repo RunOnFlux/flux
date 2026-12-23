@@ -8,6 +8,7 @@ const verificationHelperUtils = require('../verificationHelperUtils');
 const { getSpec } = require('../utils/specLibs');
 const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
+const globalState = require('../utils/globalState');
 const { SessionCaller, sameIdentity } = require('./sessionCaller');
 
 /**
@@ -31,20 +32,10 @@ const { SessionCaller, sameIdentity } = require('./sessionCaller');
  *
  * Grants are accepted only once the network's version floor reaches
  * `sessionGrantsFrom`, once the network's session log has started (sessionLog),
- * and only once this node holds the revocations in force (`setRevocationsReady`).
+ * and only while this node holds every revocation in it (the app-state sync's
+ * `sessionrevocations` stream).
  * A grant or delegation issued before the log starts is refused.
  */
-
-let revocationsReady = false;
-
-/**
- * Marks that this node holds every revocation in force, so a grant revoked
- * while it was away is refused. Until then every grant is refused as not ready.
- * @param {boolean} ready
- */
-function setRevocationsReady(ready) {
-  revocationsReady = Boolean(ready);
-}
 
 /** @returns {boolean} whether the network's version floor admits session grants */
 function grantsSwitchedOn() {
@@ -111,7 +102,7 @@ function authenticateFor(route) {
     }
     const ownTarget = normalizeSocketAddress(fluxNetworkHelper.getKnownLocalSocketAddress());
     const issuedFrom = await sessionLog.logStart().catch(() => null);
-    if (!revocationsReady || !ownTarget || issuedFrom === null) {
+    if (!globalState.isSyncStreamComplete('sessionrevocations') || !ownTarget || issuedFrom === null) {
       res.setHeader('Retry-After', '30');
       refuse(res, 503, 'Node is not yet ready to accept session grants', 'ServiceUnavailable');
       return;
@@ -170,5 +161,4 @@ function authenticateFor(route) {
 module.exports = {
   authenticateFor,
   grantsSwitchedOn,
-  setRevocationsReady,
 };

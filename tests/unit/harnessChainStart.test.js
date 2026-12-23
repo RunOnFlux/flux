@@ -91,6 +91,9 @@ describe('harness chain start', () => {
     'fluxapps.cancel1BlockMinBlocksAllowance',
     'fluxapps.explorerDeepRestoreBlocks',
   ]);
+  // A gate the fleet crosses while it runs: a session log that starts before the
+  // fleet exists is held by no node, so none could ever take a grant.
+  const CROSSED_BY_THE_FLEET = new Set(['sessionRevocationsFromHeight']);
 
   // Whole tree, from the root: deterministicNodesStart (558000) is top-level and
   // is never reached by a scan that descends only fluxapps and daemon.
@@ -107,7 +110,7 @@ describe('harness chain start', () => {
         // A height held as a string is still a height.
         const height = typeof entry === 'number' ? entry : Number(entry);
         if (!Number.isFinite(height)) return;
-        if (MILLISECONDS.test(at) || BYTES.test(at) || BLOCK_COUNTS.has(at)) return;
+        if (MILLISECONDS.test(at) || BYTES.test(at) || BLOCK_COUNTS.has(at) || CROSSED_BY_THE_FLEET.has(at)) return;
         found.push({ at, height });
       });
     };

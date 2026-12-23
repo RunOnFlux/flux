@@ -6,12 +6,12 @@ const request = require('supertest');
 const { load } = require('@runonflux/flux-spec-cjs');
 const { registerRoutes } = require('../../ZelBack/src/routeBuilder');
 const { requestBody } = require('../../ZelBack/src/services/utils/requestBody');
-const sessionAuth = require('../../ZelBack/src/services/sessionGrants/sessionAuth');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
 const sessionLog = require('../../ZelBack/src/services/sessionGrants/sessionLog');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const verificationHelperUtils = require('../../ZelBack/src/services/verificationHelperUtils');
+const globalState = require('../../ZelBack/src/services/utils/globalState');
 
 const NODE = '203.0.113.7:16127';
 const OTHER = '203.0.113.8:16127';
@@ -55,12 +55,12 @@ describe('the session grant route guard', () => {
     sinon.stub(sessionStores, 'recordApproval').resolves(true);
     sinon.stub(sessionStores, 'revocationCutoff').resolves(null);
     sinon.stub(sessionLog, 'logStart').resolves(0);
-    sessionAuth.setRevocationsReady(true);
+    globalState.setSyncStreamComplete('sessionrevocations', true);
   });
 
   afterEach(() => {
     sinon.restore();
-    sessionAuth.setRevocationsReady(false);
+    globalState.setSyncStreamComplete('sessionrevocations', false);
   });
 
   const grantFor = (wallet) => {
@@ -101,9 +101,9 @@ describe('the session grant route guard', () => {
     serviceHelper.semverAtLeast.returns(false);
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(401);
     serviceHelper.semverAtLeast.returns(true);
-    sessionAuth.setRevocationsReady(false);
+    globalState.setSyncStreamComplete('sessionrevocations', false);
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(503);
-    sessionAuth.setRevocationsReady(true);
+    globalState.setSyncStreamComplete('sessionrevocations', true);
     fluxNetworkHelper.getKnownLocalSocketAddress.returns(null);
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(503);
   });
