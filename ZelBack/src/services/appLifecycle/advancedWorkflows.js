@@ -53,6 +53,7 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
+const { ElectedPrimary } = require('./electedPrimary');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
@@ -94,17 +95,17 @@ const NOT_ACTED = 'notActed';
 
 // Master/slave app tracking
 const mastersRunningGSyncthingApps = new Map();
-// When the election last reached a CONCLUSIVE verdict for an identifier: FDM
+// The election's last CONCLUSIVE verdict for an identifier, `{ at, named }`: FDM
 // answered, and either named a primary or named none. An absent or stale entry
 // means the election is not running - it returns early before it reaches any
 // app while syncthing's first-run mount-safety is outstanding, while syncthing
 // is unhealthy, and per app whenever FDM cannot be reached - and "the election
 // is not running" must not be readable as "there is no primary here".
 //
-// Without this the presence of an entry in mastersRunningGSyncthingApps is the
-// only evidence there is, and its absence carries two opposite meanings at
-// once.
-const primaryElectionCheckedAt = new Map();
+// `named` is whether that answer named a primary. mastersRunningGSyncthingApps
+// keeps the last primary named after FDM stops naming it, so an entry there does
+// not say one is named now.
+const primaryElectionVerdicts = new Map();
 // Consecutive passes on which the safety gate has refused to give up an app,
 // keyed by name. A first refusal is the gate working and says nothing; the
 // twentieth is a node that cannot establish something it needs and has not been
@@ -3370,41 +3371,39 @@ function identifierFromContainerName(containerName) {
  * The election keys one identifier per app - the app name below v4, and
  * `<component>_<app>` above it - so both forms are matched.
  *
- * Three states, because two cannot express what is known here. An empty
- * election table means either "no node is primary" or "the election has not
- * run", and the caller destroys a volume on the difference. Every other
- * unavailable input in canSafelyRemoveApp refuses; so does this one.
+ * The caller destroys a volume on the difference between "no node is primary" and
+ * "the election has not run", so each has its own answer (ElectedPrimary).
  *
- * Only a fresh verdict that NAMES a primary answers false. "FDM named nobody"
- * is null rather than false, because FDM registration lags a node actually
- * starting the component by ~110s (see the note at the `all` peer check below),
- * and throughout that window it reports no primary while an instance is live -
- * so on a node running the component it is the likeliest single reading of "no
- * primary" that this node is the one just promoted.
+ * NOBODY is not ELSEWHERE. FDM registration lags a node actually starting the
+ * component by ~110s (see the note at the `all` peer check below), and throughout
+ * that window it reports no primary while an instance is live; and it names nobody
+ * for as long as the running holder does not answer at its listed address. Either
+ * way a node running the component is its writer.
  *
- * Null is also returned when no verdict has been recorded for the app, or when
- * the one on record has gone stale: the election refreshes every
- * masterSlaveIntervalMs, so an entry older than PRIMARY_ELECTION_STALE_MS means
- * it has stopped running rather than that nothing has changed.
+ * UNKNOWN when no verdict has been recorded for the app, or when the one on record
+ * has gone stale: the election refreshes every masterSlaveIntervalMs, so an entry
+ * older than PRIMARY_ELECTION_STALE_MS means it has stopped running rather than
+ * that nothing has changed.
  * @param {string} appName Global app name.
  * @param {string} localSocketAddr This node's socket address.
  * @param {number} [now] Epoch ms, injectable for tests.
- * @returns {boolean|null} True if this node is the elected primary, false if
- *   another node provably is, null if the election cannot say.
+ * @returns {string} An ElectedPrimary.
  */
-function isElectedPrimaryHere(appName, localSocketAddr, now = Date.now()) {
-  let namesAPrimary = false;
+function electedPrimary(appName, localSocketAddr, now = Date.now()) {
+  let answer = ElectedPrimary.UNKNOWN;
   // eslint-disable-next-line no-restricted-syntax
-  for (const [identifier, checkedAt] of primaryElectionCheckedAt) {
+  for (const [identifier, verdict] of primaryElectionVerdicts) {
     const namesThisApp = identifier === appName || identifier.endsWith(`_${appName}`);
     if (!namesThisApp) continue;
-    if (now - checkedAt > PRIMARY_ELECTION_STALE_MS) continue;
-    const masterIp = mastersRunningGSyncthingApps.get(identifier);
-    if (!masterIp) continue;
-    namesAPrimary = true;
-    if (ipsMatch(masterIp, localSocketAddr)) return true;
+    if (now - verdict.at > PRIMARY_ELECTION_STALE_MS) continue;
+    if (verdict.named) {
+      if (ipsMatch(mastersRunningGSyncthingApps.get(identifier), localSocketAddr)) return ElectedPrimary.HERE;
+      answer = ElectedPrimary.ELSEWHERE;
+    } else if (answer === ElectedPrimary.UNKNOWN) {
+      answer = ElectedPrimary.NOBODY;
+    }
   }
-  return namesAPrimary ? false : null;
+  return answer;
 }
 
 /**
@@ -4030,7 +4029,7 @@ async function checkAndRemoveApplicationInstance({
           installedSpecification: async () => installedApp,
           findSyncedPeer: syncthingFolderStateMachine.findSyncedPeer,
           folderHoldsNothing: syncthingFolderStateMachine.folderHoldsNothing,
-          isElectedPrimary: (name) => isElectedPrimaryHere(name, localSocketAddr),
+          electedPrimary: (name) => electedPrimary(name, localSocketAddr),
           isComponentRunningLocally,
           shuttingDownDevices,
           handedBack,
@@ -4044,7 +4043,10 @@ async function checkAndRemoveApplicationInstance({
         });
         let safety = await askSafety();
         reportSafety(safety);
-        if (safety.code === 'STOP_REQUIRED') {
+        // The writer of a g: app is stopped only to hand the app back, never to trim a
+        // surplus: a trim can wait for the election to name a primary.
+        if (safety.code === 'STOP_REQUIRED'
+          || (safety.code === 'NO_PRIMARY_NAMED' && HANDED_BACK.has(decision.reason))) {
           // The attempt, and the gate again on what it leaves: the count, a peer that has
           // since announced its shutdown and a backup are all a moment old by then.
           attempted = safety.stop;
@@ -5196,9 +5198,9 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
     // And the verdict record beside it. An identifier the node no longer holds
     // must not keep answering for the app it names.
     // eslint-disable-next-line no-restricted-syntax
-    for (const identifier of primaryElectionCheckedAt.keys()) {
+    for (const identifier of primaryElectionVerdicts.keys()) {
       if (!validIdentifiers.has(identifier)) {
-        primaryElectionCheckedAt.delete(identifier);
+        primaryElectionVerdicts.delete(identifier);
       }
     }
 
@@ -5361,11 +5363,9 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
               own,
             ]);
             // FDM answered and `ip` is either a primary's address or null for
-            // none. Both are verdicts, and it is the verdict rather than the
-            // table entry that isElectedPrimaryHere reads - a null ip writes
-            // nothing to mastersRunningGSyncthingApps, so without this line the
-            // two ways of having no entry stay indistinguishable.
-            primaryElectionCheckedAt.set(identifier, Date.now());
+            // none. Both are verdicts, and electedPrimary reads the verdict: a
+            // null ip writes nothing to mastersRunningGSyncthingApps.
+            primaryElectionVerdicts.set(identifier, { at: Date.now(), named: Boolean(ip) });
             if ((!ip)) {
               log.info(`masterSlaveApps: app:${installedApp.name} has currently no primary set`);
               if (!runsHere) {
@@ -5825,7 +5825,7 @@ module.exports = {
   checkAndRemoveApplicationInstance,
   reasonToGiveUpApp,
   GiveUpReason,
-  isElectedPrimaryHere,
+  electedPrimary,
   applyAppUpdate,
   checkAndRemoveEnterpriseAppsOnNonArcane,
   forceAppRemovals,

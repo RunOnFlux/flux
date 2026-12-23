@@ -38,6 +38,7 @@ const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const appRebuild = require('../../ZelBack/src/services/appLifecycle/appRebuild');
+const { ElectedPrimary } = require('../../ZelBack/src/services/appLifecycle/electedPrimary');
 const appNetworkLinker = require('../../ZelBack/src/services/appLifecycle/appNetworkLinker');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const appControllerModule = require('../../ZelBack/src/services/appManagement/appController');
@@ -1075,7 +1076,7 @@ describe('advancedWorkflows tests', () => {
         receiveOnlyCache = new Map(),
         // A v4+ spec elects on `<component>_<app>`, a v3 one on the bare app
         // name. Both forms have to be reachable here: the election writes one
-        // and isElectedPrimaryHere matches the other back.
+        // and electedPrimary matches the other back.
         componentName = null,
       } = options;
       const identifier = componentName ? `${componentName}_${appName}` : appName;
@@ -2257,7 +2258,7 @@ describe('advancedWorkflows tests', () => {
       });
     });
 
-    describe('isElectedPrimaryHere answers in three states', () => {
+    describe('electedPrimary says who FDM names', () => {
       // Finding 25 of the review: the true path had no coverage at all, and the
       // false path could not be told apart from "the election never ran". Each
       // test uses its own app name because the election tables are module state
@@ -2278,7 +2279,7 @@ describe('advancedWorkflows tests', () => {
       it('is true when the election named this node', async () => {
         await runElection('electedhereapp', namesThisNode);
 
-        expect(advancedWorkflows.isElectedPrimaryHere('electedhereapp', '192.168.1.5:16127')).to.equal(true);
+        expect(advancedWorkflows.electedPrimary('electedhereapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.HERE);
       });
 
       it('matches the <component>_<app> identifier that v4+ specs elect on', async () => {
@@ -2294,26 +2295,39 @@ describe('advancedWorkflows tests', () => {
 
         await runPass();
 
-        expect(advancedWorkflows.isElectedPrimaryHere('composedapp', '192.168.1.5:16127')).to.equal(true);
+        expect(advancedWorkflows.electedPrimary('composedapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.HERE);
       });
 
       it('is false when the election named a different node', async () => {
         await runElection('electedelsewhereapp', namesAnotherNode);
 
-        expect(advancedWorkflows.isElectedPrimaryHere('electedelsewhereapp', '192.168.1.5:16127')).to.equal(false);
+        expect(advancedWorkflows.electedPrimary('electedelsewhereapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.ELSEWHERE);
       });
 
       it('is null for an app the election has never reached', async () => {
-        expect(advancedWorkflows.isElectedPrimaryHere('neverelectedapp', '192.168.1.5:16127')).to.equal(null);
+        expect(advancedWorkflows.electedPrimary('neverelectedapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.UNKNOWN);
       });
 
-      it('is null when FDM answered but named nobody', async () => {
-        // The ~110s registration lag: FDM reports no primary while an instance
-        // is live, so on a node running the component this is "cannot say",
-        // not "you are not it".
+      it('is nobody when FDM answered and named no primary', async () => {
         await runElection('noprimaryyetapp', namesNobody);
 
-        expect(advancedWorkflows.isElectedPrimaryHere('noprimaryyetapp', '192.168.1.5:16127')).to.equal(null);
+        expect(advancedWorkflows.electedPrimary('noprimaryyetapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.NOBODY);
+      });
+
+      it('is nobody once FDM stops naming the node it named before', async () => {
+        sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+        const runPass = electionFixture('unnamedagainapp', ['192.168.1.90:16127']);
+        axiosGetStub.resetBehavior();
+        axiosGetStub.callsFake(peerAnswers({ held: [] }));
+        serviceHelperStub.resetBehavior();
+        serviceHelperStub.resolves(namesAnotherNode);
+        await runPass();
+        expect(advancedWorkflows.electedPrimary('unnamedagainapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.ELSEWHERE);
+
+        serviceHelperStub.resolves(namesNobody);
+        await runPass();
+
+        expect(advancedWorkflows.electedPrimary('unnamedagainapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.NOBODY);
       });
 
       it('goes null once the verdict is older than the election that refreshes it', async () => {
@@ -2324,8 +2338,8 @@ describe('advancedWorkflows tests', () => {
         await runElection('staleverdictapp', namesThisNode);
         const aDayLater = Date.now() + (24 * 60 * 60 * 1000);
 
-        expect(advancedWorkflows.isElectedPrimaryHere('staleverdictapp', '192.168.1.5:16127')).to.equal(true);
-        expect(advancedWorkflows.isElectedPrimaryHere('staleverdictapp', '192.168.1.5:16127', aDayLater)).to.equal(null);
+        expect(advancedWorkflows.electedPrimary('staleverdictapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.HERE);
+        expect(advancedWorkflows.electedPrimary('staleverdictapp', '192.168.1.5:16127', aDayLater)).to.equal(ElectedPrimary.UNKNOWN);
       });
 
       it('says so when no FDM region answered, instead of reading it as "no primary"', async () => {
@@ -2343,7 +2357,7 @@ describe('advancedWorkflows tests', () => {
         await runPass();
 
         expect(linesMatching(logWarn, 'All FDM services failed')).to.have.lengthOf(1);
-        expect(advancedWorkflows.isElectedPrimaryHere('fdmdownapp', '192.168.1.5:16127')).to.equal(null);
+        expect(advancedWorkflows.electedPrimary('fdmdownapp', '192.168.1.5:16127')).to.equal(ElectedPrimary.UNKNOWN);
       });
     });
 
@@ -4076,7 +4090,7 @@ describe('advancedWorkflows tests', () => {
         await applyMove(OLD, MOVED);
 
         expect(linesMatching(logInfo, 'following it')).to.have.lengthOf(0);
-        expect(advancedWorkflows.isElectedPrimaryHere(appName, MOVED), 'the remembered primary moved to the new address').to.equal(false);
+        expect(advancedWorkflows.electedPrimary(appName, MOVED), 'the remembered primary moved to the new address').to.equal(ElectedPrimary.ELSEWHERE);
       });
     });
 
@@ -9342,6 +9356,55 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
   });
 
+  describe('handing back a g: writer FDM names no primary for', () => {
+    const leavingCopy = require('../../ZelBack/src/services/appLifecycle/leavingCopy');
+    const stop = [{ identifier: 'server_appone', folderId: 'fluxserver_appone', unsyncedSubdirs: [] }];
+
+    beforeEach(() => {
+      evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
+        safe: false, code: 'NO_PRIMARY_NAMED', reason: 'no primary named', stop,
+      });
+      evacuationSafety.canSafelyRemoveApp.onSecondCall().resolves({ safe: true, code: 'SYNCED_ELSEWHERE', reason: 'held' });
+      sinon.stub(leavingCopy, 'stopAndProve').resolves({ proven: true, code: 'PROVEN', reason: 'held' });
+      sinon.stub(leavingCopy, 'giveBack');
+      sinon.stub(leavingCopy, 'removed');
+      sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
+    });
+
+    it('stops it, proves it held elsewhere and removes the app on one pass', async () => {
+      residentialNodeDosService.isEvacuating.returns(true);
+      registryManager.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.calledOnceWithExactly(leavingCopy.stopAndProve, stop, sinon.match.func);
+      expect([...evacuationSafety.canSafelyRemoveApp.secondCall.args[1].handedBack]).to.deep.equal(['server_appone']);
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      sinon.assert.calledOnceWithExactly(leavingCopy.removed, stop);
+    });
+
+    it('gives it back and removes nothing when it cannot be proven', async () => {
+      residentialNodeDosService.isEvacuating.returns(true);
+      registryManager.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));
+      leavingCopy.stopAndProve.resolves({ proven: false, code: 'COPY_NOT_HELD', reason: 'no peer' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      sinon.assert.calledOnceWithExactly(leavingCopy.giveBack, stop);
+    });
+
+    it('does not stop it to trim a surplus', async () => {
+      registryManager.appLocation.resolves(locations('5.6.7.8:16127', '9.9.9.9:16127', '8.8.8.8:16127', LOCAL));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.calledOnce(evacuationSafety.canSafelyRemoveApp);
+      sinon.assert.notCalled(leavingCopy.stopAndProve);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+  });
+
   describe('a node held below the instance count stays visible', () => {
     it('escalates a shortness refusal the way a safety refusal is escalated', async () => {
       // The strength test moved INTO the queue ticket, so a short app is now
@@ -9713,13 +9776,13 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-      const { isElectedPrimary } = evacuationSafety.canSafelyRemoveApp.firstCall.args[1];
-      expect(isElectedPrimary).to.be.a('function');
+      const { electedPrimary } = evacuationSafety.canSafelyRemoveApp.firstCall.args[1];
+      expect(electedPrimary).to.be.a('function');
       // No election has run in this pass, so the honest answer is "cannot say".
       // It must not be false: an election that has never run and an election
       // that has named another node are the difference between keeping a
       // volume and deleting it out from under its writer.
-      expect(isElectedPrimary('appone')).to.equal(null);
+      expect(electedPrimary('appone')).to.equal(ElectedPrimary.UNKNOWN);
     });
 
     it('gives the safety gate the walk that finds a connected peer holding the data', async () => {

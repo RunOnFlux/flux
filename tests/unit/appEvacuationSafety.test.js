@@ -2,6 +2,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const { resetGlobalState } = require('./fixtures/globalState');
 const proxyquire = require('proxyquire').noCallThru();
+const { ElectedPrimary } = require('../../ZelBack/src/services/appLifecycle/electedPrimary');
 
 describe('appEvacuationSafety tests', () => {
   let appEvacuationSafety;
@@ -53,7 +54,7 @@ describe('appEvacuationSafety tests', () => {
       // Both required. The default case is this node running the g: component
       // with the election able to name another node as primary, so the checks
       // below reach the syncthing evidence rather than stopping short of it.
-      isElectedPrimary: sinon.stub().resolves(false),
+      electedPrimary: sinon.stub().resolves(ElectedPrimary.ELSEWHERE),
       isComponentRunningLocally: sinon.stub().resolves(true),
       shuttingDownDevices: sinon.stub().resolves(new Set()),
     };
@@ -285,7 +286,7 @@ describe('appEvacuationSafety tests', () => {
       // next pass finds the component running elsewhere.
       deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
       deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
-      deps.isElectedPrimary = sinon.stub().resolves(true);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.HERE);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', deps);
 
@@ -300,7 +301,7 @@ describe('appEvacuationSafety tests', () => {
       // wrong for something this node is not running.
       deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
       deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
-      deps.isElectedPrimary = sinon.stub().resolves(true);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.HERE);
       deps.isComponentRunningLocally = sinon.stub().resolves(false);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', deps);
@@ -315,14 +316,14 @@ describe('appEvacuationSafety tests', () => {
       // then discover it cannot leave - an app stopped here and running nowhere.
       deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
       deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
-      deps.isElectedPrimary = sinon.stub().resolves(true);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.HERE);
       deps.findSyncedPeer.resolves(null);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', deps);
 
       expect(result.code).to.equal('NO_SYNCED_PEER');
       expect(result.standDown).to.equal(undefined);
-      sinon.assert.notCalled(deps.isElectedPrimary);
+      sinon.assert.notCalled(deps.electedPrimary);
     });
   });
 
@@ -395,7 +396,7 @@ describe('appEvacuationSafety tests', () => {
     });
     beforeEach(() => {
       deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
-      deps.isElectedPrimary = sinon.stub().resolves(false);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.ELSEWHERE);
     });
 
     it('is stopped before it is removed, with what the attempt needs', async () => {
@@ -452,7 +453,7 @@ describe('appEvacuationSafety tests', () => {
         { name: 'server', containerData: 'g:/data' },
         { name: 'db', containerData: 'r:/mysql' },
       ]));
-      deps.isElectedPrimary = sinon.stub().resolves(true);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.HERE);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('multi', deps);
 
@@ -471,6 +472,64 @@ describe('appEvacuationSafety tests', () => {
     });
   });
 
+  describe('a g: writer FDM names no primary for', () => {
+    const app = (...compose) => ({
+      name: 'multi', version: 8, instances: 2, compose,
+    });
+
+    beforeEach(() => {
+      deps.getApplicationGlobalSpecifications.resolves(app({ name: 'server', containerData: 'g:/data' }));
+      deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.NOBODY);
+    });
+
+    it('is named to be stopped before it is removed', async () => {
+      const result = await appEvacuationSafety.canSafelyRemoveApp('multi', deps);
+
+      expect(result.safe).to.equal(false);
+      expect(result.code).to.equal('NO_PRIMARY_NAMED');
+      expect(result.stop.map(({ identifier }) => identifier)).to.deep.equal(['server_multi']);
+    });
+
+    it('is safe to remove once an attempt has stopped it and proven it held elsewhere', async () => {
+      const result = await appEvacuationSafety.canSafelyRemoveApp('multi', { ...deps, handedBack: new Set(['server_multi']) });
+
+      expect(result.safe).to.equal(true);
+      sinon.assert.notCalled(deps.electedPrimary);
+    });
+
+    it('is stopped in one attempt with every other component that can write', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(app(
+        { name: 'server', containerData: 'g:/data' },
+        { name: 'db', containerData: 'r:/mysql' },
+      ));
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('multi', deps);
+
+      expect(result.stop.map(({ identifier }) => identifier)).to.have.members(['server_multi', 'db_multi']);
+    });
+
+    it('leaves out a g: component that is not running here', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(app(
+        { name: 'server', containerData: 'g:/data' },
+        { name: 'proxy', containerData: 'g:/proxy' },
+      ));
+      deps.isComponentRunningLocally = sinon.stub().callsFake(async (identifier) => identifier === 'server_multi');
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('multi', deps);
+
+      expect(result.stop.map(({ identifier }) => identifier)).to.deep.equal(['server_multi']);
+    });
+
+    it('is not stopped while no peer holds its folder in full', async () => {
+      deps.findSyncedPeer.resolves(null);
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('multi', deps);
+
+      expect(result.code).to.equal('NO_SYNCED_PEER');
+    });
+  });
+
   describe('an election that cannot answer is not an election that said no', () => {
     beforeEach(() => {
       deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
@@ -478,10 +537,9 @@ describe('appEvacuationSafety tests', () => {
     });
 
     it('refuses while this node runs the g: component and the election cannot say', async () => {
-      // The whole defect in one assertion. `null` is "nobody can tell me who
-      // the primary is", and answering it the way `false` is answered deletes
-      // the volume of the node that may well be the one writing to it.
-      deps.isElectedPrimary = sinon.stub().resolves(null);
+      // UNKNOWN answered the way ELSEWHERE is answered deletes the volume of the
+      // node that may well be the one writing to it.
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.UNKNOWN);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', deps);
 
@@ -493,13 +551,13 @@ describe('appEvacuationSafety tests', () => {
       // A node not running the writer cannot be the writer, whatever the
       // election does or does not know - so a load-balancer outage stalls the
       // trim only where a writer actually lives.
-      deps.isElectedPrimary = sinon.stub().resolves(null);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.UNKNOWN);
       deps.isComponentRunningLocally = sinon.stub().resolves(false);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', deps);
 
       expect(result.safe).to.equal(true);
-      expect(deps.isElectedPrimary.called).to.equal(false);
+      expect(deps.electedPrimary.called).to.equal(false);
     });
 
     it('never asks the election about an app with no g: component', async () => {
@@ -511,12 +569,12 @@ describe('appEvacuationSafety tests', () => {
         compose: [{ name: 'db', containerData: 's:/data' }],
         instances: 2,
       });
-      deps.isElectedPrimary = sinon.stub().resolves(null);
+      deps.electedPrimary = sinon.stub().resolves(ElectedPrimary.UNKNOWN);
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('shared1', { ...deps, handedBack: new Set(['db_shared1']) });
 
       expect(result.safe).to.equal(true);
-      expect(deps.isElectedPrimary.called).to.equal(false);
+      expect(deps.electedPrimary.called).to.equal(false);
     });
 
     // These two use an app with NO g: component on purpose. A g: app reaches
@@ -536,13 +594,13 @@ describe('appEvacuationSafety tests', () => {
       // in this function that answered instead of refusing. A caller that
       // cannot ask must not be told the removal is safe.
       deps.getApplicationGlobalSpecifications.resolves(sharedOnlySpec);
-      delete deps.isElectedPrimary;
+      delete deps.electedPrimary;
 
       const result = await appEvacuationSafety.canSafelyRemoveApp('shared1', deps);
 
       expect(result.safe).to.equal(false);
       expect(result.code).to.equal('CHECK_FAILED');
-      expect(result.reason).to.contain('isElectedPrimary');
+      expect(result.reason).to.contain('electedPrimary');
     });
 
     it('refuses when a caller omits who is shutting down', async () => {
