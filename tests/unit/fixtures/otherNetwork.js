@@ -64,6 +64,8 @@ module.exports = {
     addressMultisig: LAB_PAYMENT_ADDRESS,
     addressMultisigB: LAB_PAYMENT_ADDRESS,
     multisigAddressChange: 0,
+    addressMultisigC: LAB_PAYMENT_ADDRESS,
+    multisigCAddressChange: 0,
     // 1, not 0: the scan cursor is set to epochstart - 1 when the explorer
     // bootstrap fails, and the cursor holds heights from 0. Genesis carries no
     // app message.

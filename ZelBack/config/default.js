@@ -419,6 +419,8 @@ module.exports = {
     addressMultisig: net.fluxapps.addressMultisig,
     addressMultisigB: net.fluxapps.addressMultisigB,
     multisigAddressChange: net.fluxapps.multisigAddressChange,
+    addressMultisigC: net.fluxapps.addressMultisigC,
+    multisigCAddressChange: net.fluxapps.multisigCAddressChange,
     epochstart: net.fluxapps.epochstart,
     publicepochstart: net.fluxapps.publicepochstart,
     explorerInsightSkipRanges: net.fluxapps.explorerInsightSkipRanges,

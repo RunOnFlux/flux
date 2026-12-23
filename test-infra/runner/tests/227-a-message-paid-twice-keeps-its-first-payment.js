@@ -26,7 +26,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 // Five dialers, 2 peers each way, the floor a submission needs.
 const SUBMITTER = 2;
-// The app payment address in force at the harness chain's height (addressMultisigB).
+// addressMultisigB: an earlier app payment receiver, still accepted at the harness
+// chain's height.
 const APP_PAYMENT_ADDRESS = 't3NryfAQLGeFs9jEoeqsxmBN2QLRaRKFLUX';
 const PRICE_SAT = 200000000;
 // The scan's minPrice (0.01 FLUX) at the harness chain's height.

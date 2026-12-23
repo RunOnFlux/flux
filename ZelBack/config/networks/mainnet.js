@@ -153,12 +153,18 @@ module.exports = {
     storageHost: 'storage.runonflux.io',
     // App-payment receivers. `address` from genesis, `addressMultisig` from
     // appSpecsEnforcementHeights[6], `addressMultisigB` from
-    // multisigAddressChange; new deployments pay to the latest in force. The two
-    // multisigs also sign the soft-fork messages.
+    // multisigAddressChange, `addressMultisigC` from multisigCAddressChange. A
+    // receiver stays valid once in force; new deployments pay to the latest.
+    // `addressMultisig` and `addressMultisigB` also sign the soft-fork messages;
+    // `addressMultisigC` only receives.
     address: 't1LUs6quf7TB2zVZmexqPQdnqmrFMGZGjV6',
     addressMultisig: 't3aGJvdtd8NR6GrnqnRuVEzH6MbrXuJFLUX',
     addressMultisigB: 't3NryfAQLGeFs9jEoeqsxmBN2QLRaRKFLUX',
     multisigAddressChange: 1670000,
+    addressMultisigC: 't3SoDcvJGBFvxRAc8mqWB6b2MYSP2f5sckD',
+    // A node on a release without this address records no payment to it, so the
+    // height has to fall after the fleet has updated.
+    multisigCAddressChange: 3298000, // ~13th January 2027
     epochstart: 694000,
     publicepochstart: 705000,
     portBlockheightChange,

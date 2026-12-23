@@ -91,6 +91,58 @@ describe('deploymentInfoService tests', () => {
       expect(response.data.address).to.equal(config.fluxapps.addressMultisigB);
     });
 
+    it('should still use multisig B address one block before the multisig C height', async () => {
+      const req = {};
+      const res = {
+        json: sinon.stub(),
+      };
+
+      const changeHeight = config.fluxapps.multisigCAddressChange;
+
+      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
+        status: 'success',
+        data: { height: changeHeight - 1, synced: true },
+      });
+
+      sinon.stub(chainUtilities, 'getChainParamsPriceUpdates').resolves([
+        { height: 0, price: 1000 },
+      ]);
+
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+
+      await deploymentInfoService.deploymentInformation(req, res);
+
+      sinon.assert.calledOnce(res.json);
+      const response = res.json.firstCall.args[0];
+      expect(response.data.address).to.equal(config.fluxapps.addressMultisigB);
+    });
+
+    it('should use multisig C address from its change height', async () => {
+      const req = {};
+      const res = {
+        json: sinon.stub(),
+      };
+
+      const changeHeight = config.fluxapps.multisigCAddressChange;
+
+      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
+        status: 'success',
+        data: { height: changeHeight, synced: true },
+      });
+
+      sinon.stub(chainUtilities, 'getChainParamsPriceUpdates').resolves([
+        { height: 0, price: 1000 },
+      ]);
+
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+
+      await deploymentInfoService.deploymentInformation(req, res);
+
+      sinon.assert.calledOnce(res.json);
+      const response = res.json.firstCall.args[0];
+      expect(response.data.address).to.equal(config.fluxapps.addressMultisigC);
+    });
+
     it('should include all deployment configuration', async () => {
       const req = {};
       const res = {

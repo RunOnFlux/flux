@@ -22,6 +22,9 @@ async function deploymentInformation(req, res) {
     if (daemonHeight >= config.fluxapps.multisigAddressChange) {
       deployAddr = config.fluxapps.addressMultisigB;
     }
+    if (daemonHeight >= config.fluxapps.multisigCAddressChange) {
+      deployAddr = config.fluxapps.addressMultisigC;
+    }
     // search in chainparams db for chainmessages of p version
     const appPrices = await chainUtilities.getChainParamsPriceUpdates();
     const { fluxapps: { portMin, portMax } } = config;

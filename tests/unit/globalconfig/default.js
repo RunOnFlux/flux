@@ -281,6 +281,8 @@ module.exports = {
     addressMultisig: 't3aGJvdtd8NR6GrnqnRuVEzH6MbrXuJFLUX',
     addressMultisigB: 't3NryfAQLGeFs9jEoeqsxmBN2QLRaRKFLUX',
     multisigAddressChange: 1670000,
+    addressMultisigC: 't3SoDcvJGBFvxRAc8mqWB6b2MYSP2f5sckD',
+    multisigCAddressChange: 3298000,
     epochstart: 694000,
     publicepochstart: 705000,
     explorerInsightSkipRanges: [{ from: 699420, to: 862002 }],

@@ -7,7 +7,23 @@ const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
  * @returns {string[]}
  */
 function appPaymentAddresses() {
-  return [config.fluxapps.address, config.fluxapps.addressMultisig, config.fluxapps.addressMultisigB];
+  return [
+    config.fluxapps.address, config.fluxapps.addressMultisig,
+    config.fluxapps.addressMultisigB, config.fluxapps.addressMultisigC,
+  ];
+}
+
+/**
+ * Whether an output to this address at this height pays for an app message.
+ * @param {string} address
+ * @param {number} height
+ * @returns {boolean}
+ */
+function isAppPaymentAddress(address, height) {
+  return address === config.fluxapps.address
+    || (address === config.fluxapps.addressMultisig && height >= config.fluxapps.appSpecsEnforcementHeights[6])
+    || (address === config.fluxapps.addressMultisigB && height >= config.fluxapps.multisigAddressChange)
+    || (address === config.fluxapps.addressMultisigC && height >= config.fluxapps.multisigCAddressChange);
 }
 
 /**
@@ -43,4 +59,4 @@ async function appPaymentPositions(start, end) {
   return positions;
 }
 
-module.exports = { appPaymentAddresses, appPaymentPositions };
+module.exports = { appPaymentAddresses, appPaymentPositions, isAppPaymentAddress };
