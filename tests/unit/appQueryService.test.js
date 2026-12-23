@@ -848,6 +848,7 @@ describe('appQueryService tests', () => {
       dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxwww_App'] }]);
       sinon.stub(appReconciler, 'committedIdentifiers').returns([]);
       sinon.stub(appsRuntimeState, 'operatorHeldIdentifiers').resolves([]);
+      sinon.stub(appsRuntimeState, 'leavingApps').resolves([]);
       messageHelperStub.createDataMessage.callsFake((data) => ({ status: 'success', data }));
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
       sealWith((fields) => Promise.resolve({ ...fields, sealed: true }));
@@ -858,7 +859,9 @@ describe('appQueryService tests', () => {
 
       const answer = await appQueryService.heldComponentsAnswer(req, res());
 
-      expect(answer).to.deep.equal({ status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], sealed: true } });
+      expect(answer).to.deep.equal({
+        status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], leaving: [], sealed: true },
+      });
       sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'held', req.body);
     });
 
@@ -916,6 +919,27 @@ describe('appQueryService tests', () => {
       await appQueryService.heldComponentsAnswer({}, res());
       expect(dockerServiceStub.dockerListContainers.callCount).to.equal(2);
       expect(syncthingServiceStub.getConfigFolders.callCount).to.equal(2);
+    });
+
+    // A copy counting the copies that stay marks itself first and then asks, so
+    // the mark it is asked about must be the one standing now.
+    it('names the apps this node is leaving, read at every call though the account is reused', async () => {
+      appsRuntimeState.leavingApps.resolves([]);
+      const first = await appQueryService.heldComponentsAnswer({}, res());
+      appsRuntimeState.leavingApps.resolves(['Game']);
+      const second = await appQueryService.heldComponentsAnswer({}, res());
+
+      expect(first.data.leaving).to.deep.equal([]);
+      expect(second.data.leaving).to.deep.equal(['Game']);
+      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(1);
+    });
+
+    it('fails the answer when its leaving marks cannot be read, rather than answering it leaves nothing', async () => {
+      appsRuntimeState.leavingApps.rejects(new Error('no primary available'));
+
+      const answer = await appQueryService.heldComponentsAnswer({}, res());
+
+      expect(answer.status).to.equal('error');
     });
 
     it('signs each answer for its own call, even when the account is reused', async () => {
