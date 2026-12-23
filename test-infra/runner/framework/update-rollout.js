@@ -73,19 +73,19 @@ export function rolloutComponent(appName, tag, fields = {}) {
  * Installs an app on the holders, waits until each runs it and every holder lists all of them,
  * and stops the ticker so the suite mines each block.
  * @param {object} env
- * @param {{appName: string, holders: number[], compose: object[], tags?: string[], padBytes?: number}} options
+ * @param {{appName: string, holders: number[], compose: object[], tags?: string[], padBytes?: number, description?: string}} options
  *   `tags` are pushed as test-app images first, `padBytes` added to each.
  * @returns {Promise<object>} the app as seeded
  */
 export async function installForRollout(env, {
-  appName, holders, compose, tags = ['v1'], padBytes = 0,
+  appName, holders, compose, tags = ['v1'], padBytes = 0, description = null,
 }) {
   for (const tag of tags) {
     // eslint-disable-next-line no-await-in-loop
     await pushTestApp(appName, tag, tag, { padBytes });
   }
   const app = await buildSeedableApp({
-    env, name: appName, instances: holders.length, compose,
+    env, name: appName, instances: holders.length, compose, description,
   });
   await installOnNodes(env, app, holders);
   await waitFor(async () => (await Promise.all(holders.map((i) => isAppContainerRunning(env.clients[i].container, appName)))).every(Boolean), {

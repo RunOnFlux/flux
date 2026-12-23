@@ -7,10 +7,10 @@
  * The fleet is that network: every node reports appNeighboursFrom and the floor is raised to
  * it (`release`). Four holders of a one-component app make four groups of one by the product's
  * rule (10% of the instances, at least one, in runs along the ring), which the suite reads from
- * the same rule: what may be down at once is one holder (the budget is 1, the cap 1). A turn is a
- * 30 s slot and a 15 s quiet part, 45 s; four groups take 3 min a cycle, so every holder has had
- * its turn within two cycles of being ready. A holder is down for an update only inside its
- * switch, so how many are down at once is read from each holder's switch windows (downWindows).
+ * the same rule: what may be down at once is one holder (the budget is 1). A turn is a 30 s slot
+ * and a 15 s quiet part, 45 s; four groups take 3 min a cycle, so every holder has had its turn
+ * within two cycles of being ready. A holder is down for an update only inside its switch, so how
+ * many are down at once is read from each holder's switch windows (downWindows).
  *
  * Out of reach: a holder stuck down, a liar, and a holder whose sends fail are other suites'.
  */

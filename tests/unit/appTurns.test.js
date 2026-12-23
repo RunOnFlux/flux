@@ -56,6 +56,7 @@ describe('appTurns tests', () => {
       expect(await appTurns.scheduleOf(APP)).to.deep.equal({
         groups: 10,
         instances: 30,
+        quorum: false,
         specHash: 'specHash1',
         timing: {
           turnMs: 2 * 30000 + 60000, lateMs: 2 * 20000, quietMs: 60000, shrinkWindowMs: 3600000,
@@ -147,8 +148,8 @@ describe('appTurns tests', () => {
   });
 
   describe('decide, the cap', () => {
-    it('holds a holder of a three-instance app while another listed holder is stuck down', async () => {
-      spec = specOf({ instances: 3, compose: [component('a')] });
+    it('holds a holder of a three-instance app that keeps a quorum while another listed holder is stuck down, and not one that does not', async () => {
+      spec = specOf({ instances: 3, description: 'quorum:true', compose: [component('a')] });
       listed = [0, 1, 2].map(colOf);
       const turnMs = 90000;
       const groupOf = (collateral) => groupSchedule.groupsOf(APP, listed, 3).get(collateral);
@@ -159,6 +160,8 @@ describe('appTurns tests', () => {
         holder: other, state: 'down', op: 'short', operation: 'hash0', since: otherTurn + 1000, signedAt: 1,
       }];
       expect((await appTurns.decide(APP, 'short', 'hash1', start + 1000)).why).to.equal('the cap on holders down is reached');
+      spec = specOf({ instances: 3, description: 'a web app', compose: [component('a')] });
+      expect((await appTurns.decide(APP, 'short', 'hash1', start + 1000)).go).to.equal(true);
     });
   });
 
@@ -168,7 +171,7 @@ describe('appTurns tests', () => {
     const startOf = (collateral) => (3 * 100000 + groupOf(collateral)) * turnMs;
 
     beforeEach(() => {
-      spec = specOf({ instances: 3, compose: [component('a')] });
+      spec = specOf({ instances: 3, description: 'quorum:true', compose: [component('a')] });
     });
 
     it('counts its whole group against the cap', async () => {
@@ -230,6 +233,13 @@ describe('appTurns tests', () => {
       await appTurns.backUp(APP);
       expect(ups()).to.have.length(1);
       sinon.assert.notCalled(dockerService.dockerContainerInspect);
+    });
+
+    it('keeps a quorum only for quorum:true in the description', () => {
+      expect(appTurns.keepsQuorum({ description: 'pg; quorum = TRUE' })).to.equal(true);
+      expect(appTurns.keepsQuorum({ description: 'quorum:false' })).to.equal(false);
+      expect(appTurns.keepsQuorum({ description: 'quorum' })).to.equal(false);
+      expect(appTurns.keepsQuorum({})).to.equal(false);
     });
 
     it('waits for health only for waitHealthy:true in the description', () => {

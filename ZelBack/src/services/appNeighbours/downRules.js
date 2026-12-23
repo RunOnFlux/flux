@@ -21,7 +21,8 @@
 // operation, opens a window only in the holder's own turn, so a holder that lies holds the app no
 // longer than an honest holder going down in every turn it has.
 //
-// Whatever the budget lets, no more than `cap` holders are down at once: the holders in their
+// Whatever the budget lets, no more than `cap` holders are down at once (an app that keeps a quorum;
+// any other has no cap): the holders in their
 // window and the listed holders past it, of other groups, and this holder's whole group, which
 // goes with it unseen.
 //
