@@ -30,6 +30,7 @@ describe('a remove instruction moves the app off its nodes', function () {
   let env;
   let removed;
   let firstHolders;
+  let removeMarks;
   const grants = sessionGrantsConfig();
   const appName = `e2eremove${Date.now()}`;
   dumpLogsOnFailure(() => env);
@@ -57,6 +58,7 @@ describe('a remove instruction moves the app off its nodes', function () {
   it('removes the app from every node holding it', async function () {
     this.timeout(300000);
     const marks = env.clients.map((c) => c.getLastEventId());
+    removeMarks = marks;
     const { signed, res } = await instruct(env.clients[POSTED_TO], appOwnerKey(), appName, 'remove');
     expect(res.status, JSON.stringify(res.data)).to.equal(200);
     removed = dateOf(signed);
@@ -84,10 +86,10 @@ describe('a remove instruction moves the app off its nodes', function () {
       'apps:instructionApplied', (d) => d.app === appName && d.kind === 'runState' && d.date === running, 120000, { afterId: marks[index] },
     )));
     // A node that held the app before has the remove recorded already; a node new to it
-    // finds it given before it took the app.
+    // settled it as it took the app.
     const newcomers = holders.filter((index) => !firstHolders.includes(index));
     await Promise.all(newcomers.map((index) => env.clients[index].waitForEvent(
-      'apps:instructionApplied', (d) => d.app === appName && d.kind === 'remove' && d.date === removed && d.done === 'given before this node took the app', 30000, { afterId: marks[index] },
+      'apps:instructionApplied', (d) => d.app === appName && d.kind === 'remove' && d.date === removed && d.done === 'given before this node took the app', 30000, { afterId: removeMarks[index] },
     )));
     await waitFor(async () => (await installedInstanceIndices(env, appName)).length === INSTANCES, {
       timeout: 30000, interval: 3000, label: 'the copies placed after the remove are still held',

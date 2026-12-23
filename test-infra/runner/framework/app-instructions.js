@@ -99,3 +99,67 @@ export async function instruct(client, key, appName, change, options = {}) {
   const signed = await signedInstruction(client, key, appName, change, options);
   return { signed, res: await postInstruction(client, signed) };
 }
+
+// Where a pass over an app's instructions waits before it reads any (fluxEventBus).
+const BEFORE_PASS = 'instructions:beforePass';
+
+/**
+ * Has a node hold several instructions for an app before it acts on any: its passes over the app
+ * are held, each instruction is posted to it, and the passes go on.
+ * @param {object} client - the node
+ * @param {{wif: string}} key - the signer
+ * @param {string} appName
+ * @param {Array<[string, object?]>} given - [change, options] in signing order, as `instruct` takes them
+ * @returns {Promise<Array<{change: string, component: string|null, date: number}>>}
+ */
+export async function giveTogether(client, key, appName, given) {
+  await client.holdCheckpoint(BEFORE_PASS, appName);
+  const instructions = [];
+  try {
+    for (const [change, options = {}] of given) {
+      // eslint-disable-next-line no-await-in-loop
+      const { signed, res } = await instruct(client, key, appName, change, options);
+      if (res.status !== 200) throw new Error(`giveTogether: ${change} answered ${res.status}: ${JSON.stringify(res.data)}`);
+      instructions.push({ change, component: options.component ?? null, date: Number(/ date=(\d+)/.exec(signed.line)[1]) });
+    }
+  } finally {
+    await client.releaseCheckpoint(BEFORE_PASS, appName);
+  }
+  return instructions;
+}
+
+/**
+ * What a node did to an app since an event, in order: `reinstall app`, `redeploy app`,
+ * `reinstall <component>`, `redeploy <component>`, `restart <component>`, `remove app`.
+ * @param {object} client
+ * @param {string} appName
+ * @param {number} after - an event id
+ * @returns {string[]}
+ */
+export function operationsOn(client, appName, after) {
+  const what = {
+    'app:rebuilt': (d) => d.name === appName && 'reinstall app',
+    'app:softRedeployed': (d) => d.name === appName && 'redeploy app',
+    'app:componentRedeployed': (d) => d.name === appName && `${d.hard ? 'reinstall' : 'redeploy'} ${d.component}`,
+    'app:restartRequested': (d) => d.restarted && d.identifier.endsWith(`_${appName}`) && `restart ${d.identifier.split('_')[0]}`,
+    'apps:instructionApplied': (d) => d.app === appName && d.kind === 'remove' && d.done === 'carried out' && 'remove app',
+  };
+  return client.getEventBuffer().filter((e) => e.id > after).map((e) => what[e.event]?.(e.data)).filter(Boolean);
+}
+
+/**
+ * Whether a node has settled an instruction since an event: for the app, or for each of its components.
+ * @param {object} client
+ * @param {string} appName
+ * @param {{change: string, component: string|null, date: number}} instruction - a one-off
+ * @param {string[]} components - the app's; none for an app of one, whose instructions are all the app's
+ * @param {number} after - an event id
+ * @returns {boolean}
+ */
+export function hasSettled(client, appName, instruction, components, after) {
+  const settledFor = client.getEventBuffer().filter((e) => e.id > after && e.event === 'apps:instructionApplied'
+    && e.data.app === appName && e.data.kind === instruction.change && e.data.date >= instruction.date)
+    .map((e) => e.data.component);
+  if (instruction.component !== null) return settledFor.includes(instruction.component);
+  return settledFor.includes(null) || (components.length > 0 && components.every((name) => settledFor.includes(name)));
+}
