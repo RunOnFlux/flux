@@ -13,7 +13,7 @@ const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
 const chainUtilities = require('./utils/chainUtilities');
 const messageVerifier = require('./appMessaging/messageVerifier');
 const registryManager = require('./appDatabase/registryManager');
-const { appPaymentPositions } = require('./appPaymentPositions');
+const { appPaymentPositions, isAppPaymentAddress } = require('./appPaymentPositions');
 const advancedWorkflows = require('./appLifecycle/advancedWorkflows');
 const imageReaper = require('./appLifecycle/imageReaper');
 const benchmarkService = require('./benchmarkService');
@@ -326,9 +326,7 @@ async function processInsight(blockDataVerbose, database) {
 
       tx.vout.forEach((receiver) => {
         if (receiver.scriptPubKey.addresses) { // count for messages
-          if (receiver.scriptPubKey.addresses[0] === config.fluxapps.address
-            || (receiver.scriptPubKey.addresses[0] === config.fluxapps.addressMultisig && blockDataVerbose.height >= config.fluxapps.appSpecsEnforcementHeights[6])
-            || (receiver.scriptPubKey.addresses[0] === config.fluxapps.addressMultisigB && blockDataVerbose.height >= config.fluxapps.multisigAddressChange)) {
+          if (isAppPaymentAddress(receiver.scriptPubKey.addresses[0], blockDataVerbose.height)) {
             // it is an app message. Get Satoshi amount
             isFluxAppMessageValue += receiver.valueSat;
           }
@@ -973,10 +971,7 @@ function processBootstrapTx(tx, priceSpecs, seenHashes, hashBatch, txIndex) {
 
   for (const vout of tx.vout) {
     if (vout.scriptPubKey.addresses) {
-      const addr = vout.scriptPubKey.addresses[0];
-      if (addr === config.fluxapps.address
-        || (addr === config.fluxapps.addressMultisig && height >= config.fluxapps.appSpecsEnforcementHeights[6])
-        || (addr === config.fluxapps.addressMultisigB && height >= config.fluxapps.multisigAddressChange)) {
+      if (isAppPaymentAddress(vout.scriptPubKey.addresses[0], height)) {
         appValue += vout.valueSat;
       }
     }

@@ -10,7 +10,7 @@ const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
-const { appPaymentAddresses, appPaymentPositions } = require('../../ZelBack/src/services/appPaymentPositions');
+const { appPaymentAddresses, isAppPaymentAddress, appPaymentPositions } = require('../../ZelBack/src/services/appPaymentPositions');
 const { backfillPaymentPositions, BACKFILL_BATCH } = require('../../ZelBack/src/services/migrations/paymentPositions');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
@@ -37,8 +37,31 @@ describe('app payment positions', () => {
   describe('appPaymentAddresses', () => {
     it('asks for every payment address', () => {
       expect(appPaymentAddresses()).to.deep.equal([
-        config.fluxapps.address, config.fluxapps.addressMultisig, config.fluxapps.addressMultisigB,
+        config.fluxapps.address, config.fluxapps.addressMultisig,
+        config.fluxapps.addressMultisigB, config.fluxapps.addressMultisigC,
       ]);
+    });
+  });
+
+  describe('isAppPaymentAddress', () => {
+    const { fluxapps } = config;
+    const gates = {
+      addressMultisig: fluxapps.appSpecsEnforcementHeights[6],
+      addressMultisigB: fluxapps.multisigAddressChange,
+      addressMultisigC: fluxapps.multisigCAddressChange,
+    };
+
+    Object.entries(gates).forEach(([key, gate]) => {
+      it(`accepts ${key} from its height and not one block below`, () => {
+        expect(isAppPaymentAddress(fluxapps[key], gate - 1)).to.equal(false);
+        expect(isAppPaymentAddress(fluxapps[key], gate)).to.equal(true);
+      });
+    });
+
+    it('keeps every earlier address valid after the newest is in force', () => {
+      appPaymentAddresses().forEach((address) => {
+        expect(isAppPaymentAddress(address, fluxapps.multisigCAddressChange + 1000)).to.equal(true);
+      });
     });
   });
 

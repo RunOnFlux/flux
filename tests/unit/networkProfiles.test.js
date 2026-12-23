@@ -151,6 +151,8 @@ describe('network profiles', () => {
         addressMultisig: 'tmRj9rspfGbyuhVZvupXNttvP4j9YmzWbkv',
         addressMultisigB: 'tmRj9rspfGbyuhVZvupXNttvP4j9YmzWbkv',
         multisigAddressChange: 0,
+        addressMultisigC: 'tmRj9rspfGbyuhVZvupXNttvP4j9YmzWbkv',
+        multisigCAddressChange: 0,
       });
       expect(lab.policy.publicKeys).to.eql(labnet.policy.publicKeys);
       expect(lab.policy.minConfirmingPeers).to.equal(1);
