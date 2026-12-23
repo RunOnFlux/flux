@@ -1,5 +1,4 @@
 const crypto = require('node:crypto');
-const config = require('config');
 const log = require('../../lib/log');
 const { APP_INSTRUCTION_LINE, parseLine } = require('@runonflux/flux-spec');
 const appController = require('../appManagement/appController');
@@ -10,9 +9,7 @@ const appUninstaller = require('../appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { OperationRefusedError } = require('../utils/operationRegistry');
 const appQueryService = require('../appQuery/appQueryService');
-const registryManager = require('../appDatabase/registryManager');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
-const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const appInstructionStore = require('./appInstructionStore');
@@ -129,8 +126,8 @@ async function applyRunState(name) {
 // The waits for a turn already published, so each is published once.
 const waitingSaid = new Set();
 
-// When to look again at a one-off another operation refused or that failed, and at
-// one waiting for its turn, whose turn also comes when the node before reports.
+// When to look again at a one-off another operation refused or that failed, and, at most, at
+// one waiting for its turn.
 const REFUSED_RETRY_MS = 30 * 1000;
 const MAX_RETRY_FACTOR = 64;
 const TURN_RECHECK_MS = 15 * 1000;
@@ -238,35 +235,9 @@ async function settleHeld(name) {
 }
 
 /**
- * Whether this node's turn at an instruction has come.
- *
- * The nodes holding the app take turns in the order of their addresses, this node
- * last when it is not yet among them. This node's turn comes once every node before
- * it reports the instruction done (its location's instructionsApplied at or past the
- * instruction's date), or once `place x instructionTurnDeadlineMs` has passed since
- * the instruction's date, so a node that never reports cannot stall the rest.
- * @param {{name: string}} app
- * @param {number} date - the instruction's date, ms
- * @returns {Promise<{go: true}|{go: false, until: number}>}
- */
-async function turnOf(app, date) {
-  const own = normalizeSocketAddress(await fluxNetworkHelper.getLocalSocketAddress());
-  const reported = new Map();
-  (await registryManager.appLocation(app.name)).forEach((row) => {
-    reported.set(normalizeSocketAddress(row.ip), row.instructionsApplied ?? 0);
-  });
-  const others = [...reported.keys()].filter((address) => address !== own).sort();
-  const order = reported.has(own) ? [...others, own].sort() : [...others, own];
-  const place = order.indexOf(own);
-  const until = date + place * config.fluxapps.instructionTurnDeadlineMs;
-  const waiting = order.slice(0, place).some((address) => reported.get(address) < date);
-  return !waiting || Date.now() >= until ? { go: true } : { go: false, until };
-}
-
-/**
- * Whether this node's turn at an instruction has come, once app neighbours are in force: the
- * group schedule every operation that takes an app down shares (appNeighbours/appTurns). It goes
- * once a neighbour has taken its "down", and says it is up once the instruction is carried out
+ * Whether this node's turn at an instruction has come: the group schedule every operation that
+ * takes an app down shares (appNeighbours/appTurns), in force wherever instructions are accepted
+ * (`appNeighboursFrom` is never above `sessionGrantsFrom`). It goes once a neighbour has taken its "down", and says it is up once the instruction is carried out
  * (`goes`).
  * @param {{name: string}} app
  * @param {string} kind
@@ -274,7 +245,7 @@ async function turnOf(app, date) {
  * @returns {Promise<{go: true, goes: boolean}|{go: false, until: number}>} `goes` whether it told
  *   the app's holders it is down.
  */
-async function turnByNeighbours(app, kind, date) {
+async function turnOf(app, kind, date) {
   if (!await appTurns.takesTurns(app.name)) return { go: true, goes: false };
   const operation = `${kind}:${date}`;
   const decision = await appTurns.decide(app.name, 'short', operation);
@@ -327,9 +298,9 @@ function afterUnsettled(name) {
  * Bring this node's copy of an app to the one-offs it holds: each component once, to the strongest
  * thing asked of it (owedInstructions.planOf). A remove, a restart and a bounce act at once. A
  * redeploy or reinstall waits until this node holds every instruction, so a node catching up does
- * not replace a component for one and again for the next, and then for its turn (turnByNeighbours
- * once app neighbours are in force, turnOf before). Every component that needs one goes in the same
- * turn; a restart asked for meanwhile does not wait with it.
+ * not replace a component for one and again for the next, and then for its turn (turnOf). Every
+ * component that needs one goes in the same turn; a restart asked for meanwhile does not wait with
+ * it.
  * @param {string} name - the app, in any case
  * @returns {Promise<{applied: number, retryAt: number|null}>} how many one-offs were settled, and
  *   when to look again at one that waits for its turn or that an operation left owed
@@ -362,7 +333,7 @@ async function applyOneOffs(name) {
         const by = owedInstructions.RENEWS[each.kind] - owedInstructions.RENEWS[first.kind];
         return by > 0 || (by === 0 && each.date > first.date) ? each : first;
       });
-    const turn = appTurns.inForce() ? await turnByNeighbours(app, lead.kind, lead.date) : await turnOf(app, lead.date);
+    const turn = await turnOf(app, lead.kind, lead.date);
     if (turn.go) {
       try {
         // eslint-disable-next-line no-restricted-syntax
@@ -542,8 +513,6 @@ module.exports = {
   settle,
   settleHeld,
   applyOneOffs,
-  turnOf,
-  turnByNeighbours,
   applyRunState,
   componentOf,
   instructedRunState,

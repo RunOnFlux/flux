@@ -11,7 +11,6 @@ const appPlacements = require('../../ZelBack/src/services/appManagement/appPlace
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
-const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const { OperationRefusedError } = require('../../ZelBack/src/services/utils/operationRegistry');
 const instructionApplier = require('../../ZelBack/src/services/appInstructions/instructionApplier');
@@ -161,7 +160,6 @@ describe('instructionApplier', () => {
     sinon.stub(advancedWorkflows, 'hardRedeployComponent').callsFake((name, component) => renewing(component, 'reinstall')().then(() => true));
     sinon.stub(appUninstaller, 'removeHere').callsFake(async () => { node.placedAt = null; return RemovalOutcome.REMOVED; });
     globalState.syncStream('appinstructions').open('test');
-    sinon.stub(appTurns, 'inForce').returns(true);
     node.takesTurns = sinon.stub(appTurns, 'takesTurns').resolves(true);
     node.decide = sinon.stub(appTurns, 'decide').resolves({ go: true, why: 'clear', askAt: 900000 });
     node.goingDown = sinon.stub(appTurns, 'goingDown').resolves(true);
@@ -384,44 +382,6 @@ describe('instructionApplier', () => {
       expect(node.done.app).to.deep.equal({ redeploy: 2000, reinstall: 3000, remove: ahead });
       await instructionApplier.applyOneOffs('MyApp');
       expect(node.operations(), 'the copy was taken away again').to.deep.equal([]);
-    });
-  });
-
-  describe('turnOf', () => {
-    const DEADLINE = 10 * 60 * 1000;
-    const DATE = 1796126400000;
-    let rows;
-
-    beforeEach(() => {
-      rows = [];
-      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
-      sinon.stub(registryManager, 'appLocation').callsFake(async () => rows);
-      sinon.useFakeTimers({ now: DATE + 1000, toFake: ['Date'] });
-    });
-
-    const at = (ip, instructionsApplied) => ({ ip, name: 'MyApp', ...(instructionsApplied === undefined ? {} : { instructionsApplied }) });
-
-    it('goes at once for the first node in address order', async () => {
-      rows = [at('10.0.0.2:16127'), at('10.0.0.3:16127')];
-      expect(await instructionApplier.turnOf({ name: 'MyApp' }, DATE)).to.deep.equal({ go: true });
-    });
-
-    it('waits for the node before it to report the instruction done, until its deadline', async () => {
-      rows = [at('10.0.0.1:16127', DATE - 5000), at('10.0.0.2:16127')];
-      expect(await instructionApplier.turnOf({ name: 'MyApp' }, DATE)).to.deep.equal({ go: false, until: DATE + DEADLINE });
-      rows = [at('10.0.0.1:16127', DATE), at('10.0.0.2:16127')];
-      expect(await instructionApplier.turnOf({ name: 'MyApp' }, DATE)).to.deep.equal({ go: true });
-    });
-
-    it('goes once its deadline has passed, whatever the nodes before it report', async () => {
-      rows = [at('10.0.0.1:16127'), at('10.0.0.2:16127')];
-      sinon.clock.setSystemTime(DATE + DEADLINE);
-      expect(await instructionApplier.turnOf({ name: 'MyApp' }, DATE)).to.deep.equal({ go: true });
-    });
-
-    it('takes the last place when it is not yet among the nodes holding the app', async () => {
-      rows = [at('10.0.0.3:16127', DATE), at('10.0.0.9:16127')];
-      expect(await instructionApplier.turnOf({ name: 'MyApp' }, DATE)).to.deep.equal({ go: false, until: DATE + 2 * DEADLINE });
     });
   });
 

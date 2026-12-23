@@ -42,6 +42,13 @@ describe('appTurns tests', () => {
   });
 
   describe('inForce', () => {
+    it('is in force wherever app instructions are accepted, which take no other turns', () => {
+      // The node's own config, not the unit suite's.
+      // eslint-disable-next-line global-require
+      const { appNeighboursFrom, sessionGrantsFrom } = require('../../ZelBack/config/default');
+      expect(serviceHelper.semverAtLeast(sessionGrantsFrom, appNeighboursFrom), `instructions from ${sessionGrantsFrom}, their turns from ${appNeighboursFrom}`).to.equal(true);
+    });
+
     it('is in force once the network\'s minimum version reaches appNeighboursFrom', () => {
       const atLeast = sinon.stub(serviceHelper, 'semverAtLeast').returns(false);
       expect(appTurns.inForce()).to.equal(false);

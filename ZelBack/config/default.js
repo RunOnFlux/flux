@@ -255,7 +255,8 @@ module.exports = {
   sessionGrantsFrom: '8.28.0',
   // The first release whose nodes pass app holders' entries over app neighbours. An app's
   // holders take turns from them once minimumFluxOSAllowedVersion is at least this, so every
-  // neighbour a holder sends to answers (appNeighbours/appTurns.js).
+  // neighbour a holder sends to answers (appNeighbours/appTurns.js). Never above
+  // sessionGrantsFrom: a redeploy or reinstall instruction has no other turns to take.
   appNeighboursFrom: '8.28.0',
   sessionRevocationsFromHeight: net.sessionRevocationsFromHeight,
   // The NodeJS this process runs on. Below the floor a node fails whichever
@@ -554,9 +555,6 @@ module.exports = {
     installation: {
       delay: 120, // in seconds
     },
-    // How long past its turn a node waits for the nodes before it to report a redeploy
-    // or reinstall instruction done before it carries the instruction out anyway.
-    instructionTurnDeadlineMs: 10 * 60 * 1000,
     // How an app's holders take turns going down (appNeighbours/appTurns.js). The same on every
     // node of a network: every holder computes the same groups and turns from them.
     appTurns: {

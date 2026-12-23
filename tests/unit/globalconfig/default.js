@@ -334,7 +334,6 @@ module.exports = {
     installation: {
       delay: 120, // in seconds
     },
-    instructionTurnDeadlineMs: 10 * 60 * 1000,
     appTurns: {
       sharePercent: 10,
       budget: 1,

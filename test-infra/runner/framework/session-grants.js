@@ -44,15 +44,16 @@ const GRANT_LIFETIME_CAP_MS = 24 * HOUR_MS;
 const SESSION_LOG_OFFSET = 2000;
 
 /**
- * The configuration a release switching grants on gives the fleet: grants accepted from
- * the version floor, the session log starting above the chain's start.
+ * The configuration a release switching grants on gives the fleet: grants accepted and app
+ * neighbours in force from the version floor, the session log starting above the chain's start.
  * @param {object} [options]
  * @param {number} [options.initialHeight] - the fleet's chain start
- * @returns {{sessionGrantsFrom: string, sessionRevocationsFromHeight: number}}
+ * @returns {{sessionGrantsFrom: string, appNeighboursFrom: string, sessionRevocationsFromHeight: number}}
  */
 export function sessionGrantsConfig({ initialHeight = chainStart.DEFAULT_INITIAL_HEIGHT } = {}) {
   return {
     sessionGrantsFrom: productConfig.minimumFluxOSAllowedVersion,
+    appNeighboursFrom: productConfig.minimumFluxOSAllowedVersion,
     sessionRevocationsFromHeight: initialHeight + SESSION_LOG_OFFSET,
   };
 }
