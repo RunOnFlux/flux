@@ -26,6 +26,15 @@ export const APP_GID = 33;
 export const appId = (name) => `flux${name}_${name}`;
 export const volumeRoot = (name) => `/mnt/appdata/flux-apps/${appId(name)}`;
 export const volumeImage = (name) => `/mnt/appdata/${appId(name)}FLUXFSVOL`;
+
+// The top folder of a volume is fixed: nothing is made, renamed or removed there,
+// by root on the node either. What a suite puts on a volume goes in a folder of its
+// own inside appdata, and a marker the app's container must not see goes in backup.
+export const WORK = 'appdata/work';
+/** A path inside the work folder, as the file API is asked for it. */
+export const inWork = (relative = '') => (relative ? `${WORK}/${relative}` : WORK);
+/** The work folder of an app's volume, on the node. */
+export const workRoot = (name) => `${volumeRoot(name)}/${WORK}`;
 const folderRoot = (folderId) => `/mnt/appdata/flux-apps/${folderId}`;
 const folderImage = (folderId) => `/mnt/appdata/${folderId}FLUXFSVOL`;
 
@@ -169,32 +178,34 @@ export const folderVolumeRoot = folderRoot;
 export const folderVolumeImage = folderImage;
 
 /**
- * Writes one file at the root of a component's volume, beside its appdata: the
- * container does not see it, and it goes only with the volume.
+ * Writes one file on a component's volume, in one of the folders at its top. In
+ * `backup` it is beside appdata: the container does not see it, no folder syncs
+ * it, and it goes only with the volume.
  * @param {object} container node container
  * @param {string} folderId the component's identifier, flux<component>_<app>
- * @param {string} relative path under the volume root
+ * @param {string} relative path under the volume root, inside one of its folders
  * @param {string} content
  * @returns {Promise<string>} the file's path on the node
  */
 export async function seedFolderFile(container, folderId, relative, content) {
   const target = `${folderRoot(folderId)}/${relative}`;
-  await run(container, `printf '%s' ${sq(content)} > ${sq(target)}`, `seed ${target}`);
+  await run(container, `mkdir -p "$(dirname ${sq(target)})" && printf '%s' ${sq(content)} > ${sq(target)}`, `seed ${target}`);
   const written = await run(container, `cat ${sq(target)}`, `read ${target}`);
   if (written !== content) throw new Error(`seedFolderFile: ${target} holds '${written}', not '${content}'`);
   return target;
 }
 
 /**
- * Seed a tree on an app's volume, owned by an ordinary application user.
+ * Seed a tree in the work folder of an app's volume, owned by an ordinary
+ * application user.
  *
  * @param {object} container node container
  * @param {string} name app name
- * @param {Object<string, string>} files relative path -> contents
- * @returns {Promise<string>} the volume root the files were written under
+ * @param {Object<string, string>} files path under the work folder -> contents
+ * @returns {Promise<string>} the work folder the files were written under
  */
 export async function seedVolumeTree(container, name, files) {
-  const root = volumeRoot(name);
+  const root = workRoot(name);
   const paths = Object.keys(files);
 
   for (const relative of paths) {
@@ -224,17 +235,24 @@ export async function seedVolumeTree(container, name, files) {
 }
 
 /**
- * Clear everything a test put on the volume, keeping the app's own data
- * directory so the running container is undisturbed.
+ * Clear everything a test put on the volume: the work folder, made again empty
+ * and the application user's, what the backup folder holds, and what a file
+ * operation left staged. The app's own files in appdata are left, so the running
+ * container is undisturbed.
  *
- * Names nothing: listing what to delete means a test that leaves something
- * unexpected - a staging directory, a marker, an archive named after a case
- * that was renamed - silently carries it into the next one.
+ * Names nothing inside those: listing what to delete means a test that leaves
+ * something unexpected - a marker, an archive named after a case that was
+ * renamed - silently carries it into the next one.
  */
-export async function resetVolume(container, name, { keep = ['appdata'] } = {}) {
+export async function resetVolume(container, name) {
   const root = volumeRoot(name);
-  const exclusions = keep.map((k) => `! -name ${sq(k)}`).join(' ');
-  await run(container, `find ${sq(root)} -mindepth 1 -maxdepth 1 ${exclusions} -exec rm -rf {} +`, `reset ${root}`);
+  const work = workRoot(name);
+  await run(
+    container,
+    `rm -rf ${sq(work)} && mkdir -p ${sq(work)} && chown ${APP_UID}:${APP_GID} ${sq(work)} `
+    + `&& find ${sq(`${root}/backup`)} ${sq(`${root}/.flux-op`)} -mindepth 1 -delete`,
+    `reset ${root}`,
+  );
 }
 
 /**
@@ -250,7 +268,7 @@ export async function resetVolume(container, name, { keep = ['appdata'] } = {}) 
  * @param {number} megabytes
  */
 export async function seedLargeFile(container, name, relative, megabytes) {
-  const root = volumeRoot(name);
+  const root = workRoot(name);
   const path = `${root}/${relative}`;
   await run(
     container,
@@ -267,14 +285,14 @@ export async function seedLargeFile(container, name, relative, megabytes) {
 }
 
 /**
- * Plant a symlink on the volume and assert it really is one.
+ * Plant a symlink in the work folder of the volume and assert it really is one.
  *
  * `tar -czhf` and `zip` without -y both dereference, so a fixture built with
  * either contains a regular file and a containment test built on it proves
  * nothing.
  */
 export async function seedSymlink(container, name, relative, target) {
-  const root = volumeRoot(name);
+  const root = workRoot(name);
   const path = `${root}/${relative}`;
   await run(container, `mkdir -p "$(dirname ${sq(path)})" && ln -sfn ${sq(target)} ${sq(path)}`, `link ${relative}`);
 

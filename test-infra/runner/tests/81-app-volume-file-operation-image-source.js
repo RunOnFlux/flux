@@ -13,7 +13,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  volumeRoot, resetVolume, seedVolumeTree, exists,
+  volumeRoot, inWork, resetVolume, seedVolumeTree, exists,
 } from '../framework/volume-fixture.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -190,7 +190,7 @@ describe('app volume file operations - where the image comes from', function () 
     const acquisition = env.clients[0].waitForEvent('fileoperation:imageAcquired', () => true, 240000);
 
     const accepted = await post(env.clients[0], '/apps/copyobject', {
-      appname: appName, component: appName, source: 'photos', destination: 'copied',
+      appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
     });
     expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
     const job = await waitForOperation(env.clients[0], accepted.data.data.jobId, auth.zelidauth, { timeout: 240000 });
@@ -233,7 +233,7 @@ describe('app volume file operations - where the image comes from', function () 
     expect(await imageHeldOn(0), 'FIXTURE: node 0 still holds the image').to.equal(false);
 
     const accepted = await post(env.clients[0], '/apps/copyobject', {
-      appname: appName, component: appName, source: 'photos', destination: 'copied',
+      appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
     });
     expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
     const job = await waitForOperation(env.clients[0], accepted.data.data.jobId, auth.zelidauth, { timeout: 240000 });

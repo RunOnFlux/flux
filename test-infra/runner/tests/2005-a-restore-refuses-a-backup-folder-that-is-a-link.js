@@ -22,7 +22,7 @@ import { stageArtifact, artifactUrl } from '../framework/external-http-control.j
 import { waitForFolderTakenOn } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  volumeRoot, seedSymlink, contentOf, exists, isSymlink,
+  volumeRoot, contentOf, exists, isSymlink,
 } from '../framework/volume-fixture.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
@@ -61,7 +61,7 @@ describe('a restore refuses a backup folder that is a link', function () {
   // directory holding one file of its own.
   const resetVolume = async () => {
     await run(
-      `rm -rf ${root}/backup ${outside} && mkdir -p ${root}/backup/remote ${outside} `
+      `rm -rf ${root}/backup/remote ${outside} && mkdir -p ${root}/backup/remote ${outside} `
       + `&& rm -rf ${root}/appdata/* && printf 'on-disk-original\\n' > ${root}/appdata/marker.txt `
       + `&& printf 'outside-original\\n' > ${outside}/sentinel.txt`,
       'resetting the volume',
@@ -142,7 +142,8 @@ describe('a restore refuses a backup folder that is a link', function () {
     this.timeout(300000);
     await resetVolume();
     await run(`rmdir ${root}/backup/remote`, 'removing the remote folder');
-    await seedSymlink(client.container, appName, 'backup/remote', outside);
+    await run(`ln -sfn ${outside} ${root}/backup/remote`, 'putting a link at the remote folder');
+    expect(await isSymlink(client.container, `${root}/backup/remote`), 'FIXTURE: the remote folder is not a link').to.equal(true);
     await publishArchive(`${appName}-remote-link`, 'through-the-link');
 
     const body = await restore(`${appName}-remote-link`);
@@ -152,20 +153,21 @@ describe('a restore refuses a backup folder that is a link', function () {
     await expectNothingChanged();
   });
 
-  it('refuses a backup folder that is a link, and changes nothing on either side of it', async function () {
+  // The volume's top folder is fixed, so its backup folder cannot be taken away
+  // or replaced, by root on the node either: there is no link to refuse there.
+  it('lets nothing replace the backup folder itself', async function () {
     this.timeout(300000);
     await resetVolume();
-    await run(`rm -rf ${root}/backup && mkdir -p ${outside}/remote`, 'removing the backup folder');
-    await seedSymlink(client.container, appName, 'backup', outside);
-    await publishArchive(`${appName}-backup-link`, 'through-the-link');
 
-    const body = await restore(`${appName}-backup-link`);
+    const removed = await execInContainer(client.container, `rm -rf ${root}/backup/remote && rmdir ${root}/backup`);
+    const moved = await execInContainer(client.container, `mv ${root}/backup ${root}/backup-aside`);
+    const linked = await execInContainer(client.container, `ln -sfn ${outside} ${root}/backup-link`);
 
-    expect(body).to.match(/Refused: backup in the volume is not a plain directory/);
-    expect(await read(`${root}/appdata/marker.txt`)).to.equal('on-disk-original');
-    expect(await exists(client.container, `${root}/appdata/restored.txt`), 'the archive restored').to.equal(false);
-    expect(await outsideEntries()).to.deep.equal(['remote', 'sentinel.txt']);
-    expect((await run(`ls -A ${outside}/remote`, 'listing the remote folder behind the link')).trim()).to.equal('');
-    expect(await read(`${outside}/sentinel.txt`)).to.equal('outside-original');
+    expect(removed.exitCode, 'the backup folder was removed').to.not.equal(0);
+    expect(moved.exitCode, 'the backup folder was moved away').to.not.equal(0);
+    expect(linked.exitCode, 'a link was made at the top of the volume').to.not.equal(0);
+    expect(await isSymlink(client.container, `${root}/backup`), 'backup became a link').to.equal(false);
+    expect((await run(`stat -c %F ${root}/backup`, 'reading what backup is')).trim()).to.equal('directory');
+    expect(await outsideEntries()).to.deep.equal(['sentinel.txt']);
   });
 });

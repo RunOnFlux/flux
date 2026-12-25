@@ -29,7 +29,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const HOLDER = 1;
 const GIB = 1024 ** 3;
-const MARKER = 'marker';
+// in backup, beside appdata: the top folder of a volume takes no new entry
+const MARKER = 'backup/marker';
 // The app's only holder switches as soon as it has pulled.
 const UPDATED_MS = 180000;
 const RUNNING_MS = 60000;
@@ -94,7 +95,7 @@ for (const legacy of [false, true]) {
 
     it('declines a shrink its data does not fit, each time it is asked, leaving the app as it is', async function () {
       this.timeout(600000);
-      const filled = await execInContainer(node(), `dd if=/dev/zero of=${folderVolumeRoot(folderId)}/fill bs=1M count=1000 status=none && sync`);
+      const filled = await execInContainer(node(), `dd if=/dev/zero of=${folderVolumeRoot(folderId)}/backup/fill bs=1M count=1000 status=none && sync`);
       expect(filled.exitCode, `filling the volume: ${filled.output}`).to.equal(0);
       const before = app.hash;
       const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0].hdd = 1; });

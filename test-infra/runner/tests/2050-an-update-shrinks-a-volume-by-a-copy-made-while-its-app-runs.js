@@ -38,7 +38,8 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 const HOLDER = 1;
 const GIB = 1024 ** 3;
 const UPDATED_MS = 300000;
-const MARKER = 'marker';
+// in backup, beside appdata: the top folder of a volume takes no new entry
+const MARKER = 'backup/marker';
 const OLD_RO = '/tmp/e2e-shrink-old';
 const SAME = 'same';
 const COPY_RO = '/tmp/e2e-shrink-copy';
