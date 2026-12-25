@@ -210,6 +210,7 @@ describe('dockerService tests', () => {
   // A network as dockerode hands one back: its calls are on the prototype, so a
   // test stubs what it asks of it without a daemon.
   const networkProto = Object.getPrototypeOf(new Dockerode().getNetwork('proto'));
+  const volumeProto = Object.getPrototypeOf(new Dockerode().getVolume('proto'));
   // dockerode's Network#inspect and Image#inspect pass no deadline on, so those
   // reads go to docker-modem itself, and a test answers them there by request path.
   const { modem } = dockerService.getDockerContainer('any');
@@ -1167,6 +1168,42 @@ describe('dockerService tests', () => {
     });
   });
 
+  describe('hostMountsOf', () => {
+    const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
+
+    it('reports a subpath of an app\'s docker volume as a bind of that entry of the app volume', () => {
+      const mounts = dockerService.hostMountsOf({
+        Mounts: [
+          { Type: 'volume', Name: 'fluxvolume_fluxweb_shop', Source: '/var/lib/docker/volumes/fluxvolume_fluxweb_shop/_data', Destination: '/data' },
+          { Type: 'volume', Name: 'fluxvolume_fluxweb_shop', Source: '/var/lib/docker/volumes/fluxvolume_fluxweb_shop/_data', Destination: '/etc/app.yaml' },
+          { Type: 'volume', Name: 'fluxvolume_fluxdb_shop', Source: '/var/lib/docker/volumes/fluxvolume_fluxdb_shop/_data', Destination: '/database' },
+        ],
+        HostConfig: {
+          Mounts: [
+            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/data', VolumeOptions: { Subpath: 'appdata' } },
+            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/etc/app.yaml', VolumeOptions: { Subpath: 'config.yaml' } },
+            { Type: 'volume', Source: 'fluxvolume_fluxdb_shop', Target: '/database', VolumeOptions: { Subpath: 'appdata' } },
+          ],
+        },
+      });
+
+      expect(mounts.map((mount) => [mount.Type, mount.Source, mount.Destination])).to.deep.equal([
+        ['bind', `${apps}fluxweb_shop/appdata`, '/data'],
+        ['bind', `${apps}fluxweb_shop/config.yaml`, '/etc/app.yaml'],
+        ['bind', `${apps}fluxdb_shop/appdata`, '/database'],
+      ]);
+    });
+
+    it('reports every other mount as docker does', () => {
+      const bind = { Type: 'bind', Source: `${apps}fluxweb_shop/appdata`, Destination: '/data' };
+      const anonymous = { Type: 'volume', Name: '3f2a', Source: '/var/lib/docker/volumes/3f2a/_data', Destination: '/cache' };
+      const noSubpath = { Type: 'volume', Name: 'fluxvolume_fluxweb_shop', Source: '/var/lib/docker/volumes/fluxvolume_fluxweb_shop/_data', Destination: '/all' };
+
+      expect(dockerService.hostMountsOf({ Mounts: [bind, anonymous, noSubpath], HostConfig: { Mounts: [] } })).to.deep.equal([bind, anonymous, noSubpath]);
+      expect(dockerService.hostMountsOf({})).to.deep.equal([]);
+    });
+  });
+
   describe('appDockerStart tests', () => {
     const appName = 'website';
     let dockerStub;
@@ -1186,6 +1223,30 @@ describe('dockerService tests', () => {
       inspectStub.restore();
       getContainerSpy.restore();
       listContainersStub.restore();
+    });
+
+    it('starts nothing whose subpath of an app volume has become a link', async () => {
+      const fixed = sinon.stub(volumeTopLevel, 'whileTopLevelsFixed').callsFake((mounts, work) => work());
+      const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
+      fs.mkdirSync(apps, { recursive: true });
+      const dir = fs.mkdtempSync(`${apps}fluxlinktest-`);
+      const name = `fluxvolume_${path.basename(dir)}`;
+      try {
+        fs.mkdirSync(path.join(dir, 'real'));
+        fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'appdata'));
+        inspectStub.resolves({
+          Mounts: [{ Type: 'volume', Name: name, Source: `/var/lib/docker/volumes/${name}/_data`, Destination: '/data' }],
+          HostConfig: { Mounts: [{ Type: 'volume', Source: name, Target: '/data', VolumeOptions: { Subpath: 'appdata' } }] },
+          Config: { Labels: {} },
+        });
+
+        await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('is not a plain directory or file');
+        sinon.assert.notCalled(dockerStub);
+        sinon.assert.calledOnceWithExactly(fixed, [dir], sinon.match.func);
+      } finally {
+        fixed.restore();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('starts nothing whose bind source under the apps folder has become a link', async () => {
@@ -1735,6 +1796,7 @@ describe('dockerService tests', () => {
 
   describe('appDockerCreate tests', () => {
     let dockerStub;
+    let createVolume;
     const appName = 'fluxwebsite';
     // Use the same path that dockerService will compute at runtime
     const fluxDirPath = process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux');
@@ -1788,6 +1850,10 @@ describe('dockerService tests', () => {
       sinon.stub(networkProto, 'inspect').resolves({ IPAM: { Config: [{ Subnet: '172.23.50.0/24', Gateway: '172.23.50.1' }] }, Containers: {} });
       sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
       sinon.stub(Dockerode.prototype, 'info').resolves({ CgroupDriver: 'systemd', DriverStatus: [['Backing Filesystem', 'extfs']] });
+      // and holds no volume for the app's yet
+      sinon.stub(volumeProto, 'inspect').rejects(Object.assign(new Error('no such volume'), { statusCode: 404 }));
+      sinon.stub(volumeProto, 'remove').resolves();
+      createVolume = sinon.stub(Dockerode.prototype, 'createVolume').resolves({});
     });
 
     afterEach(() => {
@@ -2046,8 +2112,9 @@ describe('dockerService tests', () => {
       expect(actualConfig.HostConfig.NanoCPUs).to.equal(800000000);
       expect(actualConfig.HostConfig.Memory).to.equal(1887436800);
       expect(actualConfig.HostConfig.Mounts).to.have.lengthOf(1);
-      expect(actualConfig.HostConfig.Mounts[0].Source).to.include('fluxwebsite_fluxwebsite/appdata');
-      expect(actualConfig.HostConfig.Mounts[0].Target).to.equal('/chaindata');
+      expect(actualConfig.HostConfig.Mounts[0]).to.deep.equal({
+        Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata' },
+      });
     });
 
     it('should create an app given proper parameters for specs version > 1 and parameter component == false', async () => {
@@ -2078,8 +2145,63 @@ describe('dockerService tests', () => {
       expect(actualConfig.HostConfig.NanoCPUs).to.equal(800000000);
       expect(actualConfig.HostConfig.Memory).to.equal(1887436800);
       expect(actualConfig.HostConfig.Mounts).to.have.lengthOf(1);
-      expect(actualConfig.HostConfig.Mounts[0].Source).to.include('fluxwebsite/appdata');
-      expect(actualConfig.HostConfig.Mounts[0].Target).to.equal('/chaindata');
+      expect(actualConfig.HostConfig.Mounts[0]).to.deep.equal({
+        Type: 'volume', Source: 'fluxvolume_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata' },
+      });
+    });
+
+    // A container is given each entry of an app volume as a subpath of the docker
+    // volume that stands for it, which docker opens without leaving the volume.
+    describe('the docker volume that stands for the app volume', () => {
+      const nodeApp = {
+        ...baseNodeApp, containerPort: '9933', port: '31112', version: 1,
+      };
+      const device = `${appsFolder}fluxwebsite_fluxwebsite`;
+      const holds = (volume) => { volumeProto.inspect.resolves(volume); };
+
+      it('is made for the path the app volume is mounted at, before the container', async () => {
+        await dockerService.appDockerCreate(nodeApp, appName, true);
+
+        sinon.assert.calledOnce(createVolume);
+        expect(createVolume.firstCall.args[0]).to.include({ Name: 'fluxvolume_fluxwebsite_fluxwebsite', Driver: 'local' });
+        expect(createVolume.firstCall.args[0].DriverOpts).to.deep.equal({ type: 'none', o: 'bind', device });
+        sinon.assert.callOrder(createVolume, dockerStub);
+      });
+
+      it('is kept when docker holds it for that path', async () => {
+        holds({ Driver: 'local', Options: { type: 'none', o: 'bind', device } });
+
+        await dockerService.appDockerCreate(nodeApp, appName, true);
+
+        sinon.assert.notCalled(createVolume);
+        sinon.assert.notCalled(volumeProto.remove);
+        sinon.assert.calledOnce(dockerStub);
+      });
+
+      it('is replaced when docker holds the name for another path', async () => {
+        holds({ Driver: 'local', Options: { type: 'none', o: 'bind', device: '/somewhere/else' } });
+
+        await dockerService.appDockerCreate(nodeApp, appName, true);
+
+        sinon.assert.callOrder(volumeProto.remove, createVolume, dockerStub);
+      });
+
+      it('makes no container when docker will not let go of a volume that stands for another path', async () => {
+        holds({ Driver: 'local', Options: { type: 'none', o: 'bind', device: '/somewhere/else' } });
+        volumeProto.remove.rejects(new Error('volume is in use'));
+
+        await expect(dockerService.appDockerCreate(nodeApp, appName, true)).to.eventually.be.rejectedWith('volume is in use');
+
+        sinon.assert.notCalled(dockerStub);
+      });
+
+      it('makes no container when docker cannot say whether it holds the volume', async () => {
+        volumeProto.inspect.rejects(Object.assign(new Error('socket hang up'), { statusCode: 500 }));
+
+        await expect(dockerService.appDockerCreate(nodeApp, appName, true)).to.eventually.be.rejectedWith('socket hang up');
+
+        sinon.assert.notCalled(dockerStub);
+      });
     });
 
     it('should create an app given proper parameters for specs version 1', async () => {
@@ -2102,8 +2224,9 @@ describe('dockerService tests', () => {
       expect(actualConfig.HostConfig.NanoCPUs).to.equal(800000000);
       expect(actualConfig.HostConfig.Memory).to.equal(1887436800);
       expect(actualConfig.HostConfig.Mounts).to.have.lengthOf(1);
-      expect(actualConfig.HostConfig.Mounts[0].Source).to.include('fluxwebsite_fluxwebsite/appdata');
-      expect(actualConfig.HostConfig.Mounts[0].Target).to.equal('/chaindata');
+      expect(actualConfig.HostConfig.Mounts[0]).to.deep.equal({
+        Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata' },
+      });
     });
 
     it('should throw error if the config is incorrect', async () => {

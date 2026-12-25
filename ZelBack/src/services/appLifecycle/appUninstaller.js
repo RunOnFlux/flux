@@ -354,6 +354,10 @@ async function unmountVolume(appId, entityName, res) {
   // a reason to hold an uninstall open - but only one of these two lines is
   // true, and the stream is the only account an operator gets of what is still
   // mounted.
+  // docker's name for the volume goes with it; what the volume holds is not docker's
+  await dockerService.removeAppDockerVolume(appId).catch((error) => {
+    log.warn(`The docker volume of ${appId} could not be removed: ${error.message}`);
+  });
   const unmount = await serviceHelper.runCommand('umount', {
     runAsRoot: true, hostMountNamespace: true, params: [appsFolder + appId], logError: false,
   });

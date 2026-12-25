@@ -262,7 +262,7 @@ async function getContainerStorage(appName) {
       };
 
       // Collect all mount sources and filter out nested mounts to avoid double-counting
-      const allMounts = containerInfo.Mounts.filter((m) => m?.Source);
+      const allMounts = dockerService.hostMountsOf(containerInfo).filter((m) => m?.Source);
       const mountsToCount = [];
 
       // For each mount, check if it's a child of another mount
