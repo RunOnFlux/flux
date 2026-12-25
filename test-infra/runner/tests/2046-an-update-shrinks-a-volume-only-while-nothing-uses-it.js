@@ -195,7 +195,7 @@ describe('an update shrinks a volume only while nothing uses it', function () {
       await client().releaseCheckpoint(AFTER_TEARDOWN, appName);
     }
     expect(refused.status, JSON.stringify(refused.data)).to.equal(503);
-    expect(JSON.stringify(refused.data)).to.match(/is being resized/);
+    expect(JSON.stringify(refused.data)).to.match(/is in use by the node/);
     expect(refused.headers['retry-after']).to.match(/^\d+$/);
 
     await applied(updated);

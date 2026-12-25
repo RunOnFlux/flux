@@ -128,7 +128,7 @@ function acquireSlot(identifier) {
   };
 
   if (reservedVolumes.has(identifier)) {
-    throw busy(`The volume of ${identifier} is being resized; try again shortly`);
+    throw busy(`The volume of ${identifier} is in use by the node (a resize, a backup or a restore); try again shortly`);
   }
   if (appLock.activeCount >= maxConcurrentPerApp) {
     const running = jobRegistry.runningForApp(identifier);
@@ -168,6 +168,15 @@ function reserveVolume(identifier) {
   if (reservedVolumes.has(identifier) || appLocks.get(identifier)?.activeCount) return null;
   reservedVolumes.add(identifier);
   return () => reservedVolumes.delete(identifier);
+}
+
+/**
+ * Whether a component's volume is held against file operations (reserveVolume).
+ * @param {string} identifier The component's identifier, e.g. fluxweb_myapp.
+ * @returns {boolean}
+ */
+function isVolumeReserved(identifier) {
+  return reservedVolumes.has(identifier);
 }
 
 /**
@@ -2452,5 +2461,6 @@ module.exports = {
   sweepStagingDirectories,
   acquireSlot,
   reserveVolume,
+  isVolumeReserved,
   EXECUTOR_LABELS,
 };

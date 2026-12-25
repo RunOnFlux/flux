@@ -349,7 +349,7 @@ async function downloadAppsFolder(req, res) {
       // listing shows. Reserved at the root only: the same name inside a
       // subfolder is the owner's, so the filter is applied only there.
       const atRoot = path.resolve(folderpath) === path.resolve(mounts[0].mount);
-      const zip = zipFolder(folderpath, atRoot ? (name) => !isReservedName(name.split('/')[0]) : undefined);
+      const zip = zipFolder(folderpath, mounts[0].mount, atRoot ? (name) => !isReservedName(name.split('/')[0]) : undefined);
       // The download name is set through content-disposition, which encodes it,
       // so a name the application chose reaches the header as ASCII. Interpolated
       // into the header directly it throws on any byte the header grammar
@@ -428,7 +428,9 @@ async function downloadAppsFile(req, res) {
         throw new Error('Application volume not found');
       }
       const fileName = path.basename(filepath);
-      await sendFile(res, filepath, fileName);
+      // The app goes on changing its volume after the check above: what is sent is
+      // judged by where the opened file really is.
+      await sendFile(res, filepath, fileName, mounts[0].mount);
     } else {
       const errMessage = messageHelper.errUnauthorizedMessage();
       res.json(errMessage);

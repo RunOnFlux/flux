@@ -4,7 +4,7 @@ const messageHelper = require('../messageHelper');
 const verificationHelper = require('../verificationHelper');
 const IOUtils = require('../IOUtils');
 const log = require('../../lib/log');
-const { sanitizePath, verifyRealPathOfExistingPath } = require('../utils/pathSecurity');
+const pathSecurity = require('../utils/pathSecurity');
 const { isReservedName, reachesReservedName } = require('../appSystem/volumeReservedNames');
 const { isRequestRefusal } = require('../appSystem/requestRefusal');
 const { Privilege, authOf } = require('../utils/privileges');
@@ -15,6 +15,7 @@ const { Privilege, authOf } = require('../utils/privileges');
  * @param {object} res Response.
  */
 async function getAppsFolder(req, res) {
+  let opened = null;
   try {
     let { appname } = req.params;
     appname = appname || req.query.appname || '';
@@ -32,9 +33,9 @@ async function getAppsFolder(req, res) {
       if (mounts.length > 0) {
         // Browse at appid level to show appdata and all other mount points
         // Sanitize folder path to prevent directory traversal attacks
-        filepath = sanitizePath(folder, mounts[0].mount);
+        filepath = pathSecurity.sanitizePath(folder, mounts[0].mount);
         // Verify resolved path stays within the allowed base directory
-        const realPath = await verifyRealPathOfExistingPath(filepath, mounts[0].mount);
+        const realPath = await pathSecurity.verifyRealPathOfExistingPath(filepath, mounts[0].mount);
         // Inside the volume is not the same as the owner's. The filter below hides
         // these from the root listing; this is what makes asking for one by name get
         // the same answer, which is the answer every write path already gives.
@@ -44,10 +45,13 @@ async function getAppsFolder(req, res) {
       } else {
         throw new Error('Application volume not found');
       }
-      const options = {
-        withFileTypes: false,
-      };
-      const listed = await fs.readdir(filepath, options);
+      // The app goes on changing its volume after the checks above, so the folder
+      // is opened, judged by where it really is, and read through its descriptor.
+      opened = await pathSecurity.openDirectoryIn(filepath, mounts[0].mount);
+      if (await reachesReservedName(opened.real, mounts[0].mount)) {
+        throw new Error('Folder is not accessible');
+      }
+      const listed = await fs.readdir(opened.entries);
 
       // The browser opens at the volume root so an app with several mounts
       // shows them all, and that root also holds things that are not the
@@ -56,7 +60,7 @@ async function getAppsFolder(req, res) {
       // sweep. They are implementation detail, they cannot be written through
       // any endpoint, and a listing that offers them invites an operation that
       // will only be refused.
-      const atRoot = filepath === mounts[0].mount;
+      const atRoot = opened.real === await pathSecurity.verifyRealPath(mounts[0].mount, mounts[0].mount);
       const files = atRoot ? listed.filter((name) => !isReservedName(name)) : listed;
 
       const filesWithDetails = [];
@@ -69,14 +73,14 @@ async function getAppsFolder(req, res) {
         // walk below is never sent through one. See the rule at the top of
         // appSystem/fileSystemManager.
         // eslint-disable-next-line no-await-in-loop
-        const fileStats = await fs.lstat(`${filepath}/${file}`);
+        const fileStats = await fs.lstat(`${opened.entries}/${file}`);
         const isDirectory = fileStats.isDirectory();
         const isFile = fileStats.isFile();
         const isSymbolicLink = fileStats.isSymbolicLink();
         let fileFolderSize = fileStats.size;
         if (isDirectory) {
           // eslint-disable-next-line no-await-in-loop
-          fileFolderSize = await IOUtils.getFolderSize(`${filepath}/${file}`);
+          fileFolderSize = await IOUtils.getFolderSize(`${opened.entries}/${file}`);
         }
         const detailedFile = {
           name: file,
@@ -99,6 +103,8 @@ async function getAppsFolder(req, res) {
     if (!isRequestRefusal(error)) log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
     res.json(errMessage);
+  } finally {
+    if (opened) await opened.handle.close().catch(() => {});
   }
 }
 

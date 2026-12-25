@@ -7,11 +7,16 @@ const IOUtils = require('./IOUtils');
 const dockerService = require('./dockerService');
 const { appsFolder } = require('./utils/appConstants');
 const fs = require('fs').promises;
-const { sanitizePath, verifyRealPathOfExistingPath } = require('./utils/pathSecurity');
+const pathSecurity = require('./utils/pathSecurity');
+
+const { sanitizePath, verifyRealPathOfExistingPath } = pathSecurity;
+const volumeExecutor = require('./appSystem/volumeExecutor');
 const { Privilege, authOf } = require('./utils/privileges');
-const { requirePlainDirectories } = require('./utils/plainPaths');
 
 // ToDo: Fix all the string concatenation in this file and use path.join()
+
+// The folders of a volume's `backup` that hold archives.
+const BACKUP_TYPES = ['upload', 'local', 'remote'];
 
 /**
  * Whether an app volume directory directly beneath appsFolder belongs to a
@@ -103,25 +108,34 @@ function pathValidation(filepath, appname) {
     return false;
   }
 
-  // Check for valid backup type in the path
-  const types = ['/backup/upload', '/backup/local', '/backup/remote'];
-  const lastSlashIndex = filepath.lastIndexOf('/');
-  let uploadType = null;
-
-  // eslint-disable-next-line no-restricted-syntax
-  for (const type of types) {
-    const typeIndex = filepath.indexOf(type);
-    if (typeIndex !== -1 && typeIndex < lastSlashIndex) {
-      // Check if the upload type is at the end of the filepath or followed by a slash
-      const nextChar = filepath[typeIndex + type.length];
-      if (nextChar === '/' || nextChar === undefined) {
-        uploadType = type.replace('/backup/', '');
-        break;
-      }
-    }
+  // The volume's own backup folders, and what is directly in one: `backup/<type>`
+  // spelled anywhere deeper is a folder of the owner's that only shares the name.
+  const [, backup, type, , ...deeper] = relativePath.split('/').filter(Boolean);
+  if (backup !== 'backup' || !BACKUP_TYPES.includes(type) || deeper.length) {
+    return false;
   }
+  return filepath;
+}
 
-  return uploadType !== null ? filepath : false;
+/**
+ * Opens one of a volume's own backup folders and judges the open: it must be the
+ * volume's `backup/<type>` itself, not something that name leads to. What it holds
+ * is then named through `entries` (pathSecurity.openDirectoryIn), so nothing done
+ * to the folder's path afterwards moves a read or a removal elsewhere. The caller
+ * closes the handle.
+ * @param {string} folderPath `<appsFolder>/<identifier>/backup/<type>`, validated.
+ * @returns {Promise<{handle: object, entries: string}>}
+ * @throws {Error} When the folder is not there, or is not the volume's own.
+ */
+async function openBackupFolder(folderPath) {
+  const volumeRoot = appVolumeRoot(folderPath);
+  const opened = await pathSecurity.openDirectoryIn(folderPath, volumeRoot);
+  const own = path.join(await pathSecurity.verifyRealPath(volumeRoot, volumeRoot), path.relative(volumeRoot, folderPath));
+  if (opened.real !== own) {
+    await opened.handle.close().catch(() => {});
+    throw new Error('Refused: the backup folder in the volume is not a plain directory');
+  }
+  return opened;
 }
 
 /**
@@ -202,8 +216,13 @@ async function getLocalBackupList(req, res) {
       if (!pathValidation(vPath, appname)) {
         throw new Error('Path validation failed..');
       }
-      await verifyRealPathOfExistingPath(vPath, appVolumeRoot(vPath));
-      const listData = await IOUtils.getPathFileList(vPath, multiplier, decimal, ['.tar.gz'], number);
+      const folder = await openBackupFolder(vPath);
+      let listData;
+      try {
+        listData = await IOUtils.getPathFileList(folder.entries, multiplier, decimal, ['.tar.gz'], number);
+      } finally {
+        await folder.handle.close().catch(() => {});
+      }
       if (listData.length === 0) {
         throw new Error('No matching mount found');
       }
@@ -294,8 +313,17 @@ async function removeBackupFile(req, res) {
       if (!pathValidation(filepath, appname)) {
         throw new Error('Path validation failed..');
       }
-      await verifyRealPathOfExistingPath(filepath, appVolumeRoot(filepath));
-      const output = await IOUtils.removeFile(filepath);
+      // An archive a backup or a restore is working from is not removed under it.
+      if (volumeExecutor.isVolumeReserved(appVolumeDir(filepath))) {
+        throw new Error('Refused: a backup or a restore is running on this volume. Try again when it has finished.');
+      }
+      const folder = await openBackupFolder(path.dirname(filepath));
+      let output;
+      try {
+        output = await IOUtils.removeFile(`${folder.entries}/${path.basename(filepath)}`);
+      } finally {
+        await folder.handle.close().catch(() => {});
+      }
       const response = messageHelper.createSuccessMessage(output);
       return res.json(response);
       // eslint-disable-next-line no-else-return
@@ -374,45 +402,41 @@ async function cleanLocalBackup() {
       // eslint-disable-next-line no-await-in-loop
       const isDirectory = (await fs.stat(folderPath)).isDirectory();
       if (isDirectory) {
-        // Check if there is a 'local' folder in each subdirectory
         const localFolderPath = path.join(folderPath, 'backup', 'local');
+        // An archive a backup or a restore is working from is not removed under it.
+        if (volumeExecutor.isVolumeReserved(folder)) {
+          // eslint-disable-next-line no-continue
+          continue;
+        }
+        let local = null;
         try {
-          // The volume is the app owner's to fill, links included: a link left at
-          // backup or backup/local would have this reap whatever it points at.
-          // Checked as the entries themselves, and again before each removal.
+          // The volume is the app owner's to fill, links included, and this deletes
+          // with the node's privileges: the folder is opened and judged, and every
+          // file is looked at and removed as an entry of the folder that was opened.
           // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(folderPath, ['backup', 'backup/local']);
-          // Check if 'local' folder exists
+          local = await openBackupFolder(localFolderPath);
           // eslint-disable-next-line no-await-in-loop
-          await fs.access(localFolderPath);
-          // Get a list of files in the 'local' folder
-          // eslint-disable-next-line no-await-in-loop
-          const localFiles = await fs.readdir(localFolderPath);
-          // Filter out files older than 24 hours
-          const currentDate = Date.now();
-          const twentyFourHoursAgo = currentDate - 24 * 60 * 60 * 1000;
+          const localFiles = await fs.readdir(local.entries);
+          const twentyFourHoursAgo = Date.now() - 24 * 60 * 60 * 1000;
           // eslint-disable-next-line no-restricted-syntax
           for (const file of localFiles) {
-            const filePath = path.join(localFolderPath, file);
-            // Get file stats
+            const filePath = `${local.entries}/${file}`;
             // eslint-disable-next-line no-await-in-loop
             const stats = await fs.lstat(filePath);
-            const creationTime = new Date(stats.birthtime);
-            // Check if the file is older than 24 hours. A link is not a backup
-            // archive and is left alone.
-            if (stats.isFile() && creationTime < twentyFourHoursAgo) {
-              // eslint-disable-next-line no-await-in-loop
-              await requirePlainDirectories(folderPath, ['backup', 'backup/local']);
-              // Delete the file
+            // A link is not a backup archive and is left alone.
+            if (stats.isFile() && new Date(stats.birthtime) < twentyFourHoursAgo) {
               // eslint-disable-next-line no-await-in-loop
               await fs.unlink(filePath);
-              log.info(`Deleted file: ${filePath}`);
+              log.info(`Deleted file: ${path.join(localFolderPath, file)}`);
             }
           }
         } catch (error) {
           // No 'local' folder in this subdirectory is the ordinary case; anything
           // else, a refused link included, is worth a line.
           if (error.code !== 'ENOENT') log.warn(`cleanLocalBackup - skipped ${folder}: ${error.message}`);
+        } finally {
+          // eslint-disable-next-line no-await-in-loop
+          if (local) await local.handle.close().catch(() => {});
         }
       }
     }

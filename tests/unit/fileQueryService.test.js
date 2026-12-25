@@ -7,11 +7,22 @@ const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileg
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const IOUtils = require('../../ZelBack/src/services/IOUtils');
+const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
 const log = require('../../ZelBack/src/lib/log');
 
 describe('fileQueryService tests', () => {
   afterEach(() => {
     sinon.restore();
+  });
+
+  // The folder a request names is opened and judged by where it really is, and read
+  // through its descriptor. Here it opens as itself, where its path resolves to.
+  beforeEach(() => {
+    sinon.stub(pathSecurity, 'openDirectoryIn').callsFake(async (dir) => ({
+      handle: { close: async () => {} },
+      entries: dir,
+      real: await pathSecurity.verifyRealPath(dir, dir),
+    }));
   });
 
   describe('getAppsFolder tests', () => {

@@ -2746,7 +2746,7 @@ describe('volumeExecutor tests', () => {
         let refusal;
         try { volumeExecutor.acquireSlot(ID); } catch (error) { refusal = error; }
         expect(refusal).to.include({ kind: 'busy' });
-        expect(refusal.message).to.match(/is being resized/);
+        expect(refusal.message).to.match(/is in use by the node/);
         expect(refusal.retryAfterMs).to.be.greaterThan(0);
 
         release();

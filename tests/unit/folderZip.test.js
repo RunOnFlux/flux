@@ -80,7 +80,7 @@ describe('folderZip tests', () => {
     await fs.mkdir(path.dirname(path.join(dir, name)), { recursive: true });
     await fs.writeFile(path.join(dir, name), text);
   };
-  const zipped = async (...args) => contentsOf(await buffer(zipFolder(dir, ...args)));
+  const zipped = async (...args) => contentsOf(await buffer(zipFolder(dir, dir, ...args)));
 
   // Every handle the zip opens, so that a test can ask whether it is closed.
   const openHandles = () => {
@@ -120,7 +120,7 @@ describe('folderZip tests', () => {
 
   it('is a whole zip for an empty folder, and for one that is not there', async () => {
     expect(await zipped()).to.deep.equal({});
-    expect(contentsOf(await buffer(zipFolder(path.join(dir, 'gone'))))).to.deep.equal({});
+    expect(contentsOf(await buffer(zipFolder(path.join(dir, 'gone'), dir)))).to.deep.equal({});
   });
 
   it('leaves out what it is told not to keep, and everything under it', async () => {
@@ -164,7 +164,7 @@ describe('folderZip tests', () => {
     }
     await fs.lutimes(path.join(dir, 'sub', 'link'), new Date('2015-05-05T05:05:05Z'), new Date('2015-05-05T05:05:05Z'));
 
-    const ours = await buffer(zipFolder(dir));
+    const ours = await buffer(zipFolder(dir, dir));
 
     expect(ours.equals(await referenceZip(dir))).to.equal(true);
   });
@@ -172,7 +172,7 @@ describe('folderZip tests', () => {
   it('holds no more than a bounded amount, however many entries it has', async () => {
     // A central directory of about 300 KB, in names as long as a name can be.
     await Promise.all(Array.from({ length: 1000 }, (_, i) => fs.mkdir(path.join(dir, `${i}`.padEnd(250, 'd')))));
-    const zip = zipFolder(dir);
+    const zip = zipFolder(dir, dir);
     let most = 0;
     for await (const chunk of zip) {
       most = Math.max(most, chunk.length + zip.readableLength + (zip.writableLength ?? 0));
@@ -227,7 +227,9 @@ describe('folderZip tests', () => {
       const lstat = fs.lstat.bind(fs);
       sinon.stub(fs, 'lstat').callsFake(async (file) => {
         const stats = await lstat(file);
-        if (file.toString() === path.join(dir, name)) await change(path.join(dir, name));
+        // an entry is named through the descriptor of the folder that holds it
+        const walked = file.toString();
+        if (walked.startsWith('/proc/self/fd/') && path.basename(walked) === name) await change(path.join(dir, name));
         return stats;
       });
     };
@@ -286,6 +288,24 @@ describe('folderZip tests', () => {
       expect(await zipped()).to.have.all.keys('b/', 'b/in', 'c', 'd');
     });
 
+    it('does not go through a link put in a folder\'s place', async () => {
+      const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-zip-elsewhere-'));
+      try {
+        await fs.writeFile(path.join(elsewhere, 'in'), 'not the folder\'s');
+        changing('b', async (file) => {
+          await fs.rm(file, { recursive: true });
+          await fs.symlink(elsewhere, file);
+        });
+
+        const found = await zipped();
+
+        // b was a folder when it was looked at, and holds nothing by the time it is read
+        expect(found).to.have.all.keys('a', 'b/', 'c', 'd');
+      } finally {
+        await fs.rm(elsewhere, { recursive: true, force: true });
+      }
+    });
+
     it('does not wait on a named pipe put in a file\'s place', async () => {
       const handles = openHandles();
       changing('a', async (file) => {
@@ -293,20 +313,42 @@ describe('folderZip tests', () => {
         execFileSync('mkfifo', [file]);
       });
       expect(await zipped()).to.have.all.keys('b/', 'b/in', 'c', 'd');
-      expect(handles.map((handle) => handle.fd)).to.deep.equal([-1, -1, -1]);
+      // the folder, the pipe, b, b/in and c
+      expect(handles.map((handle) => handle.fd)).to.deep.equal([-1, -1, -1, -1, -1]);
+    });
+  });
+
+  describe('a folder that is not where it is said to be', () => {
+    it('ends in an error when the folder really is outside what it must be inside', async () => {
+      const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), 'folder-zip-elsewhere-'));
+      try {
+        await fs.writeFile(path.join(elsewhere, 'secret'), 'not the volume\'s');
+        await fs.symlink(elsewhere, path.join(dir, 'out'));
+
+        await expect(buffer(zipFolder(path.join(dir, 'out'), dir))).to.be.rejectedWith('access outside allowed directory denied');
+      } finally {
+        await fs.rm(elsewhere, { recursive: true, force: true });
+      }
+    });
+
+    it('zips a folder reached through a link that stays inside', async () => {
+      await put('real/in');
+      await fs.symlink('real', path.join(dir, 'alias'));
+
+      expect(contentsOf(await buffer(zipFolder(path.join(dir, 'alias'), dir)))).to.have.all.keys('in');
     });
   });
 
   describe('that does not end whole', () => {
     it('ends in an error when the folder is a file', async () => {
       await put('file');
-      await expect(buffer(zipFolder(path.join(dir, 'file')))).to.be.rejectedWith(/ENOTDIR/);
+      await expect(buffer(zipFolder(path.join(dir, 'file'), dir))).to.be.rejectedWith(/ENOTDIR/);
     });
 
     it('ends in an error when a file cannot be opened', async () => {
       await put('file');
       sinon.stub(fs, 'open').rejects(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }));
-      await expect(buffer(zipFolder(dir))).to.be.rejectedWith(/EACCES/);
+      await expect(buffer(zipFolder(dir, dir))).to.be.rejectedWith(/EACCES/);
     });
 
     it('ends in an error, and closes the file, when a read fails', async () => {
@@ -319,17 +361,17 @@ describe('folderZip tests', () => {
         handle.read = async () => { throw new Error('EIO: i/o error'); };
         return handle;
       });
-      await expect(buffer(zipFolder(dir))).to.be.rejectedWith(/EIO/);
+      await expect(buffer(zipFolder(dir, dir))).to.be.rejectedWith(/EIO/);
       await new Promise((resolve) => { setTimeout(resolve, 20); });
-      expect(handles.map((handle) => handle.fd)).to.deep.equal([-1]);
+      expect(handles.map((handle) => handle.fd)).to.deep.equal([-1, -1]);
     });
   });
 
-  it('closes each file it has read', async () => {
+  it('closes the folder, each folder under it and each file it has read', async () => {
     const handles = openHandles();
-    await Promise.all(['a', 'b', 'c'].map((name) => put(name)));
+    await Promise.all(['a', 'b', 'sub/c'].map((name) => put(name)));
     await zipped();
-    expect(handles.map((handle) => handle.fd)).to.deep.equal([-1, -1, -1]);
+    expect(handles.map((handle) => handle.fd)).to.deep.equal([-1, -1, -1, -1, -1]);
   });
 
   it('closes the file it is reading when it is destroyed, and opens no other', async () => {
@@ -337,14 +379,15 @@ describe('folderZip tests', () => {
     const big = crypto.randomBytes(8 * 1024 * 1024);
     await Promise.all(['a', 'b', 'c'].map((name) => fs.writeFile(path.join(dir, name), big)));
     const handles = openHandles();
-    const zip = zipFolder(dir);
+    const zip = zipFolder(dir, dir);
     await once(zip, 'readable');
-    expect(handles).to.have.lengthOf(1);
-    expect(handles[0].fd).to.be.greaterThan(-1);
+    // the folder, and the one file being read
+    expect(handles).to.have.lengthOf(2);
+    handles.forEach((handle) => expect(handle.fd).to.be.greaterThan(-1));
 
     zip.destroy();
     await new Promise((resolve) => { setTimeout(resolve, 50); });
 
-    expect(handles.map((handle) => handle.fd)).to.deep.equal([-1]);
+    expect(handles.map((handle) => handle.fd)).to.deep.equal([-1, -1]);
   });
 });

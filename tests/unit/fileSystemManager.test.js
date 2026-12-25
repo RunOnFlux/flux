@@ -1290,12 +1290,28 @@ describe('fileSystemManager tests', () => {
 
       await subject.downloadAppsFolder({ params: {}, query: { appname: 'myapp', component: 'comp', folder: '.' } }, validatingRes());
 
-      const [folder, keep] = zipFolder.firstCall.args;
+      const [folder, containedIn, keep] = zipFolder.firstCall.args;
       expect(folder).to.equal(MOUNT);
+      expect(containedIn).to.equal(MOUNT);
       expect(keep, 'a root download passed no filter').to.be.a('function');
       expect(keep('.stfolder')).to.equal(false);
       expect(keep('.stfolder/config.xml')).to.equal(false);
       expect(keep('keep.txt')).to.equal(true);
+    });
+
+    // The app goes on changing its volume after the path is checked, so a file is
+    // sent only if where it was opened is inside the volume.
+    it('sends a file judged by where it was opened', async () => {
+      const sendFile = sinon.stub().resolves();
+      const subject = subjectWith({
+        '../utils/fileTransfer': { sendFile },
+        '../utils/pathSecurity': { sanitizePath: () => `${MOUNT}/appdata/a.txt`, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
+      });
+      const res = validatingRes();
+
+      await subject.downloadAppsFile({ params: {}, query: { appname: 'myapp', component: 'comp', file: 'appdata/a.txt' } }, res);
+
+      sinon.assert.calledOnceWithExactly(sendFile, res, `${MOUNT}/appdata/a.txt`, 'a.txt', MOUNT);
     });
 
     // Reserved at the root only: a file with one of these names inside a
@@ -1310,7 +1326,7 @@ describe('fileSystemManager tests', () => {
 
       await subject.downloadAppsFolder({ params: {}, query: { appname: 'myapp', component: 'comp', folder: 'photos' } }, validatingRes());
 
-      sinon.assert.calledOnceWithExactly(zipFolder, `${MOUNT}/photos`, undefined);
+      sinon.assert.calledOnceWithExactly(zipFolder, `${MOUNT}/photos`, MOUNT, undefined);
     });
   });
 });
