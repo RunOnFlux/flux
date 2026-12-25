@@ -1428,6 +1428,113 @@ async function copyVolume(identifier, sourceMount, destinationMount, { checkSinc
   }
 }
 
+// FSETID and MKNOD let an archive put back what the app's own container could make:
+// a setgid bit on a folder of another group, and a device node. Volumes are mounted
+// nodev, so a node on one opens nothing.
+function archiveHostConfig(mount) {
+  const hostConfig = isolatedHostConfig([`${mount}:${WORK_ROOT}`]);
+  // No CPU ceiling: the app is stopped for as long as this runs, and the weight
+  // every executor container runs at still puts running apps first.
+  delete hostConfig.NanoCPUs;
+  return { ...hostConfig, CapAdd: [...hostConfig.CapAdd, 'FSETID', 'MKNOD'] };
+}
+
+/**
+ * Removes a container and returns once docker holds none by that id.
+ * @param {object} container dockerode container
+ * @returns {Promise<void>}
+ * @throws {Error} When the container could not be shown to be gone.
+ */
+async function removeAndConfirmGone(container) {
+  await container.remove({ force: true }).catch(() => {});
+  try {
+    await container.inspect();
+  } catch (error) {
+    if (dockerService.isContainerNotFound(error)) return;
+    throw new Error(`A container working on a held volume could not be shown to be gone: ${error.message}`);
+  }
+  // AutoRemove takes a moment after the exit: docker answers once it is done.
+  await container.wait({ condition: 'removed' }).catch((error) => {
+    if (!dockerService.isContainerNotFound(error)) throw error;
+  });
+}
+
+/**
+ * Runs a command on a mounted volume for the holder of its reservation
+ * (reserveVolume), in a container isolated as every file operation is: the volume
+ * and nothing else. A backup and a restore pack, clear and unpack a volume this
+ * way, so a link an owner left in it leads nowhere on the node.
+ *
+ * Returns only when the container is gone, however the run ended, so the holder
+ * may release the volume or start the app the moment this settles.
+ *
+ * @param {string} identifier the component the run is for
+ * @param {string} mount host path of the mounted volume
+ * @param {string[]} argv the command, with paths under the volume as the container sees them
+ * @param {{signal?: AbortSignal}} [options] signal ends the run when aborted
+ * @returns {Promise<{exitCode: number, output: string}>} the command's exit status and the
+ *   tail of what it printed
+ * @throws {Error} When the image is not held, docker refuses, the run is aborted, or
+ *   the container could not be shown to be gone.
+ */
+async function runOnHeldVolume(identifier, mount, argv, { signal = null } = {}) {
+  const image = await ensureImage();
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  const container = await dockerService.createContainer({
+    Image: image,
+    Cmd: argv,
+    WorkingDir: WORK_ROOT,
+    Labels: { ...EXECUTOR_LABELS, 'runonflux.app': identifier },
+    AttachStdout: true,
+    AttachStderr: true,
+    HostConfig: archiveHostConfig(mount),
+  });
+  liveContainerIds.add(container.id);
+  // tar is the container's first process and takes no stop request from it, so an
+  // abort kills.
+  const kill = () => container.kill().catch(() => {});
+  try {
+    const exited = container.wait({ condition: 'next-exit' });
+    exited.catch(() => {});
+    const output = await collectOutput(container);
+    signal?.addEventListener('abort', kill, { once: true });
+    await container.start();
+    const result = await exited;
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+    return { exitCode: result.StatusCode, output: output.text.trim() };
+  } finally {
+    signal?.removeEventListener('abort', kill);
+    try {
+      await removeAndConfirmGone(container);
+    } finally {
+      liveContainerIds.delete(container.id);
+    }
+  }
+}
+
+/**
+ * Removes the file-operation containers on a component's volume that no operation
+ * of this process runs: what a FluxOS that stopped part way left working there.
+ * Asked by an operation about to take the volume for itself, which the boot sweep
+ * (reapOrphanedContainers) may not have reached yet.
+ * @param {string} identifier the component
+ * @returns {Promise<void>}
+ * @throws {Error} When docker could not list or remove them.
+ */
+async function removeLeftoverContainers(identifier) {
+  const containers = await dockerService.dockerListContainers(true) ?? [];
+  const leftovers = containers.filter((container) => container.Labels
+    && container.Labels['runonflux.role'] === EXECUTOR_LABELS['runonflux.role']
+    && container.Labels['runonflux.app'] === identifier
+    && !liveContainerIds.has(container.Id));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const leftover of leftovers) {
+    // eslint-disable-next-line no-await-in-loop
+    await dockerService.appDockerForceRemove(leftover.Id, false);
+    log.info(`volumeExecutor - removed ${leftover.Id.slice(0, 12)}, left working on the volume of ${identifier}`);
+  }
+}
+
 /**
  * Open the container's standard input.
  *
@@ -2334,6 +2441,8 @@ async function sweepStagingDirectories(session) {
 module.exports = {
   run,
   copyVolume,
+  runOnHeldVolume,
+  removeLeftoverContainers,
   ensureImage,
   serveImageToPeer,
   startImagePrefetch,

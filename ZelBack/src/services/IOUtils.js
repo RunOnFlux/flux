@@ -165,47 +165,6 @@ async function getFolderSize(folderPath) {
 }
 
 /**
- * The size of a whole app volume's directory tree, in bytes. `du` walks it in
- * one process with bounded memory; getFolderSize recurses in-process and fans
- * out a Promise per entry at every level, which is fine for the handful of
- * entries a folder listing shows and unbounded on an app's real data.
- *
- * Null rather than false when the size cannot be established: zero is a real
- * answer for an empty directory, and a falsy sentinel makes the two
- * indistinguishable at every call site that tests the result for truth.
- *
- * @param {string} dirPath - The path of the directory to measure.
- * @returns {Promise<number|null>} - Size in bytes, or null if it could not be measured.
- */
-async function getDirectorySizeBytes(dirPath) {
-  try {
-    // Without -s, du reports each directory as it walks it and its own total
-    // last, so the answer is unchanged while the walk becomes observable - which
-    // is what an idle limit needs to mean anything. argv, no shell, for the same
-    // reason as the tar calls.
-    let total = null;
-    const result = await serviceHelper.runStreamingCommand('du', {
-      runAsRoot: true,
-      params: ['-b', dirPath],
-      idleTimeout: 5 * 60 * 1000,
-      onLine: (line) => {
-        const value = Number.parseInt(line.split(/\s+/)[0], 10);
-        if (Number.isFinite(value)) total = value;
-      },
-    });
-    if (result.error) {
-      const message = (result.stderr || result.error.message || '').replace(/\n/g, ' ').trim();
-      log.error(`Error measuring directory ${dirPath}: ${message}`);
-      return null;
-    }
-    return total;
-  } catch (error) {
-    log.error(`Error measuring directory ${dirPath}: ${error.message}`);
-    return null;
-  }
-}
-
-/**
  * Retrieves the size of the file at the specified path and formats it with an optional multiplier and decimal places.
  *
  * @param {string} filePath - The path of the file for which the size will be retrieved.
@@ -646,157 +605,17 @@ async function downloadFileFromUrl(url, localpath, component, rename = false, op
 }
 
 /**
- * Extracts the contents of a tarball (tar.gz) file to the specified extraction path.
- *
- * @param {string} extractPath - The path where the contents of the tarball will be extracted.
- * @param {string} tarFilePath - The path of the tarball (tar.gz) file to be extracted.
- * @param {{signal?: AbortSignal}} [options] - `signal` ends the extraction when aborted.
- * @returns {boolean} - True if the extraction is successful, false on failure.
- */
-async function untarFile(extractPath, tarFilePath, { signal } = {}) {
-  try {
-    await fs.mkdir(extractPath, { recursive: true });
-    // argv, not a command string: a path reaching this from anywhere a user can
-    // name a file would otherwise turn a filename containing $( ) into
-    // arbitrary root execution on the node.
-    //
-    // -v is also gone. It printed every extracted filename into a 10MB buffer,
-    // and a file-count-heavy tree overflowed it - which threw partway through
-    // an extraction, leaving a half-extracted tree and no way back.
-    const result = await serviceHelper.runCommand('tar', {
-      runAsRoot: true,
-      params: ['-xzf', tarFilePath, '-C', extractPath],
-      signal,
-    });
-    if (result.error) {
-      const message = (result.stderr || result.stdout || result.error.message || '').replace(/\n/g, ' ');
-      log.error(`Error during extraction: ${message}`);
-      return { status: false, error: message };
-    }
-    return { status: true };
-  } catch (error) {
-    log.error('Error during extraction:', error);
-    return { status: false, error: error.message };
-  }
-}
-
-/**
- * Read a gzipped tar without extracting it. One decompression pass, nothing
- * written to disk and no space consumed, establishing that the archive is
- * complete and readable BEFORE anything is deleted to make room for its
- * contents, and yielding the numbers needed to decide whether those contents
- * will fit.
- *
- * The whole stream has to be inflated: gzip's CRC is in the trailing bytes, so
- * a truncated or corrupt archive cannot be recognised any other way, and the
- * ISIZE field beside it wraps at 4 GiB - useless on exactly the archives where
- * the size answer matters. The listing is counted as it arrives and never held,
- * so an archive of any member count costs the same to read.
- *
- * @param {string} tarFilePath - The path of the tarball (tar.gz) file to read.
- * @returns {Promise<{status: boolean, entries?: number, bytes?: number, error?: string}>}
- *          entries is the member count; bytes is their total uncompressed size.
- */
-async function inspectTarGz(tarFilePath) {
-  try {
-    let entries = 0;
-    let bytes = 0;
-    let sized = 0;
-
-    // argv, and no shell: root is the only reason this is a child process, and
-    // a path reaches tar as an argument rather than as anything parsed.
-    //
-    // `sized` counts the members whose size column actually parsed as a number,
-    // which is what separates a differently-shaped listing from an archive whose
-    // members are all genuinely zero length.
-    const result = await serviceHelper.runStreamingCommand('tar', {
-      runAsRoot: true,
-      params: ['-tzvf', tarFilePath],
-      // Bounded by work rather than by size. These archives are the largest
-      // thing the node handles, and a total limit can only kill the ones that
-      // are merely big - which this then reports to an operator as their backup
-      // being unreadable. Every line of the listing is proof of progress, so
-      // silence this long is a read that has stalled.
-      idleTimeout: 5 * 60 * 1000,
-      onLine: (line) => {
-        entries += 1;
-        const size = line.split(/\s+/)[2];
-        if (/^[0-9]+$/.test(size)) {
-          sized += 1;
-          bytes += Number(size);
-        }
-      },
-    });
-
-    if (result.error) {
-      const message = (result.stderr || result.error.message || '').replace(/\n/g, ' ').trim();
-      log.error(`Error reading archive: ${message}`);
-      return { status: false, error: message };
-    }
-    // The size column is the third field of GNU tar's verbose listing. If no
-    // member's third field parsed as a number the listing is a different tar's
-    // column layout, and reporting its total as zero would walk an unmeasured
-    // archive through the free-space check. Testing the total rather than the
-    // parse would also condemn an archive whose members are all genuinely empty,
-    // which is a real thing to restore.
-    if (entries > 0 && sized === 0) {
-      return { status: false, error: 'archive listing not in the expected format' };
-    }
-    return { status: true, entries, bytes };
-  } catch (error) {
-    log.error('Error reading archive:', error);
-    return { status: false, error: error.message };
-  }
-}
-
-/**
- * Creates a tarball (tar.gz) archive from the specified source directory.
- *
- * @param {string} sourceDirectory - The path of the directory to be archived.
- * @param {string} outputFileName - The name of the tarball archive file to be created.
- * @param {{signal?: AbortSignal}} [options] - `signal` ends the archiving when aborted.
- * @returns {boolean} - True if the tarball is successfully created, false on failure.
- */
-async function createTarGz(sourceDirectory, outputFileName, { signal } = {}) {
-  try {
-    const outputDirectory = outputFileName.substring(0, outputFileName.lastIndexOf('/'));
-    await fs.mkdir(outputDirectory, { recursive: true });
-    // argv, and without -v, for the same two reasons as untarFile above.
-    const result = await serviceHelper.runCommand('tar', {
-      runAsRoot: true,
-      params: ['-czf', outputFileName, '-C', sourceDirectory, '.'],
-      signal,
-    });
-    if (result.error) {
-      const message = (result.stderr || result.stdout || result.error.message || '').replace(/\n/g, ' ');
-      log.error(`Error creating tarball: ${message}`);
-      return { status: false, error: message };
-    }
-    return { status: true };
-  } catch (error) {
-    log.error('Error creating tarball:', error);
-    return { status: false, error: error.message };
-  }
-}
-
-/**
- * Removes the specified directory and its contents or only the contents.
+ * Removes a directory and everything in it, as root.
  *
  * @param {string} rpath - The path of the directory to be removed.
- * @param {boolean} directory - Flag indicating whether to remove only the directory contents (true) or the entire directory (false).
- * @returns {boolean} - True if the directory or its contents are removed successfully, false on failure.
+ * @returns {boolean} - True if the directory is removed, false on failure.
  */
-async function removeDirectory(rpath, directory = false) {
+async function removeDirectory(rpath) {
   try {
     // argv, not a command string. Callers build this path from names they did
-    // not choose, so a component containing $( ) or a backtick must reach find
+    // not choose, so a component containing $( ) or a backtick must reach rm
     // as a literal argument and never as shell input - this runs as root.
-    const result = directory
-      ? await serviceHelper.runCommand('find', {
-        runAsRoot: true,
-        params: [rpath, '-mindepth', '1', '-exec', 'rm', '-rf', '{}', '+'],
-      })
-      : await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', rpath] });
+    const result = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', rpath] });
 
     if (result.error) {
       log.error(result.error);
@@ -818,10 +637,6 @@ module.exports = {
   removeFile,
   convertFileSize,
   downloadFileFromUrl,
-  untarFile,
-  inspectTarGz,
-  createTarGz,
   removeDirectory,
   getFolderSize,
-  getDirectorySizeBytes,
 };

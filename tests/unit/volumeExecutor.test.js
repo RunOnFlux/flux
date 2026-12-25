@@ -2903,4 +2903,157 @@ describe('volumeExecutor tests', () => {
       expect(containerStub.remove.calledWith({ force: true })).to.equal(true);
     });
   });
+
+  describe('runOnHeldVolume', () => {
+    const MOUNT = `${APPS_FOLDER}fluxcomp_myapp`;
+    const gone = () => Object.assign(new Error('no such container'), { statusCode: 404 });
+
+    beforeEach(() => {
+      dockerServiceStub.isContainerNotFound = (error) => error?.statusCode === 404;
+      containerStub.inspect = sinon.stub().rejects(gone());
+    });
+
+    it('mounts the volume and nothing else, isolated as a file operation that may put back a setgid bit and a device node', async () => {
+      await volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['tar', '--numeric-owner', '-xzf', '/work/backup/local/backup_comp.tar.gz', '-C', '/work/appdata']);
+
+      const [options] = dockerServiceStub.createContainer.firstCall.args;
+      expect(options.HostConfig.Binds).to.deep.equal([`${MOUNT}:/work`]);
+      expect(options.HostConfig).to.include({ ReadonlyRootfs: true, NetworkMode: 'none', AutoRemove: true });
+      expect(options.HostConfig.CapDrop).to.deep.equal(['ALL']);
+      expect(options.HostConfig.CapAdd).to.deep.equal(['CHOWN', 'FOWNER', 'DAC_OVERRIDE', 'FSETID', 'MKNOD']);
+      expect(options.HostConfig.SecurityOpt).to.deep.equal(['no-new-privileges']);
+      expect(options.Labels).to.include({ 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' });
+      expect(options.Image).to.equal(IMAGE_ID);
+      expect(options.Cmd).to.deep.equal(['tar', '--numeric-owner', '-xzf', '/work/backup/local/backup_comp.tar.gz', '-C', '/work/appdata']);
+    });
+
+    it('runs under the weight of a file operation and no CPU ceiling', async () => {
+      await volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true']);
+
+      const [{ HostConfig }] = dockerServiceStub.createContainer.firstCall.args;
+      expect(HostConfig).to.not.have.property('NanoCPUs');
+      expect(HostConfig.CpuShares).to.be.a('number');
+      expect(HostConfig.Memory).to.be.a('number');
+    });
+
+    it('answers the command\'s exit status and what it printed', async () => {
+      containerStub.wait = sinon.stub().resolves({ StatusCode: 2 });
+      containerOutput = 'tar: Unexpected EOF in archive';
+
+      const result = await volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['tar', '-tzf', '/work/a']);
+
+      expect(result).to.deep.equal({ exitCode: 2, output: 'tar: Unexpected EOF in archive' });
+    });
+
+    it('returns only once docker holds no such container', async () => {
+      let answer;
+      containerStub.inspect = sinon.stub().returns(new Promise((resolve, reject) => { answer = reject; }));
+      let returned = false;
+
+      const running = volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true']).then(() => { returned = true; });
+      await settleTick();
+      await settleTick();
+
+      sinon.assert.calledWith(containerStub.remove, { force: true });
+      expect(returned).to.equal(false);
+
+      answer(gone());
+      await running;
+      expect(returned).to.equal(true);
+    });
+
+    it('waits for docker to finish removing a container it still holds', async () => {
+      containerStub.inspect = sinon.stub().resolves({ State: { Status: 'removing' } });
+      const waits = [];
+      containerStub.wait = sinon.stub().callsFake(async (options) => { waits.push(options.condition); return { StatusCode: 0 }; });
+
+      await volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true']);
+
+      expect(waits).to.deep.equal(['next-exit', 'removed']);
+    });
+
+    it('throws when docker cannot say the container is gone, whatever the command returned', async () => {
+      containerStub.inspect = sinon.stub().rejects(Object.assign(new Error('socket hang up'), { statusCode: 500 }));
+
+      await expect(volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true']))
+        .to.be.rejectedWith('could not be shown to be gone: socket hang up');
+    });
+
+    it('kills the container when its run is aborted, and throws', async () => {
+      const controller = new AbortController();
+      let finish;
+      containerStub.wait = sinon.stub().callsFake((options) => (options.condition === 'next-exit'
+        ? new Promise((resolve) => { finish = resolve; })
+        : Promise.resolve({ StatusCode: 0 })));
+      containerStub.kill = sinon.stub().callsFake(async () => { finish({ StatusCode: 137 }); });
+
+      const running = volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['tar', '-xzf', '/work/a'], { signal: controller.signal });
+      await settleTick();
+      await settleTick();
+      controller.abort(new Error('the app is being removed'));
+
+      await expect(running).to.be.rejectedWith('the app is being removed');
+      sinon.assert.calledOnce(containerStub.kill);
+      sinon.assert.calledWith(containerStub.remove, { force: true });
+    });
+
+    it('makes no container for a run that is aborted already', async () => {
+      const controller = new AbortController();
+      controller.abort(new Error('the app is being removed'));
+
+      await expect(volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true'], { signal: controller.signal }))
+        .to.be.rejectedWith('the app is being removed');
+
+      sinon.assert.notCalled(dockerServiceStub.createContainer);
+    });
+
+    it('removes the container it made when docker will not start it', async () => {
+      containerStub.start = sinon.stub().rejects(new Error('no space left on device'));
+
+      await expect(volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true'])).to.be.rejectedWith('no space left on device');
+
+      sinon.assert.calledWith(containerStub.remove, { force: true });
+    });
+
+    it('is not reaped as an orphan, nor removed as a leftover, while it runs', async () => {
+      let finish;
+      containerStub.wait = sinon.stub().callsFake((options) => (options.condition === 'next-exit'
+        ? new Promise((resolve) => { finish = resolve; })
+        : Promise.resolve({ StatusCode: 0 })));
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'container-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } }]);
+
+      const running = volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['true']);
+      await settleTick();
+      await settleTick();
+      expect(await volumeExecutor.reapOrphanedContainers()).to.equal(0);
+      await volumeExecutor.removeLeftoverContainers('fluxcomp_myapp');
+      sinon.assert.notCalled(dockerServiceStub.appDockerForceRemove);
+
+      finish({ StatusCode: 0 });
+      await running;
+    });
+  });
+
+  describe('removeLeftoverContainers', () => {
+    it('removes the file-operation containers on that component\'s volume, and no other container', async () => {
+      dockerServiceStub.dockerListContainers.resolves([
+        { Id: 'left-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } },
+        { Id: 'other-volume', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_other' } },
+        { Id: 'the-app-itself', Labels: { 'runonflux.app': 'fluxcomp_myapp' } },
+        { Id: 'unlabelled' },
+      ]);
+
+      await volumeExecutor.removeLeftoverContainers('fluxcomp_myapp');
+
+      expect(dockerServiceStub.appDockerForceRemove.args).to.deep.equal([['left-1', false]]);
+      sinon.assert.calledWith(dockerServiceStub.dockerListContainers, true);
+    });
+
+    it('throws when one could not be removed: the volume is not free to take', async () => {
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'left-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } }]);
+      dockerServiceStub.appDockerForceRemove.rejects(new Error('removal in progress'));
+
+      await expect(volumeExecutor.removeLeftoverContainers('fluxcomp_myapp')).to.be.rejectedWith('removal in progress');
+    });
+  });
 });

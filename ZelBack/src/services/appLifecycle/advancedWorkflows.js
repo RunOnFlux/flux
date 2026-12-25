@@ -47,6 +47,8 @@ const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const volumeService = require('../utils/volumeService');
 const { requirePlainDirectories, requireRegularFile } = require('../utils/plainPaths');
 const { NODE_FOLDERS } = require('../appSystem/volumeTopLevel');
+const volumeExecutor = require('../appSystem/volumeExecutor');
+const volumeArchive = require('../appSystem/volumeArchive');
 const { isInForce, registeredByAnotherAfterTerm } = require('../utils/appMessageChain');
 const { sameSigningIdentity } = require('../signatureVerifier');
 const mountParser = require('../utils/mountParser');
@@ -2369,6 +2371,7 @@ async function appendBackupTask(req, res) {
   // The components this task has asked the reconciler to hold stopped; lifted on
   // every exit, so a backup that fails part way never leaves the app held down.
   let heldIds = [];
+  let releaseVolumes = null;
   // The app's lease, and its signal: a removal of the app stops the backup at its
   // next step.
   let leaseToken = null;
@@ -2428,6 +2431,7 @@ async function appendBackupTask(req, res) {
       }
       const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
       const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));
+      releaseVolumes = await takeVolumesForArchive(appname, [...requested].map((component) => syncthingFolderIdForComponent(appname, component)), 'backup');
 
       // An archive is only worth keeping if this instance holds a complete copy.
       // A synced app's data lives on every instance, and a backup is deliberately
@@ -2513,33 +2517,16 @@ async function appendBackupTask(req, res) {
           if (mountError || !mounts.length) {
             throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
           }
-          const targetPath = `${mounts[0].mount}/appdata`;
-          const tarGzPath = `${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`;
           // eslint-disable-next-line no-await-in-loop
           await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const existStatus = await IOUtils.checkFileExists(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          if (existStatus === true) {
-            // eslint-disable-next-line no-await-in-loop
-            await sendChunk(res, `Removing exists backup archive for ${component.component.toLowerCase()}...\n`);
-            // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          }
           // eslint-disable-next-line no-await-in-loop
           await sendChunk(res, `Creating backup archive for ${component.component.toLowerCase()}...\n`);
-          // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const tarStatus = await IOUtils.createTarGz(targetPath, tarGzPath, { signal });
-          if (tarStatus.status === false) {
+          try {
             // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+            await volumeArchive.pack(mounts[0].mount, component.component, { signal });
+          } catch (error) {
             operationRegistry.throwIfPreempted(signal);
-            throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${tarStatus.error}`);
+            throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${error.message}`);
           }
         }
       }
@@ -2585,6 +2572,8 @@ async function appendBackupTask(req, res) {
     res.end();
     return false;
   } finally {
+    // every container of the run is gone by here: the volumes are the app's again
+    if (releaseVolumes) releaseVolumes();
     if (heldIds.length) await startApplication(heldIds);
     // The one release, reached by every exit the claim can survive to: success,
     // unauthorized, and error alike. The claim is made in the block above this
@@ -2628,6 +2617,7 @@ async function appendRestoreTask(req, res) {
   // every exit. A component the restore left half-replaced stays down by its own
   // record (restoreUnfinished, or its election's stop), not by this hold.
   let heldIds = [];
+  let releaseVolumes = null;
   // The app's lease, and its signal: a removal of the app stops the restore at
   // its next step.
   let leaseToken = null;
@@ -2723,6 +2713,8 @@ async function appendRestoreTask(req, res) {
       }
     }
 
+    releaseVolumes = await takeVolumesForArchive(appname, targets.map((target) => target.folderId), 'restore');
+
     // Hold the data still by pausing the folders being replaced. Deleting them
     // instead (as this once did, by an app-level identifier that matched no
     // composed app's folder and so did nothing at all) loses the folder config,
@@ -2784,7 +2776,7 @@ async function appendRestoreTask(req, res) {
         // eslint-disable-next-line no-await-in-loop
         await requirePlainDirectories(target.mount, ['appdata', 'backup', 'backup/remote']);
         // eslint-disable-next-line no-await-in-loop
-        await IOUtils.removeDirectory(`${target.mount}/backup/remote`, true);
+        await volumeArchive.clearBackupFolder(target.mount, 'remote', { signal });
         // eslint-disable-next-line no-await-in-loop
         await sendChunk(res, `Downloading ${target.url}...\n`);
         // eslint-disable-next-line no-await-in-loop
@@ -2836,10 +2828,10 @@ async function appendRestoreTask(req, res) {
       // eslint-disable-next-line no-await-in-loop
       await sendChunk(res, `Checking archive for ${target.name.toLowerCase()}...\n`);
       // eslint-disable-next-line no-await-in-loop
-      const archive = await IOUtils.inspectTarGz(target.archivePath);
-      if (!archive.status) {
-        throw new Error(`Error: archive for ${target.name.toLowerCase()} is unreadable, ${archive.error}`);
-      }
+      const archive = await volumeArchive.inspect(target.mount, type, target.name, { signal }).catch((error) => {
+        operationRegistry.throwIfPreempted(signal);
+        throw new Error(`Error: archive for ${target.name.toLowerCase()} is unreadable, ${error.message}`);
+      });
       if (archive.entries === 0) {
         throw new Error(`Error: archive for ${target.name.toLowerCase()} is empty`);
       }
@@ -2863,8 +2855,8 @@ async function appendRestoreTask(req, res) {
         throw new Error(`Refused: ${target.name} volume is not mounted`);
       }
       // eslint-disable-next-line no-await-in-loop
-      const appDataBytes = await IOUtils.getDirectorySizeBytes(target.appDataPath);
-      const room = mounts[0].available + (appDataBytes ?? 0);
+      const appDataBytes = await volumeArchive.appdataBytes(target.mount, { signal });
+      const room = mounts[0].available + appDataBytes;
       if (archive.bytes > room) {
         const needed = IOUtils.convertFileSize(archive.bytes, 'GB', 2);
         const have = IOUtils.convertFileSize(room, 'GB', 2);
@@ -2903,22 +2895,15 @@ async function appendRestoreTask(req, res) {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RESTORE_BEFORE_CLEAR, target.folderId);
       operationRegistry.throwIfPreempted(signal);
       // eslint-disable-next-line no-await-in-loop
-      const cleared = await IOUtils.removeDirectory(target.appDataPath, true);
-      if (cleared !== true) {
-        throw new Error(`Error: could not clear ${target.name.toLowerCase()} appdata before unpacking`);
-      }
-      // Clearing takes as long as the data is large, and the volume is the owner's to
-      // change meanwhile: what the unpack reads and writes is checked once the clear is done
-      // eslint-disable-next-line no-await-in-loop
-      await requirePlainDirectories(target.mount, ['appdata', 'backup', `backup/${type}`]);
-      // eslint-disable-next-line no-await-in-loop
-      await requireRegularFile(target.archivePath);
-      // eslint-disable-next-line no-await-in-loop
-      const tarStatus = await IOUtils.untarFile(target.appDataPath, target.archivePath, { signal });
-      if (tarStatus.status === false) {
+      await volumeArchive.clear(target.mount, { signal }).catch((error) => {
         operationRegistry.throwIfPreempted(signal);
-        throw new Error(`Error: Failed to unpack archive file for ${target.name.toLowerCase()}, ${tarStatus.error}`);
-      }
+        throw new Error(`Error: could not clear ${target.name.toLowerCase()} appdata before unpacking, ${error.message}`);
+      });
+      // eslint-disable-next-line no-await-in-loop
+      await volumeArchive.unpack(target.mount, type, target.name, { signal }).catch((error) => {
+        operationRegistry.throwIfPreempted(signal);
+        throw new Error(`Error: Failed to unpack archive file for ${target.name.toLowerCase()}, ${error.message}`);
+      });
       // A component is restored once its record is cleared: until then it fails as
       // any other component left mid-replacement does.
       // eslint-disable-next-line no-await-in-loop
@@ -3047,6 +3032,8 @@ async function appendRestoreTask(req, res) {
     res.end();
     return false;
   } finally {
+    // every container of the run is gone by here: the volumes are the app's again
+    if (releaseVolumes) releaseVolumes();
     if (heldIds.length) await startApplication(heldIds);
     // The one release, reached by every exit the claim can survive to: success,
     // unauthorized, and error alike. The claim is made in the block above this
@@ -4279,25 +4266,50 @@ async function mayReplace(appSpecifications, { images, resizes = [] }, op) {
 }
 
 /**
- * Holds the volumes an update shrinks against file operations, all of them or none.
+ * Holds volumes against file operations, all of them or none.
  * @param {string} appName
  * @param {string[]} appIds
+ * @param {string} [what] What of the app is asking, for the log.
  * @returns {(function(): void)|null} release, or null while a file operation runs on one.
  */
-function reserveVolumes(appName, appIds) {
-  // eslint-disable-next-line global-require
-  const volumeExecutor = require('../appSystem/volumeExecutor');
+function reserveVolumes(appName, appIds, what = 'update') {
   const releases = [];
   const releaseAll = () => releases.splice(0).forEach((release) => release());
   const taken = appIds.every((appId) => {
     const release = volumeExecutor.reserveVolume(appId);
     if (release) releases.push(release);
-    else log.info(`${appName} - its update waits for the file operation running on the volume of ${appId}`);
+    else log.info(`${appName} - its ${what} waits for the file operation running on the volume of ${appId}`);
     return Boolean(release);
   });
   if (taken) return releaseAll;
   releaseAll();
   return null;
+}
+
+/**
+ * Takes the volumes a backup or a restore works on, for the whole of its run: the
+ * image its containers run from is held, nothing an earlier FluxOS left working on
+ * a volume is still there, and no file operation runs on one until the release.
+ * Asked before anything of the app is paused or stopped, so a refusal changes
+ * nothing.
+ * @param {string} appName
+ * @param {string[]} appIds The component identifiers of the volumes.
+ * @param {string} what 'backup' or 'restore'.
+ * @returns {Promise<function(): void>} release
+ * @throws {Error} When the image is not held yet, or a file operation is running on a volume.
+ */
+async function takeVolumesForArchive(appName, appIds, what) {
+  await volumeExecutor.ensureImage();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const appId of appIds) {
+    // eslint-disable-next-line no-await-in-loop
+    await volumeExecutor.removeLeftoverContainers(appId);
+  }
+  const release = reserveVolumes(appName, appIds, what);
+  if (!release) {
+    throw new Error(`Refused: a file operation is running on a volume of ${appName}. Try again when it has finished.`);
+  }
+  return release;
 }
 
 async function reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op, { prepareOnly = false } = {}) {
