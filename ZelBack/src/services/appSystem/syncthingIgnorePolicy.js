@@ -1,6 +1,8 @@
 const log = require('../../lib/log');
 const syncthingService = require('../syncthingService');
 const { syncthingIgnoreLines } = require('./volumeReservedNames');
+const volumeTopLevel = require('./volumeTopLevel');
+const { appsFolder } = require('../utils/appConstants');
 
 /** Whether two ignore sets are the same policy. Order is part of it: syncthing takes the
  * FIRST pattern that matches, so the same lines in another order are not the same rule. */
@@ -75,7 +77,8 @@ async function ensureStignoreCovers(folderId, unsyncedSubdirs = []) {
   const current = Array.isArray(read.data?.ignore) ? read.data.ignore : [];
   if (sameLines(desired, current)) return;
 
-  const written = await syncthingService.setFolderIgnores(folderId, desired);
+  // syncthing replaces the file, an entry of the volume's top folder
+  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, desired));
   if (written.status !== 'success') {
     log.error(`ensureStignoreCovers - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
     return;

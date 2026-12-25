@@ -188,6 +188,7 @@ async function createAppsFolder(req, res) {
     const volume = await openVolume(req);
     const folder = requiredParam(req, 'folder');
     const target = await volume.resolve(folder);
+    await volume.refuseTopLevelWrite(target);
     await volume.refuseReadOnlyWrite(target);
 
     // No command: the folder is created as staging and published under the name
@@ -235,7 +236,8 @@ async function renameAppsObject(req, res) {
     const destination = path.posix.join(path.posix.dirname(oldpath), newname);
 
     const { source, destination: target } = await volume.pair(oldpath, destination);
-    await volume.refuseLinkAtRoot({ source, destination: target });
+    await volume.refuseTopLevelRemoval(source);
+    await volume.refuseTopLevelWrite(target);
     await volume.refuseReadOnlyRemoval(source);
     await volume.refuseReadOnlyWrite(target);
 
@@ -287,6 +289,7 @@ async function removeAppsObject(req, res) {
     // reserved-name guard hold either way; only the existence requirement,
     // which a delete does not need, is dropped.
     const target = await volume.resolve(object);
+    await volume.refuseTopLevelRemoval(target);
     await volume.refuseReadOnlyRemoval(target);
 
     return startOperation(
@@ -733,7 +736,8 @@ async function moveAppsObject(req, res) {
   try {
     const volume = await openVolume(req);
     const { source, destination, noReplace } = await resolveOperands(req, volume);
-    await volume.refuseLinkAtRoot({ source, destination });
+    await volume.refuseTopLevelRemoval(source);
+    await volume.refuseTopLevelWrite(destination);
     await volume.refuseReadOnlyRemoval(source);
     await volume.refuseReadOnlyWrite(destination);
 
@@ -757,7 +761,7 @@ async function copyAppsObject(req, res) {
   try {
     const volume = await openVolume(req);
     const { source, destination, noReplace } = await resolveOperands(req, volume);
-    await volume.refuseLinkAtRoot({ source, destination });
+    await volume.refuseTopLevelWrite(destination);
     await volume.refuseReadOnlyWrite(destination);
 
     // The same measurement serves both the capacity check and the progress
@@ -812,6 +816,7 @@ async function compressAppsObject(req, res) {
       destination, noReplace, workingDir, operands,
     } = await resolveArchiveOperands(req, volume);
     // Only the archive is written; its sources are read.
+    await volume.refuseTopLevelWrite(destination);
     await volume.refuseReadOnlyWrite(destination);
 
     const format = archiveFormat(destination.relative);
@@ -896,6 +901,7 @@ async function extractAppsObject(req, res) {
   try {
     const volume = await openVolume(req);
     const { source, destination, noReplace } = await resolveOperands(req, volume);
+    await volume.refuseTopLevelWrite(destination);
     await volume.refuseReadOnlyWrite(destination);
 
     // Refused by extension rather than by sniffing the content: a caller who
@@ -1029,6 +1035,7 @@ async function uploadAppsFiles(req, res) {
     const target = await volume.resolve(folder, { allowRoot: true });
     // Every file lands directly inside this folder (validateFilename refuses a
     // separator), so where the folder POINTS decides for all of them.
+    await volume.refuseTopLevelWrite(target);
     await volume.refuseReadOnlyWrite(target);
 
     // Before a byte is read. What arrives is bounded only by the ceiling below,

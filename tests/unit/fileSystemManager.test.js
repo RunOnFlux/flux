@@ -70,7 +70,8 @@ describe('fileSystemManager tests', () => {
       // A copy this node may write to; 'a copy that follows another node' below flips it.
       refuseReadOnlyWrite: sinon.stub().resolves(),
       refuseReadOnlyRemoval: sinon.stub().resolves(),
-      refuseLinkAtRoot: sinon.stub().resolves(),
+      refuseTopLevelWrite: sinon.stub().resolves(),
+      refuseTopLevelRemoval: sinon.stub().resolves(),
       parent: sinon.stub().callsFake((p) => {
         const at = p.relative.lastIndexOf('/');
         return volumePath(at === -1 ? '' : p.relative.slice(0, at));
@@ -1097,33 +1098,35 @@ describe('fileSystemManager tests', () => {
     });
   });
 
-  // Rename, move and copy place their source at the destination, so a link may
-  // not be published at the volume root by them. An archive stores what it is
-  // given and an extraction writes what the archive holds: neither places its
-  // source, so neither asks.
-  describe('a link placed at the volume root', () => {
-    // [handler, set-up, whether it places its source]
+  // The top folder of a volume is fixed: every handler that writes asks whether
+  // it would change an entry there, and the ones that take an entry away ask
+  // that of the entry too.
+  describe('an entry of the volume\'s top folder', () => {
+    // [handler, set-up, whether it takes an entry away]
     const cases = [
-      ['renameAppsObject', () => { req.params.oldpath = 'stash/lnk'; req.params.newname = 'appdata2'; }, true],
-      ['moveAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata2' }; }, true],
-      ['copyAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata2' }; }, true],
-      ['compressAppsObject', () => { req.body = { source: ['ordinary.txt', 'evil'], destination: 'listed.zip' }; }, false],
+      ['createAppsFolder', () => { req.params.folder = 'new'; }, false],
+      ['renameAppsObject', () => { req.params.oldpath = 'appdata'; req.params.newname = 'old'; }, true],
+      ['removeAppsObject', () => { req.params.object = 'appdata'; }, true],
+      ['moveAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata' }; }, true],
+      ['copyAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata2' }; }, false],
+      ['compressAppsObject', () => { req.body = { source: ['ordinary.txt'], destination: 'listed.zip' }; }, false],
       ['extractAppsObject', () => { req.body = { source: 'a.tar.gz', destination: 'out' }; }, false],
     ];
 
-    cases.forEach(([handler, setUp, places]) => {
-      it(`${handler} ${places ? 'asks' : 'does not ask'} whether it would place a link at the root`, async () => {
+    cases.forEach(([handler, setUp, takesAway]) => {
+      const asked = () => (handler === 'removeAppsObject' ? sessionStub.refuseTopLevelRemoval : sessionStub.refuseTopLevelWrite);
+
+      it(`${handler} asks whether it would change the top folder`, async () => {
         setUp();
         await fileSystemManager[handler](req, res);
         await settle();
 
-        expect(sessionStub.refuseLinkAtRoot.called).to.equal(places);
+        expect(asked().called).to.equal(true);
+        expect(sessionStub.refuseTopLevelRemoval.called).to.equal(takesAway);
       });
-    });
 
-    cases.filter(([, , places]) => places).forEach(([handler, setUp]) => {
-      it(`${handler} starts nothing when it would place a link at the root`, async () => {
-        sessionStub.refuseLinkAtRoot.rejects(new Error('stash/lnk is a link and cannot be placed at the root of the volume'));
+      it(`${handler} starts nothing when it would change the top folder`, async () => {
+        asked().rejects(new Error('The top level of the volume is fixed.'));
         setUp();
         await fileSystemManager[handler](req, res);
         await settle();

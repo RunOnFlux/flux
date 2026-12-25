@@ -372,25 +372,6 @@ describe('volumeSession tests', () => {
       expect(destination.containerPath).to.equal('/work/listed.zip');
     });
 
-    it('refuses a link as the source of something placed at the volume root', async () => {
-      // A link left at appdata, or at a mount name, would be bound by the
-      // container with whatever it points at.
-      fsStub.lstat.withArgs(`${MOUNT}/stash/lnk`).resolves({ isSymbolicLink: () => true, isDirectory: () => false });
-      const vol = await volumeSession.openVolume(reqFor());
-
-      await expect(vol.refuseLinkAtRoot(await vol.pair('stash/lnk', 'appdata'))).to.be.rejectedWith('is a link and cannot be placed at the root of the volume');
-      await expect(vol.refuseLinkAtRoot(await vol.pair('stash/lnk', 'logs'))).to.be.rejectedWith('cannot be placed at the root of the volume');
-    });
-
-    it('lets a link be placed below the root, and a plain entry be placed at it', async () => {
-      fsStub.lstat.withArgs(`${MOUNT}/stash/lnk`).resolves({ isSymbolicLink: () => true, isDirectory: () => false });
-      existsAsFile(`${MOUNT}/a.txt`);
-      const vol = await volumeSession.openVolume(reqFor());
-
-      await vol.refuseLinkAtRoot(await vol.pair('stash/lnk', 'other/copy'));
-      await vol.refuseLinkAtRoot(await vol.pair('a.txt', 'b.txt'));
-    });
-
     it('rejects the volume root as a source', async () => {
       const vol = await volumeSession.openVolume(reqFor());
       await expect(vol.pair('', 'somewhere')).to.be.rejectedWith('Refusing to operate on the volume root');
@@ -591,6 +572,111 @@ describe('volumeSession tests', () => {
       expect(() => vol.requireSpace(1)).to.throw('Unable to determine free space');
     });
   });
+  // The top folder holds what the containers bind and the node's own folders, and
+  // is fixed. On a real disk, because whether a path is one of its entries depends
+  // on where the path LANDS.
+  describe('the top folder of a volume', () => {
+    let tmpRoot;
+    let mount;
+    let vol;
+
+    beforeEach(async () => {
+      tmpRoot = await realFs.mkdtemp(nodePath.join(os.tmpdir(), 'fluxtoplevel-'));
+      mount = nodePath.join(tmpRoot, 'fluxcomp_myapp');
+      await realFs.mkdir(nodePath.join(mount, 'appdata'), { recursive: true });
+      await realFs.mkdir(nodePath.join(mount, 'backup', 'local'), { recursive: true });
+
+      deviceHelperStub.listMountedFilesystems = sinon.stub().resolves([mountRow(mount)]);
+      const onDisk = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
+        '../deviceHelper': deviceHelperStub,
+        '../verificationHelper': verificationHelperStub,
+        '../IOUtils': IOUtilsStub,
+        '../utils/pathSecurity': pathSecurity,
+        '../utils/appConstants': {
+          appsFolder: `${tmpRoot}/`,
+          APP_NAME_REGEX: /^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$/,
+          APP_NAME_REGEX_LEGACY: /^[a-zA-Z0-9]+$/,
+        },
+        '../syncthingService': syncthingServiceStub,
+      });
+      vol = await onDisk.openVolume(reqFor());
+    });
+
+    afterEach(async () => {
+      if (tmpRoot) await realFs.rm(tmpRoot, { recursive: true, force: true });
+    });
+
+    const refusedBy = (check) => async (relative) => {
+      const target = await vol.resolve(relative, { allowRoot: true });
+      return vol[check](target).then(() => false, (error) => {
+        expect(error.code).to.equal(409);
+        expect(error.name).to.equal('TopLevelFixed');
+        return true;
+      });
+    };
+    const writeRefused = refusedBy('refuseTopLevelWrite');
+    const removalRefused = refusedBy('refuseTopLevelRemoval');
+
+    it('refuses a write that would make an entry there', async () => {
+      expect(await writeRefused('new')).to.equal(true);
+      expect(await writeRefused('listed.zip')).to.equal(true);
+    });
+
+    it('refuses the top folder itself', async () => {
+      // An upload pointed at it lands its files there.
+      expect(await writeRefused('')).to.equal(true);
+      expect(await removalRefused('')).to.equal(true);
+    });
+
+    it('refuses a write that would replace a file there', async () => {
+      await realFs.writeFile(nodePath.join(mount, 'note.txt'), 'kept');
+
+      expect(await writeRefused('note.txt')).to.equal(true);
+    });
+
+    it('lets through a write into a folder that is there, and anything below one', async () => {
+      expect(await writeRefused('appdata')).to.equal(false);
+      expect(await writeRefused('backup')).to.equal(false);
+      expect(await writeRefused('appdata/world.sav')).to.equal(false);
+      expect(await writeRefused('backup/upload/new/deeper')).to.equal(false);
+    });
+
+    it('refuses a write spelled below appdata that lands as an entry there', async () => {
+      // `ln -s .. /data/up` is something the app can run in its own container.
+      await realFs.symlink('..', nodePath.join(mount, 'appdata', 'up'));
+
+      expect(await writeRefused('appdata/up/new')).to.equal(true);
+      expect(await writeRefused('appdata/up')).to.equal(true);
+      // through the link and into appdata again
+      expect(await writeRefused('appdata/up/appdata/world.sav')).to.equal(false);
+    });
+
+    it('refuses a write through a link that resolves nowhere', async () => {
+      await realFs.symlink('../gone/deeper', nodePath.join(mount, 'backup', 'dangling'));
+
+      expect(await writeRefused('backup/dangling')).to.equal(true);
+    });
+
+    it('refuses taking an entry away from it', async () => {
+      await realFs.writeFile(nodePath.join(mount, 'note.txt'), 'kept');
+
+      expect(await removalRefused('appdata')).to.equal(true);
+      expect(await removalRefused('backup')).to.equal(true);
+      expect(await removalRefused('note.txt')).to.equal(true);
+    });
+
+    it('judges a removal by where the entry is, not how it is spelled or where it points', async () => {
+      await realFs.symlink('..', nodePath.join(mount, 'appdata', 'up'));
+      await realFs.writeFile(nodePath.join(mount, 'appdata', 'world.sav'), 'x');
+
+      // the link itself is an entry of appdata
+      expect(await removalRefused('appdata/up')).to.equal(false);
+      expect(await removalRefused('appdata/world.sav')).to.equal(false);
+      // spelled below appdata, an entry of the top folder
+      expect(await removalRefused('appdata/up/appdata')).to.equal(true);
+    });
+  });
+
   // A standby's copy is receiveonly: a write into the replicated tree there is
   // lost, and a write to what .stignore keeps on this node - /backup, where a
   // backup taken from the standby writes its archive - is not. On a real disk,

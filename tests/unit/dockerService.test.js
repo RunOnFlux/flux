@@ -12,6 +12,7 @@ const path = require('path');
 const fs = require('fs');
 const { PassThrough } = require('stream');
 const dockerService = require('../../ZelBack/src/services/dockerService');
+const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const nodeSigner = require('../../ZelBack/src/services/utils/nodeSigner');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -1188,6 +1189,7 @@ describe('dockerService tests', () => {
     });
 
     it('starts nothing whose bind source under the apps folder has become a link', async () => {
+      const fixed = sinon.stub(volumeTopLevel, 'whileTopLevelsFixed').callsFake((mounts, work) => work());
       const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
       fs.mkdirSync(apps, { recursive: true });
       const dir = fs.mkdtempSync(`${apps}fluxlinktest-`);
@@ -1198,7 +1200,10 @@ describe('dockerService tests', () => {
 
         await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('is not a plain directory or file');
         sinon.assert.notCalled(dockerStub);
+        // looked at with the top folder of its volume fixed
+        sinon.assert.calledOnceWithExactly(fixed, [dir], sinon.match.func);
       } finally {
+        fixed.restore();
         fs.rmSync(dir, { recursive: true, force: true });
       }
     });

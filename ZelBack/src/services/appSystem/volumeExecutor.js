@@ -25,6 +25,7 @@ const {
 const {
   STAGING_ROOT, OPERATION_ID, isLegacyStagingName,
 } = require('./volumeReservedNames');
+const volumeTopLevel = require('./volumeTopLevel');
 
 const settings = () => config.fluxapps.volumeOperations;
 
@@ -2320,7 +2321,9 @@ async function sweepStagingDirectories(session) {
   };
 
   await sweep(stagingRoot, (entry) => OPERATION_ID.test(entry), true);
-  await sweep(mount, isLegacyStagingName);
+  // the names an earlier release staged under are entries of the top folder
+  const leftAtTop = (await read(mount, false) ?? []).some((entry) => isLegacyStagingName(entry) && !liveStagingPaths.has(path.join(mount, entry)));
+  if (leftAtTop) await volumeTopLevel.withTopLevelOpen(mount, () => sweep(mount, isLegacyStagingName));
 
   if (removed.length) {
     log.info(`volumeExecutor - swept ${removed.length} interrupted operation artefact(s) from ${mount}`);

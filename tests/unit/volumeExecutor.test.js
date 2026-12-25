@@ -1743,6 +1743,7 @@ describe('volumeExecutor tests', () => {
     let mount;
     let session;
     let sweeper;
+    let topLevel;
     let logStub;
 
     // FluxOS names a staging directory with a randomUUID, so a fixture that is
@@ -1786,6 +1787,9 @@ describe('volumeExecutor tests', () => {
         '../utils/appConstants': constants,
       });
 
+      // work asked for with the volume's top folder open is run
+      topLevel = { withTopLevelOpen: sinon.stub().callsFake((mount, work) => work()) };
+
       // No fs stub on this one - that is the whole point of the block.
       sweeper = proxyquire('../../ZelBack/src/services/appSystem/volumeExecutor', {
         config: configStub,
@@ -1796,6 +1800,7 @@ describe('volumeExecutor tests', () => {
         '../../lib/log': logStub,
         '../utils/appConstants': constants,
         './volumeSession': sessions,
+        './volumeTopLevel': topLevel,
       });
 
       session = sessions.sessionForMountedVolume(mountRow(mount));
@@ -1878,6 +1883,13 @@ describe('volumeExecutor tests', () => {
 
       expect(removed).to.deep.equal([LEGACY_OP]);
       expect(await exists(at(LEGACY_OP))).to.equal(false);
+      sinon.assert.calledOnceWithExactly(topLevel.withTopLevelOpen, session.mount, sinon.match.func);
+    });
+
+    it('leaves the top folder fixed when nothing of an earlier release is there', async () => {
+      await sweeper.sweepStagingDirectories(session);
+
+      sinon.assert.notCalled(topLevel.withTopLevelOpen);
     });
 
     it('leaves a user folder that merely starts with the legacy prefix', async () => {

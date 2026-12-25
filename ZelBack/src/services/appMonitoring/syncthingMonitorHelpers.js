@@ -5,6 +5,7 @@ const path = require('node:path');
 const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const volumeService = require('../utils/volumeService');
+const volumeTopLevel = require('../appSystem/volumeTopLevel');
 const peerIdentityService = require('../peerIdentityService');
 const fluxEventBus = require('../utils/fluxEventBus');
 const {
@@ -392,7 +393,7 @@ async function ensureStfolderExists(folder) {
   const exists = await fs.stat(marker).then((stats) => stats.isDirectory()).catch(() => false);
   if (exists) return true;
 
-  const mkdir = await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', marker] });
+  const mkdir = await volumeTopLevel.withTopLevelOpen(folder, () => serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', marker] }));
   if (mkdir.error) {
     log.error(`ensureStfolderExists - failed to create .stfolder in ${folder}: ${mkdir.error.message}`);
     return false;

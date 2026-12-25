@@ -16,6 +16,7 @@ const cpuBurstHelper = require('./utils/cpuBurstHelper');
 const LogFrameDecoder = require('./utils/logFrameDecoder');
 const appSlice = require('./appLifecycle/appSlice');
 const { requirePlainMountSources } = require('./utils/plainPaths');
+const volumeTopLevel = require('./appSystem/volumeTopLevel');
 const { appsFolder } = require('./utils/appConstants');
 
 const globalState = require('./utils/globalState');
@@ -1443,19 +1444,25 @@ async function appDockerUpdateCpu(idOrName, nanoCpus) {
 }
 
 /**
- * Refuses to start a container whose bind mounts under the apps folder have
- * become links since it was created. Docker resolves a bind source when the
- * container starts, and the entries at the root of an app's volume are the
- * owner's to replace, so the check made at creation does not hold at start.
+ * Runs a start of a container on bind sources that are what they appear to be.
+ * Docker resolves a bind source by path when the container starts, so each
+ * source under the apps folder is looked at as itself, and the top folder of its
+ * volume - where the sources are entries - is fixed from before the look until
+ * the start returns.
  * @param {object} containerInfo What the container's inspect returned.
+ * @param {function(): Promise<void>} start The docker request that starts it.
  * @returns {Promise<void>}
- * @throws {Error} When a mount source under the apps folder is not a plain directory or file.
+ * @throws {Error} When a source is not a plain directory or file, or a top folder could not be fixed.
  */
-async function requirePlainBindSources(containerInfo) {
+async function startOnPlainBindSources(containerInfo, start) {
   const sources = (containerInfo.Mounts || [])
     .filter((mount) => mount.Type === 'bind' && typeof mount.Source === 'string' && mount.Source.startsWith(appsFolder))
     .map((mount) => mount.Source);
-  await requirePlainMountSources(sources);
+  const volumes = sources.map((source) => path.join(appsFolder, path.relative(appsFolder, source).split(path.sep)[0]));
+  await volumeTopLevel.whileTopLevelsFixed(volumes, async () => {
+    await requirePlainMountSources(sources);
+    await start();
+  });
 }
 
 /**
@@ -1470,10 +1477,10 @@ async function appDockerStart(idOrName) {
     // container ID or name
     const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
-    await requirePlainBindSources(await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }));
+    const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }); // may throw
+    await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) })); // may throw
 
     // Apply CFS burst after start — cgroup paths only exist once the container
     // is running. Eligibility was decided at appDockerCreate time and stamped
@@ -1553,11 +1560,10 @@ async function appDockerRestart(idOrName) {
 
   // Check if container is running
   const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-  await requirePlainBindSources(containerInfo);
   if (!containerInfo.State.Running) {
     // If stopped, start it instead of restarting
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
     return `Flux App ${idOrName} was stopped, successfully started.`;
   }
 
@@ -1565,7 +1571,7 @@ async function appDockerRestart(idOrName) {
   globalState.stoppingContainers.add(dockerName);
   try {
     // a restart is a stop at docker's own deadline, then a start
-    await dockerContainer.restart({ abortSignal: deadline(stopBudgetMs() + REQUEST_TIMEOUT_MS) });
+    await startOnPlainBindSources(containerInfo, () => dockerContainer.restart({ abortSignal: deadline(stopBudgetMs() + REQUEST_TIMEOUT_MS) }));
   } finally {
     globalState.stoppingContainers.delete(dockerName);
   }

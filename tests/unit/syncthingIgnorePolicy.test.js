@@ -5,12 +5,17 @@ const sinon = require('sinon');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const log = require('../../ZelBack/src/lib/log');
 const policy = require('../../ZelBack/src/services/appSystem/syncthingIgnorePolicy');
+const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
+const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
+const { syncthingIgnoreLines } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 describe('syncthingIgnorePolicy tests', () => {
   let sandbox;
 
   beforeEach(() => {
     sandbox = sinon.createSandbox();
+    // work asked for with a volume's top folder open is run
+    sandbox.stub(volumeTopLevel, 'withTopLevelOpen').callsFake((mount, work) => work());
   });
 
   afterEach(() => {
@@ -29,6 +34,25 @@ describe('syncthingIgnorePolicy tests', () => {
     beforeEach(() => {
       folderCounter += 1;
       ID = `fluxcomp_app_${folderCounter}`;
+    });
+
+    it('has syncthing replace the file with the volume\'s top folder open, and only then', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: [] }));
+      const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID);
+
+      sinon.assert.calledOnceWithExactly(volumeTopLevel.withTopLevelOpen, `${appsFolder}${ID}`, sinon.match.func);
+      sinon.assert.callOrder(volumeTopLevel.withTopLevelOpen, set);
+    });
+
+    it('leaves the top folder fixed when the folder already holds the right lines', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: syncthingIgnoreLines() }));
+      sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID);
+
+      sinon.assert.notCalled(volumeTopLevel.withTopLevelOpen);
     });
 
     it('posts the set the spec derives, whatever the folder currently reads', async () => {

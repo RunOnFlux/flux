@@ -17,6 +17,17 @@ const { Privilege, authOf } = require('../utils/privileges');
 const log = require('../../lib/log');
 
 /**
+ * The refusal of a change to the entries of a volume's top folder.
+ * @returns {Error}
+ */
+function topLevelIsFixed() {
+  const error = new Error('The top level of the volume is fixed. Work inside appdata, backup or one of the app\'s mounts.');
+  error.name = 'TopLevelFixed';
+  error.code = 409;
+  return error;
+}
+
+/**
  * Where an app's volume is mounted inside the executor container. Operands in
  * argv are always expressed relative to this, never as host paths.
  */
@@ -441,29 +452,49 @@ class VolumeSession {
   }
 
   /**
-   * Refuses a pair that would publish its source, a link, at the volume root.
+   * Refuses a write that would change the entries of the volume's top folder.
    *
-   * For the operations that place the source itself at the destination - rename,
-   * move, copy. A link at the root could stand in for a name the app mounts -
-   * appdata, a declared mount - and the container would bind what it points at.
-   * Nothing needs a link there, so none is let in. Decided from where the
-   * destination LANDS, as the reserved-name rule in resolve() is: `ln -s . here`
-   * makes `here/appdata` the root. The source is looked at as itself, operations
-   * act on a link rather than through it.
+   * The top folder is fixed (volumeTopLevel): it holds what the containers bind
+   * and the node's own folders, and an owner's work goes inside those. Decided
+   * from where each path LANDS, as the reserved-name rule in resolve() is:
+   * `ln -s .. appdata/up` makes `appdata/up/new` an entry of the top folder. A
+   * target is followed to the end: a folder already at the top is written INTO,
+   * which is allowed; anything else there would have to be made or replaced.
    *
-   * @param {{source: VolumePath, destination: VolumePath}} pair
-   * @returns {Promise<void>}
-   * @throws {Error} When the source is a link and the destination is at the root.
+   * @param {...VolumePath} targets - every path the operation creates, writes into or replaces
+   * @throws {Error} When a target is the top folder, or an entry of it that is not a folder there.
    */
-  async refuseLinkAtRoot({ source, destination }) {
-    const [realParent, realMount] = await Promise.all([
-      verifyRealPath(path.dirname(destination.hostPath), this.#mount),
-      verifyRealPath(this.#mount, this.#mount),
-    ]);
-    if (realParent !== realMount) return;
-    const stats = await fs.lstat(source.hostPath);
-    if (stats.isSymbolicLink()) {
-      throw new Error(`${source.relative} is a link and cannot be placed at the root of the volume`);
+  async refuseTopLevelWrite(...targets) {
+    const realMount = await realLandingPath(this.#mount, this.#mount);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const target of targets) {
+      if (!(target instanceof VolumePath)) throw new Error('refuseTopLevelWrite requires VolumePaths');
+      // eslint-disable-next-line no-await-in-loop
+      const landsAt = await realLandingPath(target.hostPath, this.#mount);
+      if (!landsAt || landsAt === realMount) throw topLevelIsFixed();
+      if (path.dirname(landsAt) === realMount) {
+        // eslint-disable-next-line no-await-in-loop
+        const isFolder = await fs.stat(landsAt).then((stats) => stats.isDirectory(), () => false);
+        if (!isFolder) throw topLevelIsFixed();
+      }
+    }
+  }
+
+  /**
+   * refuseTopLevelWrite for entries an operation takes away - a remove's
+   * target, a rename's or a move's source - judged by where the ENTRY is.
+   *
+   * @param {...VolumePath} entries
+   * @throws {Error} When an entry is one of the top folder's.
+   */
+  async refuseTopLevelRemoval(...entries) {
+    const realMount = await realLandingPath(this.#mount, this.#mount);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const entry of entries) {
+      if (!(entry instanceof VolumePath)) throw new Error('refuseTopLevelRemoval requires VolumePaths');
+      // eslint-disable-next-line no-await-in-loop
+      const parent = entry.relative === '' ? null : await realLandingPath(path.dirname(entry.hostPath), this.#mount);
+      if (!parent || parent === realMount) throw topLevelIsFixed();
     }
   }
 

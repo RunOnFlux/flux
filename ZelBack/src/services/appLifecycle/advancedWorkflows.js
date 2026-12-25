@@ -46,6 +46,7 @@ const { checkAndDecryptAppSpecs, withoutEnterpriseSecrets } = require('../utils/
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const volumeService = require('../utils/volumeService');
 const { requirePlainDirectories, requireRegularFile } = require('../utils/plainPaths');
+const { NODE_FOLDERS } = require('../appSystem/volumeTopLevel');
 const { isInForce, registeredByAnotherAfterTerm } = require('../utils/appMessageChain');
 const { sameSigningIdentity } = require('../signatureVerifier');
 const mountParser = require('../utils/mountParser');
@@ -582,6 +583,8 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
 
   await execAsRoot('mkdir', ['-p', path.join(contentsDir, 'appdata')]);
   await execAsRoot('chmod', ['777', contentsDir, path.join(contentsDir, 'appdata')]);
+  // the node's own folders, there before the volume's top folder is fixed
+  await execAsRoot('mkdir', ['-p', ...NODE_FOLDERS.map((name) => path.join(contentsDir, name))]);
   // eslint-disable-next-line no-restricted-syntax
   for (const pathInfo of requiredPaths) {
     if (pathInfo.name !== 'appdata') {
