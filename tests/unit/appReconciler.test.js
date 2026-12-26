@@ -64,6 +64,7 @@ describe('appReconciler tests', () => {
       volumeService: {
         ensureMountPathsExist: sinon.stub().resolves(),
         ensureAppVolumeMounted: sinon.stub().resolves({ mounted: true, alreadyMounted: true }),
+        settleFileMounts: sinon.stub().resolves(),
         // the heal will not destroy a container whose volume it cannot verify
         verifyAppVolumeMount: sinon.stub().resolves(true),
       },
@@ -559,6 +560,27 @@ describe('appReconciler tests', () => {
       expect(stubs.appsRuntimeState.recordRestart.calledOnceWith('www_App')).to.be.true;
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
       expect(stubs.appInspector.startAppMonitoring.calledOnce).to.be.true;
+    });
+
+    it('settles a component\'s file mounts once its volume is mounted, whether or not its container runs', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+      expect(stubs.volumeService.settleFileMounts.firstCall.args[1]).to.equal('www_App');
+    });
+
+    it('carries on with a component whose file mounts could not be settled, and settles none on a volume that is not mounted', async () => {
+      stubs.volumeService.settleFileMounts.rejects(new Error('Refused: settings.json in the volume is not a plain file'));
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      await appReconciler.reconcile('www_App');
+      expect(stubs.log.warn.getCalls().some((c) => /file mounts not settled/.test(c.args[0]))).to.equal(true);
+
+      stubs.volumeService.settleFileMounts.resetHistory();
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'mount_failed: bad superblock' });
+      await appReconciler.reconcile('www_App');
+      sinon.assert.notCalled(stubs.volumeService.settleFileMounts);
     });
 
     it('defers ALL actuation when the data volume cannot be mounted', async () => {

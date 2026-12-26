@@ -2190,6 +2190,22 @@ describe('volumeService tests', () => {
       expect(mountCommands()).to.have.lengthOf(0);
     });
 
+    it('settleFileMounts settles a component\'s file mounts in its volume\'s turn, and asks nothing of one without any', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
+      mountParserStub.parseContainerData.returns({});
+      mountParserStub.replicatedMountsOf = sinon.stub().returns({ folders: ['mods'], files: ['config.yaml', 'node-id'] });
+
+      await volumeService.settleFileMounts({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml|f:node-id:/id' }, 'webserver_testapp');
+
+      sinon.assert.calledOnceWithExactly(fileMountsStub.settle, `${APPS_FOLDER}fluxwebserver_testapp`, ['config.yaml', 'node-id'], openTopStub);
+
+      fileMountsStub.settle.resetHistory();
+      mountParserStub.replicatedMountsOf.returns({ folders: ['mods'], files: [] });
+      await volumeService.settleFileMounts({ name: 'webserver', containerData: '/data|m:mods:/mods' }, 'webserver_testapp');
+      sinon.assert.notCalled(fileMountsStub.settle);
+      sinon.assert.calledOnce(topLevelStub.withTopLevel);
+    });
+
     it('creates nothing for an app whose file mount could not be settled', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
       mountParserStub.parseContainerData.returns({ allMounts: [] });

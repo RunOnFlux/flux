@@ -1348,6 +1348,32 @@ describe('volumeExecutor tests', () => {
       return cmd.slice(0, end === -1 ? cmd.length : end);
     };
 
+    it('makes a file mount\'s name follow its file once the operation has put it in the folder', async () => {
+      // eslint-disable-next-line global-require
+      const topLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
+      // eslint-disable-next-line global-require
+      const fileMounts = require('../../ZelBack/src/services/appSystem/fileMounts');
+      const openTop = sinon.stub().resolves();
+      const turn = sinon.stub(topLevel, 'withTopLevel').callsFake((mount, work) => work(openTop));
+      const follows = sinon.stub(fileMounts, 'nameFollowsFolder').resolves();
+      try {
+        const vol = await openSession();
+        const staging = await vol.resolve('.flux-op/11111111-1111-1111-1111-111111111111', { allowReserved: true });
+
+        await volumeExecutor.run(vol, ['cp'], { publish: { staging, destination: await vol.resolve('file-mounts/settings.json') } });
+        sinon.assert.calledOnceWithExactly(turn, vol.mount, sinon.match.func);
+        sinon.assert.calledOnceWithExactly(follows, vol.mount, 'settings.json', openTop);
+
+        turn.resetHistory();
+        await volumeExecutor.run(vol, ['cp'], { publish: { staging, destination: await vol.resolve('appdata/settings.json') } });
+        await volumeExecutor.run(vol, ['cp'], { publish: { staging, destination: await vol.resolve('file-mounts/sub/settings.json') } });
+        sinon.assert.notCalled(turn);
+      } finally {
+        turn.restore();
+        follows.restore();
+      }
+    });
+
     it('names the volume root for flux-op', async () => {
       const vol = await openSession();
       const staging = await vol.resolve('.flux-op/11111111-1111-1111-1111-111111111111', { allowReserved: true });

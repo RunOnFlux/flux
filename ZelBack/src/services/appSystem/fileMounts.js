@@ -186,6 +186,50 @@ async function settle(mount, names, openTop) {
 }
 
 /**
+ * Whether a name at the top of a volume is a file mount the folder holds a file
+ * for: the folder has an entry of that name, and at the top the name is free or
+ * a plain file.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string} name A name at the volume's top.
+ * @returns {Promise<boolean>}
+ */
+async function holds(mount, name) {
+  if (!(await hasFolder(mount))) return false;
+  const [root, kept] = await Promise.all([lookAt(path.join(mount, name)), lookAt(path.join(mount, FILE_MOUNTS_FOLDER, name))]);
+  return Boolean(kept) && (!root || root.isFile());
+}
+
+/**
+ * Whether an entry of the file-mounts folder is a file mount's file: a plain
+ * file of its name is at the volume's top, where settling a mount puts it.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string} name The entry's name in the folder.
+ * @returns {Promise<boolean>}
+ */
+async function isMountFile(mount, name) {
+  const root = await lookAt(path.join(mount, name));
+  return Boolean(root) && root.isFile();
+}
+
+/**
+ * Makes a file mount's name at the top the file the folder holds, for a folder's
+ * file that has just been replaced. Does nothing unless both are plain files and
+ * the name is already there: a name is made only by settling a mount.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string} name The mount's file name.
+ * @param {function(): Promise<void>} openTop Lets the entries of the volume's top folder change; called only when one has to.
+ * @returns {Promise<void>}
+ */
+async function nameFollowsFolder(mount, name, openTop) {
+  if (!(await hasFolder(mount))) return;
+  const [root, kept] = await Promise.all([lookAt(path.join(mount, name)), lookAt(path.join(mount, FILE_MOUNTS_FOLDER, name))]);
+  if (!root || !kept || !root.isFile() || !kept.isFile()) return;
+  if (root.ino === kept.ino && root.dev === kept.dev) return;
+  await openTop();
+  await asRoot('ln', ['-P', '-T', '-f', path.join(mount, FILE_MOUNTS_FOLDER, name), path.join(mount, name)]);
+}
+
+/**
  * The entries at a volume's top that are file mounts, out of those a container
  * binds: one the folder holds a file for, or one that is a plain file there.
  * @param {string} mount Where the volume is mounted.
@@ -214,4 +258,7 @@ module.exports = {
   hasFolder,
   settle,
   fileMountsAmong,
+  holds,
+  isMountFile,
+  nameFollowsFolder,
 };

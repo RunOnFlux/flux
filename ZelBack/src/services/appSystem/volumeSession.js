@@ -10,8 +10,9 @@ const {
 } = require('../utils/pathSecurity');
 const { appsFolder, APP_NAME_REGEX, APP_NAME_REGEX_LEGACY } = require('../utils/appConstants');
 const {
-  STAGING_ROOT, stagingRelative, isReservedName, isSyncedRootName,
+  STAGING_ROOT, FILE_MOUNTS_FOLDER, stagingRelative, isReservedName, isSyncedRootName,
 } = require('./volumeReservedNames');
+const fileMounts = require('./fileMounts');
 const { measureTree, BLOCK_UNIT } = require('../utils/treeSize');
 const { Privilege, authOf } = require('../utils/privileges');
 const log = require('../../lib/log');
@@ -210,8 +211,15 @@ class VolumeSession {
   async resolve(userPath, options = {}) {
     const { mustExist = false, allowRoot = false, allowReserved = false } = options;
 
-    const hostPath = sanitizePath(userPath, this.#mount);
-    const relative = path.relative(this.#mount, hostPath);
+    let hostPath = sanitizePath(userPath, this.#mount);
+    let relative = path.relative(this.#mount, hostPath);
+
+    // A file mount is addressed by its own name at the volume's top, and is the
+    // file of that name the volume's file-mounts folder holds.
+    if (relative !== '' && !relative.includes(path.sep) && await fileMounts.holds(this.#mount, relative)) {
+      hostPath = path.join(this.#mount, FILE_MOUNTS_FOLDER, relative);
+      relative = path.join(FILE_MOUNTS_FOLDER, relative);
+    }
 
     if (!allowRoot && relative === '') {
       throw new Error('Refusing to operate on the volume root');
@@ -485,7 +493,7 @@ class VolumeSession {
    * target, a rename's or a move's source - judged by where the ENTRY is.
    *
    * @param {...VolumePath} entries
-   * @throws {Error} When an entry is one of the top folder's.
+   * @throws {Error} When an entry is one of the top folder's, or a file mount's file in the file-mounts folder.
    */
   async refuseTopLevelRemoval(...entries) {
     const realMount = await realLandingPath(this.#mount, this.#mount);
@@ -495,6 +503,9 @@ class VolumeSession {
       // eslint-disable-next-line no-await-in-loop
       const parent = entry.relative === '' ? null : await realLandingPath(path.dirname(entry.hostPath), this.#mount);
       if (!parent || parent === realMount) throw topLevelIsFixed();
+      // A file mount's file stays where its mount is, as the entries of the top folder do.
+      // eslint-disable-next-line no-await-in-loop
+      if (parent === path.join(realMount, FILE_MOUNTS_FOLDER) && await fileMounts.isMountFile(realMount, path.basename(entry.hostPath))) throw topLevelIsFixed();
     }
   }
 

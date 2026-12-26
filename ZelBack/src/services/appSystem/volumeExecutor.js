@@ -23,9 +23,10 @@ const {
   VolumePath, VolumeSession, WORK_ROOT,
 } = require('./volumeSession');
 const {
-  STAGING_ROOT, OPERATION_ID, isLegacyStagingName,
+  STAGING_ROOT, FILE_MOUNTS_FOLDER, OPERATION_ID, isLegacyStagingName,
 } = require('./volumeReservedNames');
 const volumeTopLevel = require('./volumeTopLevel');
+const fileMounts = require('./fileMounts');
 
 const settings = () => config.fluxapps.volumeOperations;
 
@@ -1674,6 +1675,24 @@ async function feedContainer(stdin, input, transferred, exited, stopContainer, r
 }
 
 /**
+ * After an operation put its result in place: when the result is a file mount's
+ * file in the volume's file-mounts folder, makes the mount's name at the volume's
+ * top that file, in the volume's turn. A container created to bind the name gets
+ * the new file at its next start, and where the name replicates the new file is
+ * what replicates. The operation has succeeded either way: a name that could not
+ * be made to follow is settled before the next start.
+ * @param {VolumeSession} session
+ * @param {VolumePath} destination Where the result was put.
+ * @returns {Promise<void>}
+ */
+async function fileMountNameFollows(session, destination) {
+  const [folder, name, ...deeper] = destination.relative.split(path.sep);
+  if (folder !== FILE_MOUNTS_FOLDER || !name || deeper.length) return;
+  await volumeTopLevel.withTopLevel(session.mount, (openTop) => fileMounts.nameFollowsFolder(session.mount, name, openTop))
+    .catch((error) => log.warn(`volumeExecutor - ${name} at the top of ${path.basename(session.mount)} does not follow its file yet: ${error.message}`));
+}
+
+/**
  * Run one file operation on an app's volume.
  *
  * @param {VolumeSession} session
@@ -2111,6 +2130,7 @@ async function run(session, argv, options = {}) {
     if (result.StatusCode !== 0) {
       throw failureFor(result.StatusCode, output.text.trim());
     }
+    if (publish) await fileMountNameFollows(session, publish.destination);
 
     // The operation succeeded, so everything it was going to publish IS
     // published - and the running figure is whatever the last tick happened to

@@ -292,6 +292,98 @@ describe('fileMounts', () => {
     });
   });
 
+  describe('holds', () => {
+    it('is true for a name the folder holds a file for, with the name at the top free or a plain file', async () => {
+      await withFolder();
+      await fs.writeFile(inFolder(), '');
+      expect(await final().holds(mount, 'settings.json')).to.equal(true);
+
+      await fs.link(inFolder(), atRoot());
+      expect(await final().holds(mount, 'settings.json')).to.equal(true);
+    });
+
+    it('is false for a name that is a folder at the top, whatever the folder holds', async () => {
+      await withFolder();
+      await fs.mkdir(path.join(mount, 'mods'));
+      await fs.writeFile(inFolder('mods'), '');
+
+      expect(await final().holds(mount, 'mods')).to.equal(false);
+    });
+
+    it('is false for a name the folder does not hold, and on a volume without the folder', async () => {
+      await fs.writeFile(atRoot(), '');
+      expect(await final().holds(mount, 'settings.json')).to.equal(false);
+
+      await withFolder();
+      expect(await final().holds(mount, 'settings.json')).to.equal(false);
+    });
+
+    it('asks nothing through a link where the folder belongs', async () => {
+      await fs.mkdir(path.join(mount, 'elsewhere'));
+      await fs.writeFile(path.join(mount, 'elsewhere', 'settings.json'), '');
+      await fs.symlink('elsewhere', path.join(mount, 'file-mounts'));
+
+      expect(await final().holds(mount, 'settings.json')).to.equal(false);
+    });
+  });
+
+  describe('isMountFile', () => {
+    it('is true only where a plain file of the name is at the volume\'s top', async () => {
+      expect(await final().isMountFile(mount, 'settings.json')).to.equal(false);
+      await fs.mkdir(path.join(mount, 'mods'));
+      expect(await final().isMountFile(mount, 'mods')).to.equal(false);
+      await fs.writeFile(atRoot(), '');
+      expect(await final().isMountFile(mount, 'settings.json')).to.equal(true);
+    });
+  });
+
+  describe('nameFollowsFolder', () => {
+    beforeEach(async () => {
+      await withFolder();
+      await fs.writeFile(atRoot(), 'before');
+      await fs.writeFile(inFolder(), 'replaced');
+    });
+
+    it('makes the name at the top the folder\'s file', async () => {
+      await final().nameFollowsFolder(mount, 'settings.json', openTop);
+
+      expect(await sameFile()).to.equal(true);
+      expect(await fs.readFile(atRoot(), 'utf8')).to.equal('replaced');
+      sinon.assert.calledOnce(openTop);
+    });
+
+    it('takes the folder\'s file on a bridging node too, whatever syncthing has seen so far', async () => {
+      sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+
+      await bridging().nameFollowsFolder(mount, 'settings.json', openTop);
+
+      expect(await fs.readFile(atRoot(), 'utf8')).to.equal('replaced');
+    });
+
+    it('does nothing to two names that are one file', async () => {
+      await fs.rm(atRoot());
+      await fs.link(inFolder(), atRoot());
+
+      await final().nameFollowsFolder(mount, 'settings.json', openTop);
+
+      expect(commands).to.deep.equal([]);
+      sinon.assert.notCalled(openTop);
+    });
+
+    it('makes no name that is not there, and none for a file the folder holds as a link', async () => {
+      await fs.rm(atRoot());
+      await final().nameFollowsFolder(mount, 'settings.json', openTop);
+      expect(await fs.lstat(atRoot()).catch(() => null)).to.equal(null);
+
+      await fs.writeFile(atRoot(), 'before');
+      await fs.rm(inFolder());
+      await fs.symlink('/etc/hostname', inFolder());
+      await final().nameFollowsFolder(mount, 'settings.json', openTop);
+      expect(await fs.readFile(atRoot(), 'utf8')).to.equal('before');
+      expect(commands).to.deep.equal([]);
+    });
+  });
+
   describe('fileMountsAmong, with a link where the folder belongs', () => {
     it('names the plain files at the top and asks nothing through the link', async () => {
       await fs.mkdir(path.join(mount, 'elsewhere'));

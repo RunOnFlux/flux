@@ -1093,6 +1093,12 @@ async function reconcile(rawIdentifier) {
     scheduleRetry(identifier, VOLUME_MOUNT_RETRY_MS);
     return;
   }
+
+  // Whether or not the container runs: a file mount's two names are one file
+  // before anything reads either. A mount that is not a plain file is refused
+  // again where a start looks at it.
+  await volumeService.settleFileMounts(spec.comp, identifier)
+    .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
   volumeFaultNoted.delete(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);

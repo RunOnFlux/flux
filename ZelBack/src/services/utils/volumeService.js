@@ -1636,6 +1636,22 @@ async function ensureMountSource(mountPoint, name, isFile) {
 }
 
 /**
+ * Settles the file mounts of a component whose volume is mounted (fileMounts),
+ * whether or not its container runs: a volume an earlier release made gets its
+ * file-mounts folder, and two copies that have come apart become one file.
+ * @param {object} appSpecifications Component (or v<=3 app) specifications.
+ * @param {string} identifier Component identifier (comp_app) or app name.
+ * @returns {Promise<void>}
+ * @throws {Error} When a file mount is not a plain file, or the specification cannot be read.
+ */
+async function settleFileMounts(appSpecifications, identifier) {
+  const names = mountParser.replicatedMountsOf(mountParser.parseContainerData(appSpecifications.containerData)).files;
+  if (!names.length) return;
+  const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
+  await volumeTopLevel.withTopLevel(mountPoint, (openTop) => fileMounts.settle(mountPoint, names, openTop));
+}
+
+/**
  * Records an image that mounted from somewhere other than where this node
  * recorded it.
  *
@@ -1755,6 +1771,7 @@ module.exports = {
   placementVolumesInGib,
   isOnReadOnlyFilesystem,
   ensureMountPathsExist,
+  settleFileMounts,
   isPathMounted,
   getVolumeFilePath,
   checkResize,

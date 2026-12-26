@@ -617,6 +617,51 @@ describe('volumeSession tests', () => {
     const writeRefused = refusedBy('refuseTopLevelWrite');
     const removalRefused = refusedBy('refuseTopLevelRemoval');
 
+    describe('a file mount', () => {
+      beforeEach(async () => {
+        await realFs.mkdir(nodePath.join(mount, 'file-mounts'));
+        await realFs.writeFile(nodePath.join(mount, 'file-mounts', 'settings.json'), 'kept');
+        await realFs.link(nodePath.join(mount, 'file-mounts', 'settings.json'), nodePath.join(mount, 'settings.json'));
+      });
+
+      it('is addressed by its name at the top, and is the file the folder holds', async () => {
+        const target = await vol.resolve('settings.json');
+
+        expect(target.relative).to.equal('file-mounts/settings.json');
+        expect(target.hostPath).to.equal(nodePath.join(mount, 'file-mounts', 'settings.json'));
+      });
+
+      it('is the folder\'s file also when the name at the top has come apart from it', async () => {
+        await realFs.rm(nodePath.join(mount, 'settings.json'));
+        await realFs.writeFile(nodePath.join(mount, 'settings.json'), 'stale');
+
+        expect((await vol.resolve('settings.json')).relative).to.equal('file-mounts/settings.json');
+      });
+
+      it('can be written by its name: the write lands in the folder, not at the top', async () => {
+        expect(await writeRefused('settings.json')).to.equal(false);
+      });
+
+      it('cannot be taken away, by its name or as the folder\'s file', async () => {
+        expect(await removalRefused('settings.json')).to.equal(true);
+        expect(await removalRefused('file-mounts/settings.json')).to.equal(true);
+        expect(await removalRefused('file-mounts')).to.equal(true);
+      });
+
+      it('leaves a file in the folder that is no mount\'s to its owner', async () => {
+        await realFs.writeFile(nodePath.join(mount, 'file-mounts', 'notes.txt'), 'mine');
+
+        expect(await removalRefused('file-mounts/notes.txt')).to.equal(false);
+        expect(await writeRefused('file-mounts/notes.txt')).to.equal(false);
+      });
+
+      it('gives a name that is a folder at the top no meaning in the file-mounts folder', async () => {
+        await realFs.writeFile(nodePath.join(mount, 'file-mounts', 'appdata'), 'not a mount');
+
+        expect((await vol.resolve('appdata')).relative).to.equal('appdata');
+      });
+    });
+
     it('refuses a write that would make an entry there', async () => {
       expect(await writeRefused('new')).to.equal(true);
       expect(await writeRefused('listed.zip')).to.equal(true);
