@@ -40,7 +40,7 @@ describe('a file mount that is not a plain file starts nothing', function () {
   dumpLogsOnFailure(() => env);
 
   const stamp = Date.now();
-  const appName = `e2ehostile${stamp}`;
+  const appName = `e2enotplain${stamp}`;
   const canaryName = `e2ecanary${stamp}`;
   const identifier = `${appName}_${appName}`;
   const container = `flux${appName}_${appName}`;

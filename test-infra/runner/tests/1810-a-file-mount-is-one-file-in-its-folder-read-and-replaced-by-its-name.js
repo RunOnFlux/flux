@@ -59,6 +59,12 @@ describe('a file mount is one file in its folder, read and replaced by its name'
   const upload = (node, folder, files) => env.clients[node].upload(
     `/ioutils/fileupload/volume/${appName}/${appName}/${encodeURIComponent(folder)}`, files, headers(node),
   );
+  // These routes answer a refusal as an error envelope, whatever the status line.
+  const refusedAsFixed = (response, what) => {
+    const answer = response.data ?? response.body;
+    expect(answer?.status, `${what}: ${JSON.stringify(answer)}`).to.equal('error');
+    expect(answer.data, what).to.include({ code: 409, name: 'TopLevelFixed' });
+  };
   const settled = async (node, response) => {
     if (response.status !== 202) return response;
     return { status: 202, job: await waitForOperation(env.clients[node], response.data.data.jobId, auth[node].zelidauth) };
@@ -190,11 +196,10 @@ describe('a file mount is one file in its folder, read and replaced by its name'
         for (const path of [FILE, `file-mounts/${FILE}`, 'file-mounts']) {
           // eslint-disable-next-line no-await-in-loop
           const removal = await get(node, `/apps/removeobject/${appName}/${appName}/${encodeURIComponent(path)}`);
-          expect(removal.status, `${path}: ${JSON.stringify(removal.data)}`).to.equal(409);
-          expect(removal.data.data.name).to.equal('TopLevelFixed');
+          refusedAsFixed(removal, path);
         }
         const rename = await get(node, `/apps/renameobject/${appName}/${appName}/${encodeURIComponent(FILE)}/elsewhere.json`);
-        expect(rename.status, JSON.stringify(rename.data)).to.equal(409);
+        refusedAsFixed(rename, 'a rename of the file mount');
         expect(await inode(node, `file-mounts/${FILE}`)).to.match(/regular/);
 
         // The same route removes an entry that is the owner's.
@@ -206,10 +211,9 @@ describe('a file mount is one file in its folder, read and replaced by its name'
       it('refuses a new entry at the volume\'s top, and makes one inside appdata', async function () {
         this.timeout(120000);
         const atTop = await get(node, `/apps/createfolder/${appName}/${appName}/${encodeURIComponent('new-at-top')}`);
-        expect(atTop.status, JSON.stringify(atTop.data)).to.equal(409);
-        expect(atTop.data.data.name).to.equal('TopLevelFixed');
+        refusedAsFixed(atTop, 'a folder at the top');
         const uploaded = await upload(node, '', { 'at-top.txt': 'x' });
-        expect(uploaded.status, JSON.stringify(uploaded.body)).to.equal(409);
+        expect(JSON.stringify(uploaded.body), 'an upload at the top').to.include('TopLevelFixed');
         expect(await sh(node, `ls -A ${volume} | sort | tr "\\n" " "`)).to.not.match(/new-at-top|at-top\.txt/);
 
         const inside = await settled(node, await get(node, `/apps/createfolder/${appName}/${appName}/${encodeURIComponent('appdata/made')}`));
