@@ -16,6 +16,8 @@
  *     writes;
  *   - the file replaced through the file API on the upgraded holder is what its
  *     container, created on the release, reads at its next start;
+ *   - an entry nothing names, made at the top of the volume on the holder still
+ *     on the release, is neither taken nor owed by the upgraded holder;
  *   - the other holder takes this build, and both come to keep file mounts in the
  *     folder (fileMountsInFolderFrom at their floor, set for one restart). The
  *     top folder is then fixed at rest, the name at the top no longer replicates,
@@ -28,13 +30,14 @@ import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  execInContainer, crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
+  crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
 } from '../framework/container.js';
 import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { waitFor, waitForOperation } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { isDaemonUp, getFolders, isFolderSynced, scanFolder } from '../framework/syncthing-real.js';
+import { isDaemonUp, getFolders, scanFolder } from '../framework/syncthing-real.js';
+import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { upgradeBase } from '../framework/upgrade-base.js';
 import { authenticate } from '../auth.js';
@@ -55,48 +58,9 @@ describe('a file mount follows its app through a rolling upgrade and into the fo
   dumpLogsOnFailure(() => env);
 
   const appName = `e2efmroll${Date.now()}`;
-  const identifier = `${appName}_${appName}`;
-  const folderId = `flux${appName}_${appName}`;
-  const container = folderId;
-  const volume = `/mnt/appdata/flux-apps/${folderId}`;
-
-  const sh = async (node, command) => (await execInContainer(env.clients[node].container, `sh -c '${command}'`)).stdout.trim();
-  const inApp = (node, command) => sh(node, `docker exec ${container} /bin/busybox ${command}`);
-  const read = (node, relative) => sh(node, `cat ${volume}/${relative} 2>/dev/null`);
-  const inode = (node, relative) => sh(node, `stat -c "%i %F" ${volume}/${relative} 2>/dev/null`);
-  const topIsFixed = async (node) => (await sh(node, `lsattr -d ${volume}`)).split(' ')[0].includes('i');
-  const startedAt = (node) => sh(node, `docker inspect -f "{{.State.StartedAt}} {{.State.Running}}" ${container}`);
-  const ignores = async (node) => (await read(node, '.stignore')).split('\n').map((line) => line.trim()).filter(Boolean);
-  const arrives = (node, relative, content, what) => waitFor(async () => (await read(node, relative)) === content, {
-    timeout: SYNC_MS, interval: 2000, label: `node ${node} holds ${what} at ${relative}`,
-  });
-  const oneFile = (node) => waitFor(async () => {
-    const [atTop, inFolder] = await Promise.all([inode(node, FILE), inode(node, `file-mounts/${FILE}`)]);
-    return /regular/.test(inFolder) && atTop === inFolder;
-  }, { timeout: SYNC_MS, interval: 2000, label: `node ${node}: the file in the folder and the name at the top are one file` });
-  const inSync = (node) => waitFor(() => isFolderSynced(env.clients[node], folderId), {
-    timeout: SYNC_MS, interval: 2000, label: `node ${node}'s folder reads as in sync`,
-  });
-  async function restartApp(node) {
-    const auth = await authenticate(env.clients[node].url, appOwnerKey());
-    const mark = env.clients[node].getLastEventId();
-    const answer = await env.clients[node].request('GET', `/apps/apprestart/${appName}`, { headers: { zelidauth: auth.zelidauth } });
-    expect(answer.status, JSON.stringify(answer.data)).to.equal(200);
-    await env.clients[node].waitForEvent(
-      'reconciler:actuated', (d) => d.identifier === identifier && d.action === 'restarted', 180000, { afterId: mark },
-    );
-  }
-
-  // A container holds the file it was started on. One whose holder has since taken
-  // a replacement of the file from the other holder is started again first, as an
-  // app is when its holder takes over, so that what it writes is the file on disk.
-  const appWrites = async (node, content) => {
-    const kept = await inode(node, `file-mounts/${FILE}`);
-    const onDisk = (kept || await inode(node, FILE)).split(' ')[0];
-    if ((await inApp(node, `stat -c %i /etc/${FILE}`)) !== onDisk) await restartApp(node);
-    await inApp(node, `sh -c "echo ${content} > /etc/${FILE}"`);
-    await scanFolder(env.clients[node], folderId);
-  };
+  const {
+    folderId, container, volume, sh, inApp, read, inode, topIsFixed, startedAt, ignores, arrives, oneFile, inSync, restartApp, appWrites,
+  } = fileMountHolders(() => env, { appName, file: FILE, syncMs: SYNC_MS });
 
   before(async function () {
     this.timeout(900000);
@@ -198,6 +162,22 @@ describe('a file mount follows its app through a rolling upgrade and into the fo
       timeout: 60000, interval: 2000, label: 'the restarted container reads the replaced file',
     });
     await arrives(LATER, FILE, 'saved-from-the-dashboard', 'the replaced settings, on the holder on the release');
+  });
+
+  it('neither takes nor owes an entry nothing names that the holder on the release has at its top', async function () {
+    this.timeout(2 * SYNC_MS + 120000);
+    // The release lets an owner write at the top of a volume, and moves nothing away.
+    await sh(LATER, `mkdir ${volume}/stray && echo x > ${volume}/stray/f.txt && echo y > ${volume}/note.txt`);
+    await scanFolder(env.clients[LATER], folderId);
+    // The canary that replication runs while the entries are there: a save made after them.
+    await inApp(LATER, 'sh -c "echo saved-beside-the-stray > /appdata/world.sav"');
+    await scanFolder(env.clients[LATER], folderId);
+    await arrives(FIRST, 'appdata/world.sav', 'saved-beside-the-stray', 'the save made beside the entries');
+    await inSync(FIRST);
+
+    expect(await sh(FIRST, `ls -A ${volume} ${volume}/backup/unclaimed 2>/dev/null | tr "\\n" " "`), 'the upgraded holder never had either entry')
+      .to.not.include('stray').and.not.include('note.txt');
+    expect(await read(LATER, 'stray/f.txt'), 'the holder on the release keeps its own').to.equal('x');
   });
 
   it('replicates the folder\'s file alone, with the top folder fixed, once both holders keep file mounts in the folder', async function () {

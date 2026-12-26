@@ -1,6 +1,7 @@
-// A file mount on two holders of one replicated app, on real syncthing: the suite
-// body shared by the fleet in which an earlier release can still hold the app and
-// the fleet in which every holder keeps file mounts in the folder.
+// A file mount on two holders of one replicated app, on real syncthing: what a
+// suite reads and does on a holder's volume, and the suite body shared by the
+// fleet in which an earlier release can still hold the app and the fleet in which
+// every holder keeps file mounts in the folder.
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from './test-env.js';
@@ -14,6 +15,63 @@ import { dumpLogsOnFailure } from './log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from './keys.js';
 import { afterTeardown } from './teardown-hook.js';
+
+/**
+ * What a suite reads and does on the holders of a one-component app with a file
+ * mount at /etc/<file>, whose image is busybox alone.
+ * @param {function(): object} getEnv The suite's environment, once it is made.
+ * @param {{appName: string, file: string, syncMs: number}} app The app, its file mount's name, and how long a change may take to cross.
+ * @returns {object}
+ */
+export function fileMountHolders(getEnv, { appName, file, syncMs }) {
+  const identifier = `${appName}_${appName}`;
+  const folderId = `flux${appName}_${appName}`;
+  const container = folderId;
+  const volume = `/mnt/appdata/flux-apps/${folderId}`;
+  const client = (node) => getEnv().clients[node];
+
+  const sh = async (node, command) => (await execInContainer(client(node).container, `sh -c '${command}'`)).stdout.trim();
+  const inApp = (node, command) => sh(node, `docker exec ${container} /bin/busybox ${command}`);
+  const read = (node, relative) => sh(node, `cat ${volume}/${relative} 2>/dev/null`);
+  const inode = (node, relative) => sh(node, `stat -c "%i %F" ${volume}/${relative} 2>/dev/null`);
+  const atTop = async (node) => (await sh(node, `ls -A ${volume} | sort | tr "\\n" " "`)).split(' ').filter(Boolean);
+  const topIsFixed = async (node) => (await sh(node, `lsattr -d ${volume}`)).split(' ')[0].includes('i');
+  const ignores = async (node) => (await read(node, '.stignore')).split('\n').map((line) => line.trim()).filter(Boolean);
+  const conflicts = (node) => sh(node, `find ${volume} -name "*sync-conflict*" | wc -l`);
+  const startedAt = (node) => sh(node, `docker inspect -f "{{.State.StartedAt}} {{.State.Running}}" ${container}`);
+  const arrives = (node, relative, content, what) => waitFor(async () => (await read(node, relative)) === content, {
+    timeout: syncMs, interval: 2000, label: `node ${node} holds ${what} at ${relative}`,
+  });
+  const oneFile = (node) => waitFor(async () => {
+    const [top, inFolder] = await Promise.all([inode(node, file), inode(node, `file-mounts/${file}`)]);
+    return /regular/.test(inFolder) && top === inFolder;
+  }, { timeout: syncMs, interval: 2000, label: `node ${node}: the file in the folder and the name at the top are one file` });
+  const inSync = (node) => waitFor(() => isFolderSynced(client(node), folderId), {
+    timeout: syncMs, interval: 2000, label: `node ${node}'s folder reads as in sync`,
+  });
+  async function restartApp(node) {
+    const auth = await authenticate(client(node).url, appOwnerKey());
+    const mark = client(node).getLastEventId();
+    const answer = await client(node).request('GET', `/apps/apprestart/${appName}`, { headers: { zelidauth: auth.zelidauth } });
+    expect(answer.status, JSON.stringify(answer.data)).to.equal(200);
+    await client(node).waitForEvent(
+      'reconciler:actuated', (d) => d.identifier === identifier && d.action === 'restarted', 180000, { afterId: mark },
+    );
+  }
+  // A container holds the file it was started on. One whose holder has since taken
+  // a replacement of the file from the other holder is started again first, as an
+  // app is when its holder takes over, so that what it writes is the file on disk.
+  async function appWrites(node, content) {
+    const kept = await inode(node, `file-mounts/${file}`);
+    const onDisk = (kept || await inode(node, file)).split(' ')[0];
+    if ((await inApp(node, `stat -c %i /etc/${file}`)) !== onDisk) await restartApp(node);
+    await inApp(node, `sh -c "echo ${content} > /etc/${file}"`);
+    await scanFolder(client(node), folderId);
+  }
+  return {
+    identifier, folderId, container, volume, sh, inApp, read, inode, atTop, topIsFixed, ignores, conflicts, startedAt, arrives, oneFile, inSync, restartApp, appWrites,
+  };
+}
 
 const FILE = 'settings.json';
 const HOLDERS = [1, 2];
@@ -31,24 +89,10 @@ export function describeFileMountReplication(title, { keptInFolder }) {
     dumpLogsOnFailure(() => env);
 
     const appName = `e2efmsync${Date.now()}`;
-    const identifier = `${appName}_${appName}`;
-    const folderId = `flux${appName}_${appName}`;
-    const container = folderId;
-    const volume = `/mnt/appdata/flux-apps/${folderId}`;
     const [a, b] = HOLDERS;
-
-    const sh = async (node, command) => (await execInContainer(env.clients[node].container, `sh -c '${command}'`)).stdout.trim();
-    const inApp = (node, command) => sh(node, `docker exec ${container} /bin/busybox ${command}`);
-    const read = (node, relative) => sh(node, `cat ${volume}/${relative} 2>/dev/null`);
-    const atTop = async (node) => (await sh(node, `ls -A ${volume} | sort | tr "\\n" " "`)).split(' ').filter(Boolean);
-    const topIsFixed = async (node) => (await sh(node, `lsattr -d ${volume}`)).split(' ')[0].includes('i');
-    const conflicts = (node) => sh(node, `find ${volume} -name "*sync-conflict*" | wc -l`);
-    const arrives = (node, relative, content, what) => waitFor(async () => (await read(node, relative)) === content, {
-      timeout: SYNC_MS, interval: 2000, label: `node ${node} holds ${what} at ${relative}`,
-    });
-    const inSync = (node) => waitFor(() => isFolderSynced(env.clients[node], folderId), {
-      timeout: SYNC_MS, interval: 2000, label: `node ${node}'s folder reads as in sync`,
-    });
+    const {
+      identifier, folderId, volume, sh, inApp, read, atTop, topIsFixed, conflicts, arrives, inSync,
+    } = fileMountHolders(() => env, { appName, file: FILE, syncMs: SYNC_MS });
 
     before(async function () {
       this.timeout(900000);
