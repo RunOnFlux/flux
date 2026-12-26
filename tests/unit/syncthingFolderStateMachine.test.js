@@ -4919,6 +4919,42 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(result.reason).to.equal('phantom_index_empty_disk');
     });
 
+    // The f: mount's file is kept in the volume's file-mounts folder, made there as
+    // empty as its name at the root, and a wipe leaves both.
+    it('still flags a phantom over an empty file mount in the file-mounts folder', async () => {
+      fsMock.promises.readdir.resolves([]);
+      fsMock.promises.readdir.withArgs('/apps/test-app').resolves([
+        dirent('.stignore'), dirent('.stfolder', false), dirent('lost+found', false),
+        dirent('appdata', false), dirent('file-mounts', false), dirent('server.json'),
+      ]);
+      fsMock.promises.readdir.withArgs('/apps/test-app/file-mounts').resolves([dirent('server.json')]);
+      ['/apps/test-app/server.json', '/apps/test-app/file-mounts/server.json'].forEach((file) => {
+        fsMock.promises.stat.withArgs(file).resolves({ isDirectory: () => false, size: 0 });
+      });
+      syncthingServiceMock.getDbStatus.resolves({
+        globalBytes: 500000, globalFiles: 12, inSyncBytes: 0, state: 'idle',
+      });
+
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+
+      expect(result.isSafe).to.be.false;
+      expect(result.reason).to.equal('phantom_index_empty_disk');
+    });
+
+    it('counts a file mount in the file-mounts folder once the app has written bytes into it', async () => {
+      fsMock.promises.readdir.resolves([]);
+      fsMock.promises.readdir.withArgs('/apps/test-app').resolves([dirent('.stignore'), dirent('appdata', false), dirent('file-mounts', false)]);
+      fsMock.promises.readdir.withArgs('/apps/test-app/file-mounts').resolves([dirent('server.json')]);
+      fsMock.promises.stat.withArgs('/apps/test-app/file-mounts/server.json').resolves({ isDirectory: () => false, size: 2048 });
+      syncthingServiceMock.getDbStatus.resolves({
+        globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle',
+      });
+
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+
+      expect(result.isSafe).to.be.true;
+    });
+
     // The other half of the same rule, and the reason it is anchored at the root: below
     // it, an empty file is the owner's. An app whose payload is lock files and sentinels
     // holds exactly what its index claims, and a rule that skipped those everywhere

@@ -33,7 +33,7 @@ const syncthingFolderWrites = require('./syncthingFolderWrites');
 const messageHelper = require('../messageHelper');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const operationRegistry = require('../utils/operationRegistry');
-const { isSyncedRootName } = require('../appSystem/volumeReservedNames');
+const { isSyncedRootName, FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
 const primaryRole = require('../appLifecycle/primaryRole');
 const { componentStateOnOtherHolders, PeerComponent } = require('./peerComponent');
 
@@ -161,7 +161,7 @@ async function countFilesUpTo(dirPath, limit, {
           count += 1;
           if (count >= limit) break;
         }
-        pending.push({ dir: path.join(current.dir, entry.name), isRoot: false });
+        pending.push({ dir: path.join(current.dir, entry.name), isRoot: false, holdsFileMounts: current.isRoot && entry.name === FILE_MOUNTS_FOLDER });
       } else if (entry.isFile() && !excludeNames.includes(entry.name)) {
         // AT THE ROOT, AN EMPTY FILE IS NOT EVIDENCE OF BYTES. An f: mount is a single
         // file bound into the container, and docker creates a DIRECTORY where a bind
@@ -170,11 +170,14 @@ async function countFilesUpTo(dirPath, limit, {
         // this walk answers is whether the disk holds the bytes the index claims, and
         // a file with none of them answers no.
         //
-        // Root only, like every other exclusion here. Deeper down the entry is inside
-        // the owner's own tree, where an empty file is theirs and a payload of them is
-        // a payload; skipping those would read a volume of empty files as a wiped one.
+        // The same file is kept in the root's file-mounts folder, made there empty
+        // for the same reason, so there too it answers no.
+        //
+        // Those two places only, like every other exclusion here. Deeper down the entry
+        // is inside the owner's own tree, where an empty file is theirs and a payload of
+        // them is a payload; skipping those would read a volume of empty files as a wiped one.
         // eslint-disable-next-line no-await-in-loop
-        if ((current.isRoot || bytesOnly) && !(await hasBytes(path.join(current.dir, entry.name)))) {
+        if ((current.isRoot || current.holdsFileMounts || bytesOnly) && !(await hasBytes(path.join(current.dir, entry.name)))) {
           // eslint-disable-next-line no-continue
           continue;
         }
