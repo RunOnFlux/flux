@@ -142,7 +142,11 @@ describe('a file mount that is not a plain file starts nothing', function () {
 
   it('takes a plain file from its owner in the mount\'s place, and neither a link nor a folder', async function () {
     this.timeout(240000);
-    await inApp('sh -c "ln -s /etc/hostname /mods/to-the-node && mkdir /mods/a-folder && echo replaced > /mods/plain.json"');
+    // One applet a call: the image holds busybox alone, with no applet on its path.
+    await inApp('ln -s /etc/hostname /mods/to-the-node');
+    await inApp('mkdir /mods/a-folder');
+    await inApp('sh -c "echo replaced > /mods/plain.json"');
+    expect(await sh(`stat -c %F ${volume}/mods/to-the-node ${volume}/mods/a-folder | tr "\\n" ","`)).to.equal('symbolic link,directory,');
 
     // eslint-disable-next-line no-restricted-syntax
     for (const source of ['mods/to-the-node', 'mods/a-folder']) {
