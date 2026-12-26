@@ -239,6 +239,28 @@ async function nameFollowsFolder(mount, name, openTop) {
 }
 
 /**
+ * Throws unless each named file of a volume's file-mounts folder is a plain file
+ * in a plain folder: what a container given `file-mounts/<name>` is about to
+ * mount. Looked at with the volume's top folder fixed, the folder is the one that
+ * stays there.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string[]} names File names in the folder.
+ * @returns {Promise<void>}
+ * @throws {Error} When the folder is not a plain directory, or a file is missing or not a plain file.
+ */
+async function requirePlainFolderFiles(mount, names) {
+  if (!names.length) return;
+  const folder = await lookAt(path.join(mount, FILE_MOUNTS_FOLDER));
+  if (!folder || !folder.isDirectory()) throw new Error(`Refused: ${FILE_MOUNTS_FOLDER} in the volume is not a plain directory`);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of names) {
+    // eslint-disable-next-line no-await-in-loop
+    const kept = await lookAt(path.join(mount, FILE_MOUNTS_FOLDER, name));
+    if (!kept || !kept.isFile()) throw new Error(`Refused: ${folderRelative(name)} in the volume is not a plain file`);
+  }
+}
+
+/**
  * The entries at a volume's top that are file mounts, out of those a container
  * binds: one the folder holds a file for, or one that is a plain file there.
  * @param {string} mount Where the volume is mounted.
@@ -266,6 +288,7 @@ module.exports = {
   replicatedTopNames,
   hasFolder,
   settle,
+  requirePlainFolderFiles,
   fileMountsAmong,
   holds,
   isMountFile,

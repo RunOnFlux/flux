@@ -292,6 +292,33 @@ describe('fileMounts', () => {
     });
   });
 
+  describe('requirePlainFolderFiles', () => {
+    it('passes plain files in a plain folder, and asks nothing for no names', async () => {
+      await final().requirePlainFolderFiles(mount, []);
+      await withFolder();
+      await fs.writeFile(inFolder(), '');
+      await final().requirePlainFolderFiles(mount, ['settings.json']);
+    });
+
+    it('refuses a folder, a link and nothing at all where a file belongs', async () => {
+      await withFolder();
+      await expect(final().requirePlainFolderFiles(mount, ['settings.json'])).to.be.rejectedWith('file-mounts/settings.json in the volume is not a plain file');
+      await fs.mkdir(inFolder());
+      await expect(final().requirePlainFolderFiles(mount, ['settings.json'])).to.be.rejectedWith('file-mounts/settings.json in the volume is not a plain file');
+      await fs.rmdir(inFolder());
+      await fs.symlink('/etc/hostname', inFolder());
+      await expect(final().requirePlainFolderFiles(mount, ['settings.json'])).to.be.rejectedWith('file-mounts/settings.json in the volume is not a plain file');
+    });
+
+    it('refuses a link, and nothing, where the folder belongs, though a plain file is reached through it', async () => {
+      await expect(final().requirePlainFolderFiles(mount, ['settings.json'])).to.be.rejectedWith('file-mounts in the volume is not a plain directory');
+      await fs.mkdir(path.join(mount, 'elsewhere'));
+      await fs.writeFile(path.join(mount, 'elsewhere', 'settings.json'), '');
+      await fs.symlink('elsewhere', path.join(mount, 'file-mounts'));
+      await expect(final().requirePlainFolderFiles(mount, ['settings.json'])).to.be.rejectedWith('file-mounts in the volume is not a plain directory');
+    });
+  });
+
   describe('holds', () => {
     it('is true for a name the folder holds a file for, with the name at the top free or a plain file', async () => {
       await withFolder();

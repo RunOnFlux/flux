@@ -1292,6 +1292,23 @@ describe('dockerService tests', () => {
       }
     });
 
+    it('starts nothing whose file mount in the folder is not a plain file in a plain folder', async () => {
+      const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
+      fs.mkdirSync(apps, { recursive: true });
+      const dir = fs.mkdtempSync(`${apps}fluxlinktest-`);
+      const fixed = sinon.stub(volumeTopLevel, 'whileTopLevelsFixed').callsFake((mounts, work) => work());
+      try {
+        fs.mkdirSync(path.join(dir, 'file-mounts', 'settings.json'), { recursive: true });
+        inspectStub.resolves({ Mounts: [{ Type: 'bind', Source: path.join(dir, 'file-mounts', 'settings.json'), Destination: '/settings.json' }], Config: { Labels: {} } });
+
+        await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('file-mounts/settings.json in the volume is not a plain file');
+        sinon.assert.notCalled(dockerStub);
+      } finally {
+        fixed.restore();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('starts nothing whose file mount could not be settled', async () => {
       const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
       fs.mkdirSync(apps, { recursive: true });

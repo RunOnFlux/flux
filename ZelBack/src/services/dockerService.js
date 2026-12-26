@@ -1552,7 +1552,8 @@ function hostMountsOf(containerInfo) {
  * at as itself, and the top folder of its volume - where the sources are
  * entries - is fixed from before the look until the start returns. A file mount
  * the container binds by its name at the top is settled first, in the same turn
- * (fileMounts): the name is the file the volume's file-mounts folder holds.
+ * (fileMounts): the name is the file the volume's file-mounts folder holds. One
+ * it mounts from the folder is a plain file in a plain folder.
  * @param {object} containerInfo What the container's inspect returned.
  * @param {function(): Promise<void>} start The docker request that starts it.
  * @returns {Promise<void>}
@@ -1563,14 +1564,21 @@ async function startOnPlainBindSources(containerInfo, start) {
     .filter((mount) => typeof mount.Source === 'string' && mount.Source.startsWith(appsFolder))
     .map((mount) => mount.Source);
   const boundAtTop = new Map();
+  const mountedFromFolder = new Map();
   const volumes = sources.map((source) => {
     const [appId, entry, ...deeper] = path.relative(appsFolder, source).split(path.sep);
     const volume = path.join(appsFolder, appId);
     if (entry && !deeper.length) boundAtTop.set(volume, [...(boundAtTop.get(volume) ?? []), entry]);
+    if (entry === FILE_MOUNTS_FOLDER && deeper.length === 1) mountedFromFolder.set(volume, [...(mountedFromFolder.get(volume) ?? []), deeper[0]]);
     return volume;
   });
   await volumeTopLevel.whileTopLevelsFixed(volumes, async () => {
     await requirePlainMountSources(sources);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const [volume, names] of mountedFromFolder) {
+      // eslint-disable-next-line no-await-in-loop
+      await fileMounts.requirePlainFolderFiles(volume, names);
+    }
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_START_BEFORE_DOCKER, String(containerInfo.Name ?? '').replace(/^\//, ''));
     await start();
   }, async (volume, openTop) => {
