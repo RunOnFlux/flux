@@ -8,6 +8,7 @@
 const log = require('../../lib/log');
 const { MountType } = require('./mountParser');
 const { appsFolder } = require('./appConstants');
+const { folderRelative } = require('../appSystem/fileMounts');
 
 /**
  * Get app identifier with proper flux prefix
@@ -163,18 +164,10 @@ function constructVolumes(parsedMounts, identifier, appName, fullAppSpecs, appSp
         hostPath = constructLocalHostPath(identifier, mount.subdir);
         break;
 
-      case MountType.FILE: {
-        // For file mounts, mount the file directly with proper permissions
-        // File will be created with 777 permissions to allow container user to write
-        // Note: Atomic renames (mv) may have limitations, but direct writes work
-
-        // Mount file directly at appid level: /apps/appid/filename
-        const filename = mount.subdir; // This is the filename specified by user
-        hostPath = constructLocalHostPath(identifier, filename);
-
-        log.info(`File mount: ${hostPath} -> ${containerPath}`);
+      case MountType.FILE:
+        // The mount's file in the volume's file-mounts folder.
+        hostPath = constructLocalHostPath(identifier, folderRelative(mount.subdir));
         break;
-      }
 
       case MountType.COMPONENT_PRIMARY:
       case MountType.COMPONENT_DIRECTORY: {
@@ -213,11 +206,8 @@ function constructVolumes(parsedMounts, identifier, appName, fullAppSpecs, appSp
           appName,
         );
 
-        // For component file mounts, mount the file directly at appid level
-        const filename = mount.subdir;
-        hostPath = constructComponentHostPath(componentIdentifier, filename);
-
-        log.info(`Component file mount: ${hostPath} -> ${containerPath}`);
+        // The named component's file mount, in its volume's file-mounts folder.
+        hostPath = constructComponentHostPath(componentIdentifier, folderRelative(mount.subdir));
         break;
       }
 

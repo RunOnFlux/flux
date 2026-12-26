@@ -1,23 +1,298 @@
-const { expect } = require('chai');
+const chai = require('chai');
+const chaiAsPromised = require('chai-as-promised').default;
+const sinon = require('sinon');
 const proxyquire = require('proxyquire');
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs/promises');
+const realServiceHelper = require('../../ZelBack/src/services/serviceHelper');
+
+chai.use(chaiAsPromised);
+const { expect } = chai;
 
 const RELEASE = '8.28.0';
-const atFloor = (floor) => proxyquire('../../ZelBack/src/services/appSystem/fileMounts', {
-  config: { minimumFluxOSAllowedVersion: floor, fileMountsInFolderFrom: RELEASE },
-});
 
+// On a real folder standing for a mounted volume. The commands the module runs as
+// root are carried out on it by the calls they make.
 describe('fileMounts', () => {
-  it('keeps file mounts at the volume root while a node on an earlier release can hold the app', () => {
-    expect(atFloor('8.25.0').keptInFolder()).to.equal(false);
-    expect(atFloor('8.27.9').keptInFolder()).to.equal(false);
+  let mount;
+  let commands;
+  let sequences;
+  let openTop;
+
+  // mkdir -m 777 <folder>; install -m 777 -T /dev/null <file>; ln -P -T [-f] <from> <to>
+  const carryOut = async (command, params) => {
+    const paths = params.filter((param) => param.startsWith('/') && param !== '/dev/null');
+    if (command === 'mkdir') {
+      await fs.mkdir(paths[0]);
+      await fs.chmod(paths[0], 0o777);
+    } else if (command === 'install') {
+      await fs.writeFile(paths[0], '', { flag: 'wx' });
+      await fs.chmod(paths[0], 0o777);
+    } else if (command === 'ln') {
+      if (params.includes('-f')) await fs.rm(paths[1], { force: true });
+      await fs.link(paths[0], paths[1]);
+    } else {
+      throw new Error(`no such command here: ${command}`);
+    }
+  };
+
+  const moduleAtFloor = (floor) => proxyquire('../../ZelBack/src/services/appSystem/fileMounts', {
+    config: { minimumFluxOSAllowedVersion: floor, fileMountsInFolderFrom: RELEASE },
+    '../serviceHelper': {
+      semverAtLeast: realServiceHelper.semverAtLeast,
+      runCommand: async (command, { params }) => {
+        commands.push([command, ...params].join(' '));
+        return carryOut(command, params).then(() => ({ error: null }), (error) => ({ error }));
+      },
+    },
+    '../syncthingService': {
+      getDbFile: async (folder, file) => (sequences[file] === undefined
+        ? { status: 'error', data: { message: 'no such file' } }
+        : { status: 'success', data: { local: { sequence: sequences[file] } } }),
+    },
+  });
+  const bridging = () => moduleAtFloor('8.25.0');
+  const final = () => moduleAtFloor(RELEASE);
+
+  const atRoot = (name = 'settings.json') => path.join(mount, name);
+  const inFolder = (name = 'settings.json') => path.join(mount, 'file-mounts', name);
+  const sameFile = async (name = 'settings.json') => {
+    const [root, kept] = await Promise.all([fs.lstat(atRoot(name)), fs.lstat(inFolder(name))]);
+    return root.isFile() && kept.isFile() && root.ino === kept.ino;
+  };
+  const withFolder = () => fs.mkdir(path.join(mount, 'file-mounts'));
+
+  beforeEach(async () => {
+    mount = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxfilemounts-'));
+    await fs.mkdir(path.join(mount, 'appdata'));
+    commands = [];
+    sequences = {};
+    openTop = sinon.stub().resolves();
   });
 
-  it('keeps file mounts in the folder once the floor is the first release that can', () => {
-    expect(atFloor(RELEASE).keptInFolder()).to.equal(true);
-    expect(atFloor('9.0.0').keptInFolder()).to.equal(true);
+  afterEach(async () => {
+    await fs.rm(mount, { recursive: true, force: true });
+  });
+
+  describe('keptInFolder', () => {
+    it('is false while a node on an earlier release can hold the app', () => {
+      expect(moduleAtFloor('8.25.0').keptInFolder()).to.equal(false);
+      expect(moduleAtFloor('8.27.9').keptInFolder()).to.equal(false);
+    });
+
+    it('is true once the floor is the first release that keeps them there', () => {
+      expect(moduleAtFloor(RELEASE).keptInFolder()).to.equal(true);
+      expect(moduleAtFloor('9.0.0').keptInFolder()).to.equal(true);
+    });
   });
 
   it('names a file mount inside the file-mounts folder', () => {
-    expect(atFloor(RELEASE).folderRelative('enshrouded_server.json')).to.equal('file-mounts/enshrouded_server.json');
+    expect(final().folderRelative('enshrouded_server.json')).to.equal('file-mounts/enshrouded_server.json');
+  });
+
+  describe('hasFolder', () => {
+    it('is false on a volume without the folder, and for a link or a file of its name', async () => {
+      expect(await final().hasFolder(mount)).to.equal(false);
+      await fs.symlink('appdata', path.join(mount, 'file-mounts'));
+      expect(await final().hasFolder(mount)).to.equal(false);
+      await fs.rm(path.join(mount, 'file-mounts'));
+      await fs.writeFile(path.join(mount, 'file-mounts'), '');
+      expect(await final().hasFolder(mount)).to.equal(false);
+    });
+
+    it('is true once the folder is there', async () => {
+      await withFolder();
+      expect(await final().hasFolder(mount)).to.equal(true);
+    });
+  });
+
+  describe('settle', () => {
+    [['bridging', bridging], ['final', final]].forEach(([kind, module]) => {
+      describe(`on a ${kind} node`, () => {
+        it('makes the folder, an empty file open to any user, and its name at the top, when neither is there', async () => {
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(await sameFile()).to.equal(true);
+          expect(await fs.readFile(inFolder(), 'utf8')).to.equal('');
+          // eslint-disable-next-line no-bitwise
+          expect((await fs.stat(inFolder())).mode & 0o777).to.equal(0o777);
+          // eslint-disable-next-line no-bitwise
+          expect((await fs.stat(path.join(mount, 'file-mounts'))).mode & 0o777).to.equal(0o777);
+          sinon.assert.called(openTop);
+        });
+
+        it('gives the file a volume made by an earlier release holds its place in the folder, keeping the file', async () => {
+          await fs.writeFile(atRoot(), 'the settings');
+          const before = (await fs.lstat(atRoot())).ino;
+
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(await sameFile()).to.equal(true);
+          expect((await fs.lstat(atRoot())).ino).to.equal(before);
+          expect(await fs.readFile(inFolder(), 'utf8')).to.equal('the settings');
+        });
+
+        it('leaves the top folder alone when only the folder\'s copy is missing', async () => {
+          await withFolder();
+          await fs.writeFile(atRoot(), 'the settings');
+
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(await sameFile()).to.equal(true);
+          sinon.assert.notCalled(openTop);
+        });
+
+        it('makes the name at the top for a file only the folder holds', async () => {
+          await withFolder();
+          await fs.writeFile(inFolder(), 'the settings');
+
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(await sameFile()).to.equal(true);
+          expect(await fs.readFile(atRoot(), 'utf8')).to.equal('the settings');
+          sinon.assert.called(openTop);
+        });
+
+        it('does nothing to two names that are one file', async () => {
+          await withFolder();
+          await fs.writeFile(inFolder(), 'the settings');
+          await fs.link(inFolder(), atRoot());
+
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(commands).to.deep.equal([]);
+          sinon.assert.notCalled(openTop);
+        });
+
+        it('settles every name it is given', async () => {
+          await module().settle(mount, ['settings.json', 'node-id'], openTop);
+
+          expect(await sameFile('settings.json')).to.equal(true);
+          expect(await sameFile('node-id')).to.equal(true);
+        });
+
+        it('refuses a link at the name at the top', async () => {
+          await withFolder();
+          await fs.writeFile(inFolder(), 'the settings');
+          await fs.symlink('/etc/hostname', atRoot());
+
+          await expect(module().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('settings.json in the volume is not a plain file');
+          expect(commands).to.deep.equal([]);
+        });
+
+        it('refuses a link, and a folder, where the folder\'s file belongs', async () => {
+          await withFolder();
+          await fs.writeFile(atRoot(), 'the settings');
+          await fs.symlink('/etc/hostname', inFolder());
+          await expect(module().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('file-mounts/settings.json in the volume is not a plain file');
+
+          await fs.rm(inFolder());
+          await fs.mkdir(inFolder());
+          await expect(module().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('file-mounts/settings.json in the volume is not a plain file');
+          expect(await fs.readFile(atRoot(), 'utf8')).to.equal('the settings');
+          expect(commands).to.deep.equal([]);
+        });
+
+        it('refuses a link, and a file, where the folder belongs', async () => {
+          await fs.symlink('appdata', path.join(mount, 'file-mounts'));
+          await expect(module().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('file-mounts in the volume is not a plain directory');
+
+          await fs.rm(path.join(mount, 'file-mounts'));
+          await fs.writeFile(path.join(mount, 'file-mounts'), '');
+          await expect(module().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('file-mounts in the volume is not a plain directory');
+          expect(commands).to.deep.equal([]);
+        });
+      });
+    });
+
+    describe('two copies that have come apart', () => {
+      beforeEach(async () => {
+        await withFolder();
+        await fs.writeFile(atRoot(), 'at the top');
+        await fs.writeFile(inFolder(), 'in the folder');
+      });
+
+      it('on a final node the folder\'s copy is the mount, whatever syncthing says', async () => {
+        sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+
+        await final().settle(mount, ['settings.json'], openTop);
+
+        expect(await sameFile()).to.equal(true);
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+        sinon.assert.called(openTop);
+      });
+
+      it('on a bridging node the folder\'s copy is the mount when syncthing changed it last', async () => {
+        sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await sameFile()).to.equal(true);
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+        sinon.assert.called(openTop);
+      });
+
+      it('on a bridging node the top-level copy is the mount when syncthing changed it last, and the top folder is left alone', async () => {
+        sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await sameFile()).to.equal(true);
+        expect(await fs.readFile(inFolder(), 'utf8')).to.equal('at the top');
+        sinon.assert.notCalled(openTop);
+      });
+
+      it('on a bridging node the order is syncthing\'s, not the files\' times', async () => {
+        sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+        const long = new Date(Date.now() - 2 * 3600 * 1000);
+        await fs.utimes(inFolder(), long, long);
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      [
+        ['syncthing knows neither path', {}],
+        ['syncthing knows only the folder\'s copy', { 'file-mounts/settings.json': 40 }],
+        ['syncthing knows only the top-level copy', { 'settings.json': 40 }],
+        ['syncthing puts both at one place', { 'settings.json': 40, 'file-mounts/settings.json': 40 }],
+      ].forEach(([when, known]) => {
+        it(`on a bridging node the top-level copy stands when ${when}`, async () => {
+          sequences = known;
+
+          await bridging().settle(mount, ['settings.json'], openTop);
+
+          expect(await sameFile()).to.equal(true);
+          expect(await fs.readFile(inFolder(), 'utf8')).to.equal('at the top');
+        });
+      });
+    });
+  });
+
+  describe('fileMountsAmong, with a link where the folder belongs', () => {
+    it('names the plain files at the top and asks nothing through the link', async () => {
+      await fs.mkdir(path.join(mount, 'elsewhere'));
+      await fs.writeFile(path.join(mount, 'elsewhere', 'mods'), '');
+      await fs.symlink('elsewhere', path.join(mount, 'file-mounts'));
+      await fs.mkdir(path.join(mount, 'mods'));
+      await fs.writeFile(atRoot('old.json'), '');
+
+      expect(await final().fileMountsAmong(mount, ['mods', 'old.json'])).to.deep.equal(['old.json']);
+    });
+  });
+
+  describe('fileMountsAmong', () => {
+    it('names the entries that are file mounts: a plain file at the top, or a name the folder holds', async () => {
+      await withFolder();
+      await fs.mkdir(path.join(mount, 'mods'));
+      await fs.writeFile(atRoot('old.json'), '');
+      await fs.writeFile(inFolder('kept.json'), '');
+      await fs.symlink('/etc/hostname', inFolder('linked.json'));
+
+      expect(await final().fileMountsAmong(mount, ['appdata', 'mods', 'old.json', 'kept.json', 'linked.json', 'gone']))
+        .to.deep.equal(['old.json', 'kept.json', 'linked.json']);
+    });
   });
 });

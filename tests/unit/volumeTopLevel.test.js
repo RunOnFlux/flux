@@ -9,6 +9,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
+const fileMounts = require('../../ZelBack/src/services/appSystem/fileMounts');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -42,9 +43,9 @@ describe('volumeTopLevel tests', () => {
     await fs.rm(mount, { recursive: true, force: true });
   });
 
-  describe('fixTopLevel', () => {
+  describe('settleTopLevel', () => {
     it('makes the node\'s folders, then sets the flag', async () => {
-      await volumeTopLevel.fixTopLevel(mount);
+      await volumeTopLevel.settleTopLevel(mount);
 
       expect((await fs.readdir(mount)).sort()).to.deep.equal(['.flux-op', 'appdata', 'backup']);
       expect(commands.map(([command]) => command)).to.deep.equal(['chattr', 'mkdir', 'chattr']);
@@ -56,7 +57,7 @@ describe('volumeTopLevel tests', () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
       await fs.mkdir(path.join(mount, 'backup'));
 
-      await volumeTopLevel.fixTopLevel(mount);
+      await volumeTopLevel.settleTopLevel(mount);
 
       expect(flagCommands()).to.deep.equal([`+i ${mount}`]);
     });
@@ -64,7 +65,7 @@ describe('volumeTopLevel tests', () => {
     it('leaves what an owner put at one of the node\'s names as it is', async () => {
       await fs.symlink('/somewhere', path.join(mount, 'backup'));
 
-      await volumeTopLevel.fixTopLevel(mount);
+      await volumeTopLevel.settleTopLevel(mount);
 
       expect(await fs.readlink(path.join(mount, 'backup'))).to.equal('/somewhere');
       expect(commands.filter(([command]) => command === 'mkdir').map(([, params]) => params)).to.deep.equal([[path.join(mount, '.flux-op')]]);
@@ -75,7 +76,7 @@ describe('volumeTopLevel tests', () => {
       await fs.mkdir(path.join(mount, 'backup'));
       serviceHelper.runCommand.resolves({ error: new Error('Operation not supported'), stdout: '', stderr: '' });
 
-      await expect(volumeTopLevel.fixTopLevel(mount)).to.be.rejectedWith(`The top folder of ${path.basename(mount)} could not be fixed: Operation not supported`);
+      await expect(volumeTopLevel.settleTopLevel(mount)).to.be.rejectedWith(`The top folder of ${path.basename(mount)} could not be fixed: Operation not supported`);
     });
   });
 
@@ -192,6 +193,119 @@ describe('volumeTopLevel tests', () => {
       await expect(volumeTopLevel.whileTopLevelsFixed([mount], work)).to.be.rejectedWith('could not be fixed');
 
       sinon.assert.notCalled(work);
+    });
+
+    it('hands each volume to what runs before its fix, in its turn, able to open its top folder', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+      const seen = [];
+
+      await volumeTopLevel.whileTopLevelsFixed([mount], async () => { seen.push('work', ...flagCommands()); }, async (volume, openTop) => {
+        seen.push(`before ${volume}`, ...flagCommands());
+        await openTop();
+      });
+
+      expect(seen).to.deep.equal([`before ${mount}`, 'work', `-i ${mount}`, `+i ${mount}`]);
+    });
+
+    it('runs no work when what runs before the fix throws', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+      const work = sinon.stub().resolves();
+
+      await expect(volumeTopLevel.whileTopLevelsFixed([mount], work, async () => { throw new Error('settings.json in the volume is not a plain file'); }))
+        .to.be.rejectedWith('not a plain file');
+
+      sinon.assert.notCalled(work);
+    });
+  });
+
+  describe('withTopLevel', () => {
+    beforeEach(async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+    });
+
+    it('leaves the flag alone for work that never asks to open the top folder', async () => {
+      expect(await volumeTopLevel.withTopLevel(mount, async () => 'looked')).to.equal('looked');
+
+      expect(commands).to.deep.equal([]);
+    });
+
+    it('lifts the flag once however often the work asks, and sets it again after', async () => {
+      await volumeTopLevel.withTopLevel(mount, async (openTop) => {
+        await openTop();
+        await openTop();
+      });
+
+      expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+    });
+  });
+
+  // While a node on an earlier release can hold an app, a volume with file
+  // mounts replicates them by their names at the top.
+  describe('a volume with file mounts', () => {
+    beforeEach(async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'file-mounts'));
+    });
+
+    describe('while an earlier release can hold the app', () => {
+      beforeEach(() => sinon.stub(fileMounts, 'keptInFolder').returns(false));
+
+      it('is open at rest', async () => {
+        await volumeTopLevel.settleTopLevel(mount);
+
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`]);
+      });
+
+      it('is fixed for a start and open again once it returns, also when it throws', async () => {
+        const during = [];
+        await volumeTopLevel.whileTopLevelsFixed([mount], async () => { during.push(...flagCommands()); });
+
+        expect(during).to.deep.equal([`+i ${mount}`]);
+        expect(flagCommands()).to.deep.equal([`+i ${mount}`, `-i ${mount}`]);
+
+        commands.length = 0;
+        await expect(volumeTopLevel.whileTopLevelsFixed([mount], async () => { throw new Error('docker said no'); })).to.be.rejectedWith('docker said no');
+        expect(flagCommands()).to.deep.equal([`+i ${mount}`, `-i ${mount}`]);
+      });
+
+      it('is open again after a write of the node itself', async () => {
+        await volumeTopLevel.withTopLevelOpen(mount, async () => {});
+
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`, `-i ${mount}`]);
+      });
+    });
+
+    describe('once every holder keeps them in the folder', () => {
+      beforeEach(() => sinon.stub(fileMounts, 'keptInFolder').returns(true));
+
+      it('is fixed at rest', async () => {
+        await volumeTopLevel.settleTopLevel(mount);
+
+        expect(flagCommands()).to.deep.equal([`+i ${mount}`]);
+      });
+
+      it('stays fixed after a start', async () => {
+        await volumeTopLevel.whileTopLevelsFixed([mount], async () => {});
+
+        expect(flagCommands()).to.deep.equal([`+i ${mount}`]);
+      });
+    });
+  });
+
+  describe('a volume without file mounts, while an earlier release can hold the app', () => {
+    it('is fixed at rest and stays fixed after a start', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+      sinon.stub(fileMounts, 'keptInFolder').returns(false);
+
+      await volumeTopLevel.settleTopLevel(mount);
+      await volumeTopLevel.whileTopLevelsFixed([mount], async () => {});
+
+      expect(flagCommands()).to.deep.equal([`+i ${mount}`, `+i ${mount}`]);
     });
   });
 });

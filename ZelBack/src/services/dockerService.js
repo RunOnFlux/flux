@@ -17,6 +17,8 @@ const LogFrameDecoder = require('./utils/logFrameDecoder');
 const appSlice = require('./appLifecycle/appSlice');
 const { requirePlainMountSources } = require('./utils/plainPaths');
 const volumeTopLevel = require('./appSystem/volumeTopLevel');
+const fileMounts = require('./appSystem/fileMounts');
+const { FILE_MOUNTS_FOLDER } = require('./appSystem/volumeReservedNames');
 const { appsFolder } = require('./utils/appConstants');
 
 const globalState = require('./utils/globalState');
@@ -1463,10 +1465,11 @@ function appVolumeName(appId) {
 }
 
 /**
- * A mount of an entry at the top of an app volume, as docker is asked for it: the
- * entry as a subpath of the component's docker volume, not a bind of its path.
- * Docker opens a subpath without leaving the volume and mounts what it opened, so
- * the container gets that entry of that volume whatever its path has become. Any
+ * A mount of what a container is given from an app volume, as docker is asked for
+ * it: an entry at the volume's top, or a file in its file-mounts folder, as a
+ * subpath of the component's docker volume, not a bind of its path. Docker opens
+ * a subpath without leaving the volume and mounts what it opened, so the
+ * container gets that entry of that volume whatever its path has become. Any
  * other mount is returned as it is.
  * @param {object} mount A docker Mount object.
  * @returns {object}
@@ -1474,13 +1477,15 @@ function appVolumeName(appId) {
 function asAppVolumeMount(mount) {
   if (mount.Type !== 'bind' || typeof mount.Source !== 'string' || !mount.Source.startsWith(appsFolder)) return mount;
   const [appId, entry, ...deeper] = path.relative(appsFolder, mount.Source).split(path.sep);
-  if (!appId || !entry || deeper.length) return mount;
+  if (!appId || !entry) return mount;
+  const isFileMount = entry === FILE_MOUNTS_FOLDER && deeper.length === 1;
+  if (deeper.length && !isFileMount) return mount;
   return {
     Type: 'volume',
     Source: appVolumeName(appId),
     Target: mount.Target,
     ReadOnly: mount.ReadOnly === true,
-    VolumeOptions: { Subpath: entry },
+    VolumeOptions: { Subpath: path.join(entry, ...deeper) },
   };
 }
 
@@ -1545,7 +1550,9 @@ function hostMountsOf(containerInfo) {
  * Docker resolves a mount source when the container starts - a bind by its path,
  * a subpath inside its volume - so each source under the apps folder is looked
  * at as itself, and the top folder of its volume - where the sources are
- * entries - is fixed from before the look until the start returns.
+ * entries - is fixed from before the look until the start returns. A file mount
+ * the container binds by its name at the top is settled first, in the same turn
+ * (fileMounts): the name is the file the volume's file-mounts folder holds.
  * @param {object} containerInfo What the container's inspect returned.
  * @param {function(): Promise<void>} start The docker request that starts it.
  * @returns {Promise<void>}
@@ -1555,10 +1562,19 @@ async function startOnPlainBindSources(containerInfo, start) {
   const sources = hostMountsOf(containerInfo)
     .filter((mount) => typeof mount.Source === 'string' && mount.Source.startsWith(appsFolder))
     .map((mount) => mount.Source);
-  const volumes = sources.map((source) => path.join(appsFolder, path.relative(appsFolder, source).split(path.sep)[0]));
+  const boundAtTop = new Map();
+  const volumes = sources.map((source) => {
+    const [appId, entry, ...deeper] = path.relative(appsFolder, source).split(path.sep);
+    const volume = path.join(appsFolder, appId);
+    if (entry && !deeper.length) boundAtTop.set(volume, [...(boundAtTop.get(volume) ?? []), entry]);
+    return volume;
+  });
   await volumeTopLevel.whileTopLevelsFixed(volumes, async () => {
     await requirePlainMountSources(sources);
     await start();
+  }, async (volume, openTop) => {
+    const names = await fileMounts.fileMountsAmong(volume, boundAtTop.get(volume) ?? []);
+    await fileMounts.settle(volume, names, openTop);
   });
 }
 

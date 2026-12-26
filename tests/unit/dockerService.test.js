@@ -13,6 +13,7 @@ const fs = require('fs');
 const { PassThrough } = require('stream');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
+const fileMounts = require('../../ZelBack/src/services/appSystem/fileMounts');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const nodeSigner = require('../../ZelBack/src/services/utils/nodeSigner');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -1181,7 +1182,7 @@ describe('dockerService tests', () => {
         HostConfig: {
           Mounts: [
             { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/data', VolumeOptions: { Subpath: 'appdata' } },
-            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/etc/app.yaml', VolumeOptions: { Subpath: 'config.yaml' } },
+            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/etc/app.yaml', VolumeOptions: { Subpath: 'file-mounts/config.yaml' } },
             { Type: 'volume', Source: 'fluxvolume_fluxdb_shop', Target: '/database', VolumeOptions: { Subpath: 'appdata' } },
           ],
         },
@@ -1189,7 +1190,7 @@ describe('dockerService tests', () => {
 
       expect(mounts.map((mount) => [mount.Type, mount.Source, mount.Destination])).to.deep.equal([
         ['bind', `${apps}fluxweb_shop/appdata`, '/data'],
-        ['bind', `${apps}fluxweb_shop/config.yaml`, '/etc/app.yaml'],
+        ['bind', `${apps}fluxweb_shop/file-mounts/config.yaml`, '/etc/app.yaml'],
         ['bind', `${apps}fluxdb_shop/appdata`, '/database'],
       ]);
     });
@@ -1242,9 +1243,73 @@ describe('dockerService tests', () => {
 
         await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('is not a plain directory or file');
         sinon.assert.notCalled(dockerStub);
-        sinon.assert.calledOnceWithExactly(fixed, [dir], sinon.match.func);
+        sinon.assert.calledOnceWithExactly(fixed, [dir], sinon.match.func, sinon.match.func);
       } finally {
         fixed.restore();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('settles, before the top folder is fixed, the file mounts the container binds by their names at the top', async () => {
+      const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
+      fs.mkdirSync(apps, { recursive: true });
+      const dir = fs.mkdtempSync(`${apps}fluxlinktest-`);
+      const order = [];
+      const openTop = sinon.stub().resolves();
+      const fixed = sinon.stub(volumeTopLevel, 'whileTopLevelsFixed').callsFake(async (mounts, work, before) => {
+        await before(mounts[0], openTop);
+        order.push('fixed');
+        return work();
+      });
+      const among = sinon.stub(fileMounts, 'fileMountsAmong').resolves(['settings.json']);
+      const settle = sinon.stub(fileMounts, 'settle').callsFake(async () => { order.push('settled'); });
+      try {
+        fs.mkdirSync(path.join(dir, 'appdata'));
+        fs.mkdirSync(path.join(dir, 'file-mounts'));
+        fs.writeFileSync(path.join(dir, 'settings.json'), '');
+        fs.writeFileSync(path.join(dir, 'file-mounts', 'kept.json'), '');
+        inspectStub.resolves({
+          Mounts: [
+            { Type: 'bind', Source: path.join(dir, 'appdata'), Destination: '/data' },
+            { Type: 'bind', Source: path.join(dir, 'settings.json'), Destination: '/settings.json' },
+            { Type: 'bind', Source: path.join(dir, 'file-mounts', 'kept.json'), Destination: '/kept.json' },
+          ],
+          Config: { Labels: {} },
+        });
+        dockerStub.callsFake(async () => { order.push('started'); });
+
+        await dockerService.appDockerStart(appName);
+
+        // the entries at the volume's top, not what is deeper
+        sinon.assert.calledOnceWithExactly(among, dir, ['appdata', 'settings.json']);
+        sinon.assert.calledOnceWithExactly(settle, dir, ['settings.json'], openTop);
+        expect(order).to.deep.equal(['settled', 'fixed', 'started']);
+      } finally {
+        fixed.restore();
+        among.restore();
+        settle.restore();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('starts nothing whose file mount could not be settled', async () => {
+      const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
+      fs.mkdirSync(apps, { recursive: true });
+      const dir = fs.mkdtempSync(`${apps}fluxlinktest-`);
+      const fixed = sinon.stub(volumeTopLevel, 'whileTopLevelsFixed').callsFake(async (mounts, work, before) => {
+        await before(mounts[0], async () => {});
+        return work();
+      });
+      const settle = sinon.stub(fileMounts, 'settle').rejects(new Error('Refused: settings.json in the volume is not a plain file'));
+      try {
+        fs.writeFileSync(path.join(dir, 'settings.json'), '');
+        inspectStub.resolves({ Mounts: [{ Type: 'bind', Source: path.join(dir, 'settings.json'), Destination: '/settings.json' }], Config: { Labels: {} } });
+
+        await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('not a plain file');
+        sinon.assert.notCalled(dockerStub);
+      } finally {
+        fixed.restore();
+        settle.restore();
         fs.rmSync(dir, { recursive: true, force: true });
       }
     });
@@ -1262,7 +1327,7 @@ describe('dockerService tests', () => {
         await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('is not a plain directory or file');
         sinon.assert.notCalled(dockerStub);
         // looked at with the top folder of its volume fixed
-        sinon.assert.calledOnceWithExactly(fixed, [dir], sinon.match.func);
+        sinon.assert.calledOnceWithExactly(fixed, [dir], sinon.match.func, sinon.match.func);
       } finally {
         fixed.restore();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -2082,6 +2147,20 @@ describe('dockerService tests', () => {
       sinon.assert.calledOnce(fetch);
       expect(fetch.firstCall.args[0]).to.equal('https://storage.runonflux.io/v1/env/123');
       expect(fetch.firstCall.args[1].maxRedirects).to.equal(0);
+    });
+
+    it('mounts a file mount as its file in the file-mounts folder, a subpath of the app\'s docker volume', async () => {
+      const nodeApp = {
+        ...baseNodeApp, containerData: '/chaindata|f:settings.json:/etc/settings.json|m:mods:/mods', containerPorts: [], ports: [], version: 3,
+      };
+
+      await dockerService.appDockerCreate(nodeApp, appName, true);
+
+      const mounts = dockerStub.firstCall.args[0].HostConfig.Mounts;
+      const asked = (target) => mounts.find((mount) => mount.Target === target);
+      expect(asked('/etc/settings.json')).to.include({ Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite' });
+      expect(asked('/etc/settings.json').VolumeOptions).to.deep.equal({ Subpath: 'file-mounts/settings.json' });
+      expect(asked('/mods').VolumeOptions).to.deep.equal({ Subpath: 'mods' });
     });
 
     it('should create an app given proper parameters for specs version > 1', async () => {

@@ -20,6 +20,8 @@ describe('volumeService tests', () => {
   let mountParserStub;
   let fsStub;
   let topLevelStub;
+  let fileMountsStub;
+  let openTopStub;
   let deviceHelperStub;
   let appsRuntimeStateStub;
   let tamperStub;
@@ -60,8 +62,14 @@ describe('volumeService tests', () => {
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([]), listAllMounts: sinon.stub().resolves([]) };
     // The top folder takes its flag, and work asked for with it open is run.
     topLevelStub = {
-      fixTopLevel: sinon.stub().resolves(),
+      settleTopLevel: sinon.stub().resolves(),
       withTopLevelOpen: sinon.stub().callsFake((mount, work) => work()),
+      withTopLevel: sinon.stub().callsFake((mount, work) => work(openTopStub)),
+    };
+    openTopStub = sinon.stub().resolves();
+    fileMountsStub = {
+      settle: sinon.stub().resolves(),
+      folderRelative: (name) => `file-mounts/${name}`,
     };
     // Nothing recorded unless a test says so: that is a node that has never
     // created a volume through this code, which is every legacy install.
@@ -98,6 +106,7 @@ describe('volumeService tests', () => {
       '../appManagement/appsRuntimeState': appsRuntimeStateStub,
       '../appTamperingDetectionService': tamperStub,
       '../appSystem/volumeTopLevel': topLevelStub,
+      '../appSystem/fileMounts': fileMountsStub,
       fs: { promises: fsStub.promises },
     });
   });
@@ -2102,7 +2111,7 @@ describe('volumeService tests', () => {
       expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
       expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
 
-      sinon.assert.calledOnceWithExactly(topLevelStub.fixTopLevel, `${APPS_FOLDER}fluxapp1`);
+      sinon.assert.calledOnceWithExactly(topLevelStub.settleTopLevel, `${APPS_FOLDER}fluxapp1`);
     });
 
     it('is fixed every time this process mounts the volume', async () => {
@@ -2117,12 +2126,12 @@ describe('volumeService tests', () => {
       expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
       expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
 
-      expect(topLevelStub.fixTopLevel.callCount).to.equal(2);
+      expect(topLevelStub.settleTopLevel.callCount).to.equal(2);
     });
 
     it('a volume whose top folder cannot be fixed is not reported mounted', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
-      topLevelStub.fixTopLevel.rejects(new Error('The top folder of fluxapp1 could not be fixed: Operation not supported'));
+      topLevelStub.settleTopLevel.rejects(new Error('The top folder of fluxapp1 could not be fixed: Operation not supported'));
 
       const result = await volumeService.ensureAppVolumeMounted('app1');
 
@@ -2162,26 +2171,34 @@ describe('volumeService tests', () => {
 
       expect(mountCommands()).to.have.lengthOf(0); // nothing created
       expect(topLevelStub.withTopLevelOpen.called).to.equal(false); // and the top folder stays fixed
+      sinon.assert.notCalled(openTopStub);
     });
 
-    it('creates a missing file as root, with its mode, in the top folder opened for it (no shell, args passed as params)', async () => {
+    it('settles a file mount in its volume\'s turn, and creates no path for it itself', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
       mountParserStub.parseContainerData.returns({ allMounts: [] });
       mountParserStub.getRequiredLocalPaths.returns([
         { name: 'appdata', isFile: false },
         { name: 'config.yaml', isFile: true },
       ]);
-      missing('config.yaml');
 
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml' }, 'testapp', true, null);
 
-      const expectedPath = `${APPS_FOLDER}fluxwebserver_testapp/config.yaml`;
-      const install = callsFor('install');
-      expect(callsFor('mkdir')).to.have.lengthOf(0); // files are not mkdir'd
-      expect(install).to.have.lengthOf(1);
-      expect(install[0].args[1]).to.include({ runAsRoot: true });
-      expect(install[0].args[1].params).to.deep.equal(['-m', '777', '-T', '/dev/null', expectedPath]);
-      sinon.assert.calledOnceWithExactly(topLevelStub.withTopLevelOpen, `${APPS_FOLDER}fluxwebserver_testapp`, sinon.match.func);
+      const mount = `${APPS_FOLDER}fluxwebserver_testapp`;
+      sinon.assert.calledOnceWithExactly(topLevelStub.withTopLevel, mount, sinon.match.func);
+      sinon.assert.calledOnceWithExactly(fileMountsStub.settle, mount, ['config.yaml'], openTopStub);
+      expect(mountCommands()).to.have.lengthOf(0);
+    });
+
+    it('creates nothing for an app whose file mount could not be settled', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
+      mountParserStub.parseContainerData.returns({ allMounts: [] });
+      mountParserStub.getRequiredLocalPaths.returns([{ name: 'config.yaml', isFile: true }]);
+      fileMountsStub.settle.rejects(new Error('Refused: config.yaml in the volume is not a plain file'));
+
+      await expect(
+        volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml' }, 'testapp', true, null),
+      ).to.be.rejectedWith('not a plain file');
     });
 
     it('creates a missing directory as root, with its mode, in the top folder opened for it', async () => {
@@ -2247,9 +2264,9 @@ describe('volumeService tests', () => {
 
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|m:logs:/var/log|f:config.yaml:/etc/config.yaml|m:cache:/var/cache' }, 'testapp', true, null);
 
-      expect(mountCommands()).to.have.lengthOf(3);
+      expect(mountCommands()).to.have.lengthOf(2);
       expect(callsFor('mkdir')).to.have.lengthOf(2);
-      expect(callsFor('install')).to.have.lengthOf(1);
+      sinon.assert.calledOnceWithExactly(fileMountsStub.settle, `${APPS_FOLDER}fluxwebserver_testapp`, ['config.yaml'], openTopStub);
     });
 
     it('should construct the identifier correctly for non-component apps', async () => {

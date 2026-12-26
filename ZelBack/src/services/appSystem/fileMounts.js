@@ -1,3 +1,4 @@
+const fs = require('node:fs/promises');
 const path = require('node:path');
 const config = require('config');
 const serviceHelper = require('../serviceHelper');
@@ -6,17 +7,23 @@ const { FILE_MOUNTS_FOLDER } = require('./volumeReservedNames');
 /**
  * Where an app's file mounts are kept in its volume.
  *
- * A file mount (`f:<name>:<path>`) is one file. Every node holding the app has to
- * keep it at the same path, since that path is what syncthing replicates, so where
- * it is kept follows the network's floor and not this node's own release:
+ * A file mount (`f:<name>:<path>`) is one file with two names in the volume: the
+ * file of that name in the file-mounts folder, and the name itself at the volume
+ * root. A container created by this release mounts the folder's file; a container
+ * created to bind the root name gets the same file through it. The two names are
+ * hard links of one file whenever the node has settled them, and whatever replaces
+ * either by a rename (syncthing, a file operation) leaves them apart until the
+ * node settles them again, which it does before every start.
  *
- * - below fileMountsInFolderFrom a node on an earlier release may hold the app,
- *   and it reads the file of that name at the volume root. The root file is the
- *   mount, and the copy in the file-mounts folder is the same file under a second
- *   name;
- * - from fileMountsInFolderFrom every holder keeps it in the file-mounts folder.
- *   The folder's file is the mount, and the name at the volume root is a second
- *   name for it, there for a container created to bind that name.
+ * Which of two copies that have come apart is the mount follows the network's
+ * floor and not this node's own release, since every node holding the app has to
+ * replicate the same path:
+ *
+ * - below fileMountsInFolderFrom a node on an earlier release may hold the app.
+ *   It replicates the root name only, so both names are replicated here and the
+ *   copy syncthing changed last is the mount;
+ * - from fileMountsInFolderFrom every holder replicates the folder's file, and it
+ *   is the mount.
  */
 
 /**
@@ -37,7 +44,156 @@ function folderRelative(name) {
   return path.posix.join(FILE_MOUNTS_FOLDER, name);
 }
 
+/**
+ * What is at a path, looked at as itself.
+ * @param {string} entry
+ * @returns {Promise<import('node:fs').Stats|null>} Null when nothing is there.
+ */
+async function lookAt(entry) {
+  return fs.lstat(entry).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+}
+
+/**
+ * Whether a mounted volume has a file-mounts folder.
+ * @param {string} mount Where the volume is mounted.
+ * @returns {Promise<boolean>}
+ */
+async function hasFolder(mount) {
+  const folder = await lookAt(path.join(mount, FILE_MOUNTS_FOLDER));
+  return Boolean(folder) && folder.isDirectory();
+}
+
+/**
+ * Runs a command on the volume as root.
+ * @param {string} command
+ * @param {string[]} params
+ * @returns {Promise<void>}
+ * @throws {Error} When the command failed.
+ */
+async function asRoot(command, params) {
+  const { error } = await serviceHelper.runCommand(command, { runAsRoot: true, params, logError: false });
+  if (error) throw error;
+}
+
+/**
+ * The place of a path in syncthing's record of the changes it has seen in a
+ * folder: later changes have higher numbers. A count of this node's own, so it
+ * orders two changes whatever clock stamped the files.
+ * @param {string} folderId The synced folder, named as the volume is.
+ * @param {string} relative The path in it.
+ * @returns {Promise<number|null>} Null when syncthing does not say.
+ */
+async function sequenceOf(folderId, relative) {
+  // eslint-disable-next-line global-require
+  const syncthingService = require('../syncthingService');
+  const answer = await syncthingService.getDbFile(folderId, relative).catch(() => null);
+  const sequence = answer?.status === 'success' ? answer.data?.local?.sequence : null;
+  return Number.isInteger(sequence) && sequence > 0 ? sequence : null;
+}
+
+/**
+ * Which of a file mount's two copies, come apart, is the mount.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string} name The mount's file name.
+ * @returns {Promise<'folder'|'root'>}
+ */
+async function copyThatIsTheMount(mount, name) {
+  if (keptInFolder()) return 'folder';
+  const folderId = path.basename(mount);
+  const [atRoot, inFolder] = await Promise.all([sequenceOf(folderId, name), sequenceOf(folderId, folderRelative(name))]);
+  // A node on an earlier release reads the root name, so without syncthing's word
+  // that the folder's copy changed later, the root name stands.
+  return atRoot !== null && inFolder !== null && inFolder > atRoot ? 'folder' : 'root';
+}
+
+/**
+ * Makes one file mount's two names one plain file, creating it empty when
+ * neither is there.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string} name The mount's file name.
+ * @param {function(): Promise<void>} openTop Lets the entries of the volume's top folder change; called only when one has to.
+ * @returns {Promise<void>}
+ * @throws {Error} When either name is taken by something that is not a plain file, or the folder's place by something that is not a folder.
+ */
+async function settleOne(mount, name, openTop) {
+  const folder = path.join(mount, FILE_MOUNTS_FOLDER);
+  const atRoot = path.join(mount, name);
+  const inFolder = path.join(folder, name);
+  // The folder first: a path through a link that stands in its place is not in it.
+  const folderIs = await lookAt(folder);
+  if (folderIs && !folderIs.isDirectory()) throw new Error(`Refused: ${FILE_MOUNTS_FOLDER} in the volume is not a plain directory`);
+  const [root, kept] = await Promise.all([lookAt(atRoot), folderIs ? lookAt(inFolder) : null]);
+
+  if (root && !root.isFile()) throw new Error(`Refused: ${name} in the volume is not a plain file`);
+  if (kept && !kept.isFile()) throw new Error(`Refused: ${folderRelative(name)} in the volume is not a plain file`);
+  if (root && kept && root.ino === kept.ino && root.dev === kept.dev) return;
+
+  if (!folderIs) {
+    await openTop();
+    await asRoot('mkdir', ['-m', '777', folder]);
+  }
+  // -P: a name that has become a link since it was looked at is linked as the
+  // link it is, which the look before a start then refuses.
+  if (!root && !kept) {
+    // Open to any container user, as every path the node makes in a volume is.
+    await asRoot('install', ['-m', '777', '-T', '/dev/null', inFolder]);
+    await openTop();
+    await asRoot('ln', ['-P', '-T', inFolder, atRoot]);
+  } else if (!kept) {
+    await asRoot('ln', ['-P', '-T', atRoot, inFolder]);
+  } else if (!root || (await copyThatIsTheMount(mount, name)) === 'folder') {
+    await openTop();
+    await asRoot('ln', ['-P', '-T', '-f', inFolder, atRoot]);
+  } else {
+    await asRoot('ln', ['-P', '-T', '-f', atRoot, inFolder]);
+  }
+}
+
+/**
+ * Makes each named file mount's two names one plain file.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string[]} names The mounts' file names.
+ * @param {function(): Promise<void>} openTop Lets the entries of the volume's top folder change; called only when one has to.
+ * @returns {Promise<void>}
+ * @throws {Error} What settleOne throws.
+ */
+async function settle(mount, names, openTop) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of names) {
+    // eslint-disable-next-line no-await-in-loop
+    await settleOne(mount, name, openTop);
+  }
+}
+
+/**
+ * The entries at a volume's top that are file mounts, out of those a container
+ * binds: one the folder holds a file for, or one that is a plain file there.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string[]} entries Names at the volume's top.
+ * @returns {Promise<string[]>}
+ */
+async function fileMountsAmong(mount, entries) {
+  // Asked of the folder only when it is one: a path through a link that stands in
+  // its place is not in it. A plain file at the top is then still named, and
+  // settling it refuses what stands there.
+  const folderIsOne = await hasFolder(mount);
+  const found = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const entry of entries) {
+    // eslint-disable-next-line no-await-in-loop
+    const [root, kept] = await Promise.all([lookAt(path.join(mount, entry)), folderIsOne ? lookAt(path.join(mount, FILE_MOUNTS_FOLDER, entry)) : null]);
+    if (kept || (root && root.isFile())) found.push(entry);
+  }
+  return found;
+}
+
 module.exports = {
   keptInFolder,
   folderRelative,
+  hasFolder,
+  settle,
+  fileMountsAmong,
 };

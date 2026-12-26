@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const {
-  SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE, syncthingIgnoreLines,
+  SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE, FILE_MOUNTS_FOLDER, syncthingIgnoreLines,
 } = require('../appSystem/volumeReservedNames');
 const dbHelper = require('../dbHelper');
 const log = require('../../lib/log');
@@ -589,10 +589,20 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
   await execAsRoot('mkdir', ['-p', ...NODE_FOLDERS.map((name) => path.join(contentsDir, name))]);
   // eslint-disable-next-line no-restricted-syntax
   for (const pathInfo of requiredPaths) {
-    if (pathInfo.name !== 'appdata') {
+    if (pathInfo.isFile) {
+      // A file mount's file, in the file-mounts folder. Its name at the volume's
+      // top is made when the mount is first settled (fileMounts).
+      const folder = path.join(contentsDir, FILE_MOUNTS_FOLDER);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('mkdir', ['-p', folder]);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('touch', [path.join(folder, pathInfo.name)]);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('chmod', ['777', folder, path.join(folder, pathInfo.name)]);
+    } else if (pathInfo.name !== 'appdata') {
       const localPath = path.join(contentsDir, pathInfo.name);
       // eslint-disable-next-line no-await-in-loop
-      await execAsRoot(pathInfo.isFile ? 'touch' : 'mkdir', pathInfo.isFile ? [localPath] : ['-p', localPath]);
+      await execAsRoot('mkdir', ['-p', localPath]);
       // eslint-disable-next-line no-await-in-loop
       await execAsRoot('chmod', ['777', localPath]);
     }
