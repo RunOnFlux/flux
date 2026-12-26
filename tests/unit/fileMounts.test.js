@@ -292,6 +292,27 @@ describe('fileMounts', () => {
     });
   });
 
+  describe('holdsFileMounts and secondNames', () => {
+    it('holds none without the folder, or with it empty', async () => {
+      expect(await final().holdsFileMounts(mount)).to.equal(false);
+      expect(await final().secondNames(mount)).to.deep.equal([]);
+      await withFolder();
+      expect(await final().holdsFileMounts(mount)).to.equal(false);
+    });
+
+    it('names, of what the folder holds, the ones that are a plain file at the top too', async () => {
+      await withFolder();
+      await fs.writeFile(inFolder('settings.json'), '');
+      await fs.link(inFolder('settings.json'), atRoot('settings.json'));
+      await fs.writeFile(inFolder('unsettled.json'), '');
+      await fs.writeFile(inFolder('mods'), '');
+      await fs.mkdir(path.join(mount, 'mods'));
+
+      expect(await final().holdsFileMounts(mount)).to.equal(true);
+      expect(await final().secondNames(mount)).to.deep.equal(['settings.json']);
+    });
+  });
+
   describe('requirePlainFolderFiles', () => {
     it('passes plain files in a plain folder, and asks nothing for no names', async () => {
       await final().requirePlainFolderFiles(mount, []);

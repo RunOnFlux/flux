@@ -249,6 +249,7 @@ describe('volumeTopLevel tests', () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
       await fs.mkdir(path.join(mount, 'backup'));
       await fs.mkdir(path.join(mount, 'file-mounts'));
+      await fs.writeFile(path.join(mount, 'file-mounts', 'settings.json'), '');
     });
 
     describe('while an earlier release can hold the app', () => {

@@ -60,8 +60,9 @@ const stagingRelative = (id) => `${STAGING_ROOT}/${id}`;
 
 /**
  * The folder at the volume root that holds the app's file mounts: each `f:` mount
- * of the specification is the file of that name in it. The node makes the folder
- * and the owner's files go inside it, so no mount may take its name.
+ * of the specification is the file of that name in it, and it holds nothing
+ * else. The node makes the folder, so no mount may take its name; an owner reads
+ * and replaces the files in it.
  */
 const FILE_MOUNTS_FOLDER = 'file-mounts';
 

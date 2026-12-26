@@ -1356,6 +1356,7 @@ describe('volumeExecutor tests', () => {
       const openTop = sinon.stub().resolves();
       const turn = sinon.stub(topLevel, 'withTopLevel').callsFake((mount, work) => work(openTop));
       const follows = sinon.stub(fileMounts, 'nameFollowsFolder').resolves();
+      const isMount = sinon.stub(fileMounts, 'isMountFile').resolves(true);
       try {
         const vol = await openSession();
         const staging = await vol.resolve('.flux-op/11111111-1111-1111-1111-111111111111', { allowReserved: true });
@@ -1366,11 +1367,11 @@ describe('volumeExecutor tests', () => {
 
         turn.resetHistory();
         await volumeExecutor.run(vol, ['cp'], { publish: { staging, destination: await vol.resolve('appdata/settings.json') } });
-        await volumeExecutor.run(vol, ['cp'], { publish: { staging, destination: await vol.resolve('file-mounts/sub/settings.json') } });
         sinon.assert.notCalled(turn);
       } finally {
         turn.restore();
         follows.restore();
+        isMount.restore();
       }
     });
 

@@ -62,6 +62,7 @@ const IOUtils = require('../IOUtils');
 const log = require('../../lib/log');
 const { sanitizePath, verifyRealPathOfExistingPath, validateFilename } = require('../utils/pathSecurity');
 const { isReservedName, reachesReservedName } = require('./volumeReservedNames');
+const fileMounts = require('./fileMounts');
 const { isRequestRefusal } = require('./requestRefusal');
 const { openVolume, SPACE_HEADROOM } = require('./volumeSession');
 const { sendFile } = require('../utils/fileTransfer');
@@ -349,7 +350,9 @@ async function downloadAppsFolder(req, res) {
       // listing shows. Reserved at the root only: the same name inside a
       // subfolder is the owner's, so the filter is applied only there.
       const atRoot = path.resolve(folderpath) === path.resolve(mounts[0].mount);
-      const zip = zipFolder(folderpath, mounts[0].mount, atRoot ? (name) => !isReservedName(name.split('/')[0]) : undefined);
+      // And a file mount once, where it is kept: not again under its second name at the root.
+      const secondNames = atRoot ? new Set(await fileMounts.secondNames(mounts[0].mount)) : null;
+      const zip = zipFolder(folderpath, mounts[0].mount, atRoot ? (name) => !isReservedName(name.split('/')[0]) && !secondNames.has(name) : undefined);
       // The download name is set through content-disposition, which encodes it,
       // so a name the application chose reaches the header as ASCII. Interpolated
       // into the header directly it throws on any byte the header grammar
@@ -740,6 +743,7 @@ async function moveAppsObject(req, res) {
     const { source, destination, noReplace } = await resolveOperands(req, volume);
     await volume.refuseTopLevelRemoval(source);
     await volume.refuseTopLevelWrite(destination);
+    await volume.refuseNotPlainAsFileMount({ source, destination });
     await volume.refuseReadOnlyRemoval(source);
     await volume.refuseReadOnlyWrite(destination);
 
@@ -764,6 +768,7 @@ async function copyAppsObject(req, res) {
     const volume = await openVolume(req);
     const { source, destination, noReplace } = await resolveOperands(req, volume);
     await volume.refuseTopLevelWrite(destination);
+    await volume.refuseNotPlainAsFileMount({ source, destination });
     await volume.refuseReadOnlyWrite(destination);
 
     // The same measurement serves both the capacity check and the progress
@@ -1034,7 +1039,7 @@ async function uploadAppsFiles(req, res) {
     volume = await openVolume(req);
     // Resolved once, before anything is received, so a folder that resolves
     // outside the volume is refused while the caller can still be told.
-    const target = await volume.resolve(folder, { allowRoot: true });
+    const target = await volume.resolve(folder, { allowRoot: true, allowFileMountsFolder: true });
     // Every file lands directly inside this folder (validateFilename refuses a
     // separator), so where the folder POINTS decides for all of them.
     await volume.refuseTopLevelWrite(target);

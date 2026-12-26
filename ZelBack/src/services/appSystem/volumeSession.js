@@ -205,18 +205,23 @@ class VolumeSession {
    * host, so the string check alone is not sufficient.
    *
    * @param {string} userPath - relative to the mount root
-   * @param {{mustExist?: boolean, allowRoot?: boolean, allowReserved?: boolean}} [options]
+   * @param {{mustExist?: boolean, allowRoot?: boolean, allowReserved?: boolean, allowFileMountsFolder?: boolean}} [options]
+   *   allowFileMountsFolder for the one caller that names the file-mounts folder itself and then
+   *   resolves each entry it writes there
    * @returns {Promise<VolumePath>}
    */
   async resolve(userPath, options = {}) {
-    const { mustExist = false, allowRoot = false, allowReserved = false } = options;
+    const {
+      mustExist = false, allowRoot = false, allowReserved = false, allowFileMountsFolder = false,
+    } = options;
 
     let hostPath = sanitizePath(userPath, this.#mount);
     let relative = path.relative(this.#mount, hostPath);
 
-    // A file mount is addressed by its own name at the volume's top, and is the
-    // file of that name the volume's file-mounts folder holds.
-    if (relative !== '' && !relative.includes(path.sep) && await fileMounts.holds(this.#mount, relative)) {
+    // A file mount is the file of its name in the volume's file-mounts folder,
+    // and is addressed there or by its name alone at the volume's top.
+    const isFileMount = relative !== '' && !relative.includes(path.sep) && await fileMounts.holds(this.#mount, relative);
+    if (isFileMount) {
       hostPath = path.join(this.#mount, FILE_MOUNTS_FOLDER, relative);
       relative = path.join(FILE_MOUNTS_FOLDER, relative);
     }
@@ -280,7 +285,19 @@ class VolumeSession {
       const realStaging = path.join(realMount, STAGING_ROOT);
       const insideStaging = realParent === realStaging
         || realParent.startsWith(`${realStaging}${path.sep}`);
-      if (insideStaging || (realParent === realMount && isReservedName(path.basename(hostPath)))) {
+      // The file-mounts folder holds the specification's file mounts and nothing
+      // else, as the top folder holds its mounts: a path there is a file mount's
+      // file or it is refused, wherever the path asked for lands. The folder
+      // itself is named only by a caller that resolves each entry it writes.
+      const realFileMounts = path.join(realMount, FILE_MOUNTS_FOLDER);
+      const name = path.basename(hostPath);
+      const isTheFolder = realParent === realMount && name === FILE_MOUNTS_FOLDER;
+      const belowTheFolder = realParent.startsWith(`${realFileMounts}${path.sep}`);
+      const inTheFolder = realParent === realFileMounts;
+      const notAFileMount = belowTheFolder
+        || (isTheFolder && !allowFileMountsFolder)
+        || (inTheFolder && !isFileMount && !(await fileMounts.isMountFile(realMount, name)));
+      if (insideStaging || notAFileMount || (realParent === realMount && isReservedName(name))) {
         throw new Error(`${relative} is not an application's to write`);
       }
     }
@@ -485,6 +502,27 @@ class VolumeSession {
         const isFolder = await fs.stat(landsAt).then((stats) => stats.isDirectory(), () => false);
         if (!isFolder) throw topLevelIsFixed();
       }
+    }
+  }
+
+  /**
+   * Refuses an operation that would put something other than a plain file where
+   * a file mount's file is: a link or a folder there is one no container is
+   * started on.
+   *
+   * @param {{source: VolumePath, destination: VolumePath}} pair - the entry an operation places, and where
+   * @returns {Promise<void>}
+   * @throws {Error} When the destination is a file mount's file and the source is not a plain file.
+   */
+  async refuseNotPlainAsFileMount({ source, destination }) {
+    const [folder, name, ...deeper] = destination.relative.split(path.sep);
+    if (folder !== FILE_MOUNTS_FOLDER || !name || deeper.length) return;
+    const stats = await fs.lstat(source.hostPath);
+    if (!stats.isFile()) {
+      const error = new Error(`${name} is a file the app mounts, and only a plain file can replace it.`);
+      error.name = 'NotAPlainFile';
+      error.code = 409;
+      throw error;
     }
   }
 

@@ -282,11 +282,44 @@ async function fileMountsAmong(mount, entries) {
   return found;
 }
 
+/**
+ * The names at a volume's top that are a file mount's second name: the folder
+ * holds a file of each, and it is a plain file there. A listing of the top shows
+ * a file mount where it is kept, in its folder, and not these.
+ * @param {string} mount Where the volume is mounted.
+ * @returns {Promise<string[]>}
+ */
+async function secondNames(mount) {
+  if (!(await hasFolder(mount))) return [];
+  const entries = await fs.readdir(path.join(mount, FILE_MOUNTS_FOLDER)).catch(() => []);
+  const found = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of entries) {
+    // eslint-disable-next-line no-await-in-loop
+    const root = await lookAt(path.join(mount, name));
+    if (root && root.isFile()) found.push(name);
+  }
+  return found;
+}
+
+/**
+ * Whether a mounted volume holds file mounts: its file-mounts folder has an entry.
+ * @param {string} mount Where the volume is mounted.
+ * @returns {Promise<boolean>}
+ */
+async function holdsFileMounts(mount) {
+  if (!(await hasFolder(mount))) return false;
+  const entries = await fs.readdir(path.join(mount, FILE_MOUNTS_FOLDER)).catch(() => []);
+  return entries.length > 0;
+}
+
 module.exports = {
   keptInFolder,
   folderRelative,
   replicatedTopNames,
   hasFolder,
+  holdsFileMounts,
+  secondNames,
   settle,
   requirePlainFolderFiles,
   fileMountsAmong,

@@ -109,7 +109,7 @@ async function makeNodeFolders(mount) {
  * @returns {Promise<boolean>}
  */
 async function fixedAtRest(mount) {
-  return fileMounts.keptInFolder() || !(await fileMounts.hasFolder(mount));
+  return fileMounts.keptInFolder() || !(await fileMounts.holdsFileMounts(mount));
 }
 
 /**

@@ -122,7 +122,7 @@ async function moveUnclaimed(appSpecifications, component, identifier, mount) {
   for (const name of unclaimed) {
     try {
       // eslint-disable-next-line no-await-in-loop
-      const source = await session.resolve(name);
+      const source = await session.resolve(name, { allowFileMountsFolder: true });
       // eslint-disable-next-line no-await-in-loop
       const destination = await session.resolve(path.posix.join(UNCLAIMED_FOLDER, freeName(taken, name)));
       // eslint-disable-next-line no-await-in-loop

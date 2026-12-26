@@ -6,6 +6,7 @@ const IOUtils = require('../IOUtils');
 const log = require('../../lib/log');
 const pathSecurity = require('../utils/pathSecurity');
 const { isReservedName, reachesReservedName } = require('../appSystem/volumeReservedNames');
+const fileMounts = require('../appSystem/fileMounts');
 const { isRequestRefusal } = require('../appSystem/requestRefusal');
 const { Privilege, authOf } = require('../utils/privileges');
 
@@ -61,7 +62,10 @@ async function getAppsFolder(req, res) {
       // any endpoint, and a listing that offers them invites an operation that
       // will only be refused.
       const atRoot = opened.real === await pathSecurity.verifyRealPath(mounts[0].mount, mounts[0].mount);
-      const files = atRoot ? listed.filter((name) => !isReservedName(name)) : listed;
+      // A file mount is listed where it is kept, in the file-mounts folder, and
+      // not again under the second name it has at the root.
+      const secondNames = atRoot ? new Set(await fileMounts.secondNames(mounts[0].mount)) : null;
+      const files = atRoot ? listed.filter((name) => !isReservedName(name) && !secondNames.has(name)) : listed;
 
       const filesWithDetails = [];
       // eslint-disable-next-line no-restricted-syntax

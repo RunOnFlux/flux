@@ -645,14 +645,40 @@ describe('volumeSession tests', () => {
       it('cannot be taken away, by its name or as the folder\'s file', async () => {
         expect(await removalRefused('settings.json')).to.equal(true);
         expect(await removalRefused('file-mounts/settings.json')).to.equal(true);
-        expect(await removalRefused('file-mounts')).to.equal(true);
       });
 
-      it('leaves a file in the folder that is no mount\'s to its owner', async () => {
-        await realFs.writeFile(nodePath.join(mount, 'file-mounts', 'notes.txt'), 'mine');
+      it('is addressed in its folder as well, and nothing else there is', async () => {
+        expect((await vol.resolve('file-mounts/settings.json')).relative).to.equal('file-mounts/settings.json');
+        await expect(vol.resolve('file-mounts/notes.txt')).to.be.rejectedWith('is not an application\'s to write');
+        await realFs.writeFile(nodePath.join(mount, 'file-mounts', 'left.txt'), 'not a mount');
+        await expect(vol.resolve('file-mounts/left.txt')).to.be.rejectedWith('is not an application\'s to write');
+        await expect(vol.resolve('file-mounts/sub/settings.json')).to.be.rejectedWith('is not an application\'s to write');
+      });
 
-        expect(await removalRefused('file-mounts/notes.txt')).to.equal(false);
-        expect(await writeRefused('file-mounts/notes.txt')).to.equal(false);
+      it('has a folder that is named only by a caller that resolves each entry it writes', async () => {
+        await expect(vol.resolve('file-mounts')).to.be.rejectedWith('is not an application\'s to write');
+        expect((await vol.resolve('file-mounts', { allowFileMountsFolder: true })).relative).to.equal('file-mounts');
+      });
+
+      it('is not reached through a link that lands in its folder', async () => {
+        await realFs.symlink('../file-mounts', nodePath.join(mount, 'appdata', 'in'));
+
+        await expect(vol.resolve('appdata/in/notes.txt')).to.be.rejectedWith('is not an application\'s to write');
+      });
+
+      it('takes a plain file in its place, and neither a link nor a folder', async () => {
+        await realFs.writeFile(nodePath.join(mount, 'appdata', 'new.json'), 'new');
+        await realFs.symlink('/etc/hostname', nodePath.join(mount, 'appdata', 'linked'));
+        await realFs.mkdir(nodePath.join(mount, 'appdata', 'folder'));
+        const destination = await vol.resolve('settings.json');
+        const placing = async (relative) => vol.refuseNotPlainAsFileMount({ source: await vol.resolve(relative), destination })
+          .then(() => 'taken', (error) => `${error.code} ${error.name}`);
+
+        expect(await placing('appdata/new.json')).to.equal('taken');
+        expect(await placing('appdata/linked')).to.equal('409 NotAPlainFile');
+        expect(await placing('appdata/folder')).to.equal('409 NotAPlainFile');
+        // anywhere else a link is the owner's to place
+        await vol.refuseNotPlainAsFileMount({ source: await vol.resolve('appdata/linked'), destination: await vol.resolve('appdata/elsewhere') });
       });
 
       it('gives a name that is a folder at the top no meaning in the file-mounts folder', async () => {

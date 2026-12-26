@@ -72,6 +72,7 @@ describe('fileSystemManager tests', () => {
       refuseReadOnlyRemoval: sinon.stub().resolves(),
       refuseTopLevelWrite: sinon.stub().resolves(),
       refuseTopLevelRemoval: sinon.stub().resolves(),
+      refuseNotPlainAsFileMount: sinon.stub().resolves(),
       parent: sinon.stub().callsFake((p) => {
         const at = p.relative.lastIndexOf('/');
         return volumePath(at === -1 ? '' : p.relative.slice(0, at));
@@ -1127,6 +1128,33 @@ describe('fileSystemManager tests', () => {
 
       it(`${handler} starts nothing when it would change the top folder`, async () => {
         asked().rejects(new Error('The top level of the volume is fixed.'));
+        setUp();
+        await fileSystemManager[handler](req, res);
+        await settle();
+
+        expect(executorStub.run.called).to.equal(false);
+      });
+    });
+  });
+
+  // A move and a copy place their source where the destination is, so each asks
+  // whether that would put something other than a plain file where a file mount is.
+  describe('a file mount\'s file', () => {
+    [
+      ['moveAppsObject', () => { req.body = { source: 'mods/new.json', destination: 'settings.json', overwrite: true }; }],
+      ['copyAppsObject', () => { req.body = { source: 'mods/new.json', destination: 'settings.json', overwrite: true }; }],
+    ].forEach(([handler, setUp]) => {
+      it(`${handler} asks whether a plain file is what it places`, async () => {
+        setUp();
+        await fileSystemManager[handler](req, res);
+        await settle();
+
+        sinon.assert.calledOnce(sessionStub.refuseNotPlainAsFileMount);
+        expect(Object.keys(sessionStub.refuseNotPlainAsFileMount.firstCall.args[0]).sort()).to.deep.equal(['destination', 'source']);
+      });
+
+      it(`${handler} starts nothing when it would place a link or a folder there`, async () => {
+        sessionStub.refuseNotPlainAsFileMount.rejects(Object.assign(new Error('only a plain file can replace it'), { name: 'NotAPlainFile', code: 409 }));
         setUp();
         await fileSystemManager[handler](req, res);
         await settle();
