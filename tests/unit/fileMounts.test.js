@@ -18,7 +18,16 @@ describe('fileMounts', () => {
   let mount;
   let commands;
   let sequences;
+  let unrecorded;
+  let recordedSizes;
   let openTop;
+
+  // A time as syncthing writes it: to the nanosecond, with no fraction on a whole second.
+  const rfc3339 = (nanoseconds) => {
+    const whole = new Date(Number(nanoseconds / 1000000000n) * 1000).toISOString().slice(0, 19);
+    const fraction = nanoseconds % 1000000000n;
+    return fraction === 0n ? `${whole}Z` : `${whole}.${String(fraction).padStart(9, '0')}Z`;
+  };
 
   // mkdir -m 777 <folder>; install -m 777 -T /dev/null <file>; ln -P -T [-f] <from> <to>
   const carryOut = async (command, params) => {
@@ -47,10 +56,20 @@ describe('fileMounts', () => {
       },
     },
     '../syncthingService': {
-      // As syncthingService answers: syncthing's record of the item, or a throw.
+      // As syncthingService answers: syncthing's record of the item, or a throw. The
+      // record describes the file that is there, unless the test names the path as
+      // one whose file syncthing has yet to record.
       getDbFile: async (folder, file) => {
         if (sequences[file] === undefined) throw new Error('No such object in the index');
-        return { local: { sequence: sequences[file] }, global: {}, availability: [] };
+        const onDisk = await fs.lstat(path.join(mount, file), { bigint: true });
+        const recorded = unrecorded.includes(file) ? onDisk.mtimeNs - 1n : onDisk.mtimeNs;
+        return {
+          local: {
+            sequence: sequences[file], size: recordedSizes[file] ?? Number(onDisk.size), modified: rfc3339(recorded), deleted: false,
+          },
+          global: {},
+          availability: [],
+        };
       },
     },
   });
@@ -70,6 +89,8 @@ describe('fileMounts', () => {
     await fs.mkdir(path.join(mount, 'appdata'));
     commands = [];
     sequences = {};
+    unrecorded = [];
+    recordedSizes = {};
     openTop = sinon.stub().resolves();
   });
 
@@ -274,6 +295,57 @@ describe('fileMounts', () => {
         await bridging().settle(mount, ['settings.json'], openTop);
 
         expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      it('on a bridging node the folder\'s copy is the mount when its file is one syncthing has yet to record', async () => {
+        sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+        unrecorded = ['file-mounts/settings.json'];
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await sameFile()).to.equal(true);
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      it('on a bridging node the top-level copy is the mount when its file is one syncthing has yet to record', async () => {
+        sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+        unrecorded = ['settings.json'];
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await sameFile()).to.equal(true);
+        expect(await fs.readFile(inFolder(), 'utf8')).to.equal('at the top');
+      });
+
+      it('on a bridging node a file of another size than the one recorded, at the time recorded, is one syncthing has yet to record', async () => {
+        sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+        recordedSizes = { 'file-mounts/settings.json': 4 };
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      it('on a bridging node a file changed on a whole second is the file recorded', async () => {
+        sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+        const whole = new Date(1798000000000);
+        await fs.utimes(atRoot(), whole, whole);
+        await fs.utimes(inFolder(), whole, whole);
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      it('on a bridging node neither copy is taken while syncthing has yet to record both, and both stay as they are', async () => {
+        sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+        unrecorded = ['settings.json', 'file-mounts/settings.json'];
+
+        await expect(bridging().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('are both changing');
+
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('at the top');
+        expect(await fs.readFile(inFolder(), 'utf8')).to.equal('in the folder');
+        expect(commands).to.deep.equal([]);
       });
 
       [

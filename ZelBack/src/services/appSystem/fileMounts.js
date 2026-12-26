@@ -22,7 +22,8 @@ const { FILE_MOUNTS_FOLDER } = require('./volumeReservedNames');
  *
  * - below fileMountsInFolderFrom a node on an earlier release may hold the app.
  *   It replicates the root name only, so both names are replicated here and the
- *   copy syncthing changed last is the mount;
+ *   copy that changed last is the mount: the one whose file syncthing has yet to
+ *   record, or else the one syncthing recorded last;
  * - from fileMountsInFolderFrom every holder replicates the folder's file, and it
  *   is the mount.
  */
@@ -97,34 +98,71 @@ async function asRoot(command, params) {
 }
 
 /**
- * The place of a path in syncthing's record of the changes it has seen in a
- * folder: later changes have higher numbers. A count of this node's own, so it
- * orders two changes whatever clock stamped the files.
+ * Syncthing's record of a path in a folder: its size, its modification time, and
+ * its place in the changes syncthing has seen there (`sequence`: later changes
+ * have higher numbers). A count of this node's own, so it orders two changes
+ * whatever clock stamped the files.
  * @param {string} folderId The synced folder, named as the volume is.
  * @param {string} relative The path in it.
- * @returns {Promise<number|null>} Null when syncthing does not say.
+ * @returns {Promise<{sequence: number, size: number, modified: string, deleted: boolean}|null>} Null when syncthing does not say.
  */
-async function sequenceOf(folderId, relative) {
+async function recordOf(folderId, relative) {
   // eslint-disable-next-line global-require
   const syncthingService = require('../syncthingService');
   const record = await syncthingService.getDbFile(folderId, relative).catch(() => null);
-  const sequence = record?.local?.sequence;
-  return Number.isInteger(sequence) && sequence > 0 ? sequence : null;
+  const local = record?.local;
+  return local && Number.isInteger(local.sequence) && local.sequence > 0 ? local : null;
+}
+
+/**
+ * A time syncthing gives (RFC 3339, to the nanosecond) as nanoseconds since the
+ * epoch.
+ * @param {string} time
+ * @returns {bigint|null} Null when it is not such a time.
+ */
+function nanosecondsOf(time) {
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(time ?? '');
+  if (!parts) return null;
+  const whole = Date.parse(`${parts[1]}${parts[3]}`);
+  if (Number.isNaN(whole)) return null;
+  return BigInt(whole) * 1000000n + BigInt((parts[2] ?? '').padEnd(9, '0'));
+}
+
+/**
+ * Whether the file at a path is the one syncthing's record of the path describes:
+ * the size and the modification time it recorded. Syncthing puts a file in place
+ * before it records it, so a file its record does not describe has changed since
+ * everything syncthing has recorded.
+ * @param {string} entry The file's path.
+ * @param {{size: number, modified: string, deleted: boolean}} record From recordOf.
+ * @returns {Promise<boolean>}
+ */
+async function isTheFileRecorded(entry, record) {
+  const file = await fs.lstat(entry, { bigint: true });
+  return !record.deleted && BigInt(record.size) === file.size && nanosecondsOf(record.modified) === file.mtimeNs;
 }
 
 /**
  * Which of a file mount's two copies, come apart, is the mount.
  * @param {string} mount Where the volume is mounted.
  * @param {string} name The mount's file name.
- * @returns {Promise<'folder'|'root'>}
+ * @returns {Promise<'folder'|'root'|null>} Null when both copies have changed since syncthing recorded either, and it has yet to say which came last.
  */
 async function copyThatIsTheMount(mount, name) {
   if (keptInFolder()) return 'folder';
   const folderId = path.basename(mount);
-  const [atRoot, inFolder] = await Promise.all([sequenceOf(folderId, name), sequenceOf(folderId, folderRelative(name))]);
+  const [atRoot, inFolder] = await Promise.all([recordOf(folderId, name), recordOf(folderId, folderRelative(name))]);
   // A node on an earlier release reads the root name, so without syncthing's word
-  // that the folder's copy changed later, the root name stands.
-  return atRoot !== null && inFolder !== null && inFolder > atRoot ? 'folder' : 'root';
+  // on both copies the root name stands.
+  if (!atRoot || !inFolder) return 'root';
+  const [rootRecorded, folderRecorded] = await Promise.all([
+    isTheFileRecorded(path.join(mount, name), atRoot),
+    isTheFileRecorded(path.join(mount, FILE_MOUNTS_FOLDER, name), inFolder),
+  ]);
+  if (rootRecorded && folderRecorded) return inFolder.sequence > atRoot.sequence ? 'folder' : 'root';
+  if (rootRecorded) return 'folder';
+  if (folderRecorded) return 'root';
+  return null;
 }
 
 /**
@@ -134,7 +172,7 @@ async function copyThatIsTheMount(mount, name) {
  * @param {string} name The mount's file name.
  * @param {function(): Promise<void>} openTop Lets the entries of the volume's top folder change; called only when one has to.
  * @returns {Promise<void>}
- * @throws {Error} When either name is taken by something that is not a plain file, or the folder's place by something that is not a folder.
+ * @throws {Error} When either name is taken by something that is not a plain file, the folder's place by something that is not a folder, or both copies have changed since syncthing recorded either.
  */
 async function settleOne(mount, name, openTop) {
   const folder = path.join(mount, FILE_MOUNTS_FOLDER);
@@ -165,13 +203,16 @@ async function settleOne(mount, name, openTop) {
   } else if (!kept) {
     await asRoot('ln', ['-P', '-T', atRoot, inFolder]);
     now = 'root';
-  } else if (!root || (await copyThatIsTheMount(mount, name)) === 'folder') {
-    await openTop();
-    await asRoot('ln', ['-P', '-T', '-f', inFolder, atRoot]);
-    now = 'folder';
   } else {
-    await asRoot('ln', ['-P', '-T', '-f', atRoot, inFolder]);
-    now = 'root';
+    const theMount = root ? await copyThatIsTheMount(mount, name) : 'folder';
+    if (!theMount) throw new Error(`Refused: ${name} and ${folderRelative(name)} in the volume are both changing`);
+    if (theMount === 'folder') {
+      await openTop();
+      await asRoot('ln', ['-P', '-T', '-f', inFolder, atRoot]);
+    } else {
+      await asRoot('ln', ['-P', '-T', '-f', atRoot, inFolder]);
+    }
+    now = theMount;
   }
   // Which copy both names are now: one just made, the root name's, or the folder's.
   fluxEventBus.publish('volume:fileMountSettled', { volume: path.basename(mount), name, file: now });
