@@ -85,7 +85,7 @@
   "dependencies": {
     "@aws-sdk/client-ecr": "^3.1193.0",
     "@azure/identity": "^4.13.0",
-    "@isaacs/ttlcache": "~1.4.1",
+    "@isaacs/ttlcache": "~3.0.1",
     "@runonflux/nat-upnp": "~2.2.0",
     "apicache": "~1.6.3",
     "axios": "~1.22.0",
