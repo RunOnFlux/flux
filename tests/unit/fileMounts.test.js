@@ -47,9 +47,11 @@ describe('fileMounts', () => {
       },
     },
     '../syncthingService': {
-      getDbFile: async (folder, file) => (sequences[file] === undefined
-        ? { status: 'error', data: { message: 'no such file' } }
-        : { status: 'success', data: { local: { sequence: sequences[file] } } }),
+      // As syncthingService answers: syncthing's record of the item, or a throw.
+      getDbFile: async (folder, file) => {
+        if (sequences[file] === undefined) throw new Error('No such object in the index');
+        return { local: { sequence: sequences[file] }, global: {}, availability: [] };
+      },
     },
   });
   const bridging = () => moduleAtFloor('8.25.0');

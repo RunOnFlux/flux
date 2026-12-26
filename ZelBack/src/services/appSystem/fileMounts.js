@@ -107,8 +107,8 @@ async function asRoot(command, params) {
 async function sequenceOf(folderId, relative) {
   // eslint-disable-next-line global-require
   const syncthingService = require('../syncthingService');
-  const answer = await syncthingService.getDbFile(folderId, relative).catch(() => null);
-  const sequence = answer?.status === 'success' ? answer.data?.local?.sequence : null;
+  const record = await syncthingService.getDbFile(folderId, relative).catch(() => null);
+  const sequence = record?.local?.sequence;
   return Number.isInteger(sequence) && sequence > 0 ? sequence : null;
 }
 
