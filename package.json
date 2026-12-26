@@ -89,7 +89,7 @@
     "@runonflux/nat-upnp": "~2.2.0",
     "apicache": "~1.6.3",
     "axios": "~1.22.0",
-    "bs58check": "~3.0.1",
+    "bs58check": "~4.0.0",
     "compression": "~1.8.1",
     "config": "~3.3.12",
     "content-type": "~1.0.5",
