@@ -45,6 +45,23 @@ function folderRelative(name) {
 }
 
 /**
+ * The names at the top of a component's volume that replicate: appdata, its
+ * directory mounts, the file-mounts folder when it has file mounts, and, while a
+ * node on an earlier release can hold the app, each file mount's own name.
+ * @param {{folders: string[], files: string[]}|null} mounts From mountParser.replicatedMountsOf.
+ * @returns {string[]|null} Null when the mounts are not known.
+ */
+function replicatedTopNames(mounts) {
+  if (!mounts) return null;
+  return [
+    'appdata',
+    ...mounts.folders,
+    ...(mounts.files.length ? [FILE_MOUNTS_FOLDER] : []),
+    ...(keptInFolder() ? [] : mounts.files),
+  ];
+}
+
+/**
  * What is at a path, looked at as itself.
  * @param {string} entry
  * @returns {Promise<import('node:fs').Stats|null>} Null when nothing is there.
@@ -193,6 +210,7 @@ async function fileMountsAmong(mount, entries) {
 module.exports = {
   keptInFolder,
   folderRelative,
+  replicatedTopNames,
   hasFolder,
   settle,
   fileMountsAmong,

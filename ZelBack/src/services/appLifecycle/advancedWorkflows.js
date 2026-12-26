@@ -47,6 +47,7 @@ const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const volumeService = require('../utils/volumeService');
 const { requirePlainDirectories, requireRegularFile } = require('../utils/plainPaths');
 const { NODE_FOLDERS } = require('../appSystem/volumeTopLevel');
+const fileMounts = require('../appSystem/fileMounts');
 const volumeExecutor = require('../appSystem/volumeExecutor');
 const volumeArchive = require('../appSystem/volumeArchive');
 const { isInForce, registeredByAnotherAfterTerm } = require('../utils/appMessageChain');
@@ -618,7 +619,7 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
     // scan indexes whatever it finds: an ml: directory populated before the
     // first converge pass would be replicated once, and unwinding that costs a
     // db/revert.
-    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts));
+    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts), fileMounts.replicatedTopNames(mountParser.replicatedMountsOf(parsedMounts)));
     await fs.promises.writeFile(path.join(contentsDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
   }
   tell('Application data directories and files created');

@@ -66,14 +66,15 @@ const sameLines = (left, right) => left.length === right.length
  *
  * @param {string} folderId - the syncthing folder id (the app identifier)
  * @param {string[]} unsyncedSubdirs - volume-root names the component declared with ml:
+ * @param {string[]|null} [replicated] - the volume-root names that replicate (fileMounts.replicatedTopNames)
  */
-async function ensureStignoreCovers(folderId, unsyncedSubdirs = []) {
+async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated = null) {
   const read = await syncthingService.getFolderIgnores(folderId);
   if (read.status !== 'success') {
     log.error(`ensureStignoreCovers - could not read ignores for ${folderId}: ${read.data?.message ?? 'unknown error'}`);
     return;
   }
-  const desired = syncthingIgnoreLines(unsyncedSubdirs);
+  const desired = syncthingIgnoreLines(unsyncedSubdirs, replicated);
   const current = Array.isArray(read.data?.ignore) ? read.data.ignore : [];
   if (sameLines(desired, current)) return;
 

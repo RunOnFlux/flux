@@ -529,4 +529,37 @@ describe('mountParser tests', () => {
       expect(mountParser.anchorComponentIdentifier(null)).to.equal(null);
     });
   });
+
+  describe('what replicates at the top of a volume', () => {
+    it('names a component\'s directory mounts and file mounts, and nothing kept local or of another component', () => {
+      expect(mountParser.getReplicatedMounts('g:/save|m:mods:/mods|ml:game:/game|f:settings.json:/etc/settings.json|0:/shared|cf:0:cert.pem:/cert.pem'))
+        .to.deep.equal({ folders: ['mods'], files: ['settings.json'] });
+      expect(mountParser.getReplicatedMounts('/data')).to.deep.equal({ folders: [], files: [] });
+    });
+
+    it('answers null for a specification that cannot be read', () => {
+      expect(mountParser.getReplicatedMounts('logs:/data')).to.equal(null);
+    });
+
+    it('the ignore lines admit the names that replicate and ignore every other name at the top', () => {
+      expect(syncthingIgnoreLines(['game'], ['appdata', 'mods', 'file-mounts'])).to.deep.equal([
+        '/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game',
+        '!/appdata', '!/mods', '!/file-mounts',
+        '/*',
+      ]);
+    });
+
+    it('the ignore lines never admit a name they keep local', () => {
+      expect(syncthingIgnoreLines(['game'], ['appdata', 'game', 'backup'])).to.deep.equal([
+        '/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game', '!/appdata', '/*',
+      ]);
+    });
+
+    it('the ignore lines end at the local directories when the names are not known, or one cannot stand as a line', () => {
+      const local = ['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game'];
+      expect(syncthingIgnoreLines(['game'])).to.deep.equal(local);
+      expect(syncthingIgnoreLines(['game'], null)).to.deep.equal(local);
+      expect(syncthingIgnoreLines(['game'], ['appdata', '[a]ppdata'])).to.deep.equal(local);
+    });
+  });
 });

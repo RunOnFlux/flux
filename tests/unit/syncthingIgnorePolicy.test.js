@@ -68,6 +68,26 @@ describe('syncthingIgnorePolicy tests', () => {
       sinon.assert.calledOnceWithExactly(set, ID, ['/backup', '/lost+found', '/.flux-op', '/.flux-op-*']);
     });
 
+    it('posts the names that replicate and the line that ignores every other name at the top', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game'] }));
+      const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID, ['game'], ['appdata', 'mods', 'file-mounts']);
+
+      sinon.assert.calledOnceWithExactly(set, ID, [
+        '/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game', '!/appdata', '!/mods', '!/file-mounts', '/*',
+      ]);
+    });
+
+    it('posts nothing for a folder that already names what replicates', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: syncthingIgnoreLines([], ['appdata', 'file-mounts']) }));
+      const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID, [], ['appdata', 'file-mounts']);
+
+      sinon.assert.notCalled(set);
+    });
+
     it('seeds every line when the folder has no ignores yet', async () => {
       sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: null }));
       const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));

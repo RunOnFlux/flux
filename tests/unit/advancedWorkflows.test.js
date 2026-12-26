@@ -5236,7 +5236,7 @@ describe('advancedWorkflows tests', () => {
       expect(
         stignore.body.split('\n').filter(Boolean),
         'the seeded ignores must already carry the spec-declared directory',
-      ).to.deep.equal(['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/cache']);
+      ).to.deep.equal(['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/cache', '!/appdata', '/*']);
     });
 
     it('clears an unfinished restore of the data the new volume replaces', async () => {

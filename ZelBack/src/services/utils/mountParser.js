@@ -507,6 +507,30 @@ function unsyncedSubdirsOf(parsedMounts) {
 }
 
 /**
+ * The mounts of a component that are kept at its volume's top and replicate with
+ * it: its directory mounts, and its file mounts.
+ * @param {object} parsedMounts - Result from parseContainerData
+ * @returns {{folders: string[], files: string[]}} names, relative to the volume root
+ */
+function replicatedMountsOf(parsedMounts) {
+  const named = (type) => parsedMounts.allMounts.filter((mount) => mount.type === type).map((mount) => mount.subdir);
+  return { folders: named(MountType.DIRECTORY), files: named(MountType.FILE) };
+}
+
+/**
+ * replicatedMountsOf for a caller holding only the containerData.
+ * @param {string} containerData
+ * @returns {{folders: string[], files: string[]}|null} Null for a specification that cannot be read.
+ */
+function getReplicatedMounts(containerData) {
+  try {
+    return replicatedMountsOf(parseContainerData(containerData));
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * The same answer for a caller holding only the containerData.
  *
  * Returns [] for an unparseable spec rather than throwing: the callers are the
@@ -599,6 +623,8 @@ module.exports = {
   getRequiredLocalPaths,
   getUnsyncedSubdirs,
   unsyncedSubdirsOf,
+  replicatedMountsOf,
+  getReplicatedMounts,
   isLocalMount,
   getPrimaryFlags,
   hasFlag,

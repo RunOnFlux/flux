@@ -91,6 +91,27 @@ describe('fileMounts', () => {
     expect(final().folderRelative('enshrouded_server.json')).to.equal('file-mounts/enshrouded_server.json');
   });
 
+  describe('replicatedTopNames', () => {
+    const mounts = { folders: ['mods', 'logs'], files: ['settings.json'] };
+
+    it('names appdata, the directory mounts and the file-mounts folder once every holder keeps file mounts there', () => {
+      expect(final().replicatedTopNames(mounts)).to.deep.equal(['appdata', 'mods', 'logs', 'file-mounts']);
+    });
+
+    it('names each file mount too while a node on an earlier release can hold the app', () => {
+      expect(bridging().replicatedTopNames(mounts)).to.deep.equal(['appdata', 'mods', 'logs', 'file-mounts', 'settings.json']);
+    });
+
+    it('names no file-mounts folder for a component without file mounts', () => {
+      expect(bridging().replicatedTopNames({ folders: ['mods'], files: [] })).to.deep.equal(['appdata', 'mods']);
+      expect(final().replicatedTopNames({ folders: [], files: [] })).to.deep.equal(['appdata']);
+    });
+
+    it('answers null when the mounts are not known', () => {
+      expect(final().replicatedTopNames(null)).to.equal(null);
+    });
+  });
+
   describe('hasFolder', () => {
     it('is false on a volume without the folder, and for a link or a file of its name', async () => {
       expect(await final().hasFolder(mount)).to.equal(false);

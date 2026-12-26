@@ -528,7 +528,7 @@ describe('appInstaller tests', () => {
     it('asserts the ignore policy before the directory is created', async () => {
       const { ensureStignoreCovers, ensureMountPathsExist } = await drive('r:/data|ml:cache:/cache');
 
-      sinon.assert.calledOnceWithExactly(ensureStignoreCovers, 'fluxweb_myapp', ['cache']);
+      sinon.assert.calledOnceWithExactly(ensureStignoreCovers, 'fluxweb_myapp', ['cache'], ['appdata']);
       sinon.assert.callOrder(ensureStignoreCovers, ensureMountPathsExist);
     });
 
