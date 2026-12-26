@@ -1099,6 +1099,9 @@ async function reconcile(rawIdentifier) {
   // again where a start looks at it.
   await volumeService.settleFileMounts(spec.comp, identifier)
     .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
+  // What nothing names at the top of the volume goes into its backup folder.
+  await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
+    .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   volumeFaultNoted.delete(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);

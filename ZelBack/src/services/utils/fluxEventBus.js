@@ -60,6 +60,10 @@ const Checkpoint = Object.freeze({
   // checked that no controller opinion was written since it read the verdict.
   // Keyed by the component identifier.
   RECONCILER_BEFORE_START: 'reconciler:beforeStart',
+  // A container start has fixed the top folder of each volume the container is
+  // given from and looked at every mount source, and has not yet asked docker.
+  // Keyed by the container's name.
+  CONTAINER_START_BEFORE_DOCKER: 'containerStart:beforeDocker',
   // A reconcile pass is about to restart a component its restart was requested
   // for. Keyed by the component identifier.
   RECONCILER_BEFORE_RESTART: 'reconciler:beforeRestart',

@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const config = require('config');
 const serviceHelper = require('../serviceHelper');
+const fluxEventBus = require('../utils/fluxEventBus');
 const { FILE_MOUNTS_FOLDER } = require('./volumeReservedNames');
 
 /**
@@ -154,19 +155,26 @@ async function settleOne(mount, name, openTop) {
   }
   // -P: a name that has become a link since it was looked at is linked as the
   // link it is, which the look before a start then refuses.
+  let now;
   if (!root && !kept) {
     // Open to any container user, as every path the node makes in a volume is.
     await asRoot('install', ['-m', '777', '-T', '/dev/null', inFolder]);
     await openTop();
     await asRoot('ln', ['-P', '-T', inFolder, atRoot]);
+    now = 'made';
   } else if (!kept) {
     await asRoot('ln', ['-P', '-T', atRoot, inFolder]);
+    now = 'root';
   } else if (!root || (await copyThatIsTheMount(mount, name)) === 'folder') {
     await openTop();
     await asRoot('ln', ['-P', '-T', '-f', inFolder, atRoot]);
+    now = 'folder';
   } else {
     await asRoot('ln', ['-P', '-T', '-f', atRoot, inFolder]);
+    now = 'root';
   }
+  // Which copy both names are now: one just made, the root name's, or the folder's.
+  fluxEventBus.publish('volume:fileMountSettled', { volume: path.basename(mount), name, file: now });
 }
 
 /**
@@ -227,6 +235,7 @@ async function nameFollowsFolder(mount, name, openTop) {
   if (root.ino === kept.ino && root.dev === kept.dev) return;
   await openTop();
   await asRoot('ln', ['-P', '-T', '-f', path.join(mount, FILE_MOUNTS_FOLDER, name), path.join(mount, name)]);
+  fluxEventBus.publish('volume:fileMountSettled', { volume: path.basename(mount), name, file: 'folder' });
 }
 
 /**

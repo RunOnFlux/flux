@@ -65,6 +65,7 @@ describe('appReconciler tests', () => {
         ensureMountPathsExist: sinon.stub().resolves(),
         ensureAppVolumeMounted: sinon.stub().resolves({ mounted: true, alreadyMounted: true }),
         settleFileMounts: sinon.stub().resolves(),
+        moveUnclaimedEntries: sinon.stub().resolves([]),
         // the heal will not destroy a container whose volume it cannot verify
         verifyAppVolumeMount: sinon.stub().resolves(true),
       },
@@ -569,6 +570,17 @@ describe('appReconciler tests', () => {
 
       sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
       expect(stubs.volumeService.settleFileMounts.firstCall.args[1]).to.equal('www_App');
+    });
+
+    it('moves what nothing names at the top of a mounted volume, and carries on when it cannot', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      await appReconciler.reconcile('www_App');
+      sinon.assert.calledOnce(stubs.volumeService.moveUnclaimedEntries);
+      expect(stubs.volumeService.moveUnclaimedEntries.firstCall.args[2]).to.equal('www_App');
+
+      stubs.volumeService.moveUnclaimedEntries.rejects(new Error('No operation slot is free'));
+      await appReconciler.reconcile('www_App');
+      expect(stubs.log.warn.getCalls().some((c) => /unclaimed entries not moved/.test(c.args[0]))).to.equal(true);
     });
 
     it('carries on with a component whose file mounts could not be settled, and settles none on a volume that is not mounted', async () => {

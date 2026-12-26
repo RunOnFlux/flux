@@ -1652,6 +1652,20 @@ async function settleFileMounts(appSpecifications, identifier) {
 }
 
 /**
+ * Moves what nothing names at the top of a component's mounted volume into its
+ * backup folder (unclaimedEntries).
+ * @param {object} appSpecifications The app's specification.
+ * @param {object} component The component's specification (the app's own, for an app without components).
+ * @param {string} identifier Component identifier (comp_app) or app name.
+ * @returns {Promise<string[]>} The entries moved.
+ */
+async function moveUnclaimedEntries(appSpecifications, component, identifier) {
+  // eslint-disable-next-line global-require
+  const unclaimedEntries = require('../appSystem/unclaimedEntries');
+  return unclaimedEntries.moveUnclaimed(appSpecifications, component, identifier, path.join(appsFolder, dockerService.getAppIdentifier(identifier)));
+}
+
+/**
  * Records an image that mounted from somewhere other than where this node
  * recorded it.
  *
@@ -1772,6 +1786,7 @@ module.exports = {
   isOnReadOnlyFilesystem,
   ensureMountPathsExist,
   settleFileMounts,
+  moveUnclaimedEntries,
   isPathMounted,
   getVolumeFilePath,
   checkResize,

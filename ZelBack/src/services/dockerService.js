@@ -1571,6 +1571,7 @@ async function startOnPlainBindSources(containerInfo, start) {
   });
   await volumeTopLevel.whileTopLevelsFixed(volumes, async () => {
     await requirePlainMountSources(sources);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_START_BEFORE_DOCKER, String(containerInfo.Name ?? '').replace(/^\//, ''));
     await start();
   }, async (volume, openTop) => {
     const names = await fileMounts.fileMountsAmong(volume, boundAtTop.get(volume) ?? []);
