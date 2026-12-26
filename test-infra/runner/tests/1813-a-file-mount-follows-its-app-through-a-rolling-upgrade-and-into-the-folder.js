@@ -118,7 +118,7 @@ describe('a file mount follows its app through a rolling upgrade and into the fo
 
     // The release keeps a file mount at the volume's top, and binds it there.
     await Promise.all(HOLDERS.map(async (i) => {
-      expect(await inode(i, FILE), `node ${i}`).to.match(/regular file/);
+      expect(await inode(i, FILE), `node ${i}`).to.match(/^[0-9]+ regular( empty)? file$/);
       expect(await inode(i, `file-mounts/${FILE}`), `node ${i} has no file-mounts folder on the release`).to.equal('');
       expect(await sh(i, `docker inspect -f "{{json .HostConfig}}" ${container}`)).to.include(`${volume}/${FILE}`);
     }));

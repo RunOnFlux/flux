@@ -149,6 +149,14 @@ describe('a file mount is one file in its folder, read and replaced by its name'
         expect(await sh(node, `cat ${volume}/mods/one.txt`)).to.equal('mod');
       });
 
+      it('lists the file in its folder, and not again at the top', async function () {
+        this.timeout(60000);
+        const names = async (folder) => (await get(node, `/apps/getfolderinfo/${appName}/${appName}/${encodeURIComponent(folder)}`)).data.data.map((entry) => entry.name);
+        expect(await names('')).to.include.members(['appdata', 'mods', 'file-mounts']);
+        expect(await names('')).to.not.include(FILE);
+        expect(await names('file-mounts')).to.deep.equal([FILE]);
+      });
+
       it('serves the file by its name', async function () {
         this.timeout(60000);
         await sh(node, `printf served > ${volume}/file-mounts/${FILE}`);
@@ -193,11 +201,20 @@ describe('a file mount is one file in its folder, read and replaced by its name'
 
       it('refuses to take the file mount away, by its name or as the folder\'s file, and removes what is beside it', async function () {
         this.timeout(120000);
-        for (const path of [FILE, `file-mounts/${FILE}`, 'file-mounts']) {
+        for (const path of [FILE, `file-mounts/${FILE}`]) {
           // eslint-disable-next-line no-await-in-loop
           const removal = await get(node, `/apps/removeobject/${appName}/${appName}/${encodeURIComponent(path)}`);
           refusedAsFixed(removal, path);
         }
+        // The folder itself, and a name in it that is no file mount's, are not the owner's to write.
+        for (const route of [`removeobject/${appName}/${appName}/file-mounts`, `createfolder/${appName}/${appName}/${encodeURIComponent('file-mounts/extra')}`]) {
+          // eslint-disable-next-line no-await-in-loop
+          const answer = await get(node, `/apps/${route}`);
+          expect(answer.data?.status, `${route}: ${JSON.stringify(answer.data)}`).to.equal('error');
+        }
+        const extra = await upload(node, 'file-mounts', { 'extra.txt': 'x' });
+        expect(JSON.stringify(extra.body), 'an upload of another name into the folder').to.match(/not an application/);
+        expect(await sh(node, `ls -A ${volume}/file-mounts | tr "\\n" " "`)).to.equal(FILE);
         const rename = await get(node, `/apps/renameobject/${appName}/${appName}/${encodeURIComponent(FILE)}/elsewhere.json`);
         refusedAsFixed(rename, 'a rename of the file mount');
         expect(await inode(node, `file-mounts/${FILE}`)).to.match(/regular/);

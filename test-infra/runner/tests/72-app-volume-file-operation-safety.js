@@ -570,7 +570,12 @@ describe('app volume file operations - safety and recovery', function () {
       await waitFor(async () => !await exists(node.container, `${volume}/.flux-op/${STAGING_UUID}`), {
         timeout: 60000, interval: 2000, label: 'the sweep has run (its own staging reclaimed)',
       });
-      expect(await exists(node.container, `${volume}/.flux-op-backups/keep.txt`), 'a lookalike folder was swept').to.equal(true);
+      // Nothing names it at the top of the volume, so it is kept where such an
+      // entry is kept: where it was, until a reconcile pass moves it into the
+      // backup folder.
+      const kept = await exists(node.container, `${volume}/.flux-op-backups/keep.txt`)
+        || await exists(node.container, `${volume}/backup/unclaimed/.flux-op-backups/keep.txt`);
+      expect(kept, 'a lookalike folder was swept').to.equal(true);
     });
 
     it("leaves the application's own data alone across a restart", async function () {
@@ -598,7 +603,8 @@ describe('app volume file operations - safety and recovery', function () {
 
       expect(await exists(node.container, `${root}/photos/holiday.jpg`)).to.equal(true);
       expect(
-        await exists(node.container, `${volume}/.flux-old-${OPERATION_UUID}/keep.txt`),
+        await exists(node.container, `${volume}/.flux-old-${OPERATION_UUID}/keep.txt`)
+          || await exists(node.container, `${volume}/backup/unclaimed/.flux-old-${OPERATION_UUID}/keep.txt`),
         'the sweep acted on an artefact nothing writes any more',
       ).to.equal(true);
     });

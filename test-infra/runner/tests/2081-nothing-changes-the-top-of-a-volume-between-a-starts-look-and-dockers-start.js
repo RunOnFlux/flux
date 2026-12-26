@@ -98,7 +98,9 @@ describe('nothing changes the top of a volume between a start\'s look and docker
     const before = await atTop(name);
     const mark = subject().getLastEventId();
     await subject().holdCheckpoint(BEFORE_DOCKER, containerOf(name));
-    expect((await subject().request('GET', `/apps/apprestart/${name}`, { headers: { zelidauth: auth.zelidauth } })).status).to.equal(200);
+    // The request answers once the restart has ended, so it is awaited after the hold is released.
+    const asked = { answer: subject().request('GET', `/apps/apprestart/${name}`, { headers: { zelidauth: auth.zelidauth } }) };
+    asked.answer.catch(() => {});
     await waitFor(() => subject().getEventBuffer()
       .some((e) => e.id > mark && e.event === 'checkpoint:held' && e.data.name === BEFORE_DOCKER && e.data.key === containerOf(name)), {
       timeout: 180000, interval: 500, label: `${name}: the start has looked and not yet asked docker`,
@@ -108,6 +110,7 @@ describe('nothing changes the top of a volume between a start\'s look and docker
     } finally {
       await subject().releaseCheckpoint(BEFORE_DOCKER, containerOf(name));
     }
+    expect((await asked.answer).status, 'the restart the owner asked for').to.equal(200);
     await subject().waitForEvent(
       'reconciler:actuated', (d) => d.identifier === identifier && d.action === 'restarted', 180000, { afterId: mark },
     );

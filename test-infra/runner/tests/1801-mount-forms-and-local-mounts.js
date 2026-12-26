@@ -312,7 +312,7 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
     expect(mounts, 'r: primary mount').to.include(`volume:${volume}:appdata=>/appdata`);
     expect(mounts, 'm: mount must be on the volume').to.include(`volume:${volume}:logs=>/var/log/app`);
     expect(mounts, 'ml: mount must be on the volume, not the container layer').to.include(`volume:${volume}:cache=>/var/cache/app`);
-    expect(mounts, 'f: mount must be the file itself').to.include(`volume:${volume}:server.json=>/etc/server.json`);
+    expect(mounts, 'f: mount must be the file itself, in the volume\'s file-mounts folder').to.include(`volume:${volume}:file-mounts/server.json=>/etc/server.json`);
   });
 
   // lost+found joins the two mount forms here because it is the same question asked
