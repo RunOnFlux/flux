@@ -11,7 +11,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  volumeRoot, resetVolume, seedVolumeTree, seedSymlink,
+  volumeRoot, workRoot, inWork, resetVolume, seedVolumeTree, seedSymlink,
   isSymlink, treeOf, exists, stagingEntries,
 } from '../framework/volume-fixture.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -42,7 +42,8 @@ describe('app volume file operations - safety and recovery', function () {
 
   const ts = Date.now();
   const appName = `e2efilesafe${ts}`;
-  const root = volumeRoot(appName);
+  const volume = volumeRoot(appName);
+  const root = workRoot(appName);
 
   const post = (path, body) => node.request('POST', path, { body, headers: { zelidauth: auth.zelidauth } });
 
@@ -106,7 +107,7 @@ describe('app volume file operations - safety and recovery', function () {
 
     node = env.clients[0];
     auth = await authenticate(node.url, appOwnerKey());
-    await waitFor(async () => exists(node.container, root), {
+    await waitFor(async () => exists(node.container, volume), {
       timeout: 60000, interval: 2000, label: 'app volume mounted',
     });
   });
@@ -136,7 +137,7 @@ describe('app volume file operations - safety and recovery', function () {
       expect(shadowBytes).to.be.greaterThan(0);
 
       const { job } = await settle('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
       expect(job.status, job.error && JSON.stringify(job.error)).to.equal('Succeeded');
 
@@ -155,7 +156,7 @@ describe('app volume file operations - safety and recovery', function () {
       for (const extension of ['zip', 'tar.gz']) {
         // eslint-disable-next-line no-await-in-loop
         const { job } = await settle('/apps/compressobject', {
-          appname: appName, component: appName, source: 'photos', destination: `archive.${extension}`,
+          appname: appName, component: appName, source: inWork('photos'), destination: inWork(`archive.${extension}`),
         });
         expect(job.status, `${extension}: ${JSON.stringify(job.error)}`).to.equal('Succeeded');
 
@@ -199,7 +200,7 @@ describe('app volume file operations - safety and recovery', function () {
       for (const extension of ['zip', 'tar.gz']) {
         // eslint-disable-next-line no-await-in-loop
         const { job } = await settle('/apps/compressobject', {
-          appname: appName, component: appName, source: ['ordinary.txt', 'evil'], destination: `listed.${extension}`,
+          appname: appName, component: appName, source: [inWork('ordinary.txt'), inWork('evil')], destination: inWork(`listed.${extension}`),
         });
         expect(job.status, `${extension}: ${JSON.stringify(job.error)}`).to.equal('Succeeded');
 
@@ -228,7 +229,7 @@ describe('app volume file operations - safety and recovery', function () {
       await seedSymlink(node.container, appName, 'escape', '/etc');
 
       const { accepted } = await settle('/apps/compressobject', {
-        appname: appName, component: appName, source: ['ordinary.txt', 'escape/shadow'], destination: 'escaped.zip',
+        appname: appName, component: appName, source: [inWork('ordinary.txt'), inWork('escape/shadow')], destination: inWork('escaped.zip'),
       });
 
       expect(accepted.status).to.not.equal(202);
@@ -244,13 +245,18 @@ describe('app volume file operations - safety and recovery', function () {
         this.timeout(60000);
         // Seeded, so each refusal is the reserved-name guard rather than a
         // missing source.
-        await seedVolumeTree(node.container, appName, { 'ordinary.txt': 'plain', [reserved]: 'not the owner\'s' });
-        await seedSymlink(node.container, appName, 'here', '.');
+        await seedVolumeTree(node.container, appName, { 'ordinary.txt': 'plain' });
+        // An entry of the top folder is the node's to make: its flag is lifted for it,
+        // as FluxOS lifts it for a write of its own, and FluxOS fixes it again.
+        const seeded = await inNode(`chattr -i ${volume} && mkdir -p "$(dirname ${volume}/${reserved})" && echo "not the owner's" > ${volume}/${reserved}`);
+        expect(seeded.exitCode, `FIXTURE: ${reserved} was not made: ${seeded.output}`).to.equal(0);
+        // `ln -s ../.. here` in the work folder names the top folder by another spelling.
+        await seedSymlink(node.container, appName, 'here', '../..');
 
-        for (const spelling of [reserved, `here/${reserved}`]) {
+        for (const spelling of [reserved, `${inWork('here')}/${reserved}`]) {
           // eslint-disable-next-line no-await-in-loop
           const { accepted } = await settle('/apps/compressobject', {
-            appname: appName, component: appName, source: ['ordinary.txt', spelling], destination: 'reserved.zip',
+            appname: appName, component: appName, source: [inWork('ordinary.txt'), spelling], destination: inWork('reserved.zip'),
           });
           expect(accepted.status, spelling).to.not.equal(202);
           expect(JSON.stringify(accepted.data), spelling).to.match(/is not an application's to write/);
@@ -271,7 +277,7 @@ describe('app volume file operations - safety and recovery', function () {
       await seedSymlink(node.container, appName, 'photos/loop', '..');
 
       // The browser must LIST it, promptly, rather than walk forever.
-      const listed = await node.request('GET', `/apps/getfolderinfo/${appName}/${appName}/photos`, {
+      const listed = await node.request('GET', `/apps/getfolderinfo/${appName}/${appName}/${encodeURIComponent(inWork('photos'))}`, {
         headers: { zelidauth: auth.zelidauth },
       });
       expect(listed.status).to.equal(200);
@@ -280,7 +286,7 @@ describe('app volume file operations - safety and recovery', function () {
 
       // And a copy of the same folder completes, carrying the link as a link.
       const { job } = await settle('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
       expect(job.status, JSON.stringify(job.error)).to.equal('Succeeded');
       expect(await isSymlink(node.container, `${root}/copied/loop`)).to.equal(true);
@@ -307,7 +313,7 @@ describe('app volume file operations - safety and recovery', function () {
         .to.match(/lrwxrwxrwx.*escape/);
 
       const { job } = await settle('/apps/extractobject', {
-        appname: appName, component: appName, source: 'linky.tar.gz', destination: 'unpacked',
+        appname: appName, component: appName, source: inWork('linky.tar.gz'), destination: inWork('unpacked'),
       });
 
       expect(job.status, JSON.stringify(job.error)).to.equal('Succeeded');
@@ -349,7 +355,7 @@ describe('app volume file operations - safety and recovery', function () {
         .to.match(/^p.*pipe$/m);
 
       const { job } = await settle('/apps/extractobject', {
-        appname: appName, component: appName, source: 'piped.tar.gz', destination: 'unpacked',
+        appname: appName, component: appName, source: inWork('piped.tar.gz'), destination: inWork('unpacked'),
       });
 
       expect(job.status).to.equal('Failed');
@@ -369,7 +375,7 @@ describe('app volume file operations - safety and recovery', function () {
       await inNode(`head -c 4096 /dev/urandom > ${root}/rubbish.tar.gz`);
 
       const { job } = await settle('/apps/extractobject', {
-        appname: appName, component: appName, source: 'rubbish.tar.gz', destination: 'unpacked',
+        appname: appName, component: appName, source: inWork('rubbish.tar.gz'), destination: inWork('unpacked'),
       });
 
       expect(job.status).to.equal('Failed');
@@ -405,12 +411,12 @@ describe('app volume file operations - safety and recovery', function () {
       expect(compressed).to.be.lessThan(50 * 1024 * 1024);
 
       const { job } = await settle('/apps/extractobject', {
-        appname: appName, component: appName, source: 'bomb.tar.gz', destination: 'unpacked',
+        appname: appName, component: appName, source: inWork('bomb.tar.gz'), destination: inWork('unpacked'),
       });
 
       expect(job.status).to.equal('Failed');
       expect(await exists(node.container, `${root}/unpacked`)).to.equal(false);
-      const leftovers = await treeOf(node.container, root);
+      const leftovers = await treeOf(node.container, volume);
       expect(stagingEntries(leftovers), 'staging was not reclaimed').to.deep.equal([]);
 
       // The user is handed a reason, not a bare exit code: filling the volume,
@@ -441,7 +447,7 @@ describe('app volume file operations - safety and recovery', function () {
       expect(freeBytes).to.be.lessThan(700 * 1024 * 1024);
 
       const { accepted, job } = await settle('/apps/compressobject', {
-        appname: appName, component: appName, source: ['big/a', 'big/b'], destination: 'big.zip',
+        appname: appName, component: appName, source: [inWork('big/a'), inWork('big/b')], destination: inWork('big.zip'),
       });
 
       expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
@@ -463,13 +469,13 @@ describe('app volume file operations - safety and recovery', function () {
       expect(freeBytes).to.be.lessThan(550 * 1024 * 1024);
 
       const { accepted, job } = await settle('/apps/compressobject', {
-        appname: appName, component: appName, source: 'noise.bin', destination: 'noise.zip',
+        appname: appName, component: appName, source: inWork('noise.bin'), destination: inWork('noise.zip'),
       });
 
       expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
       expect(job.status).to.equal('Failed');
       expect(await exists(node.container, `${root}/noise.zip`)).to.equal(false);
-      const leftovers = await treeOf(node.container, root);
+      const leftovers = await treeOf(node.container, volume);
       expect(stagingEntries(leftovers), 'staging was not reclaimed').to.deep.equal([]);
       const said = JSON.stringify(job.error);
       expect(said, `only a bare exit code: ${said}`).to.not.match(/"detail":"File operation failed with exit code \d+"/);
@@ -493,14 +499,14 @@ describe('app volume file operations - safety and recovery', function () {
       expect(freeBytes).to.be.lessThan(64 * 1024 * 1024);
 
       const { accepted, job } = await settle('/apps/compressobject', {
-        appname: appName, component: appName, source: 'zeros', destination: 'zeros.tar.gz',
+        appname: appName, component: appName, source: inWork('zeros'), destination: inWork('zeros.tar.gz'),
       });
 
       expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
       expect(job.status).to.equal('Failed');
       expect(JSON.stringify(job.error)).to.include('keep free space for the application');
       expect(await exists(node.container, `${root}/zeros.tar.gz`)).to.equal(false);
-      const leftovers = await treeOf(node.container, root);
+      const leftovers = await treeOf(node.container, volume);
       expect(stagingEntries(leftovers), 'staging was not reclaimed').to.deep.equal([]);
     });
   });
@@ -516,14 +522,14 @@ describe('app volume file operations - safety and recovery', function () {
     // disposable, so the whole of recovery is: delete the staging entry.
     it('reclaims an abandoned staging directory', async function () {
       this.timeout(300000);
-      await inNode(`mkdir -p ${root}/.flux-op/${OPERATION_UUID} && echo scratch > ${root}/.flux-op/${OPERATION_UUID}/partial`);
+      await inNode(`mkdir -p ${volume}/.flux-op/${OPERATION_UUID} && echo scratch > ${volume}/.flux-op/${OPERATION_UUID}/partial`);
 
       await restartFluxosAndAwaitRecovery(node);
 
-      await waitFor(async () => !await exists(node.container, `${root}/.flux-op/${OPERATION_UUID}`), {
+      await waitFor(async () => !await exists(node.container, `${volume}/.flux-op/${OPERATION_UUID}`), {
         timeout: 60000, interval: 2000, label: 'abandoned staging reclaimed',
       });
-      expect(await exists(node.container, `${root}/.flux-op`), 'the staging directory itself was taken').to.equal(true);
+      expect(await exists(node.container, `${volume}/.flux-op`), 'the staging directory itself was taken').to.equal(true);
     });
 
     // MIGRATION. A volume that ran an operation before staging moved into its own
@@ -532,11 +538,13 @@ describe('app volume file operations - safety and recovery', function () {
     // being hidden from the owner and starts replicating to every peer.
     it('reclaims a staging directory left at the root by an earlier release', async function () {
       this.timeout(300000);
-      await inNode(`mkdir -p ${root}/.flux-op-${OPERATION_UUID} && echo scratch > ${root}/.flux-op-${OPERATION_UUID}/partial`);
+      // a volume an earlier release left: its top folder took the name
+      const left = await inNode(`chattr -i ${volume} && mkdir -p ${volume}/.flux-op-${OPERATION_UUID} && echo scratch > ${volume}/.flux-op-${OPERATION_UUID}/partial`);
+      expect(left.exitCode, `FIXTURE: ${left.output}`).to.equal(0);
 
       await restartFluxosAndAwaitRecovery(node);
 
-      await waitFor(async () => !await exists(node.container, `${root}/.flux-op-${OPERATION_UUID}`), {
+      await waitFor(async () => !await exists(node.container, `${volume}/.flux-op-${OPERATION_UUID}`), {
         timeout: 60000, interval: 2000, label: 'legacy staging reclaimed',
       });
     });
@@ -552,15 +560,22 @@ describe('app volume file operations - safety and recovery', function () {
       // only means "the sweep has not run yet". So a real staging directory is
       // planted beside the lookalike and waited on - once THAT is reclaimed the
       // sweep has demonstrably run, and the lookalike is asked about then.
-      await seedVolumeTree(node.container, appName, { '.flux-op-backups/keep.txt': 'mine' });
-      await inNode(`mkdir -p ${root}/.flux-op/${STAGING_UUID} && echo scratch > ${root}/.flux-op/${STAGING_UUID}/partial`);
+      // a folder an owner made at the top before the top folder was fixed
+      const made = await inNode(`chattr -i ${volume} && mkdir -p ${volume}/.flux-op-backups && echo mine > ${volume}/.flux-op-backups/keep.txt`);
+      expect(made.exitCode, `FIXTURE: ${made.output}`).to.equal(0);
+      await inNode(`mkdir -p ${volume}/.flux-op/${STAGING_UUID} && echo scratch > ${volume}/.flux-op/${STAGING_UUID}/partial`);
 
       await restartFluxosAndAwaitRecovery(node);
 
-      await waitFor(async () => !await exists(node.container, `${root}/.flux-op/${STAGING_UUID}`), {
+      await waitFor(async () => !await exists(node.container, `${volume}/.flux-op/${STAGING_UUID}`), {
         timeout: 60000, interval: 2000, label: 'the sweep has run (its own staging reclaimed)',
       });
-      expect(await exists(node.container, `${root}/.flux-op-backups/keep.txt`), 'a lookalike folder was swept').to.equal(true);
+      // Nothing names it at the top of the volume, so it is kept where such an
+      // entry is kept: where it was, until a reconcile pass moves it into the
+      // backup folder.
+      const kept = await exists(node.container, `${volume}/.flux-op-backups/keep.txt`)
+        || await exists(node.container, `${volume}/backup/unclaimed/.flux-op-backups/keep.txt`);
+      expect(kept, 'a lookalike folder was swept').to.equal(true);
     });
 
     it("leaves the application's own data alone across a restart", async function () {
@@ -573,21 +588,23 @@ describe('app volume file operations - safety and recovery', function () {
         'photos/holiday.jpg': 'irreplaceable',
         'notes.txt': 'mine',
       });
-      await inNode(`mkdir -p ${root}/.flux-old-${OPERATION_UUID} && echo mine > ${root}/.flux-old-${OPERATION_UUID}/keep.txt`);
+      const old = await inNode(`chattr -i ${volume} && mkdir -p ${volume}/.flux-old-${OPERATION_UUID} && echo mine > ${volume}/.flux-old-${OPERATION_UUID}/keep.txt`);
+      expect(old.exitCode, `FIXTURE: ${old.output}`).to.equal(0);
       // A real staging directory beside them, so the survival assertions below
       // are made AFTER the sweep has provably run rather than merely after the
       // node is back up - a node that mounts the volume before the sweep fires
       // would pass a premature check trivially.
-      await inNode(`mkdir -p ${root}/.flux-op/${STAGING_UUID} && echo scratch > ${root}/.flux-op/${STAGING_UUID}/partial`);
+      await inNode(`mkdir -p ${volume}/.flux-op/${STAGING_UUID} && echo scratch > ${volume}/.flux-op/${STAGING_UUID}/partial`);
 
       await restartFluxosAndAwaitRecovery(node);
-      await waitFor(async () => !await exists(node.container, `${root}/.flux-op/${STAGING_UUID}`), {
+      await waitFor(async () => !await exists(node.container, `${volume}/.flux-op/${STAGING_UUID}`), {
         timeout: 60000, interval: 2000, label: 'the sweep has run (its own staging reclaimed)',
       });
 
       expect(await exists(node.container, `${root}/photos/holiday.jpg`)).to.equal(true);
       expect(
-        await exists(node.container, `${root}/.flux-old-${OPERATION_UUID}/keep.txt`),
+        await exists(node.container, `${volume}/.flux-old-${OPERATION_UUID}/keep.txt`)
+          || await exists(node.container, `${volume}/backup/unclaimed/.flux-old-${OPERATION_UUID}/keep.txt`),
         'the sweep acted on an artefact nothing writes any more',
       ).to.equal(true);
     });

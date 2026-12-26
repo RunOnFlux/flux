@@ -173,6 +173,7 @@ describe('appUninstaller tests', () => {
       appDockerStop: sinon.stub().resolves(),
       appDockerRemove: sinon.stub().resolves(),
       appDockerForceRemove: sinon.stub().resolves(),
+      removeAppDockerVolume: sinon.stub().resolves(),
       appDockerKill: sinon.stub().resolves(),
       appDockerImageRemove: sinon.stub().resolves(),
       dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
@@ -407,6 +408,21 @@ describe('appUninstaller tests', () => {
 
       const said = (text) => (call) => String(call.args[0] && (call.args[0].status || call.args[0])).includes(text);
       expect(res.write.getCalls().some(said('unmounted'))).to.be.true;
+    });
+
+    it('removes docker\'s volume for the app volume before unmounting it, and unmounts whether or not docker let it go', async () => {
+      const res = { write: sinon.stub(), end: sinon.stub() };
+
+      await appUninstaller.hardUninstallApplication('testapp', 7777, { name: 'testapp', repotag: '/flux' }, res);
+
+      sinon.assert.calledOnceWithExactly(dockerServiceStub.removeAppDockerVolume, 7777);
+      expect(dockerServiceStub.removeAppDockerVolume.calledBefore(runCommandStub.withArgs('umount'))).to.equal(true);
+
+      dockerServiceStub.removeAppDockerVolume.rejects(new Error('volume is in use'));
+      runCommandStub.resetHistory();
+      await appUninstaller.hardUninstallApplication('testapp', 7777, { name: 'testapp', repotag: '/flux' }, res);
+
+      sinon.assert.called(runCommandStub.withArgs('umount'));
     });
 
     it('does not report a volume unmounted when the unmount failed', async () => {
@@ -1130,6 +1146,7 @@ describe('appUninstaller tests', () => {
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           appDockerForceRemove: sinon.stub().resolves(),
+          removeAppDockerVolume: sinon.stub().resolves(),
           appDockerImageRemove: sinon.stub().resolves(),
           getAppIdentifier: sinon.stub().callsFake((id) => `flux${id}`),
           getBaseAppName: sinon.stub().callsFake((id) => id),

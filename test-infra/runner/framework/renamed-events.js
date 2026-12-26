@@ -12,15 +12,8 @@ import { latestRelease, upgradesFrom } from './upgrade-base.js';
 
 const TESTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../tests');
 
-const gateEdge = (gate, open) => `${gate}:${open ? 'back' : 'lost'}`;
-
 /** @type {Array<{name: string, lastIn: string, as: function(object): string}>} */
-export const RENAMED_EVENTS = [
-  { name: 'confirmation:changed', lastIn: 'v8.26.0', as: (data) => gateEdge('confirmed', data?.confirmed === true) },
-  { name: 'messageCapability:changed', lastIn: 'v8.26.0', as: (data) => gateEdge('heard', data?.capable === true) },
-  { name: 'ownAddress:known', lastIn: 'v8.26.0', as: () => 'address:back' },
-  { name: 'ownAddress:lost', lastIn: 'v8.26.0', as: () => 'address:lost' },
-];
+export const RENAMED_EVENTS = [];
 
 const BY_NAME = new Map(RENAMED_EVENTS.map((row) => [row.name, row]));
 

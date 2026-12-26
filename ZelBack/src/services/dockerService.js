@@ -16,6 +16,9 @@ const cpuBurstHelper = require('./utils/cpuBurstHelper');
 const LogFrameDecoder = require('./utils/logFrameDecoder');
 const appSlice = require('./appLifecycle/appSlice');
 const { requirePlainMountSources } = require('./utils/plainPaths');
+const volumeTopLevel = require('./appSystem/volumeTopLevel');
+const fileMounts = require('./appSystem/fileMounts');
+const { FILE_MOUNTS_FOLDER } = require('./appSystem/volumeReservedNames');
 const { appsFolder } = require('./utils/appConstants');
 
 const globalState = require('./utils/globalState');
@@ -1222,6 +1225,12 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
     );
     log.info(`Constructed ${constructedVolumes.length} volume bind(s) for ${identifier}`);
     await requirePlainMountSources(constructedVolumes.map((volume) => volume.Source));
+    constructedVolumes = constructedVolumes.map(asAppVolumeMount);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const name of new Set(constructedVolumes.filter((volume) => volume.Type === 'volume').map((volume) => volume.Source))) {
+      // eslint-disable-next-line no-await-in-loop
+      await ensureAppDockerVolume(name);
+    }
   } catch (error) {
     log.error(`Failed to construct volumes for ${identifier}: ${error.message}`);
     throw error;
@@ -1442,20 +1451,140 @@ async function appDockerUpdateCpu(idOrName, nanoCpus) {
   }
 }
 
+// The docker volume that stands for an app component's mounted volume. Its name is
+// the prefix and the component's identifier.
+const APP_VOLUME_PREFIX = 'fluxvolume_';
+
 /**
- * Refuses to start a container whose bind mounts under the apps folder have
- * become links since it was created. Docker resolves a bind source when the
- * container starts, and the entries at the root of an app's volume are the
- * owner's to replace, so the check made at creation does not hold at start.
- * @param {object} containerInfo What the container's inspect returned.
- * @returns {Promise<void>}
- * @throws {Error} When a mount source under the apps folder is not a plain directory or file.
+ * The docker volume of the app volume mounted at a path under the apps folder.
+ * @param {string} appId The component's identifier, e.g. fluxweb_myapp.
+ * @returns {string}
  */
-async function requirePlainBindSources(containerInfo) {
-  const sources = (containerInfo.Mounts || [])
-    .filter((mount) => mount.Type === 'bind' && typeof mount.Source === 'string' && mount.Source.startsWith(appsFolder))
+function appVolumeName(appId) {
+  return `${APP_VOLUME_PREFIX}${appId}`;
+}
+
+/**
+ * A mount of what a container is given from an app volume, as docker is asked for
+ * it: an entry at the volume's top, or a file in its file-mounts folder, as a
+ * subpath of the component's docker volume, not a bind of its path. Docker opens
+ * a subpath without leaving the volume and mounts what it opened, so the
+ * container gets that entry of that volume whatever its path has become. Any
+ * other mount is returned as it is.
+ * @param {object} mount A docker Mount object.
+ * @returns {object}
+ */
+function asAppVolumeMount(mount) {
+  if (mount.Type !== 'bind' || typeof mount.Source !== 'string' || !mount.Source.startsWith(appsFolder)) return mount;
+  const [appId, entry, ...deeper] = path.relative(appsFolder, mount.Source).split(path.sep);
+  if (!appId || !entry) return mount;
+  const isFileMount = entry === FILE_MOUNTS_FOLDER && deeper.length === 1;
+  if (deeper.length && !isFileMount) return mount;
+  return {
+    Type: 'volume',
+    Source: appVolumeName(appId),
+    Target: mount.Target,
+    ReadOnly: mount.ReadOnly === true,
+    VolumeOptions: { Subpath: path.join(entry, ...deeper) },
+  };
+}
+
+/**
+ * Makes sure docker holds the volume a mount names, standing for the app volume
+ * mounted under the apps folder: the local driver, binding that path when a
+ * container that uses it starts. Docker keeps a volume it already holds whatever
+ * options it is asked for again, so one that stands for another path is replaced.
+ * @param {string} name The docker volume, from appVolumeName.
+ * @returns {Promise<void>}
+ * @throws {Error} When docker refuses, or holds the name for another path and will not let it go.
+ */
+async function ensureAppDockerVolume(name) {
+  const device = path.join(appsFolder, name.slice(APP_VOLUME_PREFIX.length));
+  const held = await docker.getVolume(name).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }).catch((error) => {
+    if (error?.statusCode === 404) return null;
+    throw error;
+  });
+  if (held) {
+    const { Driver, Options } = held;
+    if (Driver === 'local' && Options?.type === 'none' && Options?.o === 'bind' && Options?.device === device) return;
+    await docker.getVolume(name).remove({ abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+  }
+  await docker.createVolume({
+    Name: name, Driver: 'local', DriverOpts: { type: 'none', o: 'bind', device }, abortSignal: deadline(REQUEST_TIMEOUT_MS),
+  });
+}
+
+/**
+ * Removes the docker volume that stands for a component's app volume. What the app
+ * volume holds is not docker's and is not touched. One docker does not hold is
+ * already removed.
+ * @param {string} appId The component's identifier.
+ * @returns {Promise<void>}
+ */
+async function removeAppDockerVolume(appId) {
+  await docker.getVolume(appVolumeName(appId)).remove({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }).catch((error) => {
+    if (error?.statusCode !== 404) throw error;
+  });
+}
+
+/**
+ * A container's mounts as the node knows them. Docker reports a subpath of an
+ * app's docker volume as a volume under its own volume directory; here it is
+ * reported as a bind of the entry of the app volume the container was given,
+ * which is what it is to everything that measures or checks a mount.
+ * @param {object} containerInfo What the container's inspect returned.
+ * @returns {object[]}
+ */
+function hostMountsOf(containerInfo) {
+  const asked = containerInfo.HostConfig?.Mounts || [];
+  return (containerInfo.Mounts || []).map((mount) => {
+    if (mount.Type !== 'volume' || typeof mount.Name !== 'string' || !mount.Name.startsWith(APP_VOLUME_PREFIX)) return mount;
+    const subpath = asked.find((one) => one.Type === 'volume' && one.Source === mount.Name && one.Target === mount.Destination)?.VolumeOptions?.Subpath;
+    if (!subpath) return mount;
+    return { ...mount, Type: 'bind', Source: path.join(appsFolder, mount.Name.slice(APP_VOLUME_PREFIX.length), subpath) };
+  });
+}
+
+/**
+ * Runs a start of a container on mount sources that are what they appear to be.
+ * Docker resolves a mount source when the container starts - a bind by its path,
+ * a subpath inside its volume - so each source under the apps folder is looked
+ * at as itself, and the top folder of its volume - where the sources are
+ * entries - is fixed from before the look until the start returns. A file mount
+ * the container binds by its name at the top is settled first, in the same turn
+ * (fileMounts): the name is the file the volume's file-mounts folder holds. One
+ * it mounts from the folder is a plain file in a plain folder.
+ * @param {object} containerInfo What the container's inspect returned.
+ * @param {function(): Promise<void>} start The docker request that starts it.
+ * @returns {Promise<void>}
+ * @throws {Error} When a source is not a plain directory or file, or a top folder could not be fixed.
+ */
+async function startOnPlainBindSources(containerInfo, start) {
+  const sources = hostMountsOf(containerInfo)
+    .filter((mount) => typeof mount.Source === 'string' && mount.Source.startsWith(appsFolder))
     .map((mount) => mount.Source);
-  await requirePlainMountSources(sources);
+  const boundAtTop = new Map();
+  const mountedFromFolder = new Map();
+  const volumes = sources.map((source) => {
+    const [appId, entry, ...deeper] = path.relative(appsFolder, source).split(path.sep);
+    const volume = path.join(appsFolder, appId);
+    if (entry && !deeper.length) boundAtTop.set(volume, [...(boundAtTop.get(volume) ?? []), entry]);
+    if (entry === FILE_MOUNTS_FOLDER && deeper.length === 1) mountedFromFolder.set(volume, [...(mountedFromFolder.get(volume) ?? []), deeper[0]]);
+    return volume;
+  });
+  await volumeTopLevel.whileTopLevelsFixed(volumes, async () => {
+    await requirePlainMountSources(sources);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const [volume, names] of mountedFromFolder) {
+      // eslint-disable-next-line no-await-in-loop
+      await fileMounts.requirePlainFolderFiles(volume, names);
+    }
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_START_BEFORE_DOCKER, String(containerInfo.Name ?? '').replace(/^\//, ''));
+    await start();
+  }, async (volume, openTop) => {
+    const names = await fileMounts.fileMountsAmong(volume, boundAtTop.get(volume) ?? []);
+    await fileMounts.settle(volume, names, openTop);
+  });
 }
 
 /**
@@ -1470,10 +1599,10 @@ async function appDockerStart(idOrName) {
     // container ID or name
     const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
-    await requirePlainBindSources(await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }));
+    const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }); // may throw
+    await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) })); // may throw
 
     // Apply CFS burst after start — cgroup paths only exist once the container
     // is running. Eligibility was decided at appDockerCreate time and stamped
@@ -1553,11 +1682,10 @@ async function appDockerRestart(idOrName) {
 
   // Check if container is running
   const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-  await requirePlainBindSources(containerInfo);
   if (!containerInfo.State.Running) {
     // If stopped, start it instead of restarting
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
     return `Flux App ${idOrName} was stopped, successfully started.`;
   }
 
@@ -1565,7 +1693,7 @@ async function appDockerRestart(idOrName) {
   globalState.stoppingContainers.add(dockerName);
   try {
     // a restart is a stop at docker's own deadline, then a start
-    await dockerContainer.restart({ abortSignal: deadline(stopBudgetMs() + REQUEST_TIMEOUT_MS) });
+    await startOnPlainBindSources(containerInfo, () => dockerContainer.restart({ abortSignal: deadline(stopBudgetMs() + REQUEST_TIMEOUT_MS) }));
   } finally {
     globalState.stoppingContainers.delete(dockerName);
   }
@@ -2506,6 +2634,8 @@ module.exports = {
   getDockerContainer,
   getDockerContainerByIdOrName,
   isContainerNotFound,
+  hostMountsOf,
+  removeAppDockerVolume,
   getDockerContainerOnly,
   getFluxDockerNetworkSubnets,
   getFreeFluxAppNetworkOctet,

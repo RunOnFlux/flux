@@ -229,6 +229,10 @@ export function nodeClient(nodeNum) {
         'explorer:ready',
         'explorer:appPayment',
         'explorer:bootstrapped',
+        // a file mount's two names made one file, and which copy they now are
+        'volume:fileMountSettled',
+        // entries nothing names moved from the top of a volume into its backup folder
+        'volume:unclaimedMoved',
         'volume:resized',
         'volume:resizeFailed',
         'explorer:bootstrapFailed',

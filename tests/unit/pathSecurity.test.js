@@ -6,6 +6,7 @@ const { expect } = chai;
 const path = require('path');
 const fs = require('fs').promises;
 const os = require('os');
+const sinon = require('sinon');
 const {
   sanitizePath,
   validateFilename,
@@ -16,6 +17,7 @@ const {
   realLandingPath,
   rejectBackslashes,
   openNoFollow,
+  openDirectoryIn,
 } = require('../../ZelBack/src/services/utils/pathSecurity');
 
 describe('pathSecurity', () => {
@@ -461,6 +463,93 @@ describe('pathSecurity', () => {
           // ignore cleanup failures
         }
       }
+    });
+  });
+
+  describe('openDirectoryIn', () => {
+    let base;
+    let outside;
+
+    beforeEach(async () => {
+      base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pathsec-dir-')));
+      outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pathsec-dir-outside-')));
+      await fs.mkdir(path.join(base, 'folder'));
+      await fs.writeFile(path.join(base, 'folder', 'own.txt'), 'own');
+      await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+    });
+
+    afterEach(async () => {
+      await fs.rm(base, { recursive: true, force: true });
+      await fs.rm(outside, { recursive: true, force: true });
+    });
+
+    it('opens a folder inside the directory, and the directory itself, and says where each really is', async () => {
+      const folder = await openDirectoryIn(path.join(base, 'folder'), base);
+      const whole = await openDirectoryIn(base, base);
+      try {
+        expect(folder.real).to.equal(path.join(base, 'folder'));
+        expect(whole.real).to.equal(base);
+        expect(await fs.readdir(folder.entries)).to.deep.equal(['own.txt']);
+      } finally {
+        await folder.handle.close();
+        await whole.handle.close();
+      }
+    });
+
+    it('refuses a folder that really lies outside the directory it must be inside', async () => {
+      await fs.symlink(outside, path.join(base, 'out'));
+
+      await expect(openDirectoryIn(path.join(base, 'out'), base)).to.be.rejectedWith('access outside allowed directory denied');
+    });
+
+    it('follows a link that stays inside, and refuses one when told not to follow', async () => {
+      await fs.symlink('folder', path.join(base, 'alias'));
+
+      const followed = await openDirectoryIn(path.join(base, 'alias'), base);
+      try {
+        expect(followed.real).to.equal(path.join(base, 'folder'));
+      } finally {
+        await followed.handle.close();
+      }
+      await expect(openDirectoryIn(path.join(base, 'alias'), base, { follow: false })).to.be.rejected;
+    });
+
+    it('refuses what is not a directory', async () => {
+      await expect(openDirectoryIn(path.join(base, 'folder', 'own.txt'), base)).to.be.rejectedWith(/ENOTDIR/);
+    });
+
+    it('goes on naming the folder that was opened after its path is given to a link elsewhere', async () => {
+      const opened = await openDirectoryIn(path.join(base, 'folder'), base);
+      try {
+        await fs.rename(path.join(base, 'folder'), path.join(base, 'moved'));
+        await fs.symlink(outside, path.join(base, 'folder'));
+
+        expect(await fs.readdir(opened.entries)).to.deep.equal(['own.txt']);
+        expect((await fs.lstat(`${opened.entries}/own.txt`)).size).to.equal(3);
+        await fs.unlink(`${opened.entries}/own.txt`);
+
+        expect(await fs.readdir(path.join(base, 'moved'))).to.deep.equal([]);
+        expect(await fs.readdir(outside)).to.deep.equal(['secret.txt']);
+      } finally {
+        await opened.handle.close();
+      }
+    });
+
+    it('closes what it opened when it refuses', async () => {
+      await fs.symlink(outside, path.join(base, 'out'));
+      const opens = [];
+      const open = fs.open.bind(fs);
+      sinon.stub(fs, 'open').callsFake(async (...args) => {
+        const handle = await open(...args);
+        opens.push(handle);
+        return handle;
+      });
+      try {
+        await openDirectoryIn(path.join(base, 'out'), base).catch(() => {});
+      } finally {
+        sinon.restore();
+      }
+      expect(opens.map((handle) => handle.fd)).to.deep.equal([-1]);
     });
   });
 

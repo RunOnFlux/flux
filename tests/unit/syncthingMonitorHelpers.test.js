@@ -8,6 +8,7 @@ const fsp = require('node:fs/promises');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const volumeService = require('../../ZelBack/src/services/utils/volumeService');
 const helpers = require('../../ZelBack/src/services/appMonitoring/syncthingMonitorHelpers');
+const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 
@@ -699,6 +700,11 @@ describe('syncthingMonitorHelpers tests', () => {
   });
 
   describe('ensureStfolderExists', () => {
+    beforeEach(() => {
+      // work asked for with a volume's top folder open is run
+      sandbox.stub(volumeTopLevel, 'withTopLevelOpen').callsFake((mount, work) => work());
+    });
+
     it('refuses to create the marker on an unmounted dir (the rootfs-leak regression)', async () => {
       // a .stfolder created on the bare mountpoint re-arms syncthing onto the
       // host filesystem and defeats syncthing's own missing-marker guard
@@ -720,6 +726,7 @@ describe('syncthingMonitorHelpers tests', () => {
 
       expect(result).to.be.true;
       sinon.assert.calledWith(runCommand, 'mkdir', sinon.match({ runAsRoot: true, params: ['-p', '/apps/fluxcomp_app/.stfolder'] }));
+      sinon.assert.calledOnceWithExactly(volumeTopLevel.withTopLevelOpen, '/apps/fluxcomp_app', sinon.match.func);
     });
 
     it('does not recreate an existing marker (creation is one-time setup, not a per-pass ritual)', async () => {

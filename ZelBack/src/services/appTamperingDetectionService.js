@@ -105,6 +105,8 @@ const VOLUME_FAULT_EVENTS = {
   // A filesystem a shrink in place left part shrunk, when a FluxOS restart cut it short, that
   // e2fsck does not repair.
   volume_check_failed: 'volume_host_fault',
+  // The filesystem did not take the flag that fixes the volume's top folder.
+  top_folder_not_fixed: 'volume_host_fault',
   // FluxOS deleted the image itself, in a teardown a restart cut short, or owes
   // the component a volume it has not finished making: no fault.
   volume_removed_by_fluxos: null,

@@ -35,6 +35,7 @@ const {
   folderNeedsUpdate,
 } = require('./syncthingMonitorHelpers');
 const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
+const fileMounts = require('../appSystem/fileMounts');
 const volumeService = require('../utils/volumeService');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const appReconciler = require('./appReconciler');
@@ -349,7 +350,7 @@ async function processContainerData(params) {
   // the one pass where a fresh install is not yet configured. A converged
   // folder posts nothing and triggers no rescan.
   if (syncFolder) {
-    await ensureStignoreCovers(id, mountParser.getUnsyncedSubdirs(containerData));
+    await ensureStignoreCovers(id, mountParser.getUnsyncedSubdirs(containerData), fileMounts.replicatedTopNames(mountParser.getReplicatedMounts(containerData)));
   }
 
   // Get and process app locations

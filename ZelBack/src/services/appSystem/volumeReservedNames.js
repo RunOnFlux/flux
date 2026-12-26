@@ -59,6 +59,14 @@ const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const stagingRelative = (id) => `${STAGING_ROOT}/${id}`;
 
 /**
+ * The folder at the volume root that holds the app's file mounts: each `f:` mount
+ * of the specification is the file of that name in it, and it holds nothing
+ * else. The node makes the folder, so no mount may take its name; an owner reads
+ * and replaces the files in it.
+ */
+const FILE_MOUNTS_FOLDER = 'file-mounts';
+
+/**
  * MIGRATION, and it comes out one release after the one that introduces
  * STAGING_ROOT.
  *
@@ -128,23 +136,35 @@ const SYNCTHING_IGNORE_FILE = '.stignore';
 const SYNCTHING_IGNORE_LINES = ['/backup', '/lost+found', `/${STAGING_ROOT}`, `/${LEGACY_STAGING_PREFIX}*`];
 
 /**
- * The full leading ignore block for one component: the lines FluxOS asserts on every
- * folder, followed by the ones its spec asks for.
+ * The ignore lines of one component's folder: the lines FluxOS asserts on every
+ * folder, the ones its spec asks for, and then the names at the volume's top that
+ * replicate, with every other name there ignored.
  *
  * A component declares a directory unsynced with `ml:` and this turns those names into
- * anchored patterns. They join the leading block rather than the owner's own list
- * because they are equally non-overridable: an `!` above one would replicate the very
- * directory the spec asked to keep local, on a volume the owner shares with nobody.
+ * anchored patterns. They lead because they are non-overridable: an `!` above one
+ * would replicate the very directory the spec asked to keep local.
+ *
+ * The top of a volume holds what the specification names and what the node keeps
+ * there, so what replicates from it is named: `!/<name>` for each, then `/*`. An
+ * entry of any other name is neither sent nor taken, whichever holder has it.
+ * Without the names (a specification that could not be read, a name that cannot
+ * stand as a line) the block ends at the unsynced directories and every other name
+ * replicates.
  *
  * Derived from the spec, never from disk, so every node computes the same block for
  * the same app and no node's ignores depend on what it happens to be holding.
  *
  * @param {string[]} unsyncedSubdirs - volume-root names from mountParser.getUnsyncedSubdirs
- * @returns {string[]} the patterns that must lead this folder's .stignore, in order
+ * @param {string[]|null} [replicated] - the volume-root names that replicate (fileMounts.replicatedTopNames)
+ * @returns {string[]} this folder's .stignore, in order
  */
-function syncthingIgnoreLines(unsyncedSubdirs = []) {
+function syncthingIgnoreLines(unsyncedSubdirs = [], replicated = null) {
   const declared = unsyncedSubdirs.map((name) => `/${name}`);
-  return [...SYNCTHING_IGNORE_LINES, ...declared.filter((line) => !SYNCTHING_IGNORE_LINES.includes(line))];
+  const kept = [...SYNCTHING_IGNORE_LINES, ...declared.filter((line) => !SYNCTHING_IGNORE_LINES.includes(line))];
+  // isLiteralIgnoreName is defined below; a name that is not one cannot be admitted by a line.
+  // eslint-disable-next-line no-use-before-define
+  if (!Array.isArray(replicated) || !replicated.every(isLiteralIgnoreName)) return kept;
+  return [...kept, ...replicated.filter((name) => !kept.includes(`/${name}`)).map((name) => `!/${name}`), '/*'];
 }
 
 /**
@@ -275,6 +295,7 @@ async function reachesReservedName(realPath, mountPath) {
 
 module.exports = {
   STAGING_ROOT,
+  FILE_MOUNTS_FOLDER,
   LEGACY_STAGING_PREFIX,
   OPERATION_ID,
   stagingRelative,

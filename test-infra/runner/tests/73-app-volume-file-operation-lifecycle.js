@@ -11,7 +11,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  volumeRoot, resetVolume, seedVolumeTree, seedLargeFile, treeOf, exists, stagingEntries,
+  volumeRoot, workRoot, inWork, resetVolume, seedVolumeTree, seedLargeFile, treeOf, exists, stagingEntries,
 } from '../framework/volume-fixture.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -34,7 +34,8 @@ describe('app volume file operations - lifecycle', function () {
 
   const ts = Date.now();
   const appName = `e2efilelife${ts}`;
-  const root = volumeRoot(appName);
+  const volume = volumeRoot(appName);
+  const root = workRoot(appName);
 
   const post = (path, body) => node.request('POST', path, { body, headers: { zelidauth: auth.zelidauth } });
 
@@ -102,7 +103,7 @@ describe('app volume file operations - lifecycle', function () {
 
     node = env.clients[0];
     auth = await authenticate(node.url, appOwnerKey());
-    await waitFor(async () => exists(node.container, root), {
+    await waitFor(async () => exists(node.container, volume), {
       timeout: 60000, interval: 2000, label: 'app volume mounted',
     });
   });
@@ -126,7 +127,7 @@ describe('app volume file operations - lifecycle', function () {
       expect(await imageHeld(), 'FIXTURE: the image is still held').to.equal(false);
 
       const accepted = await post('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
       expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
       const job = await waitForOperation(node, accepted.data.data.jobId, auth.zelidauth, { timeout: 240000 });
@@ -143,7 +144,7 @@ describe('app volume file operations - lifecycle', function () {
       expect(await imageHeld(), 'a plain prune removed the pinned image').to.equal(true);
 
       const accepted = await post('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
       expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
       const job = await waitForOperation(node, accepted.data.data.jobId, auth.zelidauth, { timeout: 240000 });
@@ -162,12 +163,12 @@ describe('app volume file operations - lifecycle', function () {
       await seedLargeFile(node.container, appName, 'bulk.bin', 256);
 
       const first = await post('/apps/copyobject', {
-        appname: appName, component: appName, source: 'bulk.bin', destination: 'bulk-one.bin',
+        appname: appName, component: appName, source: inWork('bulk.bin'), destination: inWork('bulk-one.bin'),
       });
       expect(first.status, JSON.stringify(first.data)).to.equal(202);
 
       const second = await post('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
 
       expect(second.status, `expected a refusal, got ${JSON.stringify(second.data)}`).to.equal(503);
@@ -190,7 +191,7 @@ describe('app volume file operations - lifecycle', function () {
       // fraction of that, which leaves a window wide enough that the cancel is
       // the thing being tested rather than the scheduler.
       const accepted = await post('/apps/compressobject', {
-        appname: appName, component: appName, source: 'bulk.bin', destination: 'bulk.tar.gz',
+        appname: appName, component: appName, source: inWork('bulk.bin'), destination: inWork('bulk.tar.gz'),
       });
       expect(accepted.status, JSON.stringify(accepted.data)).to.equal(202);
       const { jobId } = accepted.data.data;
@@ -198,7 +199,7 @@ describe('app volume file operations - lifecycle', function () {
       // Wait until the container is actually running, so this cancels work in
       // flight rather than racing the setup.
       await waitFor(async () => {
-        const staging = await treeOf(node.container, root);
+        const staging = await treeOf(node.container, volume);
         return stagingEntries(staging).length > 0;
       }, { timeout: 60000, interval: 500, label: 'staging directory created' });
 
@@ -217,7 +218,7 @@ describe('app volume file operations - lifecycle', function () {
       // SIGKILL, which reaches neither and leaves the space spent until the
       // next boot sweep.
       await waitFor(async () => {
-        const leftovers = await treeOf(node.container, root);
+        const leftovers = await treeOf(node.container, volume);
         return stagingEntries(leftovers).length === 0;
       }, { timeout: 60000, interval: 1000, label: 'staging reclaimed after cancel' });
     });

@@ -47,7 +47,7 @@ import { PON_SPEED_MULTIPLIER } from '../framework/coupled-knobs.js';
 import { loadMessageSlice } from '../framework/message-slice.js';
 import { dbClient } from '../framework/db-client.js';
 import {
-  seedVolumeTree, volumeRoot, contentOf, exists,
+  seedVolumeTree, volumeRoot, workRoot, contentOf, exists,
 } from '../framework/volume-fixture.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -83,7 +83,7 @@ describe('a name past its installed term is kept for a buyer and removed for a n
   const stamp = Date.now();
   const soldName = `e2eSoldPast${stamp}`;
   const takenName = `e2eTakenPast${stamp}`;
-  const aliceFile = 'appdata/alice.txt';
+  const aliceFile = 'alice.txt';
 
   const appSpec = (name, ownerKey, expire) => buildAppSpec({
     name,
@@ -134,7 +134,7 @@ describe('a name past its installed term is kept for a buyer and removed for a n
     const res = await holder.installedApps();
     return (res.data ?? []).find((app) => app.name === name) ?? null;
   };
-  const aliceFilePath = (name) => `${volumeRoot(name)}/${aliceFile}`;
+  const aliceFilePath = (name) => `${workRoot(name)}/${aliceFile}`;
   const installWithAlicesFile = async (holder, name) => {
     const auth = await authenticate(holder.url, fluxTeamKey());
     const mark = holder.getLastEventId();

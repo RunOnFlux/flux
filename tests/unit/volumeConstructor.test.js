@@ -92,6 +92,35 @@ describe('volumeConstructor — real-world containerData catalog', () => {
     });
   });
 
+  describe('file mounts (constructVolumes)', () => {
+    it('mounts a file mount from the volume\'s file-mounts folder, and a folder mount from the volume\'s top', () => {
+      const parsed = mountParser.parseContainerData('g:/save|f:settings.json:/etc/settings.json|m:mods:/mods');
+
+      const volumes = volumeConstructor.constructVolumes(parsed, 'game_app', 'app', null, null);
+
+      const sourceOf = (target) => volumes.find((v) => v.Target === target).Source;
+      expect(sourceOf('/etc/settings.json')).to.match(/\/fluxgame_app\/file-mounts\/settings\.json$/);
+      expect(sourceOf('/mods')).to.match(/\/fluxgame_app\/mods$/);
+      expect(sourceOf('/save')).to.match(/\/fluxgame_app\/appdata$/);
+    });
+
+    it('mounts another component\'s file mount from that component\'s file-mounts folder', () => {
+      const fullAppSpecs = {
+        version: 4,
+        name: 'app',
+        compose: [
+          { name: 'c0', containerData: '/data|f:cert.pem:/etc/cert.pem' },
+          { name: 'c1', containerData: '/own|cf:0:cert.pem:/etc/ssl/cert.pem' },
+        ],
+      };
+      const parsed = mountParser.parseContainerData('/own|cf:0:cert.pem:/etc/ssl/cert.pem');
+
+      const volumes = volumeConstructor.constructVolumes(parsed, 'c1_app', 'app', fullAppSpecs, fullAppSpecs.compose[1]);
+
+      expect(volumes.find((v) => v.Target === '/etc/ssl/cert.pem').Source).to.match(/\/fluxc0_app\/file-mounts\/cert\.pem$/);
+    });
+  });
+
   describe('component index-ref validation (constructVolumes)', () => {
     it('resolves a valid lower-index reference (component 1 -> 0)', () => {
       const fullAppSpecs = {

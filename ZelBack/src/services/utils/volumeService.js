@@ -7,6 +7,8 @@ const deviceHelper = require('../deviceHelper');
 const serviceHelper = require('../serviceHelper');
 const mountParser = require('./mountParser');
 const { requirePlainMountSources } = require('./plainPaths');
+const volumeTopLevel = require('../appSystem/volumeTopLevel');
+const fileMounts = require('../appSystem/fileMounts');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const log = require('../../lib/log');
@@ -1275,7 +1277,7 @@ async function volumeOwed(appId) {
  * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
  * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
  */
-async function ensureAppVolumeMounted(identifier) {
+async function mountAppVolume(identifier) {
   const appId = dockerService.getAppIdentifier(identifier);
   const mountPoint = path.join(appsFolder, appId);
 
@@ -1533,6 +1535,33 @@ async function ensureAppVolumeMounted(identifier) {
   return { mounted: true, alreadyMounted: false, imageMoved };
 }
 
+// The mounted volumes whose top folder this process has settled. A volume this
+// process mounts is settled whatever this says: another image may be at the path.
+const topLevelsFixed = new Set();
+
+/**
+ * mountAppVolume, and the mounted volume's top folder as it is kept between
+ * starts (volumeTopLevel): a volume whose top folder cannot be fixed is not one a
+ * container may be given.
+ * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
+ * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
+ */
+async function ensureAppVolumeMounted(identifier) {
+  const result = await mountAppVolume(identifier);
+  if (!result.mounted) return result;
+  const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
+  if (result.alreadyMounted && topLevelsFixed.has(mountPoint)) return result;
+  try {
+    await volumeTopLevel.settleTopLevel(mountPoint);
+  } catch (error) {
+    topLevelsFixed.delete(mountPoint);
+    log.error(`ensureAppVolumeMounted - ${error.message}`);
+    return { mounted: false, reason: `top_folder_not_fixed: ${error.message}` };
+  }
+  topLevelsFixed.add(mountPoint);
+  return result;
+}
+
 async function verifyAppVolumeMount(appName, isComponent, componentName) {
   const identifier = isComponent ? `${componentName}_${appName}` : appName;
   const appId = dockerService.getAppIdentifier(identifier);
@@ -1560,23 +1589,80 @@ async function verifyAppVolumeMount(appName, isComponent, componentName) {
 }
 
 /**
- * Creates a missing host mount path — a file or a directory — as root, mode 777,
- * the same mode volume creation gives the paths it makes: the container's user
- * is not root, and a path added to an existing volume must be as writable to it
- * as one the volume was created with. Only a path this call created is widened.
- * Uses runCommand (execFile, no shell) so paths are passed as arguments and
- * cannot be shell-interpreted. Throws if a command fails.
- * @param {string} fullPath Absolute host path to create.
- * @param {boolean} isFile True for a file mount, false for a directory.
+ * Creates a folder a mount names at the top of a volume, as root, mode 777, the
+ * same mode volume creation gives the paths it makes: the container's user is not
+ * root, and a path added to an existing volume must be as writable to it as one
+ * the volume was created with. The mode is given to the call that creates the
+ * path, so nothing is changed that this call did not make. Uses runCommand
+ * (execFile, no shell) so paths are passed as arguments and cannot be
+ * shell-interpreted. Throws if the command fails.
+ * @param {string} fullPath Absolute host path to create, in a top folder that is open.
  */
-async function createMountPath(fullPath, isFile) {
-  const create = isFile
-    ? await serviceHelper.runCommand('touch', { runAsRoot: true, params: [fullPath] })
-    : await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', fullPath] });
+async function createMountFolder(fullPath) {
+  const create = await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-m', '777', fullPath] });
   if (create.error) throw create.error;
-  const chmod = await serviceHelper.runCommand('chmod', { runAsRoot: true, params: ['777', fullPath] });
-  if (chmod.error) throw chmod.error;
-  log.info(`Created ${isFile ? 'file' : 'directory'} mount with 777 permissions: ${fullPath}`);
+  log.info(`Created directory mount with 777 permissions: ${fullPath}`);
+}
+
+/**
+ * Makes sure a mount source in a mounted volume exists and is what it appears to
+ * be: a link there is refused, not followed. A missing folder is created at the
+ * volume's top with the top folder opened for it. A file mount is settled
+ * (fileMounts): its file in the file-mounts folder and its name at the top are
+ * one plain file, created empty when neither is there.
+ * @param {string} mountPoint Where the volume is mounted.
+ * @param {string} name The mount's name: a folder at the volume's top, or a file mount's file name.
+ * @param {boolean} isFile True for a file mount, false for a directory.
+ * @returns {Promise<void>}
+ * @throws {Error} When the source is not a plain directory or file.
+ */
+async function ensureMountSource(mountPoint, name, isFile) {
+  if (isFile) {
+    await volumeTopLevel.withTopLevel(mountPoint, (openTop) => fileMounts.settle(mountPoint, [name], openTop));
+    await requirePlainMountSources([path.join(mountPoint, fileMounts.folderRelative(name)), path.join(mountPoint, name)]);
+    return;
+  }
+  const fullPath = path.join(mountPoint, name);
+  const present = await fs.lstat(fullPath).then(() => true, (error) => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  if (!present) {
+    log.warn(`Path missing, creating: ${fullPath}`);
+    await volumeTopLevel.withTopLevelOpen(mountPoint, () => createMountFolder(fullPath));
+  }
+  // What is there is looked at as itself: a container start looks again with the top folder fixed.
+  await requirePlainMountSources([fullPath]);
+}
+
+/**
+ * Settles the file mounts of a component whose volume is mounted (fileMounts),
+ * whether or not its container runs: a volume an earlier release made gets its
+ * file-mounts folder, and two copies that have come apart become one file.
+ * @param {object} appSpecifications Component (or v<=3 app) specifications.
+ * @param {string} identifier Component identifier (comp_app) or app name.
+ * @returns {Promise<void>}
+ * @throws {Error} When a file mount is not a plain file, or the specification cannot be read.
+ */
+async function settleFileMounts(appSpecifications, identifier) {
+  const names = mountParser.replicatedMountsOf(mountParser.parseContainerData(appSpecifications.containerData)).files;
+  if (!names.length) return;
+  const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
+  await volumeTopLevel.withTopLevel(mountPoint, (openTop) => fileMounts.settle(mountPoint, names, openTop));
+}
+
+/**
+ * Moves what nothing names at the top of a component's mounted volume into its
+ * backup folder (unclaimedEntries).
+ * @param {object} appSpecifications The app's specification.
+ * @param {object} component The component's specification (the app's own, for an app without components).
+ * @param {string} identifier Component identifier (comp_app) or app name.
+ * @returns {Promise<string[]>} The entries moved.
+ */
+async function moveUnclaimedEntries(appSpecifications, component, identifier) {
+  // eslint-disable-next-line global-require
+  const unclaimedEntries = require('../appSystem/unclaimedEntries');
+  return unclaimedEntries.moveUnclaimed(appSpecifications, component, identifier, path.join(appsFolder, dockerService.getAppIdentifier(identifier)));
 }
 
 /**
@@ -1640,20 +1726,8 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
   // Create all required directories and files (appdata and additional mounts at same level)
   // eslint-disable-next-line no-restricted-syntax
   for (const pathInfo of requiredPaths) {
-    const fullPath = `${appsFolder}${appId}/${pathInfo.name}`;
-    // A link where a mount source belongs is refused, not followed: access()
-    // would pass it and the mount would bind what it points at.
     // eslint-disable-next-line no-await-in-loop
-    await requirePlainMountSources([fullPath]);
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await fs.access(fullPath);
-      log.info(`Path already exists: ${fullPath}`);
-    } catch (error) {
-      log.warn(`Path missing, creating: ${fullPath}`);
-      // eslint-disable-next-line no-await-in-loop
-      await createMountPath(fullPath, pathInfo.isFile);
-    }
+    await ensureMountSource(`${appsFolder}${appId}`, pathInfo.name, pathInfo.isFile);
   }
 
   // Also ensure component reference paths exist — paths from OTHER components
@@ -1697,21 +1771,8 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
       // eslint-disable-next-line no-await-in-loop
       await recordImageMovedIfFound(appName, componentIdentifier, refVolumeMount);
 
-      const fullPath = mount.subdir === 'appdata'
-        ? `${appsFolder}${componentAppId}/appdata`
-        : `${appsFolder}${componentAppId}/${mount.subdir}`;
-
       // eslint-disable-next-line no-await-in-loop
-      await requirePlainMountSources([fullPath]);
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        await fs.access(fullPath);
-        log.info(`Component reference path already exists: ${fullPath}`);
-      } catch (error) {
-        log.warn(`Component reference path missing, creating: ${fullPath}`);
-        // eslint-disable-next-line no-await-in-loop
-        await createMountPath(fullPath, mount.isFile);
-      }
+      await ensureMountSource(`${appsFolder}${componentAppId}`, mount.subdir, mount.isFile);
     } catch (error) {
       log.error(`Failed to ensure component reference path exists: ${error.message}`);
       throw error;
@@ -1724,6 +1785,8 @@ module.exports = {
   placementVolumesInGib,
   isOnReadOnlyFilesystem,
   ensureMountPathsExist,
+  settleFileMounts,
+  moveUnclaimedEntries,
   isPathMounted,
   getVolumeFilePath,
   checkResize,

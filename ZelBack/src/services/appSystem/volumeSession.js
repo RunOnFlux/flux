@@ -10,11 +10,23 @@ const {
 } = require('../utils/pathSecurity');
 const { appsFolder, APP_NAME_REGEX, APP_NAME_REGEX_LEGACY } = require('../utils/appConstants');
 const {
-  STAGING_ROOT, stagingRelative, isReservedName, isSyncedRootName,
+  STAGING_ROOT, FILE_MOUNTS_FOLDER, stagingRelative, isReservedName, isSyncedRootName,
 } = require('./volumeReservedNames');
+const fileMounts = require('./fileMounts');
 const { measureTree, BLOCK_UNIT } = require('../utils/treeSize');
 const { Privilege, authOf } = require('../utils/privileges');
 const log = require('../../lib/log');
+
+/**
+ * The refusal of a change to the entries of a volume's top folder.
+ * @returns {Error}
+ */
+function topLevelIsFixed() {
+  const error = new Error('The top level of the volume is fixed. Work inside appdata, backup or one of the app\'s mounts.');
+  error.name = 'TopLevelFixed';
+  error.code = 409;
+  return error;
+}
 
 /**
  * Where an app's volume is mounted inside the executor container. Operands in
@@ -193,14 +205,26 @@ class VolumeSession {
    * host, so the string check alone is not sufficient.
    *
    * @param {string} userPath - relative to the mount root
-   * @param {{mustExist?: boolean, allowRoot?: boolean, allowReserved?: boolean}} [options]
+   * @param {{mustExist?: boolean, allowRoot?: boolean, allowReserved?: boolean, allowFileMountsFolder?: boolean}} [options]
+   *   allowFileMountsFolder for the one caller that names the file-mounts folder itself and then
+   *   resolves each entry it writes there
    * @returns {Promise<VolumePath>}
    */
   async resolve(userPath, options = {}) {
-    const { mustExist = false, allowRoot = false, allowReserved = false } = options;
+    const {
+      mustExist = false, allowRoot = false, allowReserved = false, allowFileMountsFolder = false,
+    } = options;
 
-    const hostPath = sanitizePath(userPath, this.#mount);
-    const relative = path.relative(this.#mount, hostPath);
+    let hostPath = sanitizePath(userPath, this.#mount);
+    let relative = path.relative(this.#mount, hostPath);
+
+    // A file mount is the file of its name in the volume's file-mounts folder,
+    // and is addressed there or by its name alone at the volume's top.
+    const isFileMount = relative !== '' && !relative.includes(path.sep) && await fileMounts.holds(this.#mount, relative);
+    if (isFileMount) {
+      hostPath = path.join(this.#mount, FILE_MOUNTS_FOLDER, relative);
+      relative = path.join(FILE_MOUNTS_FOLDER, relative);
+    }
 
     if (!allowRoot && relative === '') {
       throw new Error('Refusing to operate on the volume root');
@@ -261,7 +285,19 @@ class VolumeSession {
       const realStaging = path.join(realMount, STAGING_ROOT);
       const insideStaging = realParent === realStaging
         || realParent.startsWith(`${realStaging}${path.sep}`);
-      if (insideStaging || (realParent === realMount && isReservedName(path.basename(hostPath)))) {
+      // The file-mounts folder holds the specification's file mounts and nothing
+      // else, as the top folder holds its mounts: a path there is a file mount's
+      // file or it is refused, wherever the path asked for lands. The folder
+      // itself is named only by a caller that resolves each entry it writes.
+      const realFileMounts = path.join(realMount, FILE_MOUNTS_FOLDER);
+      const name = path.basename(hostPath);
+      const isTheFolder = realParent === realMount && name === FILE_MOUNTS_FOLDER;
+      const belowTheFolder = realParent.startsWith(`${realFileMounts}${path.sep}`);
+      const inTheFolder = realParent === realFileMounts;
+      const notAFileMount = belowTheFolder
+        || (isTheFolder && !allowFileMountsFolder)
+        || (inTheFolder && !isFileMount && !(await fileMounts.isMountFile(realMount, name)));
+      if (insideStaging || notAFileMount || (realParent === realMount && isReservedName(name))) {
         throw new Error(`${relative} is not an application's to write`);
       }
     }
@@ -441,29 +477,73 @@ class VolumeSession {
   }
 
   /**
-   * Refuses a pair that would publish its source, a link, at the volume root.
+   * Refuses a write that would change the entries of the volume's top folder.
    *
-   * For the operations that place the source itself at the destination - rename,
-   * move, copy. A link at the root could stand in for a name the app mounts -
-   * appdata, a declared mount - and the container would bind what it points at.
-   * Nothing needs a link there, so none is let in. Decided from where the
-   * destination LANDS, as the reserved-name rule in resolve() is: `ln -s . here`
-   * makes `here/appdata` the root. The source is looked at as itself, operations
-   * act on a link rather than through it.
+   * The top folder is fixed (volumeTopLevel): it holds what the containers bind
+   * and the node's own folders, and an owner's work goes inside those. Decided
+   * from where each path LANDS, as the reserved-name rule in resolve() is:
+   * `ln -s .. appdata/up` makes `appdata/up/new` an entry of the top folder. A
+   * target is followed to the end: a folder already at the top is written INTO,
+   * which is allowed; anything else there would have to be made or replaced.
    *
-   * @param {{source: VolumePath, destination: VolumePath}} pair
-   * @returns {Promise<void>}
-   * @throws {Error} When the source is a link and the destination is at the root.
+   * @param {...VolumePath} targets - every path the operation creates, writes into or replaces
+   * @throws {Error} When a target is the top folder, or an entry of it that is not a folder there.
    */
-  async refuseLinkAtRoot({ source, destination }) {
-    const [realParent, realMount] = await Promise.all([
-      verifyRealPath(path.dirname(destination.hostPath), this.#mount),
-      verifyRealPath(this.#mount, this.#mount),
-    ]);
-    if (realParent !== realMount) return;
+  async refuseTopLevelWrite(...targets) {
+    const realMount = await realLandingPath(this.#mount, this.#mount);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const target of targets) {
+      if (!(target instanceof VolumePath)) throw new Error('refuseTopLevelWrite requires VolumePaths');
+      // eslint-disable-next-line no-await-in-loop
+      const landsAt = await realLandingPath(target.hostPath, this.#mount);
+      if (!landsAt || landsAt === realMount) throw topLevelIsFixed();
+      if (path.dirname(landsAt) === realMount) {
+        // eslint-disable-next-line no-await-in-loop
+        const isFolder = await fs.stat(landsAt).then((stats) => stats.isDirectory(), () => false);
+        if (!isFolder) throw topLevelIsFixed();
+      }
+    }
+  }
+
+  /**
+   * Refuses an operation that would put something other than a plain file where
+   * a file mount's file is: a link or a folder there is one no container is
+   * started on.
+   *
+   * @param {{source: VolumePath, destination: VolumePath}} pair - the entry an operation places, and where
+   * @returns {Promise<void>}
+   * @throws {Error} When the destination is a file mount's file and the source is not a plain file.
+   */
+  async refuseNotPlainAsFileMount({ source, destination }) {
+    const [folder, name, ...deeper] = destination.relative.split(path.sep);
+    if (folder !== FILE_MOUNTS_FOLDER || !name || deeper.length) return;
     const stats = await fs.lstat(source.hostPath);
-    if (stats.isSymbolicLink()) {
-      throw new Error(`${source.relative} is a link and cannot be placed at the root of the volume`);
+    if (!stats.isFile()) {
+      const error = new Error(`${name} is a file the app mounts, and only a plain file can replace it.`);
+      error.name = 'NotAPlainFile';
+      error.code = 409;
+      throw error;
+    }
+  }
+
+  /**
+   * refuseTopLevelWrite for entries an operation takes away - a remove's
+   * target, a rename's or a move's source - judged by where the ENTRY is.
+   *
+   * @param {...VolumePath} entries
+   * @throws {Error} When an entry is one of the top folder's, or a file mount's file in the file-mounts folder.
+   */
+  async refuseTopLevelRemoval(...entries) {
+    const realMount = await realLandingPath(this.#mount, this.#mount);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const entry of entries) {
+      if (!(entry instanceof VolumePath)) throw new Error('refuseTopLevelRemoval requires VolumePaths');
+      // eslint-disable-next-line no-await-in-loop
+      const parent = entry.relative === '' ? null : await realLandingPath(path.dirname(entry.hostPath), this.#mount);
+      if (!parent || parent === realMount) throw topLevelIsFixed();
+      // A file mount's file stays where its mount is, as the entries of the top folder do.
+      // eslint-disable-next-line no-await-in-loop
+      if (parent === path.join(realMount, FILE_MOUNTS_FOLDER) && await fileMounts.isMountFile(realMount, path.basename(entry.hostPath))) throw topLevelIsFixed();
     }
   }
 

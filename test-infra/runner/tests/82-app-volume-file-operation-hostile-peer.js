@@ -22,7 +22,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  volumeRoot, resetVolume, seedVolumeTree, exists,
+  volumeRoot, inWork, resetVolume, seedVolumeTree, exists,
 } from '../framework/volume-fixture.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -284,7 +284,7 @@ describe('app volume file operations - a peer that does not play fair', function
    */
   async function copyObjectOnce(timeout = 240000) {
     const accepted = await post(env.clients[0], '/apps/copyobject', {
-      appname: appName, component: appName, source: 'photos', destination: `copied-${Date.now()}`,
+      appname: appName, component: appName, source: inWork('photos'), destination: inWork(`copied-${Date.now()}`),
     });
     if (accepted.status !== 202) return { accepted, job: null };
     const job = await waitForOperation(env.clients[0], accepted.data.data.jobId, auth.zelidauth, { timeout });

@@ -5,12 +5,17 @@ const sinon = require('sinon');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const log = require('../../ZelBack/src/lib/log');
 const policy = require('../../ZelBack/src/services/appSystem/syncthingIgnorePolicy');
+const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
+const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
+const { syncthingIgnoreLines } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 describe('syncthingIgnorePolicy tests', () => {
   let sandbox;
 
   beforeEach(() => {
     sandbox = sinon.createSandbox();
+    // work asked for with a volume's top folder open is run
+    sandbox.stub(volumeTopLevel, 'withTopLevelOpen').callsFake((mount, work) => work());
   });
 
   afterEach(() => {
@@ -31,6 +36,25 @@ describe('syncthingIgnorePolicy tests', () => {
       ID = `fluxcomp_app_${folderCounter}`;
     });
 
+    it('has syncthing replace the file with the volume\'s top folder open, and only then', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: [] }));
+      const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID);
+
+      sinon.assert.calledOnceWithExactly(volumeTopLevel.withTopLevelOpen, `${appsFolder}${ID}`, sinon.match.func);
+      sinon.assert.callOrder(volumeTopLevel.withTopLevelOpen, set);
+    });
+
+    it('leaves the top folder fixed when the folder already holds the right lines', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: syncthingIgnoreLines() }));
+      sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID);
+
+      sinon.assert.notCalled(volumeTopLevel.withTopLevelOpen);
+    });
+
     it('posts the set the spec derives, whatever the folder currently reads', async () => {
     // syncthing owns .stignore and writes it atomically; FluxOS sets the patterns
     // through it rather than touching the file. What may leave this node is decided
@@ -42,6 +66,26 @@ describe('syncthingIgnorePolicy tests', () => {
       await policy.ensureStignoreCovers(ID);
 
       sinon.assert.calledOnceWithExactly(set, ID, ['/backup', '/lost+found', '/.flux-op', '/.flux-op-*']);
+    });
+
+    it('posts the names that replicate and the line that ignores every other name at the top', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game'] }));
+      const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID, ['game'], ['appdata', 'mods', 'file-mounts']);
+
+      sinon.assert.calledOnceWithExactly(set, ID, [
+        '/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game', '!/appdata', '!/mods', '!/file-mounts', '/*',
+      ]);
+    });
+
+    it('posts nothing for a folder that already names what replicates', async () => {
+      sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: syncthingIgnoreLines([], ['appdata', 'file-mounts']) }));
+      const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+      await policy.ensureStignoreCovers(ID, [], ['appdata', 'file-mounts']);
+
+      sinon.assert.notCalled(set);
     });
 
     it('seeds every line when the folder has no ignores yet', async () => {

@@ -239,6 +239,12 @@ module.exports = {
   // it while the identity is active splits the network between nodes that sign
   // only version 2 and nodes that drop it.
   runtimeKeySignsFrom: '8.26.0',
+  // The first release that can keep an app's file mounts in the volume's
+  // file-mounts folder. Once minimumFluxOSAllowedVersion is at least this, every
+  // node holding an app keeps them there (services/appSystem/fileMounts.js);
+  // below it a file mount is the file of its name at the volume root, where a
+  // node on an earlier release reads it.
+  fileMountsInFolderFrom: '8.28.0',
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in

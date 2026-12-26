@@ -49,6 +49,7 @@ const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const { specificationFormatter } = require('../utils/appSpecHelpers');
 const mountParser = require('../utils/mountParser');
 const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
+const fileMounts = require('../appSystem/fileMounts');
 const { findCommonArchitectures, getAppPorts } = require('../utils/appUtilities');
 const log = require('../../lib/log');
 const { localAppsInformation, INSTALL_ERROR_MAX_LENGTH } = require('../utils/appConstants');
@@ -945,7 +946,11 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   const unsyncedSubdirs = mountParser.getUnsyncedSubdirs(appSpecifications.containerData);
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   if (unsyncedSubdirs.length && mountParser.getComponentSyncMode(appSpecifications.containerData)) {
-    await ensureStignoreCovers(dockerService.getAppIdentifier(identifier), unsyncedSubdirs);
+    await ensureStignoreCovers(
+      dockerService.getAppIdentifier(identifier),
+      unsyncedSubdirs,
+      fileMounts.replicatedTopNames(mountParser.getReplicatedMounts(appSpecifications.containerData)),
+    );
   }
 
   // Mount paths must exist before the container is created (Syncthing cleanup can

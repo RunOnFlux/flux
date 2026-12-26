@@ -19,6 +19,9 @@ describe('volumeService tests', () => {
   let serviceHelperStub;
   let mountParserStub;
   let fsStub;
+  let topLevelStub;
+  let fileMountsStub;
+  let openTopStub;
   let deviceHelperStub;
   let appsRuntimeStateStub;
   let tamperStub;
@@ -57,6 +60,17 @@ describe('volumeService tests', () => {
       },
     };
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([]), listAllMounts: sinon.stub().resolves([]) };
+    // The top folder takes its flag, and work asked for with it open is run.
+    topLevelStub = {
+      settleTopLevel: sinon.stub().resolves(),
+      withTopLevelOpen: sinon.stub().callsFake((mount, work) => work()),
+      withTopLevel: sinon.stub().callsFake((mount, work) => work(openTopStub)),
+    };
+    openTopStub = sinon.stub().resolves();
+    fileMountsStub = {
+      settle: sinon.stub().resolves(),
+      folderRelative: (name) => `file-mounts/${name}`,
+    };
     // Nothing recorded unless a test says so: that is a node that has never
     // created a volume through this code, which is every legacy install.
     appsRuntimeStateStub = {
@@ -91,6 +105,8 @@ describe('volumeService tests', () => {
       '../deviceHelper': deviceHelperStub,
       '../appManagement/appsRuntimeState': appsRuntimeStateStub,
       '../appTamperingDetectionService': tamperStub,
+      '../appSystem/volumeTopLevel': topLevelStub,
+      '../appSystem/fileMounts': fileMountsStub,
       fs: { promises: fsStub.promises },
     });
   });
@@ -2088,9 +2104,46 @@ describe('volumeService tests', () => {
     });
   });
 
+  describe('the top folder of a mounted volume', () => {
+    it('is fixed when this process first meets the volume mounted, and once', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+
+      sinon.assert.calledOnceWithExactly(topLevelStub.settleTopLevel, `${APPS_FOLDER}fluxapp1`);
+    });
+
+    it('is fixed every time this process mounts the volume', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1' });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'ours-1\n', stderr: '' }),
+      });
+      fsStub.promises.access.resolves();
+
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+
+      expect(topLevelStub.settleTopLevel.callCount).to.equal(2);
+    });
+
+    it('a volume whose top folder cannot be fixed is not reported mounted', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      topLevelStub.settleTopLevel.rejects(new Error('The top folder of fluxapp1 could not be fixed: Operation not supported'));
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result.mounted).to.equal(false);
+      expect(result.reason).to.match(/^top_folder_not_fixed: /);
+    });
+  });
+
   describe('ensureMountPathsExist tests', () => {
     // the app dir reads as an already-mounted volume unless a test overrides it
-    const mountCommands = () => serviceHelperStub.runCommand.getCalls().filter((c) => ['mkdir', 'touch', 'chmod', 'mount', 'chattr'].includes(c.args[0]));
+    const mountCommands = () => serviceHelperStub.runCommand.getCalls().filter((c) => ['mkdir', 'install', 'touch', 'chmod', 'mount', 'chattr'].includes(c.args[0]));
+    const missing = (name, appId = 'fluxwebserver_testapp') => fsStub.promises.lstat.withArgs(`${APPS_FOLDER}${appId}/${name}`).rejects(enoent());
 
     it('should refuse to create paths when the volume is missing (bare dir would take the writes)', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
@@ -2114,90 +2167,102 @@ describe('volumeService tests', () => {
         { name: 'appdata', isFile: false },
         { name: 'config.yaml', isFile: true },
       ]);
-      fsStub.promises.access.resolves(); // every path exists
-
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml' }, 'testapp', true, null);
 
-      expect(fsStub.promises.access.callCount).to.equal(2);
       expect(mountCommands()).to.have.lengthOf(0); // nothing created
+      expect(topLevelStub.withTopLevelOpen.called).to.equal(false); // and the top folder stays fixed
+      sinon.assert.notCalled(openTopStub);
     });
 
-    it('should create a missing file as root via touch + chmod (no shell, args passed as params)', async () => {
+    it('settles a file mount in its volume\'s turn, and creates no path for it itself', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
       mountParserStub.parseContainerData.returns({ allMounts: [] });
       mountParserStub.getRequiredLocalPaths.returns([
         { name: 'appdata', isFile: false },
         { name: 'config.yaml', isFile: true },
       ]);
-      fsStub.promises.access.onFirstCall().resolves(); // appdata exists
-      fsStub.promises.access.onSecondCall().rejects(enoent()); // config.yaml missing
 
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml' }, 'testapp', true, null);
 
-      const expectedPath = `${APPS_FOLDER}fluxwebserver_testapp/config.yaml`;
-      const touch = callsFor('touch');
-      const chmod = callsFor('chmod');
-      expect(callsFor('mkdir')).to.have.lengthOf(0); // files are not mkdir'd
-      expect(touch).to.have.lengthOf(1);
-      expect(touch[0].args[1]).to.include({ runAsRoot: true });
-      expect(touch[0].args[1].params).to.deep.equal([expectedPath]);
-      expect(chmod).to.have.lengthOf(1);
-      expect(chmod[0].args[1].params).to.deep.equal(['777', expectedPath]);
+      const mount = `${APPS_FOLDER}fluxwebserver_testapp`;
+      sinon.assert.calledOnceWithExactly(topLevelStub.withTopLevel, mount, sinon.match.func);
+      sinon.assert.calledOnceWithExactly(fileMountsStub.settle, mount, ['config.yaml'], openTopStub);
+      expect(mountCommands()).to.have.lengthOf(0);
     });
 
-    it('should create a missing directory as root via mkdir -p + chmod 777', async () => {
+    it('settleFileMounts settles a component\'s file mounts in its volume\'s turn, and asks nothing of one without any', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
+      mountParserStub.parseContainerData.returns({});
+      mountParserStub.replicatedMountsOf = sinon.stub().returns({ folders: ['mods'], files: ['config.yaml', 'node-id'] });
+
+      await volumeService.settleFileMounts({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml|f:node-id:/id' }, 'webserver_testapp');
+
+      sinon.assert.calledOnceWithExactly(fileMountsStub.settle, `${APPS_FOLDER}fluxwebserver_testapp`, ['config.yaml', 'node-id'], openTopStub);
+
+      fileMountsStub.settle.resetHistory();
+      mountParserStub.replicatedMountsOf.returns({ folders: ['mods'], files: [] });
+      await volumeService.settleFileMounts({ name: 'webserver', containerData: '/data|m:mods:/mods' }, 'webserver_testapp');
+      sinon.assert.notCalled(fileMountsStub.settle);
+      sinon.assert.calledOnce(topLevelStub.withTopLevel);
+    });
+
+    it('creates nothing for an app whose file mount could not be settled', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
+      mountParserStub.parseContainerData.returns({ allMounts: [] });
+      mountParserStub.getRequiredLocalPaths.returns([{ name: 'config.yaml', isFile: true }]);
+      fileMountsStub.settle.rejects(new Error('Refused: config.yaml in the volume is not a plain file'));
+
+      await expect(
+        volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml' }, 'testapp', true, null),
+      ).to.be.rejectedWith('not a plain file');
+    });
+
+    it('creates a missing directory as root, with its mode, in the top folder opened for it', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
       mountParserStub.parseContainerData.returns({ allMounts: [] });
       mountParserStub.getRequiredLocalPaths.returns([
         { name: 'appdata', isFile: false },
         { name: 'logs', isFile: false },
       ]);
-      fsStub.promises.access.onFirstCall().resolves(); // appdata exists
-      fsStub.promises.access.onSecondCall().rejects(enoent()); // logs missing
+      missing('logs');
 
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|m:logs:/var/log' }, 'testapp', true, null);
 
       const expectedPath = `${APPS_FOLDER}fluxwebserver_testapp/logs`;
       const mkdir = callsFor('mkdir');
-      const chmod = callsFor('chmod');
       expect(mkdir).to.have.lengthOf(1);
       expect(mkdir[0].args[1]).to.include({ runAsRoot: true });
-      expect(mkdir[0].args[1].params).to.deep.equal(['-p', expectedPath]);
-      expect(chmod).to.have.lengthOf(1);
-      expect(chmod[0].args[1]).to.include({ runAsRoot: true });
-      expect(chmod[0].args[1].params).to.deep.equal(['777', expectedPath]);
-      expect(chmod[0].calledAfter(mkdir[0])).to.be.true;
+      expect(mkdir[0].args[1].params).to.deep.equal(['-m', '777', expectedPath]);
+      sinon.assert.calledOnceWithExactly(topLevelStub.withTopLevelOpen, `${APPS_FOLDER}fluxwebserver_testapp`, sinon.match.func);
     });
 
-    it('should leave an existing directory mode untouched', async () => {
+    it('changes the mode of nothing it did not create', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
       mountParserStub.parseContainerData.returns({ allMounts: [] });
       mountParserStub.getRequiredLocalPaths.returns([
         { name: 'appdata', isFile: false },
         { name: 'logs', isFile: false },
       ]);
-      fsStub.promises.access.onFirstCall().rejects(enoent()); // appdata missing
-      fsStub.promises.access.onSecondCall().resolves(); // logs exists
+      missing('appdata');
 
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|m:logs:/var/log' }, 'testapp', true, null);
 
-      const chmod = callsFor('chmod');
-      expect(chmod).to.have.lengthOf(1);
-      expect(chmod[0].args[1].params).to.deep.equal(['777', `${APPS_FOLDER}fluxwebserver_testapp/appdata`]);
+      expect(callsFor('chmod')).to.have.lengthOf(0);
+      expect(callsFor('mkdir').map((call) => call.args[1].params)).to.deep.equal([['-m', '777', `${APPS_FOLDER}fluxwebserver_testapp/appdata`]]);
     });
 
-    it('should propagate a chmod failure on a created directory as a thrown error', async () => {
+    it('throws when a directory could not be created', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
       mountParserStub.parseContainerData.returns({ allMounts: [] });
       mountParserStub.getRequiredLocalPaths.returns([{ name: 'logs', isFile: false }]);
-      fsStub.promises.access.rejects(enoent());
+      missing('logs');
       dispatchRunCommand({
-        chmod: async () => ({ error: new Error('chmod failed'), stdout: '', stderr: '' }),
+        mkdir: async () => ({ error: new Error('mkdir failed'), stdout: '', stderr: '' }),
       });
 
       await expect(
         volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|m:logs:/var/log' }, 'testapp', true, null),
-      ).to.be.rejectedWith('chmod failed');
+      ).to.be.rejectedWith('mkdir failed');
     });
 
     it('should create multiple missing files and directories', async () => {
@@ -2209,18 +2274,15 @@ describe('volumeService tests', () => {
         { name: 'config.yaml', isFile: true },
         { name: 'cache', isFile: false },
       ]);
-      fsStub.promises.access.onCall(0).resolves(); // appdata exists
-      fsStub.promises.access.onCall(1).rejects(enoent()); // logs
-      fsStub.promises.access.onCall(2).rejects(enoent()); // config.yaml
-      fsStub.promises.access.onCall(3).rejects(enoent()); // cache
+      missing('logs');
+      missing('config.yaml');
+      missing('cache');
 
       await volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data|m:logs:/var/log|f:config.yaml:/etc/config.yaml|m:cache:/var/cache' }, 'testapp', true, null);
 
-      // logs (mkdir+chmod) + config.yaml (touch+chmod) + cache (mkdir+chmod) = 6 commands
-      expect(mountCommands()).to.have.lengthOf(6);
+      expect(mountCommands()).to.have.lengthOf(2);
       expect(callsFor('mkdir')).to.have.lengthOf(2);
-      expect(callsFor('touch')).to.have.lengthOf(1);
-      expect(callsFor('chmod')).to.have.lengthOf(3);
+      sinon.assert.calledOnceWithExactly(fileMountsStub.settle, `${APPS_FOLDER}fluxwebserver_testapp`, ['config.yaml'], openTopStub);
     });
 
     it('should construct the identifier correctly for non-component apps', async () => {
@@ -2243,20 +2305,6 @@ describe('volumeService tests', () => {
       ).to.be.rejectedWith('Invalid containerData syntax');
     });
 
-    it('should propagate a runCommand failure as a thrown error', async () => {
-      dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
-      mountParserStub.parseContainerData.returns({ allMounts: [] });
-      mountParserStub.getRequiredLocalPaths.returns([{ name: 'logs', isFile: false }]);
-      fsStub.promises.access.rejects(enoent()); // missing → must create
-      dispatchRunCommand({
-        mkdir: async () => ({ error: new Error('mkdir failed'), stdout: '', stderr: '' }),
-      });
-
-      await expect(
-        volumeService.ensureMountPathsExist({ name: 'webserver', containerData: '/data' }, 'testapp', true, null),
-      ).to.be.rejectedWith('mkdir failed');
-    });
-
     it('should ensure component-reference paths exist (and not create them when present)', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxbackup_testapp');
       mountParserStub.parseContainerData.returns({
@@ -2268,13 +2316,12 @@ describe('volumeService tests', () => {
         ],
       });
       mountParserStub.getRequiredLocalPaths.returns([{ name: 'appdata', isFile: false }]); // refs filtered out here
-      fsStub.promises.access.resolves(); // local + reference paths exist
 
       const fullAppSpecs = { version: 4, compose: [{ name: 'db' }, { name: 'backup' }] };
       await volumeService.ensureMountPathsExist({ name: 'backup', containerData: '/data|0:/database' }, 'testapp', true, fullAppSpecs);
 
-      expect(fsStub.promises.access.callCount).to.be.at.least(1);
       expect(mountCommands()).to.have.lengthOf(0);
+      expect(topLevelStub.withTopLevelOpen.called).to.equal(false);
     });
 
     it('should throw when a component-reference mount has no full app specifications', async () => {

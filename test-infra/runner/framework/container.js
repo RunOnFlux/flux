@@ -280,12 +280,19 @@ export async function getAppContainerId(container, appName, componentName) {
 }
 
 // Where an app container's mount at `destination` comes from on the node; '' when
-// nothing is mounted there.
+// nothing is mounted there. An entry of an app volume is mounted as a subpath of the
+// docker volume that stands for the volume's directory, and is answered as that entry's
+// path in the directory.
 export async function appMountSource(container, appName, componentName, destination) {
-  const { stdout } = await execInContainer(container,
-    `docker inspect --format '{{range .Mounts}}{{if eq .Destination "${destination}"}}{{.Source}}{{end}}{{end}}' ${appContainerName(appName, componentName)}`,
+  const asked = await execInContainer(container,
+    `docker inspect --format '{{range .HostConfig.Mounts}}{{if eq .Target "${destination}"}}{{.Type}} {{.Source}} {{if .VolumeOptions}}{{.VolumeOptions.Subpath}}{{end}}{{end}}{{end}}' ${appContainerName(appName, componentName)}`,
   );
-  return stdout.trim();
+  const [type, source, subpath] = asked.stdout.trim().split(' ');
+  if (!type) return '';
+  if (type !== 'volume') return source;
+  const stands = await execInContainer(container, `docker volume inspect ${source} --format '{{.Options.device}}'`);
+  if (stands.exitCode !== 0) throw new Error(`appMountSource: docker volume ${source} could not be read: ${stands.output}`);
+  return `${stands.stdout.trim()}/${subpath}`;
 }
 
 // A version 3 app's one container, named for the app alone: its docker id, or null

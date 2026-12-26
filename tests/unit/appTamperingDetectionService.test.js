@@ -975,6 +975,10 @@ describe('appTamperingDetectionService tests', () => {
       expect(service.classifyVolumeFault('volume_reshaping')).to.equal(null);
     });
 
+    it('weighs nothing against the operator when a volume\'s top folder could not be fixed', () => {
+      expect(service.classifyVolumeFault('top_folder_not_fixed: Operation not supported')).to.equal('volume_host_fault');
+    });
+
     // Every reason ensureAppVolumeMounted can return is named above, so the two
     // callers never meet one this does not classify. A new reason added to the
     // mounter without a mapping is caught here, not in production.
@@ -994,7 +998,7 @@ describe('appTamperingDetectionService tests', () => {
         host_filesystem_readonly: 1, mount_point_unavailable: 1, mount_table_unreadable: 1,
         candidate_path_unreadable: 1, record_unreadable: 1, loop_unavailable: 1, mount_host_refused: 1,
         volume_incomplete_install: 1, volume_removed_by_fluxos: 1, volume_owed: 1,
-        volume_reshaping: 1, volume_check_failed: 1,
+        volume_reshaping: 1, volume_check_failed: 1, top_folder_not_fixed: 1,
       };
       const unclassified = [...reasons].filter((r) => !(r in classified));
       expect(unclassified, `unclassified reasons: ${unclassified.join(', ')}`).to.deep.equal([]);

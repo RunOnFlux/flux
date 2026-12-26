@@ -97,6 +97,7 @@ describe('fileSystemManager upload tests', () => {
       // the error branch; the test below flips it to assert the refusal itself.
       requireCapacity: sinon.stub(),
       // A copy this node may write to. The refusal is pinned below.
+      refuseTopLevelWrite: sinon.stub().resolves(),
       refuseReadOnlyWrite: sinon.stub().resolves(),
     };
 
@@ -253,6 +254,19 @@ describe('fileSystemManager upload tests', () => {
     // Before the slot as well as before the body: an upload that cannot land
     // should not make the next one queue behind it.
     expect(executorStub.acquireSlot.called, 'a slot was taken by an upload that was refused').to.equal(false);
+  });
+
+  it('refuses an upload that would change the volume\'s top folder before reading a byte', async () => {
+    sessionStub.refuseTopLevelWrite.rejects(Object.assign(new Error('The top level of the volume is fixed. Work inside appdata, backup or one of the app\'s mounts.'), { name: 'TopLevelFixed', code: 409 }));
+
+    const done = concluded();
+    await fileSystemManager.uploadAppsFiles(multipartRequest({ 'a.txt': 'x' }), res);
+    await done;
+
+    expect(sessionStub.refuseTopLevelWrite.firstCall.args.map((p) => p.relative)).to.deep.equal(['photos']);
+    expect(executorStub.run.called).to.equal(false);
+    expect(executorStub.acquireSlot.called).to.equal(false);
+    expect(res.json.firstCall.args[0].data.message).to.include('top level of the volume is fixed');
   });
 
   it('refuses an upload into a read-only copy before reading a byte', async () => {
