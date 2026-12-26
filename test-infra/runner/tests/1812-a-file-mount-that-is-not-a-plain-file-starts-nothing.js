@@ -4,10 +4,9 @@
  * inside the volume, and a folder there, each refuse the start: the container
  * that was running keeps running as it was, and nothing of the node is touched.
  *
- * The link is put there the way an owner can: the app makes it in one of its own
- * mounts, and the owner moves it onto the file mount's name through the file API.
- * The folder is put there directly on the volume, a state a holder on another
- * release can replicate here.
+ * Through the file API an owner replaces a file mount with a plain file and with
+ * nothing else. The link and the folder are therefore put there directly on the
+ * volume, a state a holder on another release can replicate here.
  *
  * A second app on the same node is the canary: asked to restart beside each
  * refusal, it restarts.
@@ -141,11 +140,31 @@ describe('a file mount that is not a plain file starts nothing', function () {
     await env?.teardown();
   });
 
-  it('refuses a link to a file of the node, moved onto the mount by its owner', async function () {
+  it('takes a plain file from its owner in the mount\'s place, and neither a link nor a folder', async function () {
+    this.timeout(240000);
+    await inApp('sh -c "ln -s /etc/hostname /mods/to-the-node && mkdir /mods/a-folder && echo replaced > /mods/plain.json"');
+
+    // eslint-disable-next-line no-restricted-syntax
+    for (const source of ['mods/to-the-node', 'mods/a-folder']) {
+      // eslint-disable-next-line no-await-in-loop
+      const refused = await moveOntoTheMount(source);
+      expect(refused.data?.status, `${source}: ${JSON.stringify(refused.data ?? refused.job)}`).to.equal('error');
+      expect(refused.data.data, source).to.include({ code: 409, name: 'NotAPlainFile' });
+    }
+    expect(await sh(`stat -c %F ${stored}`), 'the mount is still its plain file').to.equal('regular file');
+    expect(await sh(`cat ${stored}`)).to.equal('the-settings');
+
+    const taken = await moveOntoTheMount('mods/plain.json');
+    expect(taken.job?.status, JSON.stringify(taken.job ?? taken.data)).to.equal('Succeeded');
+    expect(await sh(`cat ${stored}`)).to.equal('replaced');
+  });
+
+  // From here the mount's file is changed directly on the volume: what a holder
+  // on another release can replicate onto this one, whatever this node's file
+  // API refuses.
+  it('refuses a link to a file of the node', async function () {
     this.timeout(420000);
-    await inApp('ln -s /etc/hostname /mods/to-the-node');
-    await moveOntoTheMount('mods/to-the-node');
-    expect(await sh(`stat -c %F ${stored}`), 'the link is where the mount\'s file belongs').to.equal('symbolic link');
+    await sh(`rm -f ${stored} && ln -s /etc/hostname ${stored}`);
 
     await expectRefused('a link to a file of the node');
     expect(await inApp(`cat /etc/${FILE}`), 'the running container still has the file it started with').to.equal('the-settings');
@@ -168,10 +187,7 @@ describe('a file mount that is not a plain file starts nothing', function () {
 
   it('starts again once a plain file is there, on that file', async function () {
     this.timeout(420000);
-    await sh(`rmdir ${stored}`);
-    await inApp('sh -c "echo mended > /mods/mended.json"');
-    const move = await moveOntoTheMount('mods/mended.json');
-    expect(move.job?.status ?? move.status, JSON.stringify(move.job ?? move.data)).to.be.oneOf(['Succeeded', 200]);
+    await sh(`rmdir ${stored} && printf mended > ${stored} && chmod 777 ${stored}`);
 
     const outcome = await restartBoth();
     expect(outcome.action, JSON.stringify(outcome)).to.equal('restarted');

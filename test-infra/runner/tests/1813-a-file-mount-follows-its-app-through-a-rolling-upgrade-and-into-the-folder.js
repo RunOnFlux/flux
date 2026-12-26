@@ -10,7 +10,10 @@
  *     in the file-mounts folder, with its container running throughout;
  *   - what the app writes on the upgraded holder reaches the holder still on the
  *     release, and the other way round, the upgraded holder's folder copy
- *     following the name the release replicates;
+ *     following the name the release replicates. A container keeps the file it
+ *     was started on, on the release as on this build, so the app on a holder
+ *     that has taken a replacement from the other is started again before it
+ *     writes;
  *   - the file replaced through the file API on the upgraded holder is what its
  *     container, created on the release, reads at its next start;
  *   - the other holder takes this build, and both come to keep file mounts in the
@@ -74,11 +77,6 @@ describe('a file mount follows its app through a rolling upgrade and into the fo
   const inSync = (node) => waitFor(() => isFolderSynced(env.clients[node], folderId), {
     timeout: SYNC_MS, interval: 2000, label: `node ${node}'s folder reads as in sync`,
   });
-  const appWrites = async (node, content) => {
-    await inApp(node, `sh -c "echo ${content} > /etc/${FILE}"`);
-    await scanFolder(env.clients[node], folderId);
-  };
-
   async function restartApp(node) {
     const auth = await authenticate(env.clients[node].url, appOwnerKey());
     const mark = env.clients[node].getLastEventId();
@@ -88,6 +86,17 @@ describe('a file mount follows its app through a rolling upgrade and into the fo
       'reconciler:actuated', (d) => d.identifier === identifier && d.action === 'restarted', 180000, { afterId: mark },
     );
   }
+
+  // A container holds the file it was started on. One whose holder has since taken
+  // a replacement of the file from the other holder is started again first, as an
+  // app is when its holder takes over, so that what it writes is the file on disk.
+  const appWrites = async (node, content) => {
+    const kept = await inode(node, `file-mounts/${FILE}`);
+    const onDisk = (kept || await inode(node, FILE)).split(' ')[0];
+    if ((await inApp(node, `stat -c %i /etc/${FILE}`)) !== onDisk) await restartApp(node);
+    await inApp(node, `sh -c "echo ${content} > /etc/${FILE}"`);
+    await scanFolder(env.clients[node], folderId);
+  };
 
   before(async function () {
     this.timeout(900000);
