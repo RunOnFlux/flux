@@ -147,6 +147,15 @@ describe('mountParser tests', () => {
       }).to.throw('reserved name');
     });
 
+    it('should reject a mount named after the folder that holds file mounts', () => {
+      expect(() => {
+        mountParser.parseContainerData('/data|m:file-mounts:/var/files');
+      }).to.throw('reserved name');
+      expect(() => {
+        mountParser.parseContainerData('/data|f:file-mounts:/etc/files');
+      }).to.throw('reserved name');
+    });
+
     it('should reject a mount named after syncthing\'s ignore file', () => {
       expect(() => {
         mountParser.parseContainerData('/data|f:.stignore:/etc/ignores');

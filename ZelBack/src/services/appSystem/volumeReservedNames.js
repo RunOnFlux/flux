@@ -59,6 +59,13 @@ const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const stagingRelative = (id) => `${STAGING_ROOT}/${id}`;
 
 /**
+ * The folder at the volume root that holds the app's file mounts: each `f:` mount
+ * of the specification is the file of that name in it. The node makes the folder
+ * and the owner's files go inside it, so no mount may take its name.
+ */
+const FILE_MOUNTS_FOLDER = 'file-mounts';
+
+/**
  * MIGRATION, and it comes out one release after the one that introduces
  * STAGING_ROOT.
  *
@@ -275,6 +282,7 @@ async function reachesReservedName(realPath, mountPath) {
 
 module.exports = {
   STAGING_ROOT,
+  FILE_MOUNTS_FOLDER,
   LEGACY_STAGING_PREFIX,
   OPERATION_ID,
   stagingRelative,

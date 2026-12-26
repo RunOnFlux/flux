@@ -18,7 +18,7 @@
  */
 
 const log = require('../../lib/log');
-const { isReservedName, isLiteralIgnoreName } = require('../appSystem/volumeReservedNames');
+const { isReservedName, isLiteralIgnoreName, FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
 
 /**
  * Mount type enumeration
@@ -103,7 +103,7 @@ function validateSubdirOrFilename(name) {
   }
 
   // Reserved names
-  const reserved = ['appdata', 'backup', '.', '..'];
+  const reserved = ['appdata', 'backup', FILE_MOUNTS_FOLDER, '.', '..'];
   if (reserved.includes(name)) {
     throw new Error(`Subdirectory/filename cannot be a reserved name: ${reserved.join(', ')}`);
   }
