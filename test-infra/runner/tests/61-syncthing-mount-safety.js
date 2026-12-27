@@ -69,6 +69,10 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
   const phantomName = `e2ephantom${ts}`; // node 1: phantom index over empty volume
   const leakFolder = appId(leakName);
   const phantomFolder = appId(phantomName);
+  const leftoverName = `e2eleftover${ts}`; // node 2: phantom index over a volume holding only what its lines ignore
+  const leftoverFolder = appId(leftoverName);
+  const leftoverIdentifier = `${leftoverName}_${leftoverName}`;
+  const ip2 = subnet.nodeIp(3);
   const leakIdentifier = `${leakName}_${leakName}`;
   const phantomIdentifier = `${phantomName}_${phantomName}`;
   const ip0 = subnet.nodeIp(1);
@@ -105,6 +109,14 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
     await waitForFolderTakenOn(env.clients[1], phantomIdentifier, 60000, { afterId: phantomInstallAfter });
     await seedSyncScopedData(env, phantomName, 1);
     await setSynced({ ip: ip1, folder: phantomFolder });
+
+    const leftoverInstallAfter = env.clients[2].getLastEventId();
+    await seedSyncthingApp(env, { name: leftoverName, mode: 'r', index: 2 });
+    await waitForFolderTakenOn(env.clients[2], leftoverIdentifier, 60000, { afterId: leftoverInstallAfter });
+    await seedSyncScopedData(env, leftoverName, 2);
+    await setSynced({ ip: ip2, folder: leftoverFolder });
+    await waitFor(async () => (await folderType(ip2, leftoverFolder)) === 'sendreceive', { timeout: 90000, interval: 3000, label: `${leftoverFolder} sendreceive` });
+    await waitFor(() => isUp(env.clients[2], leftoverName), { timeout: 90000, interval: 2000, label: 'leftover app running' });
 
     await waitFor(async () => (await folderType(ip0, leakFolder)) === 'sendreceive', { timeout: 90000, interval: 3000, label: `${leakFolder} sendreceive` });
     await waitFor(async () => (await folderType(ip1, phantomFolder)) === 'sendreceive', { timeout: 90000, interval: 3000, label: `${phantomFolder} sendreceive` });
@@ -191,6 +203,35 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
     // corrects the index; the stub has no disk to rescan)
     await setSyncing({ ip: ip1, folder: phantomFolder, percent: 40 });
     await waitFor(async () => !(await isUp(client, phantomName)), { timeout: 60000, interval: 2000, label: 'phantom app container held (stopped)' });
+  });
+
+  it('demotes a sendreceive folder whose index claims data over a volume holding only an entry its lines ignore', async function () {
+    this.timeout(180000);
+    const client = env.clients[2];
+    const afterId = client.getLastEventId();
+    const top = appDir(leftoverName);
+
+    // The folder's lines admit appdata and ignore every other name at the top, so
+    // syncthing's index holds nothing of an entry beside it. Such an entry is moved
+    // into backup/unclaimed, and stays where it is when that cannot be made: here a
+    // file of that name is in the backup folder, where an owner can put one.
+    const lines = await execInContainer(client.container, `cat ${top}/.stignore`);
+    expect(lines.stdout.split('\n').map((line) => line.trim()), 'the folder\'s lines').to.include('/*');
+    const put = await execInContainer(client.container,
+      `sh -c 'rm -rf ${top}/appdata/* && echo taken > ${top}/backup/unclaimed && chattr -i ${top} && head -c 4096 /dev/urandom > ${top}/export.zip; chattr +i ${top}; wc -c < ${top}/export.zip'`);
+    expect(put.stdout.trim(), `the entry at the top: ${put.output}`).to.equal('4096');
+
+    await setSyncState({
+      ip: ip2, folder: leftoverFolder, state: 'idle', globalBytes: 100000, globalFiles: 12, inSyncBytes: 100000, receiveOnlyChangedFiles: 0, onDisk: false,
+    });
+    await injectSyncthingEvent({ ip: ip2, type: 'FolderErrors', data: { folder: leftoverFolder, errors: [{ error: 'pull failed' }] } });
+
+    await waitFor(async () => (await folderType(ip2, leftoverFolder)) === 'receiveonly', { timeout: 90000, interval: 3000, label: 'leftover folder demoted to receiveonly' });
+    await waitForReconcilerDesiredChanged(client, leftoverIdentifier, 'stopped', 60000, { afterId });
+    const still = await execInContainer(client.container, `sh -c 'wc -c < ${top}/export.zip'`);
+    expect(still.stdout.trim(), 'the entry was at the top when the volume was read').to.equal('4096');
+
+    await setSyncing({ ip: ip2, folder: leftoverFolder, percent: 40 });
   });
 
   it('demotes a sendreceive folder over an unmounted dir even when it HAS content (leak regression)', async function () {
