@@ -255,9 +255,11 @@ class VolumeSession {
     // string never fires, and it resolves inside the mount, so containment is
     // satisfied. Both are true, and neither is the question being asked.
     //
-    // verifyRealPath returns a path it cannot resolve unchanged, so a name under
-    // a directory that does not exist yet compares as itself - which is what
-    // refuses `.flux-op/<id>` on a volume that has never run an operation.
+    // Both sides are where a path lands (realLandingPath): the deepest part that
+    // exists, resolved, with the rest appended. A folder that does not exist yet
+    // is therefore placed where a create would put it, whether it is spelled
+    // directly (`.flux-op/<id>` on a volume that has never run an operation) or
+    // below a link (`mine/new/<id>` with `mine -> .flux-op`).
     //
     // This used to run only for a name that was reserved at all, so that the
     // ordinary path cost nothing. It cannot: reaching into the staging subtree
@@ -280,9 +282,11 @@ class VolumeSession {
     // names nothing reserved and arrives in the same place.
     if (!allowReserved && relative !== '') {
       const [realParent, realMount] = await Promise.all([
-        verifyRealPath(parent, this.#mount),
-        verifyRealPath(this.#mount, this.#mount),
+        realLandingPath(parent, this.#mount),
+        realLandingPath(this.#mount, this.#mount),
       ]);
+      // Where it would land cannot be known: a link on the way resolves nowhere.
+      if (!realParent || !realMount) throw new Error(`${relative} is not an application's to write`);
       const realStaging = path.join(realMount, STAGING_ROOT);
       const insideStaging = realParent === realStaging
         || realParent.startsWith(`${realStaging}${path.sep}`);

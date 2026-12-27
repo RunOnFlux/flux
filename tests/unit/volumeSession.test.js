@@ -963,6 +963,19 @@ describe('volumeSession tests', () => {
       await expect(vol.resolve(`here/.flux-op-${ID}`)).to.be.rejectedWith('not an application');
     });
 
+    it('refuses the staging subtree and the file-mounts folder below a link, in a folder that does not exist yet', async () => {
+      await realFs.mkdir(nodePath.join(mount, '.flux-op'));
+      await realFs.mkdir(nodePath.join(mount, 'file-mounts'));
+      await realFs.mkdir(nodePath.join(mount, 'appdata'));
+      await realFs.symlink('../.flux-op', nodePath.join(mount, 'appdata', 'mine'));
+      await realFs.symlink('../file-mounts', nodePath.join(mount, 'appdata', 'in'));
+
+      await expect(vol.resolve(`appdata/mine/new/${ID}`)).to.be.rejectedWith('not an application');
+      await expect(vol.resolve('appdata/in/sub/settings.json')).to.be.rejectedWith('not an application');
+      // The canary: a folder that does not exist yet beside them is the app's.
+      expect((await vol.resolve('appdata/new/world.sav')).relative).to.equal('appdata/new/world.sav');
+    });
+
     it('refuses one reached through a chain of them', async () => {
       // Nothing stops the app nesting the trick, and a check that only looked
       // one level up would pass this.

@@ -265,6 +265,22 @@ describe('app volume file operations - safety and recovery', function () {
       });
     }
 
+    it('refuses an operation\'s staging as a destination below a link, in a folder that does not exist yet', async function () {
+      this.timeout(60000);
+      await seedVolumeTree(node.container, appName, { 'ordinary.txt': 'plain' });
+      expect(await exists(node.container, `${volume}/.flux-op`), 'FIXTURE: the volume has no staging folder').to.equal(true);
+      // `ln -s ../../.flux-op mine` in the work folder: the staging folder by another spelling.
+      await seedSymlink(node.container, appName, 'mine', '../../.flux-op');
+
+      const { accepted } = await settle('/apps/compressobject', {
+        appname: appName, component: appName, source: [inWork('ordinary.txt')], destination: `${inWork('mine')}/new/out.zip`,
+      });
+
+      expect(accepted.status).to.not.equal(202);
+      expect(JSON.stringify(accepted.data)).to.match(/is not an application's to write/);
+      expect(await exists(node.container, `${volume}/.flux-op/new`), 'a folder was made in the staging folder').to.equal(false);
+    });
+
     it('survives a link pointing at its own parent, in the browser and in a copy', async function () {
       this.timeout(300000);
       // The regression that could take the node down. Measuring a folder used
