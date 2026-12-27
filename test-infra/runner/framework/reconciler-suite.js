@@ -21,7 +21,7 @@ import { fluxTeamKey } from './keys.js';
 import {
   waitForDaemonReady, waitForConfirmed, waitForBlockProcessed, waitForAppInstalled, waitFor,
   waitForInstallSettled,
-  waitForFolderTakenOn, waitForBootSettled,
+  waitForFolderTakenOn, waitForBootSettled, waitForUp,
 } from './wait.js';
 import { throwIfInfraDead, sleepUnlessInfraDead } from './infra-death.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from './subnet-config.js';
@@ -665,9 +665,10 @@ export async function seedTestApp(env, {
   return { app, index, identifier: `${name}_${name}` };
 }
 
-export async function seedSimpleApp(env, appName) {
+// One component whose data does not sync, its container started as it is.
+async function buildSimpleApp(appName, options = {}) {
   await pushImage(appName, 'v1');
-  const app = await buildSeedableApp({
+  return buildSeedableApp({
     name: appName,
     compose: [{
       name: appName,
@@ -684,7 +685,26 @@ export async function seedSimpleApp(env, appName) {
       hdd: 1,
       repoauth: '',
     }],
+    ...options,
   });
+}
+
+/**
+ * seedSimpleApp's app on the given nodes, running on each.
+ * @param {object} env
+ * @param {string} appName
+ * @param {number[]} indices
+ * @returns {Promise<object>} the app, as buildSeedableApp gives it
+ */
+export async function installSimpleAppOn(env, appName, indices) {
+  const app = await buildSimpleApp(appName, { env, instances: indices.length });
+  await installOnNodes(env, app, indices);
+  await Promise.all(indices.map((i) => waitForUp(env.clients[i], appName, `${appName} runs on node ${i}`)));
+  return app;
+}
+
+export async function seedSimpleApp(env, appName) {
+  const app = await buildSimpleApp(appName);
   const index = await seedAndInstall(env, app);
   return { app, index };
 }

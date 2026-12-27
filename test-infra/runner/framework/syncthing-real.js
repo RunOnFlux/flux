@@ -365,6 +365,15 @@ export async function stopWatching(client, folderId) {
   if ((await getFolderConfig(client, folderId)).fsWatcherEnabled !== false) throw new Error(`syncthing-real: the watch of ${folderId} is still on`);
 }
 
+// Limits what the node's daemon sends to every peer, the fleet's own network included, so a
+// large file stays part-sent for as long as a test needs. 0 lifts the limit.
+export async function limitSendRate(client, kibPerSecond) {
+  const key = await apiKey(client);
+  const r = await execInContainer(client.container,
+    `curl -sS -f -X PATCH -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '{"maxSendKbps":${kibPerSecond},"limitBandwidthInLan":${kibPerSecond > 0}}' "http://127.0.0.1:8384/rest/config/options"`);
+  if (r.exitCode !== 0) throw new Error(`syncthing-real: limiting the send rate failed: ${r.stderr || r.output}`);
+}
+
 // The daemon's own event log since `since`, optionally of named types - e.g.
 // StateChanged (a folder starting a scan) and ConfigSaved (a folder's type
 // changed). Event ids are ordered, so two events can be put in order, and

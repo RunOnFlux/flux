@@ -10,14 +10,17 @@ import { syncthingSeedIndex } from '../framework/g-app-placement.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { gComponent, watchGComponents } from '../framework/g-components.js';
-import { crashFluxos, releaseFluxos } from '../framework/container.js';
-import { hideFolderVolume } from '../framework/volume-fixture.js';
+import {
+  crashFluxos, releaseFluxos, patchConfigAtNextStart,
+} from '../framework/container.js';
+import { destroyFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // A cold start of a g: app where one holder comes back from a restart with the
-// app's volume gone: the image is removed, so the mount check cannot repair it and
-// holds the folder out of every pass. That holder never measures the folder.
+// app's volume gone: the image is removed, so nothing can mount it. That holder
+// never measures the folder, and gives the app up. Its removal is held, so the
+// decision under test is made while it is still a holder of the app.
 //
 // The other holder, the lowest address, decides the seed. It waits on a holder
 // that has not yet looked at the folder, so a held-out folder must read as looked
@@ -32,6 +35,7 @@ const subnet = getSubnetConfig();
 const APP_UID = 1000;
 const BEFORE_HOLDINGS = 'syncthing:beforeHoldings';
 const AFTER_FOLDER_READ = 'syncthing:afterFolderRead';
+const BEFORE_REMOVAL = 'removalQueue:beforeRemoval';
 const SETTLE_PASSES = 6;
 
 describe('a holder whose volume did not mount does not hold up the seed', function () {
@@ -78,7 +82,7 @@ describe('a holder whose volume did not mount does not hold up the seed', functi
   });
 
   afterTeardown(async function () {
-    await client(LOWEST)?.releaseAllCheckpoints().catch(() => {});
+    await Promise.all(HOLDERS.map((i) => client(i)?.releaseAllCheckpoints().catch(() => {})));
     await resetSyncState().catch(() => {});
     await env?.teardown();
   });
@@ -88,7 +92,8 @@ describe('a holder whose volume did not mount does not hold up the seed', functi
     expect(subnet.nodeIp(LOWEST + 1) < subnet.nodeIp(BROKEN + 1), 'fixture: the broken holder is not the lowest address').to.equal(true);
 
     await crashFluxos(client(BROKEN).container, { hold: true });
-    await hideFolderVolume(client(BROKEN).container, folder);
+    await destroyFolderVolume(client(BROKEN).container, folder);
+    await patchConfigAtNextStart(client(BROKEN).container, { testCheckpointsHeldAtStart: [BEFORE_REMOVAL] });
     await releaseFluxos(client(BROKEN).container);
     await waitFor(async () => await heldOutPasses(BROKEN) >= 1, {
       timeout: 300000, interval: 2000, label: 'the restarted holder holds the folder out',
@@ -110,6 +115,7 @@ describe('a holder whose volume did not mount does not hold up the seed', functi
     expect(await seeded(LOWEST), `seeds on the lowest address in ${SETTLE_PASSES} passes (passes it waited on a holder that had not looked: ${await waitedOnLook(LOWEST) - waitsBefore})`).to.be.at.least(1);
     expect(await waitedOnLook(LOWEST) - waitsBefore, 'passes the lowest address waited on the held-out holder').to.equal(0);
     expect(await seeded(BROKEN), 'the broken holder seeded').to.equal(0);
+    expect(client(BROKEN).getEventBuffer().filter((e) => e.event === 'app:removed' && e.data.name === appName), 'fixture: the broken holder removed the app before the decision').to.deep.equal([]);
     expect(await heldOutPasses(BROKEN), 'fixture: the broken holder still holds the folder out').to.be.at.least(1);
   });
 });

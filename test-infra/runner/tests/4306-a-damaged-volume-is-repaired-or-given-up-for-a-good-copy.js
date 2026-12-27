@@ -1,0 +1,223 @@
+/*
+ * An app volume whose filesystem is damaged is repaired, and its app keeps running with its
+ * files. The app is given up when nothing repairs the volume, and when a connected node holds a
+ * whole copy of a synced component's data: a full repair can lose files without saying so, and
+ * syncthing would then delete them from that copy. While another node holds only a part, the
+ * volume is left as it is.
+ *
+ * The damage is real, made on the image while the node's FluxOS is down, and so is the
+ * repair. What each kind of damage needs is FilesystemDamage's: a repair that loses nothing,
+ * a full repair, or none that helps.
+ *
+ * Real syncthing: how much of the data another node holds is what this node's syncthing knows of
+ * a real folder, and the files that survive are the ones syncthing left. A holder with an empty
+ * copy is held before it measures it, so the damaged one first meets a holder that has not
+ * said, and must leave the volume as it is.
+ *
+ * A full repair that ends in a whole filesystem with files missing is not made here.
+ *
+ * A = the standby, B = the primary, C holds the apps whose data does not sync.
+ */
+import { describe, it, before, after } from 'mocha';
+import { expect } from 'chai';
+import {
+  bootSilentPrimaryFleet, placeSilentPrimaryAppWithFiles, A, B, C,
+} from '../framework/silent-primary.js';
+import { crashFluxos, execInContainer, releaseFluxos } from '../framework/container.js';
+import { pushImage } from '../framework/registry-helper.js';
+import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
+import { installOnNodes, installSimpleAppOn } from '../framework/reconciler-suite.js';
+import {
+  getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder,
+} from '../framework/syncthing-real.js';
+import {
+  appId, contentOf, damageFolderVolume, FilesystemDamage, folderVolumeRoot, seedFolderFile,
+} from '../framework/volume-fixture.js';
+import {
+  waitFor, waitForAppRemoved, waitForReconcileActuated, waitForUp,
+} from '../framework/wait.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+
+const ABSENCE_GRACE_S = 120;
+const BEFORE_HOLDINGS = 'syncthing:beforeHoldings';
+const KEPT = 'appdata/kept';
+
+describe('a damaged volume is repaired, or given up for a good copy', function () {
+  let env;
+  dumpLogsOnFailure(() => env);
+  const stamp = Date.now();
+  const client = (i) => env.clients[i];
+  const since = (i, afterId, name, predicate) => client(i).getEventBuffer()
+    .filter((e) => e.event === name && e.id > afterId && predicate(e.data)).map((e) => e.data);
+  const repairsOf = (i, folder, afterId) => since(i, afterId, 'volume:repaired', (d) => d.identifier === folder);
+  const removalsOf = (i, appName, afterId) => since(i, afterId, 'app:removed', (d) => d.name === appName);
+  const keptOn = (i, folder) => contentOf(client(i).container, `${folderVolumeRoot(folder)}/${KEPT}`);
+
+  // Damages volumes while the node's FluxOS is down, as a node that lost power is found.
+  async function damageAcrossRestart(i, damages) {
+    const { container } = client(i);
+    const mark = client(i).getLastEventId();
+    await crashFluxos(container, { hold: true });
+    // eslint-disable-next-line no-restricted-syntax, no-await-in-loop
+    for (const [folder, damage] of damages) await damageFolderVolume(container, folder, damage);
+    await releaseFluxos(container);
+    return mark;
+  }
+
+  // Two passes over a volume that does not mount, neither of which repaired it or gave it up.
+  async function leftAsItIs(i, name, mark, why) {
+    const first = await waitForReconcileActuated(client(i), `${name}_${name}`, 'volumeUnavailable', 240000, { afterId: mark });
+    await waitForReconcileActuated(client(i), `${name}_${name}`, 'volumeUnavailable', 120000, { afterId: first.id });
+    expect(repairsOf(i, appId(name), mark), `repaired ${why}`).to.deep.equal([]);
+    expect(since(i, mark, 'app:volumeUnusable', (d) => d.appName === name), `given up ${why}`).to.deep.equal([]);
+  }
+
+  before(async function () {
+    this.timeout(600000);
+    env = await bootSilentPrimaryFleet({ hookCtx: this, absenceGraceS: ABSENCE_GRACE_S });
+  });
+
+  after(async function () {
+    this.timeout(60000);
+    await Promise.all((env?.clients ?? []).map((c) => c?.releaseAllCheckpoints().catch(() => {})));
+    await env?.teardown();
+  });
+
+  describe('an app whose data does not sync', () => {
+    const journal = `e2ejournal${stamp}`;
+    const superblock = `e2esuperblock${stamp}`;
+    const destroyed = `e2edestroyed${stamp}`;
+    let mark;
+
+    before(async function () {
+      this.timeout(900000);
+      await Promise.all([journal, superblock, destroyed].map((name) => installSimpleAppOn(env, name, [C])));
+      await Promise.all([journal, superblock, destroyed].map((name) => seedFolderFile(client(C).container, appId(name), KEPT, name)));
+      mark = await damageAcrossRestart(C, [
+        [appId(journal), FilesystemDamage.JOURNAL],
+        [appId(superblock), FilesystemDamage.SUPERBLOCK],
+        [appId(destroyed), FilesystemDamage.DESTROYED],
+      ]);
+    });
+
+    [
+      ['a repair that loses nothing', journal, false],
+      ['a full repair', superblock, true],
+    ].forEach(([repair, appName, full]) => {
+      it(`runs again with its file after ${repair}`, async function () {
+        this.timeout(420000);
+        await client(C).waitForEvent('volume:repaired', (d) => d.identifier === appId(appName), 240000, { afterId: mark });
+        await waitForUp(client(C), appName, 'the app runs on its repaired volume', { timeout: 120000 });
+        expect(repairsOf(C, appId(appName), mark).map((d) => d.full), 'the repairs made').to.deep.equal([full]);
+        expect(await keptOn(C, appId(appName)), 'the file on the repaired volume').to.equal(appName);
+        expect(removalsOf(C, appName, mark), 'the app was removed').to.deep.equal([]);
+      });
+    });
+
+    it('is given up when no repair makes its volume whole', async function () {
+      this.timeout(420000);
+      const given = await client(C).waitForEvent('app:volumeUnusable', (d) => d.appName === destroyed, 240000, { afterId: mark });
+      expect(given.data.reason).to.equal('its filesystem could not be repaired');
+      await waitForAppRemoved(client(C), destroyed, 180000, { afterId: mark });
+      expect(repairsOf(C, appId(destroyed), mark), 'the repairs made').to.deep.equal([]);
+    });
+  });
+
+  it('a synced copy is given up unrepaired when another node holds the data, which keeps every file', async function () {
+    this.timeout(900000);
+    const app = await placeSilentPrimaryAppWithFiles(env, `e2edamagedcopy${stamp}`, ['one', 'two', 'three']);
+    const { name } = app.app.spec;
+    const primaryFiles = app.watchFiles(B);
+    try {
+      const mark = await damageAcrossRestart(A, [[app.folder, FilesystemDamage.SUPERBLOCK]]);
+      const given = await client(A).waitForEvent('app:volumeUnusable', (d) => d.appName === name, 240000, { afterId: mark });
+      expect(given.data.reason).to.match(/^mount_failed/);
+      await waitForAppRemoved(client(A), name, 180000, { afterId: mark });
+      expect(repairsOf(A, app.folder, mark), 'the repairs made').to.deep.equal([]);
+      expect(await app.holdsEveryFile(B), 'the primary holds every file').to.equal(true);
+      expect(await app.isUp(B), 'the primary runs').to.equal(true);
+    } finally {
+      app.stop();
+      expect(primaryFiles.stop(), 'the primary lost a file').to.equal(false);
+    }
+  });
+
+  it('a synced copy is repaired in full once the only other holder says it holds none, and its file reaches that holder', async function () {
+    this.timeout(1200000);
+    const name = `e2eonlycopy${stamp}`;
+    const folder = appId(name);
+    await pushImage(name, 'v1');
+    const app = await buildSeedableSyncthingApp({ name, mode: 'g', instances: 2 });
+    const from = [A, B].map((i) => client(i).getLastEventId());
+    await Promise.all([A, B].map((i) => client(i).holdCheckpoint(BEFORE_HOLDINGS, folder)));
+    await installOnNodes(env, app, [A, B]);
+    await Promise.all([A, B].map((i) => client(i).waitForEvent(
+      'checkpoint:held', (d) => d.name === BEFORE_HOLDINGS && d.key === folder, 300000, { afterId: from[i] },
+    )));
+    await seedFolderFile(client(A).container, folder, KEPT, name);
+    const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
+
+    await leftAsItIs(A, name, mark, 'before the other holder said what it holds');
+
+    await client(B).releaseCheckpoint(BEFORE_HOLDINGS, folder);
+    const repaired = await client(A).waitForEvent('volume:repaired', (d) => d.identifier === folder, 300000, { afterId: mark });
+    expect(repaired.data.full).to.equal(true);
+    await waitFor(async () => (await listFolderFiles(client(B), `${folderVolumeRoot(folder)}/appdata`)).split(' ').includes('kept'), {
+      timeout: 600000, interval: 3000, label: 'the repaired copy\'s file reaches the other holder',
+    });
+    expect(await keptOn(A, folder), 'the file on the repaired volume').to.equal(name);
+    expect(removalsOf(A, name, mark), 'the app was removed').to.deep.equal([]);
+  });
+
+  // Every copy of an s: component runs and sends, whatever it holds.
+  describe('a copy of an app that sends from every node', () => {
+    const filesOn = async (i, folder) => (await listFolderFiles(client(i), `${folderVolumeRoot(folder)}/appdata`)).split(' ');
+
+    // An s: app on A and B, each holding the file A wrote.
+    async function placeSharedApp(name) {
+      const folder = appId(name);
+      await pushImage(name, 'v1');
+      await installOnNodes(env, await buildSeedableSyncthingApp({ name, mode: 's', instances: 2 }), [A, B]);
+      await waitFor(async () => (await Promise.all([A, B].map((i) => getFolderStatus(client(i), folder)))).every(({ state }) => state === 'idle'), {
+        timeout: 240000, interval: 3000, label: 'both nodes sync the folder',
+      });
+      await seedFolderFile(client(A).container, folder, KEPT, name);
+      await scanFolder(client(A), folder);
+      await waitFor(async () => (await filesOn(B, folder)).includes('kept') && isFolderSynced(client(B), folder), {
+        timeout: 240000, interval: 3000, label: 'the file reaches the other node',
+      });
+      return folder;
+    }
+
+    it('is given up unrepaired when the other node holds all of it, which keeps the file', async function () {
+      this.timeout(900000);
+      const name = `e2esharedwhole${stamp}`;
+      const folder = await placeSharedApp(name);
+      const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
+      await client(A).waitForEvent('app:volumeUnusable', (d) => d.appName === name, 240000, { afterId: mark });
+      await waitForAppRemoved(client(A), name, 180000, { afterId: mark });
+      expect(repairsOf(A, folder, mark), 'the repairs made').to.deep.equal([]);
+      expect(await keptOn(B, folder), 'the file on the other node').to.equal(name);
+      await waitForUp(client(B), name, 'the other copy runs');
+    });
+
+    it('is left as it is while the other node holds only a part', async function () {
+      this.timeout(900000);
+      const name = `e2esharedpart${stamp}`;
+      const folder = await placeSharedApp(name);
+      await limitSendRate(client(A), 500);
+      try {
+        const wrote = await execInContainer(client(A).container, `head -c 200000000 /dev/urandom > ${folderVolumeRoot(folder)}/appdata/large`);
+        expect(wrote.exitCode, `fixture: ${wrote.output}`).to.equal(0);
+        await scanFolder(client(A), folder);
+        await waitFor(async () => (await getFolderStatus(client(B), folder)).needBytes > 0, { timeout: 60000, interval: 500, label: 'the other node knows of the large file' });
+        const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
+        await leftAsItIs(A, name, mark, 'while the other node lacks a file');
+        expect((await getFolderStatus(client(B), folder)).needBytes, 'fixture: the other node holds every file').to.be.above(0);
+        expect(removalsOf(A, name, mark), 'the app was removed').to.deep.equal([]);
+      } finally {
+        await limitSendRate(client(A), 0);
+      }
+    });
+  });
+});

@@ -1,11 +1,11 @@
 import { createTestEnv } from './test-env.js';
 import { pushImage } from './registry-helper.js';
 import { buildSeedableSyncthingApp } from './seed-helper.js';
-import { getAppContainerStatus } from './container.js';
+import { execInContainer, getAppContainerStatus } from './container.js';
 import { electMaster, resetFdm } from './fdm-control.js';
 import { waitFor, waitForFolderTakenOn, waitForUp, waitForElectionDecisions } from './wait.js';
 import { bootAndPeer, installOnNodes, seedSyncScopedData } from './reconciler-suite.js';
-import { isDaemonUp, listFolderFiles } from './syncthing-real.js';
+import { isDaemonUp, listFolderFiles, scanFolder } from './syncthing-real.js';
 
 // A single-writer (g:) app on two holders of a three-node fleet, for the suites
 // that take its primary away and watch what the standby does: B runs it, A holds
@@ -124,6 +124,43 @@ export async function placeSilentPrimaryAppOn(env, appName) {
     becamePrimary: (i, afterId) => client(i).getEventBuffer()
       .filter((e) => e.event === 'primaryRole:changed' && e.id > afterId
         && e.data?.identifier === identifier && e.data?.to === 'primary'),
+  };
+}
+
+/**
+ * placeSilentPrimaryAppOn, with files the primary wrote and the standby holds.
+ * @param {object} env
+ * @param {string} appName
+ * @param {string[]} files Names of the files, each holding its name.
+ * @returns {Promise<object>} The app, and:
+ *   holdsEveryFile(i): whether node i's volume holds every file, the seeded one included;
+ *   watchFiles(i): samples node i's volume every 2 s until its `stop()`, which returns
+ *   whether a file was ever missing from it.
+ */
+export async function placeSilentPrimaryAppWithFiles(env, appName, files) {
+  const app = await placeSilentPrimaryAppOn(env, appName);
+  const folder = `flux${appName}_${appName}`;
+  const appdata = `${appDir(appName)}/appdata`;
+  const wanted = ['seed-data', ...files];
+  const holdsEveryFile = async (i) => {
+    const held = (await listFolderFiles(env.clients[i], appdata)).split(' ');
+    return wanted.every((name) => held.includes(name));
+  };
+  const wrote = await execInContainer(env.clients[B].container, files.map((name) => `printf '${name}' > ${appdata}/${name}`).join(' && '));
+  if (wrote.exitCode !== 0) throw new Error(`placeSilentPrimaryAppWithFiles: ${wrote.output}`);
+  await scanFolder(env.clients[B], folder);
+  await waitFor(() => holdsEveryFile(A), { timeout: 240000, interval: 3000, label: `the standby holds every file of ${appName}` });
+  return {
+    ...app,
+    folder,
+    holdsEveryFile,
+    watchFiles: (i) => {
+      let missing = false;
+      const sampler = setInterval(() => {
+        holdsEveryFile(i).then((held) => { if (!held) missing = true; }).catch(() => {});
+      }, 2000);
+      return { stop: () => { clearInterval(sampler); return missing; } };
+    },
   };
 }
 

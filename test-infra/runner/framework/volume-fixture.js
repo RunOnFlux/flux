@@ -127,19 +127,6 @@ export async function unmountFolderVolume(container, folderId, image) {
   );
 }
 
-// Unmounts a component's volume and waits until nothing on the node holds its image: a mount
-// still open on it would write over what a fixture does to the image next.
-async function detachFolderVolume(container, folderId) {
-  const root = folderRoot(folderId);
-  const image = folderImage(folderId);
-  await run(container, `umount -l ${sq(root)} && chattr -i ${sq(root)}`, `unmount the volume of ${folderId}`);
-  await run(
-    container,
-    `for i in $(seq 1 60); do [ -z "$(losetup -j ${sq(image)})" ] && exit 0; sleep 1; done; losetup -j ${sq(image)}; exit 1`,
-    `wait for the loop device to release the image of ${folderId}`,
-  );
-}
-
 /**
  * Damage to a volume's filesystem, by what repairs it. Each command is given the image as $1.
  * JOURNAL: e2fsck's repairs that lose nothing. SUPERBLOCK: its full repair alone, from the
@@ -154,15 +141,15 @@ export const FilesystemDamage = Object.freeze({
 });
 
 /**
- * Damages the filesystem of a component's volume, unmounted first, and asserts that it no longer
- * mounts. Nothing may use the volume: the node's FluxOS down and the container stopped, or the
- * node mounts it again before it is damaged.
+ * Damages the filesystem of a component's volume, with its container stopped and the volume
+ * unmounted first, and asserts that it no longer mounts. The node's FluxOS must be down, or it
+ * mounts the volume again before it is damaged.
  * @param {string} folderId The component's identifier, flux<component>_<app>.
  * @param {string} damage One of FilesystemDamage.
  */
 export async function damageFolderVolume(container, folderId, damage) {
   const image = folderImage(folderId);
-  await detachFolderVolume(container, folderId);
+  await unmountFolderVolume(container, folderId, image);
   await run(container, `sh -c ${sq(damage)} damage ${sq(image)}`, `damage the filesystem of ${folderId}`);
   const mounts = await execInContainer(container, `d=$(mktemp -d); mount -o loop,ro ${sq(image)} "$d" && umount "$d"; r=$?; rmdir "$d"; exit $r`);
   if (mounts.exitCode === 0) throw new Error(`damageFolderVolume: ${image} still mounts`);
