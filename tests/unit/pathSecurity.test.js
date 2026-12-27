@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs').promises;
 const os = require('os');
 const sinon = require('sinon');
+const { requireOpenDescriptorPaths } = require('./kernelTestHelper');
 const {
   sanitizePath,
   validateFilename,
@@ -483,7 +484,8 @@ describe('pathSecurity', () => {
       await fs.rm(outside, { recursive: true, force: true });
     });
 
-    it('opens a folder inside the directory, and the directory itself, and says where each really is', async () => {
+    it('opens a folder inside the directory, and the directory itself, and says where each really is', async function () {
+      requireOpenDescriptorPaths.call(this);
       const folder = await openDirectoryIn(path.join(base, 'folder'), base);
       const whole = await openDirectoryIn(base, base);
       try {
@@ -496,13 +498,15 @@ describe('pathSecurity', () => {
       }
     });
 
-    it('refuses a folder that really lies outside the directory it must be inside', async () => {
+    it('refuses a folder that really lies outside the directory it must be inside', async function () {
+      requireOpenDescriptorPaths.call(this);
       await fs.symlink(outside, path.join(base, 'out'));
 
       await expect(openDirectoryIn(path.join(base, 'out'), base)).to.be.rejectedWith('access outside allowed directory denied');
     });
 
-    it('follows a link that stays inside, and refuses one when told not to follow', async () => {
+    it('follows a link that stays inside, and refuses one when told not to follow', async function () {
+      requireOpenDescriptorPaths.call(this);
       await fs.symlink('folder', path.join(base, 'alias'));
 
       const followed = await openDirectoryIn(path.join(base, 'alias'), base);
@@ -518,7 +522,8 @@ describe('pathSecurity', () => {
       await expect(openDirectoryIn(path.join(base, 'folder', 'own.txt'), base)).to.be.rejectedWith(/ENOTDIR/);
     });
 
-    it('goes on naming the folder that was opened after its path is given to a link elsewhere', async () => {
+    it('goes on naming the folder that was opened after its path is given to a link elsewhere', async function () {
+      requireOpenDescriptorPaths.call(this);
       const opened = await openDirectoryIn(path.join(base, 'folder'), base);
       try {
         await fs.rename(path.join(base, 'folder'), path.join(base, 'moved'));
@@ -574,7 +579,8 @@ describe('pathSecurity', () => {
       }
     });
 
-    it('refuses a file that really lies outside the directory it must be inside', async () => {
+    it('refuses a file that really lies outside the directory it must be inside', async function () {
+      requireOpenDescriptorPaths.call(this);
       // The name was checked earlier; a parent swapped for a link since opens
       // somebody else's file. What counts is where the open landed.
       const inside = await fs.mkdtemp(path.join(os.tmpdir(), 'pathsec-inside-'));

@@ -7,6 +7,7 @@ const path = require('path');
 const fileQueryService = require('../../ZelBack/src/services/appQuery/fileQueryService');
 const IOUtils = require('../../ZelBack/src/services/IOUtils');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
+const { requireOpenDescriptorPaths } = require('./kernelTestHelper');
 
 /**
  * A link on an app volume is content, and what keeps it from reaching off the
@@ -46,7 +47,8 @@ describe('readers of an app volume do not follow links', () => {
     await fs.rm(outside, { recursive: true, force: true });
   });
 
-  it('lists a link as a link, with its own size rather than its target', async () => {
+  it('lists a link as a link, with its own size rather than its target', async function () {
+    requireOpenDescriptorPaths.call(this);
     sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
     sinon.stub(IOUtils, 'getVolumeInfo').resolves({ error: null, mounts: [{ mount: volume }] });
 

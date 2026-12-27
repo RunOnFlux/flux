@@ -14,6 +14,7 @@ const ZipStream = require('zip-stream').default;
 
 const log = require('../../ZelBack/src/lib/log');
 const { zipFolder } = require('../../ZelBack/src/services/utils/folderZip');
+const { requireOpenDescriptorPaths } = require('./kernelTestHelper');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -74,6 +75,8 @@ async function referenceZip(folder) {
 }
 
 describe('folderZip tests', () => {
+  before(requireOpenDescriptorPaths);
+
   let dir;
 
   const put = async (name, text = name) => {

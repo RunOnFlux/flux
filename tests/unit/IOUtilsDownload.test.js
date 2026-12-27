@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const proxyquire = require('proxyquire');
+const { requireOpenDescriptorPaths } = require('./kernelTestHelper');
 
 // A remote restore stops the app and then waits on this download, holding the
 // app's restore lease until it settles. These run against a real HTTP server so
@@ -297,7 +298,8 @@ describe('IOUtils downloadFileFromUrl', () => {
     }
   });
 
-  it('writes when the destination is inside containedIn', async () => {
+  it('writes when the destination is inside containedIn', async function () {
+    requireOpenDescriptorPaths.call(this);
     handler = (req, res) => serve(req, res);
     const inner = path.join(dir, 'inner');
     fs.mkdirSync(inner);
