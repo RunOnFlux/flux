@@ -14,7 +14,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { nodeClient } from './node-client.js';
-import { execInContainer, releaseFluxos, restartFluxos } from './container.js';
+import {
+  execInContainer, releaseFluxos, restartFluxos, patchConfigAtNextStart,
+} from './container.js';
 import { thawEveryNode } from './host-stall.js';
 import { waitFor } from './wait.js';
 import { HttpPollWaitStrategy } from './http-wait-strategy.js';
@@ -2500,7 +2502,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     // build's per-node file and this run's overrides, by the script the entrypoint
     // runs at boot. Every migration runs at the first start of the new code.
     // Upgrade or downgrade alike.
-    async upgradeNode(index, { tag, readyTimeoutMs = 180000 } = {}) {
+    async upgradeNode(index, { tag, readyTimeoutMs = 180000, startPatch = null } = {}) {
       const node = fluxNodes[index];
       if (!node?.container) throw new Error(`upgradeNode: node ${index} is not running`);
       if (!tag) throw new Error('upgradeNode: the image tag to run is required');
@@ -2543,6 +2545,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       if (await fluxosCodeDigest(node.container) === codeBefore) {
         throw new Error(`upgradeNode: ${nodeImageRef(tag)} holds the FluxOS code node ${index} already ran, so nothing was upgraded`);
       }
+      // What the new code's first start reads beside its config (patchConfigAtNextStart);
+      // the suite puts the config back with restoreStartConfig.
+      if (startPatch) await patchConfigAtNextStart(node.container, startPatch);
       await restartFluxos(node.container, { readyTimeoutMs });
       node.imageTag = tag;
     },
