@@ -536,13 +536,33 @@ async function verifyFolderMountSafety(appId, folderPath) {
 }
 
 /**
+ * Whether syncthing's account of this node's own copy is of a copy that is empty and
+ * whole: its index holds no file bytes, has recorded no deletion, and needs nothing
+ * from the cluster.
+ *
+ * A sending folder tells the other holders to delete only what this node's own index
+ * holds and the disk does not, or what it has already recorded as deleted. The
+ * cluster's index does not say which that is: it also counts entries of other
+ * holders that this node's ignore lines leave out. A figure syncthing did not give
+ * answers false.
+ * @param {object} syncStatus getFolderSyncCompletion's answer
+ * @returns {boolean}
+ */
+function ownCopyIsEmptyAndWhole(syncStatus) {
+  return syncStatus.localBytes === 0 && syncStatus.receiveOnlyChangedDeletes === 0 && syncStatus.needBytes === 0;
+}
+
+/**
  * Full safety check for a folder that is (or is about to be) sendreceive.
  * On top of the mount check, detects a stale ("phantom") index over an empty
- * volume: the folder's global index claims data while the disk holds none.
+ * volume: the cluster's index claims data, the disk holds none, and this node's
+ * own index is not that of an empty, whole copy (ownCopyIsEmptyAndWhole).
  * In sendreceive, syncthing treats those missing files as local deletions and
  * broadcasts them, gutting the healthy peers (the deletion-propagation
  * failure mode observed live 2026-07-01). A legitimately empty folder
- * (globalBytes 0, e.g. a cold-start seed) does not trip this.
+ * (globalBytes 0, e.g. a cold-start seed) does not trip this, and neither does a
+ * copy that holds nothing beside a holder whose only data is in an entry this
+ * node ignores.
  *
  * A caller deciding on a sync status passes the status it decided on, and the
  * disk is judged against that one: read again, a status that changed or failed
@@ -560,6 +580,7 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
 
   const syncStatus = decidedOn === undefined ? await getFolderSyncCompletion(appId) : decidedOn;
   if (!syncStatus || syncStatus.globalBytes === 0) return result;
+  if (ownCopyIsEmptyAndWhole(syncStatus)) return result;
 
   // The index claims bytes held in files, so it is answered by files with bytes on
   // disk. The directories and empty files FluxOS builds the volume from survive a
@@ -611,6 +632,7 @@ async function probeFolderSyncCompletion(folderId) {
     // so a folder of empty directories would read as holding data.
     const {
       globalFileBytes: globalBytes = 0, globalFiles = 0, inSyncFileBytes: inSyncBytes = 0, state,
+      localFileBytes: localBytes = null, needFileBytes: needBytes = 0,
       receiveOnlyChangedFiles = 0, receiveOnlyChangedDirectories = 0, receiveOnlyChangedSymlinks = 0,
       receiveOnlyChangedDeletes = 0, receiveOnlyChangedBytes = 0,
     } = await syncthingService.getDbStatusInFileBytes(folderId);
@@ -624,6 +646,11 @@ async function probeFolderSyncCompletion(folderId) {
       // How many of the indexed entries are FILES, empty ones included.
       globalFiles,
       inSyncBytes,
+      // What this node's own index holds in files, in bytes, under its own ignore
+      // lines; null when syncthing gave no local figure.
+      localBytes,
+      // What this node has yet to take of the cluster's files, in bytes.
+      needBytes,
       state,
       // local additions/modifications in a receiveonly folder; invisible to the
       // completion metrics above (they only count cluster data)

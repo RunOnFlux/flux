@@ -609,6 +609,22 @@ describe('syncthingService tests', () => {
         .to.include({ globalFileBytes: 1000, needFileBytes: 400, inSyncFileBytes: 600 });
     });
 
+    it('gives what this node\'s own index holds in files, less 128 for each of its directories on v2.0.15', async () => {
+      version = 'v2.0.15';
+      status = {
+        globalBytes: 5128, globalDirectories: 1, needBytes: 0, inSyncBytes: 5128, localBytes: 128 + 40, localDirectories: 1,
+      };
+
+      expect((await syncthingService.getDbStatusInFileBytes(folder)).localFileBytes).to.equal(40);
+    });
+
+    it('gives no local figure when syncthing gave none', async () => {
+      version = 'v2.1.5';
+      status = { globalBytes: 1000, needBytes: 0, inSyncBytes: 1000 };
+
+      expect((await syncthingService.getDbStatusInFileBytes(folder)).localFileBytes).to.equal(null);
+    });
+
     it('takes nothing off from v2.1.2, where directories count 0', async () => {
       version = 'v2.1.5';
       status = {

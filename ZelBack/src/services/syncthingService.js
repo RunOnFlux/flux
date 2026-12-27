@@ -824,8 +824,8 @@ function fileBytesOf(bytes, directories, symlinks, entry) {
 }
 
 /**
- * db/status with what its indexes hold in FILES: globalFileBytes, needFileBytes and
- * inSyncFileBytes. See getDbStatusInFileBytes.
+ * db/status with what its indexes hold in FILES: globalFileBytes, needFileBytes,
+ * inSyncFileBytes and localFileBytes. See getDbStatusInFileBytes.
  * @param {object} status db/status.
  * @param {{directory: number, symlink: number}} entry from nonFileEntryBytes
  * @returns {object}
@@ -842,6 +842,9 @@ function statusInFileBytes(status, entry) {
       inSync(status.globalSymlinks, status.needSymlinks),
       entry,
     ),
+    localFileBytes: Number.isFinite(status.localBytes)
+      ? fileBytesOf(status.localBytes, status.localDirectories, status.localSymlinks, entry)
+      : null,
   };
 }
 
@@ -851,13 +854,16 @@ function statusInFileBytes(status, entry) {
  * syncthing's globalBytes, needBytes and inSyncBytes include a synthetic size for
  * directories and symlinks on releases before v2.1.2 (see SYNTHETIC_ENTRY_BYTES), so
  * a folder of empty directories reads as holding data. globalFileBytes,
- * needFileBytes and inSyncFileBytes take that size off, by entry count, and are the
- * figures to decide from; the raw ones are syncthing's own, for display.
+ * needFileBytes, inSyncFileBytes and localFileBytes take that size off, by entry
+ * count, and are the figures to decide from; the raw ones are syncthing's own, for
+ * display. The global figures are the cluster's, counted over every holder's entries;
+ * localFileBytes is what this node's own index holds, under its own ignore lines,
+ * and is null when syncthing gave no local figure.
  *
  * The status is read before the version: a restart between the two can only pair
  * an older daemon's counts with a newer daemon's version, which takes nothing off.
  * @param {string} folder Folder ID.
- * @returns {Promise<object>} db/status, plus globalFileBytes, needFileBytes and inSyncFileBytes.
+ * @returns {Promise<object>} db/status, plus globalFileBytes, needFileBytes, inSyncFileBytes and localFileBytes.
  * @throws What getDbStatus throws, and when the version cannot be read.
  */
 async function getDbStatusInFileBytes(folder) {

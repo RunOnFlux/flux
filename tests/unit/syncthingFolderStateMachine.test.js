@@ -4920,6 +4920,59 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(result.reason).to.equal('phantom_index_empty_disk');
     });
 
+    describe('over a disk that holds no data, by what this node\'s own index says', () => {
+      // What the cluster's index holds is the same in every case: 5000 bytes in one file.
+      const cluster = { globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, state: 'idle' };
+      const own = {
+        localBytes: 0, localDirectories: 1, needBytes: 0, receiveOnlyChangedDeletes: 0,
+      };
+      beforeEach(() => {
+        fsMock.promises.readdir.resolves([]);
+        fsMock.promises.readdir.withArgs('/apps/test-app').resolves([
+          dirent('.stignore'), dirent('backup', false), dirent('appdata', false),
+        ]);
+      });
+      const verdict = async (figures) => {
+        syncthingServiceMock.getDbStatus.resolves({ ...cluster, ...own, ...figures });
+        return stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
+      };
+
+      it('is safe when it holds no bytes, has recorded no deletion and needs nothing', async () => {
+        expect((await verdict({})).isSafe).to.be.true;
+      });
+
+      it('is safe the same on a syncthing that counts 128 bytes for each directory', async () => {
+        syncthingServiceMock.syncthingVersion = 'v2.0.15';
+        const result = await verdict({
+          globalBytes: 5128, globalDirectories: 1, inSyncBytes: 5128, localBytes: 128,
+        });
+        expect(result.isSafe).to.be.true;
+      });
+
+      [
+        ['it holds bytes the disk does not', { localBytes: 5000 }],
+        ['it has recorded a deletion', { receiveOnlyChangedDeletes: 1 }],
+        ['it still needs bytes from the cluster', { needBytes: 5000, inSyncBytes: 0 }],
+        ['syncthing gave no local figure', { localBytes: undefined }],
+      ].forEach(([when, figures]) => {
+        it(`is unsafe when ${when}`, async () => {
+          const result = await verdict(figures);
+          expect(result.isSafe).to.be.false;
+          expect(result.reason).to.equal('phantom_index_empty_disk');
+        });
+      });
+
+      it('is judged on the status it is given', async () => {
+        syncthingServiceMock.getDbStatus.resolves({ ...cluster, ...own, localBytes: 5000 });
+        const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', {
+          syncStatus: {
+            globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, isSynced: true, localBytes: 0, needBytes: 0, receiveOnlyChangedDeletes: 0,
+          },
+        });
+        expect(result.isSafe).to.be.true;
+      });
+    });
+
     it('is safe when the synced payload is only (empty) directories', async () => {
       // The 2026-07-04 false positive: an app whose synced content is empty
       // directories. syncthing before v2.1.2 counts each directory as 128 bytes, so
