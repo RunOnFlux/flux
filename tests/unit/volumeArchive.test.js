@@ -128,13 +128,14 @@ describe('volumeArchive tests', () => {
     expect(ran()[2]).to.deep.equal(['tar', '--numeric-owner', '-xzf', '/work/backup/upload/backup_web.tar.gz', '-C', '/work/appdata']);
   });
 
-  it('pack gives the archive its name only once it is complete, and leaves no part of one that failed', async () => {
+  it('pack removes the archive an earlier backup left, then gives the new one its name only once it is complete', async () => {
     await volumeArchive.pack(MOUNT, 'Web');
 
     const [, , argv] = ran();
     expect(argv.slice(0, 2)).to.deep.equal(['sh', '-c']);
     expect(argv[2].split('\n')).to.deep.equal([
       'mkdir -p "$(dirname "$1")" || exit $?',
+      'rm -f "$1" "$1.partial" || exit $?',
       'tar --numeric-owner -czf "$1.partial" -C "$2" . || { status=$?; rm -f "$1.partial"; exit $status; }',
       'mv -f "$1.partial" "$1"',
     ]);
