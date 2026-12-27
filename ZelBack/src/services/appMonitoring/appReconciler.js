@@ -969,6 +969,18 @@ function deferManaged(identifier) {
   else scheduleRetry(identifier, MANAGED_RETRY_MS);
 }
 
+/**
+ * Which copy of a replicated component's folder this node holds, by the record the
+ * syncthing monitor keeps of the folders that send.
+ * @param {string} identifier
+ * @returns {'sending'|'received'|'unknown'} `unknown` until the monitor has passed once.
+ */
+function sendingCopy(identifier) {
+  const sending = globalState.promotedFolderIds;
+  if (!sending) return 'unknown';
+  return sending.has(dockerService.getAppIdentifier(identifier)) ? 'sending' : 'received';
+}
+
 // --- the reconcile -------------------------------------------------------
 
 async function reconcile(rawIdentifier) {
@@ -1096,13 +1108,21 @@ async function reconcile(rawIdentifier) {
 
   // Whether or not the container runs: a file mount's two names are one file
   // before anything reads either. A mount that is not a plain file is refused
-  // again where a start looks at it.
-  await volumeService.settleFileMounts(spec.appSpec, spec.comp, identifier)
-    .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
+  // again where a start looks at it. A replicated volume is settled only on the
+  // node whose folder sends: what a node adds to a folder it only receives is a
+  // change the cluster does not have, which the node then reverts. A folder
+  // turns sending before its component is started, so a start finds it settled.
+  const replicated = Boolean(mountParser.getComponentSyncMode(spec.comp.containerData));
+  const copy = replicated ? sendingCopy(identifier) : 'ownOnly';
+  fluxEventBus.count('reconciler:fileMounts', identifier, copy);
+  if (copy !== 'received' && copy !== 'unknown') {
+    await volumeService.settleFileMounts(spec.appSpec, spec.comp, identifier)
+      .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
+  }
   // What nothing names at the top of the volume goes into its backup folder. A
   // replicated component's entries are moved by the syncthing monitor, once
   // syncthing holds the ignores that keep the move off the network.
-  if (!mountParser.getComponentSyncMode(spec.comp.containerData)) {
+  if (!replicated) {
     await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
       .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   }

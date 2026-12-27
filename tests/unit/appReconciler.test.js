@@ -584,15 +584,54 @@ describe('appReconciler tests', () => {
     });
 
     ['g:/data', 'r:/data', 's:/data'].forEach((containerData) => {
-      it(`leaves what nothing names at the top of a replicated volume (${containerData}) to the syncthing monitor`, async () => {
-        localSpec = { name: 'App', version: 4, compose: [{ name: 'www', containerData }] };
-        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      describe(`a replicated volume (${containerData})`, () => {
+        beforeEach(() => {
+          localSpec = { name: 'App', version: 4, compose: [{ name: 'www', containerData }] };
+          stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+        });
+        afterEach(() => { stubs.globalState.promotedFolderIds = null; });
 
-        await appReconciler.reconcile('www_App');
+        it('leaves what nothing names at its top to the syncthing monitor', async () => {
+          stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
 
-        sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
-        sinon.assert.notCalled(stubs.volumeService.moveUnclaimedEntries);
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.notCalled(stubs.volumeService.moveUnclaimedEntries);
+        });
+
+        it('has its file mounts settled on the node whose folder sends', async () => {
+          stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+        });
+
+        it('has nothing added to it on a node whose folder only receives', async () => {
+          stubs.globalState.promotedFolderIds = new Set(['fluxother_App']);
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.notCalled(stubs.volumeService.settleFileMounts);
+        });
+
+        it('has nothing added to it before the syncthing monitor has said which folders send', async () => {
+          stubs.globalState.promotedFolderIds = null;
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.notCalled(stubs.volumeService.settleFileMounts);
+        });
       });
+    });
+
+    it('settles the file mounts of a volume that does not replicate, whatever folders send', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      stubs.globalState.promotedFolderIds = null;
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
     });
 
     it('carries on with a component whose file mounts could not be settled, and settles none on a volume that is not mounted', async () => {
