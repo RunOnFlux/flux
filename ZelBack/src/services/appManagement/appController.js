@@ -408,6 +408,7 @@ const PENDING_REASONS = {
   notInstalled: 'it is not installed on this node',
   restoreUnfinished: 'a restore of its data did not finish: restore it again, or start it to keep its data as it is',
   operationHold: 'a backup or restore holds it',
+  awaitsSharedVolume: 'a volume it shares with another component is still syncing to this node',
 };
 
 /**

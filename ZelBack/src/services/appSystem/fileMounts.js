@@ -76,7 +76,9 @@ async function lookAt(entry) {
 }
 
 /**
- * Whether a mounted volume has a file-mounts folder.
+ * Whether a mounted volume has a file-mounts folder, which is whether its
+ * specification gives it file mounts: one still catching up has the folder before
+ * any file has come.
  * @param {string} mount Where the volume is mounted.
  * @returns {Promise<boolean>}
  */
@@ -343,23 +345,11 @@ async function secondNames(mount) {
   return found;
 }
 
-/**
- * Whether a mounted volume holds file mounts: its file-mounts folder has an entry.
- * @param {string} mount Where the volume is mounted.
- * @returns {Promise<boolean>}
- */
-async function holdsFileMounts(mount) {
-  if (!(await hasFolder(mount))) return false;
-  const entries = await fs.readdir(path.join(mount, FILE_MOUNTS_FOLDER)).catch(() => []);
-  return entries.length > 0;
-}
-
 module.exports = {
   keptInFolder,
   folderRelative,
   replicatedTopNames,
   hasFolder,
-  holdsFileMounts,
   secondNames,
   settle,
   requirePlainFolderFiles,

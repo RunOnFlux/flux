@@ -34,6 +34,7 @@ function setOnInstallComplete(callback) {
 const { systemArchitecture } = require('../appSystem/systemIntegration');
 const { checkApplicationImagesCompliance, verifyRepository } = require('../appSecurity/imageManager');
 const { startAppMonitoring } = require('../appManagement/appInspector');
+const sharedVolumes = require('./sharedVolumes');
 const imageVerifier = require('../utils/imageVerifier');
 const registryCredentialHelper = require('../utils/registryCredentialHelper');
 const upnpService = require('../upnpService');
@@ -786,6 +787,23 @@ function tellNotStarted(res, what, startedBy) {
 }
 
 /**
+ * Whether a container just created waits for a volume it shares, still catching up
+ * on this node. It is then the reconciler's to start.
+ * @param {object} res - Response stream, or null
+ * @param {string} what - As tellNotStarted takes it
+ * @param {string} identifier - Component identifier
+ * @param {object} fullAppSpecs - The app's specification
+ * @param {object} appSpecifications - The component's specification
+ * @returns {boolean}
+ */
+function waitsForSharedVolume(res, what, identifier, fullAppSpecs, appSpecifications) {
+  if (!sharedVolumes.volumesCatchingUp(fullAppSpecs, appSpecifications).length) return false;
+  tellNotStarted(res, what, 'it starts once the volume it shares with another component has synced');
+  sharedVolumes.recheck(identifier);
+  return true;
+}
+
+/**
  * Install application (hard installation with Docker)
  * @param {object} appSpecifications - App specifications or component specifications
  * @param {string} appName - Application name
@@ -873,13 +891,14 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
     tellNotStarted(res, what, 'it starts once its folder has synced');
     return false;
   }
+  const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  if (waitsForSharedVolume(res, what, identifier, fullAppSpecs, appSpecifications)) return false;
   const startStatus = { status: `Starting ${what}...` };
   log.info(startStatus);
   if (res) {
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const app = await dockerService.appDockerStart(identifier);
   if (!app) {
     throw new Error(`Failed to start ${identifier} container`);
@@ -975,6 +994,7 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
     return false;
   }
   const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  if (waitsForSharedVolume(res, what, componentId, fullAppSpecs, appSpecifications)) return false;
   // A soft install keeps the volume, and with it a restore that did not finish
   // on it: such a component is not started here, and the reconciler keeps it
   // stopped until the record is cleared. An unread record holds it too.

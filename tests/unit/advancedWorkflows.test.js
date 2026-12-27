@@ -5287,6 +5287,54 @@ describe('advancedWorkflows tests', () => {
       ).to.deep.equal(['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/cache', '!/appdata', '/*']);
     });
 
+    [
+      { containerData: 'g:/appdata|f:app.ini:/etc/app.ini', made: false },
+      { containerData: 'r:/appdata|f:app.ini:/etc/app.ini', made: false },
+      { containerData: 's:/appdata|f:app.ini:/etc/app.ini', made: true },
+      { containerData: '/appdata|f:app.ini:/etc/app.ini', made: true },
+    ].forEach(({ containerData, made }) => {
+      it(`${made ? 'makes' : 'does not make'} the file of a file mount on the new volume of ${containerData.split('|')[0]}`, async () => {
+        const svcHelper = require('../../ZelBack/src/services/serviceHelper');
+        const commands = sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
+        // eslint-disable-next-line global-require
+        const volSvc = require('../../ZelBack/src/services/utils/volumeService');
+        sinon.stub(volSvc, 'recordNewVolumeImage').resolves();
+        sinon.stub(volSvc, 'useDirectIo').resolves();
+        // eslint-disable-next-line global-require
+        sinon.stub(require('node:fs').promises, 'writeFile').resolves();
+
+        await advancedWorkflows.createAppVolume({ name: 'frontend', hdd: 1, containerData }, 'TestApp', true, null);
+
+        const names = commands.getCalls().filter((call) => call.args[0] === 'touch').map((call) => call.args[1].params[0].split('/').at(-1));
+        expect(names).to.deep.equal(made ? ['app.ini'] : []);
+        const folders = commands.getCalls().filter((call) => call.args[0] === 'mkdir').flatMap((call) => call.args[1].params).map((param) => param.split('/').at(-1));
+        expect(folders, 'the folder the file comes into').to.include('file-mounts');
+        sinon.assert.calledWithMatch(commands, 'mke2fs');
+      });
+    });
+
+    it('makes every folder another component mounts from a volume that catches up, open to any container user, and no file', async () => {
+      const app = {
+        name: 'TestApp',
+        compose: [{ name: 'frontend', hdd: 1, containerData: 'r:/appdata' }, { name: 'web', containerData: '/tmp|c:0:conf:/conf|cf:0:app.ini:/etc/app.ini' }],
+      };
+      const svcHelper = require('../../ZelBack/src/services/serviceHelper');
+      const commands = sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
+      // eslint-disable-next-line global-require
+      const volSvc = require('../../ZelBack/src/services/utils/volumeService');
+      sinon.stub(volSvc, 'recordNewVolumeImage').resolves();
+      sinon.stub(volSvc, 'useDirectIo').resolves();
+      // eslint-disable-next-line global-require
+      sinon.stub(require('node:fs').promises, 'writeFile').resolves();
+
+      await advancedWorkflows.createAppVolume(app.compose[0], 'TestApp', true, null, app);
+
+      const namesOf = (cmd) => commands.getCalls().filter((call) => call.args[0] === cmd).map((call) => call.args[1].params.slice(1).map((param) => param.split('/').at(-1)));
+      expect(namesOf('mkdir')).to.deep.include(['conf', 'file-mounts']);
+      expect(namesOf('chmod')).to.deep.include(['conf', 'file-mounts']);
+      sinon.assert.neverCalledWith(commands, 'touch');
+    });
+
     it('clears an unfinished restore of the data the new volume replaces', async () => {
       const syncComponent = { name: 'frontend', hdd: 1, containerData: 'g:/appdata' };
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -5303,6 +5351,33 @@ describe('advancedWorkflows tests', () => {
 
       sinon.assert.calledWith(appsRuntimeState.setRestoreUnfinished, identifier, false);
       sinon.assert.callOrder(volSvc.recordNewVolumeImage, appsRuntimeState.setRestoreUnfinished);
+    });
+
+    describe('a decider\'s word that the component should run', () => {
+      // eslint-disable-next-line global-require
+      const reconciler = require('../../ZelBack/src/services/appMonitoring/appReconciler');
+      let clear;
+
+      beforeEach(() => {
+        clear = sinon.stub(reconciler, 'clearControllerDesired');
+        const svcHelper = require('../../ZelBack/src/services/serviceHelper');
+        sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (cmd === 'fallocate' ? { error: new Error('reached the allocation') } : {}));
+      });
+
+      it('goes with the volume it was said of', async () => {
+        await advancedWorkflows.createAppVolume(component, 'TestApp', true, null).catch(() => {});
+
+        sinon.assert.calledOnceWithExactly(clear, 'frontend_TestApp');
+      });
+
+      it('stands when the pre-flight aborts before any volume is touched', async () => {
+        // eslint-disable-next-line global-require
+        require('../../ZelBack/src/services/utils/volumeService').placementVolumesInGib.resolves([]);
+
+        await advancedWorkflows.createAppVolume(component, 'TestApp', true, null).catch(() => {});
+
+        sinon.assert.notCalled(clear);
+      });
     });
 
     it('preserves the synced-mark when the pre-flight aborts before any volume is touched', async () => {

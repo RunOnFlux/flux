@@ -565,14 +565,17 @@ async function checkAndRemoveEnterpriseAppsOnNonArcane() {
  * Prepares in a folder what a component's new volume holds: appdata, the
  * directories and files its other mounts name, every one of them open to any
  * container user, and for a synced component syncthing's folder marker and the
- * ignore file its first scan reads.
+ * ignore file its first scan reads. A volume that catches up from another holder has
+ * every folder its app names at its top, and no file mount: syncthing cannot make an
+ * entry there, and a file made here would stand in the way of the one on its way.
  * @param {object} appSpecifications - The component's specification.
+ * @param {string} appId - Its identifier.
  * @param {string} contentsDir - The folder, which must not exist.
  * @param {object} res - Response object for streaming
  * @param {object} [fullAppSpecs] - The app's specification, whose other components' mounts from this volume replicate with it.
  * @returns {Promise<void>}
  */
-async function stageVolumeContents(appSpecifications, contentsDir, res, fullAppSpecs = null) {
+async function stageVolumeContents(appSpecifications, appId, contentsDir, res, fullAppSpecs = null) {
   const tell = (status) => {
     log.info({ status });
     if (res) {
@@ -584,7 +587,8 @@ async function stageVolumeContents(appSpecifications, contentsDir, res, fullAppS
   // eslint-disable-next-line global-require
   const mountParser = require('../utils/mountParser');
   const parsedMounts = mountParser.parseContainerData(appSpecifications.containerData);
-  const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
+  const catchesUp = sharedVolumes.volumeIsCatchingUp(appSpecifications, appId);
+  const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts).filter(({ isFile }) => !(isFile && catchesUp));
 
   await execAsRoot('mkdir', ['-p', path.join(contentsDir, 'appdata')]);
   await execAsRoot('chmod', ['777', contentsDir, path.join(contentsDir, 'appdata')]);
@@ -613,6 +617,14 @@ async function stageVolumeContents(appSpecifications, contentsDir, res, fullAppS
 
   // Syncthing is configured once for the whole volume, from the primary mount's flags.
   const primaryFlags = mountParser.getPrimaryFlags(parsedMounts);
+  if (catchesUp) {
+    const named = mountParser.volumeMountsOf(fullAppSpecs || appSpecifications, appSpecifications);
+    const folders = [...named.folders, ...(named.files.length ? [FILE_MOUNTS_FOLDER] : [])].map((name) => path.join(contentsDir, name));
+    if (folders.length) {
+      await execAsRoot('mkdir', ['-p', ...folders]);
+      await execAsRoot('chmod', ['777', ...folders]);
+    }
+  }
   if (primaryFlags.includes('r') || primaryFlags.includes('g') || primaryFlags.includes('s')) {
     // The marker is inside the volume, never on the bare mountpoint: it is
     // syncthing's guard against syncing an unmounted folder.
@@ -752,6 +764,9 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     // second-encounter chain, which clears it. The allocation below is the
     // first act that cannot be undone.
     globalState.receiveOnlySyncthingAppsCache.delete(appId);
+    // So does a decider's word that the component should run: it was said of the
+    // volume being replaced, and would start it on this one before its data comes.
+    appReconciler.clearControllerDesired(identifier);
     // Same dead incarnation, and this claim is published: peers rank a seed on what
     // each node says it holds, so the old volume's figures describe the one being
     // replaced and can win the election for a volume that is about to be empty.
@@ -778,7 +793,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
       if (res.flush) res.flush();
     }
 
-    await stageVolumeContents(appSpecifications, contentsDir, res, fullAppSpecs);
+    await stageVolumeContents(appSpecifications, appId, contentsDir, res, fullAppSpecs);
 
     const makeFilesystem = {
       status: 'Creating filesystem...',

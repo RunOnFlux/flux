@@ -366,12 +366,11 @@ describe('fileMounts', () => {
     });
   });
 
-  describe('holdsFileMounts and secondNames', () => {
-    it('holds none without the folder, or with it empty', async () => {
-      expect(await final().holdsFileMounts(mount)).to.equal(false);
+  describe('secondNames', () => {
+    it('names none without the folder, or with it empty', async () => {
       expect(await final().secondNames(mount)).to.deep.equal([]);
       await withFolder();
-      expect(await final().holdsFileMounts(mount)).to.equal(false);
+      expect(await final().secondNames(mount)).to.deep.equal([]);
     });
 
     it('names, of what the folder holds, the ones that are a plain file at the top too', async () => {
@@ -382,7 +381,6 @@ describe('fileMounts', () => {
       await fs.writeFile(inFolder('mods'), '');
       await fs.mkdir(path.join(mount, 'mods'));
 
-      expect(await final().holdsFileMounts(mount)).to.equal(true);
       expect(await final().secondNames(mount)).to.deep.equal(['settings.json']);
     });
   });

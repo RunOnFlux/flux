@@ -9,6 +9,7 @@ const mountParser = require('./mountParser');
 const { requirePlainMountSources } = require('./plainPaths');
 const volumeTopLevel = require('../appSystem/volumeTopLevel');
 const fileMounts = require('../appSystem/fileMounts');
+const { FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const log = require('../../lib/log');
@@ -1613,16 +1614,18 @@ async function createMountFolder(fullPath) {
  * @param {string} mountPoint Where the volume is mounted.
  * @param {string} name The mount's name: a folder at the volume's top, or a file mount's file name.
  * @param {boolean} isFile True for a file mount, false for a directory.
+ * @param {object} [options]
+ * @param {boolean} [options.catchingUp] The volume is receiving its data: a file mount's folder is made, and not the file.
  * @returns {Promise<void>}
  * @throws {Error} When the source is not a plain directory or file.
  */
-async function ensureMountSource(mountPoint, name, isFile) {
-  if (isFile) {
+async function ensureMountSource(mountPoint, name, isFile, { catchingUp = false } = {}) {
+  if (isFile && !catchingUp) {
     await volumeTopLevel.withTopLevel(mountPoint, (openTop) => fileMounts.settle(mountPoint, [name], openTop));
     await requirePlainMountSources([path.join(mountPoint, fileMounts.folderRelative(name)), path.join(mountPoint, name)]);
     return;
   }
-  const fullPath = path.join(mountPoint, name);
+  const fullPath = path.join(mountPoint, isFile ? FILE_MOUNTS_FOLDER : name);
   const present = await fs.lstat(fullPath).then(() => true, (error) => {
     if (error.code === 'ENOENT') return false;
     throw error;
@@ -1701,9 +1704,13 @@ async function recordImageMovedIfFound(appName, identifier, mountResult) {
  * @param {string} appName Main app name.
  * @param {boolean} isComponent True if a Docker Compose component.
  * @param {object} fullAppSpecs Full app specifications (needed for component-reference mounts).
+ * @param {object} [options]
+ * @param {boolean} [options.starting] The container starts next, so every source has to
+ *   exist. Otherwise it is only created, and a file mount of a volume that is still
+ *   catching up is left for the start.
  * @returns {Promise<void>}
  */
-async function ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs) {
+async function ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs, { starting = false } = {}) {
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const appId = dockerService.getAppIdentifier(identifier);
 
@@ -1724,6 +1731,12 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
     throw error;
   }
 
+  // eslint-disable-next-line global-require
+  const sharedVolumes = require('../appLifecycle/sharedVolumes');
+  // A file made on a volume that is catching up stands in the way of the one on its
+  // way, and could be sent in its place: only the folder it comes into is made. A
+  // container is created without the file, and started once the volume has caught up.
+  const ownIsCatchingUp = !starting && sharedVolumes.volumeIsCatchingUp(appSpecifications, appId);
   const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
   log.info(`Ensuring ${requiredPaths.length} local path(s) exist for ${appId}`);
 
@@ -1731,7 +1744,7 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
   // eslint-disable-next-line no-restricted-syntax
   for (const pathInfo of requiredPaths) {
     // eslint-disable-next-line no-await-in-loop
-    await ensureMountSource(`${appsFolder}${appId}`, pathInfo.name, pathInfo.isFile);
+    await ensureMountSource(`${appsFolder}${appId}`, pathInfo.name, pathInfo.isFile, { catchingUp: ownIsCatchingUp });
   }
 
   // Also ensure component reference paths exist — paths from OTHER components
@@ -1743,6 +1756,8 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
   ));
 
   if (componentReferenceMounts.length === 0) return;
+
+  const catchingUp = new Set(starting ? [] : sharedVolumes.volumesCatchingUp(fullAppSpecs, appSpecifications));
 
   log.info(`Ensuring ${componentReferenceMounts.length} component reference path(s) exist for ${appId}`);
 
@@ -1776,7 +1791,7 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
       await recordImageMovedIfFound(appName, componentIdentifier, refVolumeMount);
 
       // eslint-disable-next-line no-await-in-loop
-      await ensureMountSource(`${appsFolder}${componentAppId}`, mount.subdir, mount.isFile);
+      await ensureMountSource(`${appsFolder}${componentAppId}`, mount.subdir, mount.isFile, { catchingUp: catchingUp.has(componentAppId) });
     } catch (error) {
       log.error(`Failed to ensure component reference path exists: ${error.message}`);
       throw error;

@@ -75,7 +75,7 @@ async function missingNodeFolders(mount) {
  * @returns {Promise<boolean>}
  */
 async function fixedAtRest(mount) {
-  return fileMounts.keptInFolder() || !(await fileMounts.holdsFileMounts(mount));
+  return fileMounts.keptInFolder() || !(await fileMounts.hasFolder(mount));
 }
 
 /**

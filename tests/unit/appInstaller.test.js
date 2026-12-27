@@ -368,10 +368,11 @@ describe('appInstaller tests', () => {
   // default with a ten second delay, so it indexes the directory while the container is
   // writing into it. An ignore does not withdraw what already replicated.
   describe('a local directory is covered before it exists', () => {
-    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), recordContainerCreated = sinon.stub().resolves()) => proxyquire(
+    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), recordContainerCreated = sinon.stub().resolves(), sharedVolumes = { volumesCatchingUp: sinon.stub().returns([]) }) => proxyquire(
       '../../ZelBack/src/services/appLifecycle/appInstaller',
       {
         ...baseStubs,
+        './sharedVolumes': sharedVolumes,
         '../appManagement/appsRuntimeState': { isRestoreUnfinished, recordContainerCreated },
         // The real derivation, because the folder asked about has to be the
         // component-qualified one that syncthing knows this volume by.
@@ -422,8 +423,8 @@ describe('appInstaller tests', () => {
     // what that is, and the install returns whether it started one.
     describe('what a soft install says it started', () => {
       const written = (res) => res.write.args.map(([chunk]) => (typeof chunk === 'string' ? chunk : JSON.stringify(chunk))).join('\n');
-      const install = async (containerData, options, isRestoreUnfinished) => {
-        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, isRestoreUnfinished);
+      const install = async (containerData, options, isRestoreUnfinished, shared = undefined) => {
+        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, isRestoreUnfinished, undefined, shared);
         baseStubs['../dockerService'].appDockerStart.resetHistory();
         const spec = {
           name: 'web', repotag: 'a/b:1', containerData, ports: [], domains: [], environmentParameters: [], commands: [],
@@ -451,6 +452,16 @@ describe('appInstaller tests', () => {
         expect(started).to.equal(false);
         expect(said).to.include('is created and not started here: the reconciler starts it');
         expect(said).to.not.include('Starting component');
+      });
+
+      it('leaves a component whose shared volume is catching up to the reconciler, tells it so, and says so', async () => {
+        const shared = { volumesCatchingUp: sinon.stub().returns(['fluxdb_myapp']), recheck: sinon.stub() };
+        const { started, said } = await install('/data', { start: true }, undefined, shared);
+        expect(started).to.equal(false);
+        expect(said).to.include('component web of Flux App myapp is created and not started here: it starts once the volume it shares with another component has synced');
+        expect(said).to.not.include('Starting component');
+        sinon.assert.notCalled(baseStubs['../dockerService'].appDockerStart);
+        sinon.assert.calledOnceWithExactly(shared.recheck, 'web_myapp');
       });
 
       it('holds a component an unfinished restore holds, and says only that', async () => {
@@ -2085,7 +2096,7 @@ describe('appInstaller tests', () => {
     });
 
     // An installer every step of whose install succeeds.
-    const buildSucceedingInstaller = (dockerService = makeDockerServiceStub()) => {
+    const buildSucceedingInstaller = (dockerService = makeDockerServiceStub(), sharedVolumes = { volumesCatchingUp: sinon.stub().returns([]) }) => {
       const dbHelperStubSuccess = {
         databaseConnection: sinon.stub().returns({ db: () => ({ collection: () => ({}) }) }),
         findInDatabase: sinon.stub().resolves([]),
@@ -2145,6 +2156,7 @@ describe('appInstaller tests', () => {
         },
         '../appSystem/systemIntegration': { systemArchitecture: sinon.stub().resolves('amd64') },
         '../appSecurity/imageManager': { checkApplicationImagesCompliance: sinon.stub().resolves() },
+        './sharedVolumes': sharedVolumes,
         '../appManagement/appInspector': { startAppMonitoring: sinon.stub() },
         '../utils/imageVerifier': {
           ImageVerifier: sinon.stub().returns({
@@ -2181,11 +2193,11 @@ describe('appInstaller tests', () => {
 
     describe('what a hard install says it started', () => {
       const written = (res) => res.write.args.map(([chunk]) => chunk).join('\n');
-      const install = async (containerData) => {
+      const install = async (containerData, shared = undefined) => {
         const dockerService = makeDockerServiceStub();
         const spec = { ...appSpec, containerData };
         const res = { write: sinon.stub(), flush: sinon.stub() };
-        const started = await buildSucceedingInstaller(dockerService).installApplicationHard(spec, 'testapp', false, res, spec);
+        const started = await buildSucceedingInstaller(dockerService, shared).installApplicationHard(spec, 'testapp', false, res, spec);
         return { started, said: written(res), dockerService };
       };
 
@@ -2210,6 +2222,15 @@ describe('appInstaller tests', () => {
         expect(said).to.include('Flux App testapp is created and not started here: it starts once its folder has synced');
         expect(said).to.not.include('Starting');
         sinon.assert.notCalled(dockerService.appDockerStart);
+      });
+
+      it('leaves a container whose shared volume is catching up to the reconciler, and says so', async () => {
+        const shared = { volumesCatchingUp: sinon.stub().returns(['fluxdb_testapp']), recheck: sinon.stub() };
+        const { started, said, dockerService } = await install('/config', shared);
+        expect(started).to.equal(false);
+        expect(said).to.include('is created and not started here: it starts once the volume it shares with another component has synced');
+        sinon.assert.notCalled(dockerService.appDockerStart);
+        sinon.assert.calledOnceWithExactly(shared.recheck, 'testapp');
       });
     });
 

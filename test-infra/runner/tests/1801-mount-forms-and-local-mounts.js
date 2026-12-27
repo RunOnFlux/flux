@@ -18,9 +18,9 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // what replication does with each.
 //
 // A component's volume root IS its syncthing folder, so every mount a spec declares
-// lands inside the replicated tree: `m:` and `ml:` are mkdir'd there and `f:` is
-// touched as a zero-length file, because docker creates a DIRECTORY when a bind
-// source is missing and that would break a file mount. Until this suite existed the
+// lands inside the replicated tree: `m:` and `ml:` are mkdir'd there with the volume, and
+// `f:` is made as a zero-length file when the component first starts, if no other holder's
+// has come by then, because docker starts nothing on a mount source that is missing. Until this suite existed the
 // harness built `g:/appdata` and nothing else, so none of that scaffolding appeared
 // in any fleet - while 256 apps on the network used `m:` and 13 used `f:`.
 //
@@ -127,7 +127,7 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
   });
 
   it('creates every declared mount on the volume, each as the kind its form names', async function () {
-    this.timeout(180000);
+    this.timeout(300000);
     // A form that silently created the wrong kind would still pass a "the path
     // exists" check and then fail inside the container, where no suite is looking.
     await Promise.all(nodes.map(async (i) => {
@@ -135,7 +135,11 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
       expect(await pathKind(client, `${dir}/appdata`), `node ${i} primary mount`).to.equal('dir');
       expect(await pathKind(client, `${dir}/logs`), `node ${i} m: mount`).to.equal('dir');
       expect(await pathKind(client, `${dir}/cache`), `node ${i} ml: mount`).to.equal('dir');
-      expect(await pathKind(client, `${dir}/server.json`), `node ${i} f: mount`).to.equal('file');
+      // made for the first start, which waits until the node has the data or seeds it
+      await waitFor(async () => (await pathKind(client, `${dir}/server.json`)) === 'file', {
+        timeout: 240000, interval: 2000, label: `node ${i} f: mount is a file`,
+      });
+      expect(await pathKind(client, `${dir}/file-mounts/server.json`), `node ${i} f: mount, in its folder`).to.equal('file');
     }));
   });
 

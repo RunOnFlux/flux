@@ -21,6 +21,7 @@ describe('volumeService tests', () => {
   let fsStub;
   let topLevelStub;
   let fileMountsStub;
+  let sharedVolumesStub;
   let openTopStub;
   let deviceHelperStub;
   let appsRuntimeStateStub;
@@ -67,6 +68,7 @@ describe('volumeService tests', () => {
       withTopLevel: sinon.stub().callsFake((mount, work) => work(openTopStub)),
     };
     openTopStub = sinon.stub().resolves();
+    sharedVolumesStub = { volumeIsCatchingUp: sinon.stub().returns(false), volumesCatchingUp: sinon.stub().returns([]) };
     fileMountsStub = {
       settle: sinon.stub().resolves(),
       folderRelative: (name) => `file-mounts/${name}`,
@@ -107,6 +109,7 @@ describe('volumeService tests', () => {
       '../appTamperingDetectionService': tamperStub,
       '../appSystem/volumeTopLevel': topLevelStub,
       '../appSystem/fileMounts': fileMountsStub,
+      '../appLifecycle/sharedVolumes': sharedVolumesStub,
       fs: { promises: fsStub.promises },
     });
   });
@@ -2188,6 +2191,55 @@ describe('volumeService tests', () => {
       sinon.assert.calledOnceWithExactly(topLevelStub.withTopLevel, mount, sinon.match.func);
       sinon.assert.calledOnceWithExactly(fileMountsStub.settle, mount, ['config.yaml'], openTopStub);
       expect(mountCommands()).to.have.lengthOf(0);
+    });
+
+    describe('on a volume that is still catching up', () => {
+      const db = { name: 'db', containerData: 'r:/data|f:db.ini:/etc/db.ini' };
+      const web = { name: 'web', containerData: '/tmp|c:0:conf:/conf|cf:0:app.ini:/etc/app.ini' };
+      const app = { name: 'testapp', version: 8, compose: [db, web] };
+      const settled = () => fileMountsStub.settle.getCalls().map((call) => [call.args[0], call.args[1]]);
+
+      beforeEach(() => {
+        dockerServiceStub.getAppIdentifier.callsFake((id) => `flux${id}`);
+        sharedVolumesStub.volumeIsCatchingUp.returns(true);
+        sharedVolumesStub.volumesCatchingUp.returns(['fluxdb_testapp']);
+      });
+
+      it('makes no file of the component\'s own for a container that is only created, and makes it for a start', async () => {
+        mountParserStub.parseContainerData.returns({ allMounts: [] });
+        mountParserStub.getRequiredLocalPaths.returns([{ name: 'appdata', isFile: false }, { name: 'db.ini', isFile: true }]);
+
+        missing('file-mounts', 'fluxdb_testapp');
+
+        await volumeService.ensureMountPathsExist(db, 'testapp', true, app);
+        sinon.assert.calledOnceWithExactly(sharedVolumesStub.volumeIsCatchingUp, db, 'fluxdb_testapp');
+        expect(settled()).to.deep.equal([]);
+        // the folder it comes into: syncthing cannot make one at the volume's top
+        expect(callsFor('mkdir').map((call) => call.args[1].params)).to.deep.equal([['-m', '777', `${APPS_FOLDER}fluxdb_testapp/file-mounts`]]);
+
+        await volumeService.ensureMountPathsExist(db, 'testapp', true, app, { starting: true });
+        expect(settled()).to.deep.equal([[`${APPS_FOLDER}fluxdb_testapp`, ['db.ini']]]);
+      });
+
+      it('makes the folders and no file on another component\'s for a container that is only created, and the file for a start', async () => {
+        mountParserStub.MountType = { COMPONENT_PRIMARY: 'cp', COMPONENT_DIRECTORY: 'cd', COMPONENT_FILE: 'cf' };
+        mountParserStub.parseContainerData.returns({
+          allMounts: [
+            { type: 'cd', componentIndex: 0, subdir: 'conf', isFile: false },
+            { type: 'cf', componentIndex: 0, subdir: 'app.ini', isFile: true },
+          ],
+        });
+        mountParserStub.getRequiredLocalPaths.returns([]);
+        missing('conf', 'fluxdb_testapp');
+        missing('file-mounts', 'fluxdb_testapp');
+
+        await volumeService.ensureMountPathsExist(web, 'testapp', true, app);
+        expect(callsFor('mkdir').map((call) => call.args[1].params[2])).to.deep.equal([`${APPS_FOLDER}fluxdb_testapp/conf`, `${APPS_FOLDER}fluxdb_testapp/file-mounts`]);
+        expect(settled()).to.deep.equal([]);
+
+        await volumeService.ensureMountPathsExist(web, 'testapp', true, app, { starting: true });
+        expect(settled()).to.deep.equal([[`${APPS_FOLDER}fluxdb_testapp`, ['app.ini']]]);
+      });
     });
 
     it('settleFileMounts settles a component\'s file mounts in its volume\'s turn, and asks nothing of one without any', async () => {

@@ -48,6 +48,8 @@ const syncthingServiceMock = {
   getDeviceStats: sinon.stub().resolves({}),
 };
 
+const sharedVolumesMock = { recheckContainersSharing: sinon.stub().resolves() };
+
 const syncthingFolderStateMachineMock = {
   manageFolderSyncState: sinon.stub().resolves({
     syncthingFolder: { type: 'sendreceive' },
@@ -162,6 +164,7 @@ const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/sy
   './appReconciler': appReconcilerMock,
   './syncthingFolderWrites': syncthingFolderWrites,
   '../appLifecycle/primaryRole': primaryRole,
+  '../appLifecycle/sharedVolumes': sharedVolumesMock,
   './syncthingFolderStateMachine': syncthingFolderStateMachineMock,
   './syncthingMonitorHelpers': syncthingMonitorHelpersMock,
   '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
@@ -2028,6 +2031,7 @@ describe('syncthingMonitor tests', () => {
 
       beforeEach(() => {
         publish = sinon.stub(fluxEventBus, 'publish');
+        sharedVolumesMock.recheckContainersSharing.resetHistory();
       });
 
       afterEach(() => {
@@ -2048,6 +2052,8 @@ describe('syncthingMonitor tests', () => {
 
         expect(mockState.receiveOnlySyncthingAppsCache.get('testapp')?.restarted, 'the pass never stored the entry').to.equal(true);
         sinon.assert.calledOnceWithExactly(publish.withArgs('syncthing:folderReady'), 'syncthing:folderReady', { folder: 'testapp' });
+        // what waits for the volume to catch up starts from here
+        sinon.assert.calledOnceWithExactly(sharedVolumesMock.recheckContainersSharing, 'testapp');
       });
 
       it('does not publish it for a holder that was already ready', async () => {
@@ -2072,6 +2078,7 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.called(syncthingFolderStateMachineMock.manageFolderSyncState);
         sinon.assert.neverCalledWith(publish, 'syncthing:folderReady');
         sinon.assert.neverCalledWith(publish, 'syncthing:folderNotReady');
+        sinon.assert.notCalled(sharedVolumesMock.recheckContainersSharing);
       });
 
       it('publishes that it is not ready on the pass that takes a ready holder out of ready', async () => {

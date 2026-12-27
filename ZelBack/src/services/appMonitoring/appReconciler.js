@@ -14,6 +14,7 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appQueryService = require('../appQuery/appQueryService');
 const containerHealthMonitor = require('./containerHealthMonitor');
 const appUninstaller = require('../appLifecycle/appUninstaller');
+const sharedVolumes = require('../appLifecycle/sharedVolumes');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const { localAppsInformation } = require('../utils/appConstants');
 
@@ -35,6 +36,8 @@ const { localAppsInformation } = require('../utils/appConstants');
 //   operationDesired (in-memory, below)         - a backup or restore holding it stopped.
 //   controllerDesired (in-memory, below)        - election/sync output for g:/r:.
 //   leavingCopies     (in-memory, below)        - a copy being handed back, any mode.
+//   volumesCatchingUp (sharedVolumes)           - a volume of another component it mounts
+//                                                 has yet to catch up here: not started, not stopped.
 //   restart policy + actual exit code           - Docker-like restart policy.
 
 // id -> 'running' | 'stopped'. In-memory: re-derived from live truth (FDM
@@ -483,7 +486,7 @@ function isManagedElsewhere(identifier) {
  *
  * @returns {Promise<{desired: boolean|null, reason: string, force: boolean}>}
  */
-async function effectiveDesiredRunning(identifier, spec, exitCode) {
+async function effectiveDesiredRunning(identifier, spec, actual) {
   const operatorStop = await appsRuntimeState.operatorStopState(identifier);
   if (operatorStop.stopped) {
     // A start the election has yet to decide keeps the lock, and is reported as
@@ -507,7 +510,13 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
     if (cd === null) return { desired: null, reason: 'awaitingController', force: false };
     if (cd !== 'running') return { desired: false, reason: 'controllerDesired', force: false };
   }
-  const desired = policyAllowsRun(getRestartPolicy(spec), exitCode);
+  const desired = policyAllowsRun(getRestartPolicy(spec), actual.exitCode);
+  // A start alone waits: one that runs keeps the volume it was started on, and one
+  // with no container is created. The syncthing monitor has the component looked at
+  // again once the volume has caught up.
+  if (desired && actual.exists && !actual.running && sharedVolumes.volumesCatchingUp(spec.appSpec, spec.comp).length) {
+    return { desired: null, reason: 'awaitsSharedVolume', force: false };
+  }
   // Only an operator asks for a hard kill; every other stop reason is a drain.
   return { desired, reason: desired ? 'running' : 'policy', force: false };
 }
@@ -517,7 +526,8 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
  * why — the same spec read, docker probe and policy a reconcile pass uses, so a
  * caller reporting on an operator command never re-derives the decision.
  *
- * `desired` is null for a g:/r: component whose decider has not spoken: the
+ * `desired` is null for a g:/r: component whose decider has not spoken, and for a
+ * stopped one whose shared volume is still catching up: the
  * reconciler takes no action, which is neither running nor stopped.
  *
  * Throws what getLocalComponentSpec throws — a transient spec read is not an
@@ -533,8 +543,7 @@ async function desiredRunState(rawIdentifier, actual) {
   const spec = await getLocalComponentSpec(identifier);
   if (!spec) return { desired: false, reason: 'notInstalled', force: false };
   if (spec.invalidSpec) return { desired: false, reason: 'invalidSpec', force: false };
-  const { exitCode } = actual ?? await dockerActual(identifier);
-  return effectiveDesiredRunning(identifier, spec, exitCode);
+  return effectiveDesiredRunning(identifier, spec, actual ?? await dockerActual(identifier));
 }
 
 /**
@@ -1215,11 +1224,15 @@ async function reconcile(rawIdentifier) {
   // what this pass decides from: a start is carried out only while no opinion has
   // been written since (writeIfUnchanged's rule)
   const opinionWrites = controllerDesired.writes(identifier);
-  const { desired, reason, force } = await effectiveDesiredRunning(identifier, spec, actual.exitCode);
+  const { desired, reason, force } = await effectiveDesiredRunning(identifier, spec, actual);
 
-  // null = no controller opinion yet for a g:/r: component: neither start nor stop,
-  // leave the container in its current state until the decider speaks.
-  if (desired === null) return;
+  // null = no controller opinion yet for a g:/r: component, or a volume it mounts is
+  // still catching up: neither start nor stop, leave the container in its current
+  // state until the decider speaks.
+  if (desired === null) {
+    fluxEventBus.count('reconciler:held', identifier, reason);
+    return;
+  }
 
   if (!desired) {
     if (actual.running) {
@@ -1379,7 +1392,7 @@ async function reconcile(rawIdentifier) {
   // Syncthing cleanup of a g:/r: data folder) before starting — otherwise the
   // start fails on a missing mount source and the app backoff-loops forever.
   const isComponent = spec.appSpec.version >= 4 && Array.isArray(spec.appSpec.compose);
-  await volumeService.ensureMountPathsExist(spec.comp, mainAppName, isComponent, isComponent ? spec.appSpec : null);
+  await volumeService.ensureMountPathsExist(spec.comp, mainAppName, isComponent, isComponent ? spec.appSpec : null, { starting: true });
 
   // The restart this start satisfies is the one requested before it: read now, so
   // a failed read defers before anything is started, and a restart requested

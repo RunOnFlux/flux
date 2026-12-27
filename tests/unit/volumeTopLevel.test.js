@@ -311,6 +311,14 @@ describe('volumeTopLevel tests', () => {
         expect(flagCommands()).to.deep.equal([`-i ${mount}`]);
       });
 
+      it('is open at rest before any file has come into the folder', async () => {
+        await fs.rm(path.join(mount, 'file-mounts', 'settings.json'));
+
+        await volumeTopLevel.settleTopLevel(mount);
+
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`]);
+      });
+
       it('is fixed for a start and open again once it returns, also when it throws', async () => {
         const during = [];
         await volumeTopLevel.whileTopLevelsFixed([mount], async () => { during.push(...flagCommands()); });

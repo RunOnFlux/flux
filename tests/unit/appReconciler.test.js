@@ -2530,6 +2530,61 @@ describe('appReconciler tests', () => {
     });
   });
 
+  describe('a component that mounts a replicated volume of another', () => {
+    const start = () => stubs.dockerService.appDockerStart;
+    const stopped = () => stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
+
+    beforeEach(() => {
+      localSpec = {
+        name: 'App', version: 4, compose: [{ name: 'db', containerData: 'r:/data' }, { name: 'www', containerData: '/tmp|0:/shared' }],
+      };
+      stubs.globalState.receiveOnlySyncthingAppsCache.delete('fluxdb_App');
+    });
+
+    it('is not started while that volume is catching up, and nothing is made on it', async () => {
+      stopped();
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.notCalled(start());
+      sinon.assert.notCalled(stubs.volumeService.ensureMountPathsExist);
+      expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: null, reason: 'awaitsSharedVolume' });
+    });
+
+    it('is started once it has caught up', async () => {
+      stopped();
+      stubs.globalState.receiveOnlySyncthingAppsCache.set('fluxdb_App', { restarted: true });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnceWithExactly(start(), 'www_App');
+      expect(stubs.volumeService.ensureMountPathsExist.firstCall.args[4], 'the paths a start needs').to.deep.equal({ starting: true });
+    });
+
+    it('is left running, and an owner\'s stop still stops it', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running' } });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+      expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: true });
+
+      stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.dockerService.appDockerStop);
+    });
+
+    it('is created when it has no container, and not started', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('no such container'));
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnceWithMatch(stubs.containerHealthMonitor.recreateMissingContainers, 'www_App', { start: false });
+      sinon.assert.notCalled(start());
+    });
+  });
+
   describe('a copy being handed back', () => {
     const exited = { State: { Running: false, Status: 'exited', ExitCode: 0 } };
     const running = { State: { Running: true, Status: 'running', ExitCode: 0 } };

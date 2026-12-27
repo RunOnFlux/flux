@@ -43,6 +43,7 @@ const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
 const folderStates = require('./folderStates');
 const primaryRole = require('../appLifecycle/primaryRole');
+const sharedVolumes = require('../appLifecycle/sharedVolumes');
 const {
   healHeldSharedFolder,
   manageFolderSyncState,
@@ -436,7 +437,11 @@ async function processContainerData(params) {
       // single-writer standby stays receiveonly, so this, not the folder type,
       // is when it becomes eligible. A holder that stops being ready is no longer
       // eligible, and its folder's health is no longer watched.
-      if (cache.restarted && !wasReady) fluxEventBus.publish('syncthing:folderReady', { folder: appId });
+      if (cache.restarted && !wasReady) {
+        fluxEventBus.publish('syncthing:folderReady', { folder: appId });
+        // never rejects, and the pass has nothing to wait for in it
+        sharedVolumes.recheckContainersSharing(appId);
+      }
       if (!cache.restarted && wasReady) fluxEventBus.publish('syncthing:folderNotReady', { folder: appId });
     }
 

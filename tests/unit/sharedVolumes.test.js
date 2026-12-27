@@ -8,6 +8,7 @@ describe('sharedVolumes', () => {
   let inspector;
   let reconciler;
   let sharedVolumes;
+  let state;
 
   const container = (name, State = 'running') => ({ Names: [`/${name}`], State });
 
@@ -19,7 +20,9 @@ describe('sharedVolumes', () => {
         containers.find((one) => one.Names[0] === `/${name}`).State = 'exited';
       }),
       getBaseAppName: (name) => name.replace(/^flux/, ''),
+      getAppIdentifier: (name) => `flux${name}`,
     };
+    state = { receiveOnlySyncthingAppsCache: new Map(), promotedFolderIds: null };
     inspector = { stopAppMonitoring: sinon.stub() };
     reconciler = { enqueue: sinon.stub() };
     sharedVolumes = proxyquire('../../ZelBack/src/services/appLifecycle/sharedVolumes', {
@@ -27,6 +30,62 @@ describe('sharedVolumes', () => {
       '../dockerService': docker,
       '../appManagement/appInspector': inspector,
       '../appMonitoring/appReconciler': reconciler,
+      '../utils/globalState': state,
+    });
+  });
+
+  describe('a volume that is catching up', () => {
+    const app = (mode, web = '/tmp|0:/shared') => ({
+      name: 'shop',
+      compose: [{ name: 'db', containerData: `${mode}/data` }, { name: 'web', containerData: web }],
+    });
+    const waits = (spec) => sharedVolumes.volumesCatchingUp(spec, spec.compose[1]);
+
+    ['r:', 'g:'].forEach((mode) => {
+      it(`is one an ${mode} component has with nothing recorded of it, or a sync that has not finished`, () => {
+        expect(waits(app(mode))).to.deep.equal(['fluxdb_shop']);
+
+        state.receiveOnlySyncthingAppsCache.set('fluxdb_shop', { restarted: false, numberOfExecutions: 3 });
+        expect(waits(app(mode))).to.deep.equal(['fluxdb_shop']);
+      });
+
+      it(`is not one an ${mode} component has whole here, or that its folder sends`, () => {
+        state.receiveOnlySyncthingAppsCache.set('fluxdb_shop', { restarted: true });
+        expect(waits(app(mode))).to.deep.equal([]);
+
+        state.receiveOnlySyncthingAppsCache.set('fluxdb_shop', { restarted: false });
+        state.promotedFolderIds = new Set(['fluxdb_shop']);
+        expect(waits(app(mode))).to.deep.equal([]);
+      });
+    });
+
+    ['c:0:conf:/conf', 'cf:0:app.ini:/etc/app.ini'].forEach((mount) => {
+      it(`is waited for by a component that mounts it as ${mount}`, () => {
+        expect(waits(app('r:', `/tmp|${mount}`))).to.deep.equal(['fluxdb_shop']);
+      });
+    });
+
+    it('is waited for by no component that mounts nothing of it', () => {
+      expect(waits(app('r:', '/tmp|m:logs:/logs'))).to.deep.equal([]);
+    });
+
+    ['', 's:'].forEach((mode) => {
+      it(`is none of a component with ${mode || 'no sync flag'}`, () => {
+        expect(waits(app(mode))).to.deep.equal([]);
+      });
+    });
+
+    it('is not a component\'s own: what starts it waits for that', () => {
+      const spec = { name: 'shop', compose: [{ name: 'db', containerData: 'r:/data' }] };
+
+      expect(sharedVolumes.volumesCatchingUp(spec, spec.compose[0])).to.deep.equal([]);
+      expect(sharedVolumes.volumeIsCatchingUp(spec.compose[0], 'fluxdb_shop')).to.equal(true);
+    });
+
+    it('is nothing for an app without components, or a specification that cannot be read', () => {
+      expect(sharedVolumes.volumesCatchingUp({ name: 'shop', containerData: 'r:/data' }, { name: 'shop', containerData: 'r:/data' })).to.deep.equal([]);
+      expect(sharedVolumes.volumesCatchingUp(null, { name: 'shop', containerData: '/data' })).to.deep.equal([]);
+      expect(waits(app('r:', '/tmp|nonsense:::'))).to.deep.equal([]);
     });
   });
 
