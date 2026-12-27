@@ -112,6 +112,12 @@ describe('lostVolumeRecovery tests', () => {
     sinon.assert.calledOnce(stubs.rebuilder);
   });
 
+  it('removes an app with no synced data though an operation holds it', async () => {
+    stubs.operationRegistry.isHeld.withArgs('App').returns(true);
+    await recovery.recover(synced({ synced: false }));
+    sinon.assert.calledOnceWithExactly(stubs.localRemovalQueue.queueRemovals, ['App']);
+  });
+
   it('decides once for a component while a decision is in progress', async () => {
     let release;
     stubs.rebuilder.callsFake(() => new Promise((resolve) => { release = resolve; }));
