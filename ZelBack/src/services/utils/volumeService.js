@@ -395,7 +395,7 @@ async function isPathMounted(dirPath) {
  * is the owner's signed specification and holds nothing this node observed.
  *
  * @param {string} identifier Component identifier or docker app id.
- * @returns {Promise<{path: string, fsUuid: string|null, hostFsUuid: (string|null|undefined)}|null>} Null when this
+ * @returns {Promise<{path: string, fsUuid: string|null, hostFilesystem: string|null}|null>} Null when this
  *   node recorded no image.
  * @throws When the record cannot be read.
  */
@@ -420,8 +420,8 @@ async function recordedVolumeImage(identifier) {
  * @param {string|null} fsUuid Filesystem UUID inside the image.
  */
 async function recordVolumeImage(identifier, volumeFile, fsUuid) {
-  const hostFsUuid = await hostFilesystemUuid(volumeFile);
-  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid, hostFsUuid).catch((error) => {
+  const hostFilesystem = await hostFilesystemOf(volumeFile);
+  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid, hostFilesystem).catch((error) => {
     log.warn(`recordVolumeImage - could not record ${volumeFile} for ${identifier}: ${error.message}`);
   });
 }
@@ -443,21 +443,55 @@ async function recordVolumeImage(identifier, volumeFile, fsUuid) {
  * @throws when the record cannot be written.
  */
 async function recordNewVolumeImage(identifier, volumeFile, fsUuid) {
-  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid, await hostFilesystemUuid(volumeFile));
+  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid, await hostFilesystemOf(volumeFile));
 }
 
 /**
- * The UUID of the host filesystem holding a path, or null when it has none or
- * cannot be read.
+ * What a host filesystem is known by across a reboot: its UUID, or the name of one that
+ * has none, as a ZFS dataset is named. A device path is not one: the kernel hands those
+ * out anew at each boot, and what is on such a device has a UUID, so one reported
+ * without it was not read.
+ * @param {{uuid: ?string, source: string}} mount
+ * @returns {string|null} Null when it is not known.
+ */
+function filesystemIdentity({ uuid, source }) {
+  if (uuid) return uuid;
+  const name = String(source || '').split('[')[0];
+  return name && !name.startsWith('/') ? name : null;
+}
+
+/**
+ * The host filesystem holding a path (filesystemIdentity), or null when it cannot be read.
  * @param {string} target Absolute path.
  * @returns {Promise<string|null>}
  */
-async function hostFilesystemUuid(target) {
+async function hostFilesystemOf(target) {
   const res = await serviceHelper.runCommand('findmnt', {
-    logError: false, params: ['-n', '-o', 'UUID', '-T', target],
+    logError: false, params: ['--json', '--output', 'SOURCE,UUID', '--target', target],
   });
   if (res.error) return null;
-  return String(res.stdout || '').trim() || null;
+  try {
+    const [mount] = JSON.parse(res.stdout).filesystems;
+    return filesystemIdentity(mount);
+  } catch (error) {
+    log.warn(`hostFilesystemOf - the filesystem holding ${target} could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Records the host filesystem of an image whose record does not name it. One that cannot
+ * be read is left for the next mount check.
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string} volumeFile The image, at its recorded path.
+ * @returns {Promise<void>}
+ */
+async function recordHostFilesystem(identifier, volumeFile) {
+  const hostFilesystem = await hostFilesystemOf(volumeFile);
+  if (!hostFilesystem) return;
+  await appsRuntimeState.setVolumeHostFilesystem(identifier, hostFilesystem).catch((error) => {
+    log.warn(`recordHostFilesystem - could not record ${hostFilesystem} for ${identifier}: ${error.message}`);
+  });
 }
 
 /**
@@ -882,7 +916,7 @@ async function swapInShrinkCopyHeld(appId, image, copy) {
     throw new Error(`the copy of ${appId}'s volume could not be put in its place: ${error.message}`);
   }
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_BEFORE_RECORD, appId);
-  await appsRuntimeState.setVolumeImage(appId, image, copy.fsUuid, await hostFilesystemUuid(image));
+  await appsRuntimeState.setVolumeImage(appId, image, copy.fsUuid, await hostFilesystemOf(image));
   await asRoot('rmdir', [copy.mountPoint]);
   await remountVolume();
   if (!await isPathMounted(volumeMount)) throw new Error(`the shrunk volume of ${appId} could not be mounted`);
@@ -904,7 +938,7 @@ async function resolveShrinkIntent(appId) {
   if (!recorded?.path) return;
   const carried = await imageFsUuid(recorded.path);
   if (carried === intent) {
-    await appsRuntimeState.setVolumeImage(appId, recorded.path, intent, await hostFilesystemUuid(recorded.path));
+    await appsRuntimeState.setVolumeImage(appId, recorded.path, intent, await hostFilesystemOf(recorded.path));
     log.info(`resolveShrinkIntent - ${appId}'s shrunk image was in place; recorded`);
   } else if (carried && carried === recorded.fsUuid) {
     await appsRuntimeState.setShrinkIntent(appId, null);
@@ -1186,9 +1220,9 @@ async function getVolumeFilePath(appId) {
 
   // A search cannot rule an image out of a filesystem that is not mounted: the
   // disk this node put it on may not be up yet.
-  if (!blocked && recorded?.hostFsUuid && mounted && !mounted.some((mount) => mount.uuid === recorded.hostFsUuid)) {
+  if (!blocked && recorded?.hostFilesystem && mounted && !mounted.some((mount) => filesystemIdentity(mount) === recorded.hostFilesystem)) {
     blocked = 'host_filesystem_absent';
-    log.warn(`getVolumeFilePath - ${appId}'s image was on filesystem ${recorded.hostFsUuid}, which is not mounted, so the image is not ruled out`);
+    log.warn(`getVolumeFilePath - ${appId}'s image was on filesystem ${recorded.hostFilesystem}, which is not mounted, so the image is not ruled out`);
   }
 
   return {
@@ -1349,7 +1383,7 @@ async function mountAppVolume(identifier) {
       log.warn(`ensureAppVolumeMounted - the image recorded for ${appId} could not be read (${error.message}), so nothing is recorded for it now`);
       return undefined;
     });
-    if (known !== undefined && (!known || !known.fsUuid || known.hostFsUuid === undefined)) {
+    if (known !== undefined && (!known || !known.fsUuid)) {
       // What the mount actually resolves through, whenever the kernel will say:
       // a recorded path is where an image was put, and a volume re-created
       // elsewhere leaves that path naming a file this mount does not use.
@@ -1365,6 +1399,8 @@ async function mountAppVolume(identifier) {
         const stamp = await imageFsUuid(backing);
         if (!known || stamp) await recordVolumeImage(appId, backing, stamp);
       }
+    } else if (known && !known.hostFilesystem && await mountedImagePath(mountPoint) === known.path) {
+      await recordHostFilesystem(appId, known.path);
     }
     await useDirectIo(mountPoint);
     await volumeUnmountWatch.watchVolume(appId, mountPoint);
@@ -1561,9 +1597,11 @@ async function mountAppVolume(identifier) {
   // node no longer uses. Leaving that last one would send every later boot
   // back through the filename search this record exists to remove, and hand
   // the refusal above to whatever turned up at the old path.
-  if (!atRecordedPath || !stamped.fsUuid || stamped.hostFsUuid === undefined) {
+  if (!atRecordedPath || !stamped.fsUuid) {
     const stamp = await imageFsUuid(volumeFile);
     if (!atRecordedPath || stamp) await recordVolumeImage(appId, volumeFile, stamp);
+  } else if (!stamped.hostFilesystem) {
+    await recordHostFilesystem(appId, volumeFile);
   }
   // An image this node recorded a place for, found somewhere else. The stamp
   // is only a claim about the recorded path, so the one that just mounted was

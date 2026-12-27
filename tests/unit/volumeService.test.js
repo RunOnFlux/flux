@@ -80,6 +80,7 @@ describe('volumeService tests', () => {
     appsRuntimeStateStub = {
       getVolumeImage: sinon.stub().resolves(null),
       setVolumeImage: sinon.stub().resolves(),
+      setVolumeHostFilesystem: sinon.stub().resolves(),
       isVolumeOwed: sinon.stub().resolves(false),
       getShrinkIntent: sinon.stub().resolves(null),
       setShrinkIntent: sinon.stub().resolves(),
@@ -1149,7 +1150,7 @@ describe('volumeService tests', () => {
       beforeEach(() => { mounted.add(COPY_MOUNT); });
 
       it('unmounts both, records the intent, renames the copy over the image, records it and mounts it', async () => {
-        serviceHelperStub.runCommand.withArgs('findmnt').resolves({ error: null, stdout: 'dat-uuid\n', stderr: '' });
+        serviceHelperStub.runCommand.withArgs('findmnt').resolves({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' });
 
         await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
 
@@ -1159,7 +1160,7 @@ describe('volumeService tests', () => {
           ['umount', MOUNT],
           ['losetup', '-j', IMAGE],
           ['mv', '-f', COPY, IMAGE],
-          ['findmnt', '-n', '-o', 'UUID', '-T', IMAGE],
+          ['findmnt', '--json', '--output', 'SOURCE,UUID', '--target', IMAGE],
           ['rmdir', COPY_MOUNT],
           ['mount', '-o', 'loop,nosuid,nodev', IMAGE, MOUNT],
         ]);
@@ -1252,7 +1253,7 @@ describe('volumeService tests', () => {
         appsRuntimeStateStub.getShrinkIntent.resolves('new-uuid');
         blkid('new-uuid');
         mounted.clear();
-        serviceHelperStub.runCommand.withArgs('findmnt').resolves({ error: null, stdout: 'dat-uuid\n', stderr: '' });
+        serviceHelperStub.runCommand.withArgs('findmnt').resolves({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' });
 
         await volumeService.ensureAppVolumeMounted('web_app');
 
@@ -1301,7 +1302,7 @@ describe('volumeService tests', () => {
     it('is set on a volume found mounted', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
       fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
-      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'u', hostFsUuid: 'h' });
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'u', hostFilesystem: 'h' });
 
       await volumeService.ensureAppVolumeMounted('app1');
 
@@ -1335,7 +1336,7 @@ describe('volumeService tests', () => {
   });
 
   describe('the host filesystem an image was recorded on', () => {
-    const recordedOnDisk2 = { path: '/mnt/disk2/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFsUuid: 'disk2-uuid' };
+    const recordedOnDisk2 = { path: '/mnt/disk2/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: 'disk2-uuid' };
 
     it('does not rule an image out while that filesystem is not mounted', async () => {
       appsRuntimeStateStub.getVolumeImage.resolves(recordedOnDisk2);
@@ -1360,8 +1361,65 @@ describe('volumeService tests', () => {
       expect(result.conclusive).to.equal(true);
     });
 
+    it('knows a filesystem with no UUID by its name', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ ...recordedOnDisk2, hostFilesystem: 'tank/apps' });
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: 'rpool/ROOT', target: '/dat', uuid: null }]);
+      fsStub.promises.access.rejects(enoent());
+      expect((await volumeService.getVolumeFilePath('fluxapp1')).blocked).to.equal('host_filesystem_absent');
+
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: 'tank/apps', target: '/mnt/disk2', uuid: null }]);
+      expect((await volumeService.getVolumeFilePath('fluxapp1')).conclusive).to.equal(true);
+    });
+
+    it('records a dataset by its name, and no device path nor what could not be read', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
+      fsStub.promises.readFile.withArgs('/sys/block/loop0/loop/backing_file', 'utf8').resolves('/mnt/data/fluxapp1FLUXFSVOL\n');
+      const answers = [
+        { error: new Error('findmnt failed'), stdout: '' },
+        { error: null, stdout: 'not json' },
+        { error: null, stdout: '{"filesystems":[{"source":"/dev/sdb1","uuid":null}]}' },
+        { error: null, stdout: '{"filesystems":[{"source":"tank/apps[/fluxos]","uuid":null}]}' },
+      ];
+      dispatchRunCommand({ findmnt: async () => answers.shift() });
+      for (let check = 1; check <= 3; check += 1) await volumeService.ensureAppVolumeMounted('app1'); // eslint-disable-line no-await-in-loop
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeHostFilesystem);
+
+      await volumeService.ensureAppVolumeMounted('app1');
+      sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeHostFilesystem, 'fluxapp1', 'tank/apps');
+    });
+
+    it('records the filesystem alone of an image it mounts whose record does not name it', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'image-uuid\n', stderr: '' }),
+        findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeHostFilesystem, 'fluxapp1', 'dat-uuid');
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeImage);
+    });
+
+    it('names no filesystem for a volume mounted from another image than the one recorded', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
+      fsStub.promises.readFile.withArgs('/sys/block/loop0/loop/backing_file', 'utf8').resolves('/elsewhere/fluxapp1FLUXFSVOL\n');
+      dispatchRunCommand({ findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' }) });
+      await volumeService.ensureAppVolumeMounted('app1');
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeHostFilesystem);
+    });
+
     it('rules it out as before for a record that names no filesystem', async () => {
-      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/disk2/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFsUuid: undefined });
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/disk2/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
       fsStub.promises.access.rejects(enoent());
 
       const result = await volumeService.getVolumeFilePath('fluxapp1');
@@ -1388,7 +1446,7 @@ describe('volumeService tests', () => {
       dispatchRunCommand({
         mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
         blkid: async () => ({ error: null, stdout: 'found-uuid\n', stderr: '' }),
-        findmnt: async () => ({ error: null, stdout: 'dat-uuid\n', stderr: '' }),
+        findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' }),
       });
       fsStub.promises.access.rejects(enoent());
       fsStub.promises.access.withArgs('/dev/loop-control').resolves();
@@ -1399,26 +1457,27 @@ describe('volumeService tests', () => {
       sinon.assert.calledWith(appsRuntimeStateStub.setVolumeImage, 'fluxapp1', '/dat/fluxapp1FLUXFSVOL', 'found-uuid', 'dat-uuid');
     });
 
-    it('records the filesystem of a mounted image whose record was written before it was kept', async () => {
+    it('records the filesystem alone of a mounted image whose record does not name it', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
-      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFsUuid: undefined });
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
       fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8')
         .resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
       fsStub.promises.readFile.withArgs('/sys/block/loop0/loop/backing_file', 'utf8')
         .resolves('/mnt/data/fluxapp1FLUXFSVOL\n');
       dispatchRunCommand({
         blkid: async () => ({ error: null, stdout: 'image-uuid\n', stderr: '' }),
-        findmnt: async () => ({ error: null, stdout: 'data-uuid\n', stderr: '' }),
+        findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"data-uuid"}]}', stderr: '' }),
       });
 
       await volumeService.ensureAppVolumeMounted('app1');
 
-      sinon.assert.calledWith(appsRuntimeStateStub.setVolumeImage, 'fluxapp1', '/mnt/data/fluxapp1FLUXFSVOL', 'image-uuid', 'data-uuid');
+      sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeHostFilesystem, 'fluxapp1', 'data-uuid');
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeImage);
     });
 
-    it('leaves a mounted image\'s record alone once it names the filesystem, or that it has none', async () => {
+    it('leaves a mounted image\'s record alone once it names the filesystem', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
-      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFsUuid: null });
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: 'data-uuid' });
       fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8')
         .resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
 

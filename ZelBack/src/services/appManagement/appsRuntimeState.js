@@ -936,14 +936,14 @@ async function remove(rawIdentifier) {
  * @param {string} identifier Component identifier or docker app id.
  * @param {string} volumeImagePath Absolute path of the image.
  * @param {string|null} volumeFsUuid Filesystem UUID inside the image.
- * @param {string|null} [hostFsUuid] UUID of the host filesystem holding the image;
- *   null when it has none or it could not be read.
+ * @param {string|null} [hostFilesystem] The host filesystem holding the image
+ *   (volumeService.filesystemIdentity); null when it is not known.
  */
-async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid, hostFsUuid = null) {
+async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid, hostFilesystem = null) {
   await setFields(identifier, {
     volumeImagePath,
     volumeFsUuid: volumeFsUuid || null,
-    volumeHostFsUuid: hostFsUuid || null,
+    volumeHostFilesystem: hostFilesystem || null,
     volumeImageRemovedByFluxOs: false,
     volumeOwed: false,
     resizeOwed: null,
@@ -1002,6 +1002,17 @@ async function isComingBack(rawIdentifier) {
  */
 async function clearComingBack(rawIdentifier) {
   await dbHelper.updateOneInDatabase(collection(), appsRuntimeState, { identifier: canonical(rawIdentifier) }, { $set: { comingBackSince: null, comingBackFromSending: false } });
+}
+
+/**
+ * Records the host filesystem that holds the image already recorded for a component,
+ * and nothing else: what the component's volume is owed stands (setVolumeImage clears
+ * it, as a new volume is owed nothing).
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string} hostFilesystem
+ */
+async function setVolumeHostFilesystem(identifier, hostFilesystem) {
+  await setFields(identifier, { volumeHostFilesystem: hostFilesystem });
 }
 
 /**
@@ -1211,7 +1222,7 @@ async function resizesOwed() {
  */
 async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed = false } = {}) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: null, volumeHostFsUuid: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
+    volumeImagePath, volumeFsUuid: null, volumeHostFilesystem: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
   });
 }
 
@@ -1226,8 +1237,8 @@ async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed
  * one. This does not go through getState for that reason.
  *
  * @param {string} rawIdentifier Component identifier or docker app id.
- * @returns {Promise<{path: string, fsUuid: string|null, hostFsUuid: (string|null|undefined), removedByFluxOs: boolean}|null>}
- *   hostFsUuid is undefined for a record written before it was kept.
+ * @returns {Promise<{path: string, fsUuid: string|null, hostFilesystem: string|null, removedByFluxOs: boolean}|null>}
+ *   hostFilesystem is null while it is not known (setVolumeHostFilesystem).
  *   removedByFluxOs: FluxOS deleted the image at the path (setVolumeImageRemovedByFluxOs)
  * @throws When the state cannot be read.
  */
@@ -1244,7 +1255,7 @@ async function getVolumeImage(rawIdentifier) {
   return {
     path: state.volumeImagePath,
     fsUuid: state.volumeFsUuid || null,
-    hostFsUuid: state.volumeHostFsUuid,
+    hostFilesystem: state.volumeHostFilesystem || null,
     removedByFluxOs: state.volumeImageRemovedByFluxOs === true,
   };
 }
@@ -1304,7 +1315,7 @@ async function prepareCollection() {
         ...(image ? {
           volumeImagePath: image.volumeImagePath,
           volumeFsUuid: image.volumeFsUuid || null,
-          volumeHostFsUuid: image.volumeHostFsUuid || null,
+          volumeHostFilesystem: image.volumeHostFilesystem || null,
           volumeImageRemovedByFluxOs: image.volumeImageRemovedByFluxOs === true,
           shrinkIntent: image.shrinkIntent || null,
         } : {}),
@@ -1407,6 +1418,7 @@ module.exports = {
   recordStopRequested,
   stopRequestedSince,
   setVolumeImage,
+  setVolumeHostFilesystem,
   setShrinkIntent,
   getShrinkIntent,
   setShrinkingInPlace,
