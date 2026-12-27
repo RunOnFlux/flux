@@ -42,7 +42,7 @@ describe('2026: an update the node reconsiders while and after applying it is ap
   const appName = `e2enotagain${Date.now()}`;
   const subject = () => env.clients[SUBJECT];
   const containerOf = (component) => getAppContainerId(subject().container, appName, component);
-  const marker = `/mnt/appdata/flux-apps/fluxdb_${appName}/kept-after-the-update`;
+  const marker = `/mnt/appdata/flux-apps/fluxdb_${appName}/appdata/kept-after-the-update`;
   const markerKept = async () => (await execInContainer(subject().container, `test -f ${marker}`)).exitCode === 0;
   const component = (name, hdd = 1) => ({
     name,

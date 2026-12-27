@@ -147,7 +147,7 @@ describe('an operation on an app meets another', function () {
     expect(written.stdout.trim(), 'the data the backup archives').to.equal(String(400 * 1024 * 1024));
 
     // the bracket keeps the pattern from matching the shell that runs pgrep or pkill
-    const TAR = '"[t]ar -czf"';
+    const TAR = '"[t]ar --numeric-owner -czf"';
     const tarRunning = async () => (await execInContainer(client().container, `pgrep -f ${TAR}`)).exitCode === 0;
     const backingUp = client().appendBackupTask(appName, [appName], await ownerAuth());
     await waitFor(tarRunning, { timeout: 180000, interval: 200, label: `the backup of ${appName} is archiving` });
