@@ -93,7 +93,8 @@ describe('unclaimedEntries', () => {
   describe('unclaimedIn', () => {
     it('lists what neither the specification nor the node names, and never the node\'s, the filesystem\'s or syncthing\'s', async () => {
       const spec = app('g:/save|m:mods:/mods|f:settings.json:/etc/settings.json');
-      await make('mods/', 'file-mounts/', 'settings.json', 'html/', 'export.zip', '.stversions/', '.flux-op-0f3a1c2b-1111-2222-3333-444455556666/');
+      await make('mods/', 'file-mounts/', 'settings.json', 'html/', 'export.zip', '.stversions/', '.flux-op-0f3a1c2b-1111-2222-3333-444455556666/',
+        '.syncthing.settings.json.tmp', '~syncthing~settings.json.tmp');
       await fs.symlink('/etc', path.join(mount, 'linked'));
 
       expect(await unclaimedEntries.unclaimedIn(mount, spec, spec.compose[0])).to.deep.equal(['export.zip', 'html', 'linked']);

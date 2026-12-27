@@ -178,6 +178,22 @@ function syncthingIgnoreLines(unsyncedSubdirs = [], replicated = null) {
  */
 const SYNCTHING_INTERNAL_NAMES = ['.stfolder', '.stignore', '.stversions'];
 
+// What syncthing names a file it is pulling until the file is whole: beside its
+// target, with one of these before the name (lib/fs/tempname.go).
+const SYNCTHING_TEMPORARY_PREFIXES = ['.syncthing.', '~syncthing~'];
+
+/**
+ * Whether a name in a folder is syncthing's own: one it never indexes, whatever
+ * .stignore says. Its marker, its ignore file, its versions folder, and the
+ * temporary file of a pull under way, which it makes, renames and clears itself.
+ * @param {string} name - a single path component, not a path
+ * @returns {boolean}
+ */
+function isSyncthingsOwnName(name) {
+  return SYNCTHING_INTERNAL_NAMES.includes(name)
+    || SYNCTHING_TEMPORARY_PREFIXES.some((prefix) => typeof name === 'string' && name.startsWith(prefix));
+}
+
 /** Whether an ignore line, anchored at the folder root, keeps this name off the network. */
 function ignoreLineCovers(line, name) {
   const anchored = `/${name}`;
@@ -199,7 +215,7 @@ function ignoreLineCovers(line, name) {
  * @returns {boolean}
  */
 function isSyncedRootName(name, unsyncedSubdirs = []) {
-  if (SYNCTHING_INTERNAL_NAMES.includes(name)) return false;
+  if (isSyncthingsOwnName(name)) return false;
   return !syncthingIgnoreLines(unsyncedSubdirs).some((line) => ignoreLineCovers(line, name));
 }
 
@@ -308,7 +324,7 @@ module.exports = {
   SYNCTHING_IGNORE_FILE,
   SYNCTHING_IGNORE_LINES,
   SYNCTHING_IGNORE_OTHER_NAMES,
-  SYNCTHING_INTERNAL_NAMES,
+  isSyncthingsOwnName,
   syncthingIgnoreLines,
   isSyncedRootName,
   isLiteralIgnoreName,

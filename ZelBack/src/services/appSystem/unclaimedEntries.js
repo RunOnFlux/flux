@@ -5,7 +5,7 @@ const mountParser = require('../utils/mountParser');
 const fluxEventBus = require('../utils/fluxEventBus');
 const volumeTopLevel = require('./volumeTopLevel');
 const {
-  FILE_MOUNTS_FOLDER, SYNCTHING_INTERNAL_NAMES, isReservedName,
+  FILE_MOUNTS_FOLDER, isSyncthingsOwnName, isReservedName,
 } = require('./volumeReservedNames');
 
 /**
@@ -45,7 +45,7 @@ function namesTheSpecificationGives(appSpecifications, component) {
  * @returns {boolean}
  */
 function isKeptByTheNode(name) {
-  return volumeTopLevel.NODE_FOLDERS.includes(name) || SYNCTHING_INTERNAL_NAMES.includes(name) || isReservedName(name);
+  return volumeTopLevel.NODE_FOLDERS.includes(name) || isSyncthingsOwnName(name) || isReservedName(name);
 }
 
 /**

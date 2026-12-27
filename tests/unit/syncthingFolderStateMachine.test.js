@@ -4800,6 +4800,8 @@ describe('syncthingFolderStateMachine tests', () => {
   describe('what the disk skips and what syncthing indexes are the same set', () => {
     // Syncthing's own, and the whole of them: lib/fs/filesystem.go, `internals`.
     const syncthingInternals = ['.stfolder', '.stignore', '.stversions'];
+    // And the temporary file of a pull under way: lib/fs/tempname.go, IsTemporary.
+    const syncthingTemporary = (name) => name.startsWith('.syncthing.') || name.startsWith('~syncthing~');
     // An ignore line is anchored at the folder root, and one of them is still a glob.
     const covers = (line, name) => (line.endsWith('*')
       ? `/${name}`.startsWith(line.slice(0, -1))
@@ -4810,11 +4812,12 @@ describe('syncthingFolderStateMachine tests', () => {
       // The released staging shape, and the glob that covers it takes any suffix -
       // so the disk side has to take any suffix too, not only the ids FluxOS mints.
       '.flux-op-3f2504e0-4f89-11d3-9a0c-0305e82c3301', '.flux-op-anything',
+      '.syncthing.settings.json.tmp', '~syncthing~settings.json.tmp',
     ].forEach((name) => {
       it(`excludes ${name} on both sides`, () => {
         expect(stateMachine.isSyncedPayloadName(name, ['cache']), `${name} counted on disk`).to.be.false;
         const lines = syncthingIgnoreLines(['cache']);
-        const excluded = syncthingInternals.includes(name) || lines.some((line) => covers(line, name));
+        const excluded = syncthingInternals.includes(name) || syncthingTemporary(name) || lines.some((line) => covers(line, name));
         expect(excluded, `${name} is skipped on disk but syncthing indexes it: ${lines.join(', ')}`).to.be.true;
       });
     });

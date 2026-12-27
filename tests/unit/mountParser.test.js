@@ -1,6 +1,6 @@
 const { expect } = require('chai');
 const mountParser = require('../../ZelBack/src/services/utils/mountParser');
-const { syncthingIgnoreLines } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
+const { syncthingIgnoreLines, isSyncthingsOwnName } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 describe('mountParser tests', () => {
   describe('parseContainerData tests', () => {
@@ -568,6 +568,14 @@ describe('mountParser tests', () => {
 
       expect(mountParser.volumeMountsOf(spec, spec.compose[0])).to.equal(null);
       expect(mountParser.volumeMountsOf(spec, spec.compose[1])).to.equal(null);
+    });
+
+    it('counts as syncthing\'s own its marker, ignore file and versions folder, and the temporary file of a pull under way', () => {
+      ['.stfolder', '.stignore', '.stversions', '.syncthing.settings.json.tmp', '.syncthing.0a1b2c.tmp', '~syncthing~settings.json.tmp']
+        .forEach((name) => expect(isSyncthingsOwnName(name), name).to.equal(true));
+      ['settings.json', 'syncthing', '.syncthing', 'appdata', '.stfolder2', 'mods.syncthing.tmp', '']
+        .forEach((name) => expect(isSyncthingsOwnName(name), name).to.equal(false));
+      expect(isSyncthingsOwnName(undefined)).to.equal(false);
     });
 
     it('the ignore lines admit the names that replicate and ignore every other name at the top', () => {

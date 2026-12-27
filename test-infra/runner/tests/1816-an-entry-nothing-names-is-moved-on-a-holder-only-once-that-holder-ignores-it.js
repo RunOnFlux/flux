@@ -13,7 +13,8 @@
  *     reaches any folder. A reconcile pass of each component runs to its end
  *     and syncthing scans what it left: nothing is moved on either holder;
  *   - the monitor is released. The first app's entries are moved once its folder
- *     ignores every other name, and the holder on the release keeps its own;
+ *     ignores every other name, and the holder on the release keeps its own. A
+ *     temporary file of syncthing's at the top is not among them;
  *   - the second app's entries stay where they are and still replicate;
  *   - the other holder takes this build and moves its own: each holder then has
  *     what it moved;
@@ -140,10 +141,15 @@ describe('an entry nothing names is moved on a holder only once that holder igno
 
   it('moves them once syncthing ignores every other name, and the holder on the release keeps its own', async function () {
     this.timeout(2 * SYNC_MS + 300000);
+    // As syncthing names a file it is part way through pulling to the top.
+    const pulling = `.syncthing.${FILE}.tmp`;
+    await named.sh(FIRST, `chattr -i ${named.volume}; echo part > ${named.volume}/${pulling}`);
     await first().releaseCheckpoint(MONITOR_BEFORE_FOLDERS);
     await restoreStartConfig(first().container);
 
     await named.strays.moved(FIRST, mark);
+    expect(await named.read(FIRST, pulling), 'syncthing\'s temporary file at the top').to.equal('part');
+    expect(await named.sh(FIRST, `ls -A ${named.volume}/backup/unclaimed | tr "\\n" " "`), 'what was moved').to.not.include(pulling);
     expect(await named.ignores(FIRST)).to.include(IGNORES_OTHER_NAMES);
     expect(await named.strays.unclaimed(FIRST), 'what the upgraded holder moved').to.deep.equal(['x', 'y']);
     // Its folder sends, so its file mount has its place in the folder.
