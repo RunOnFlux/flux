@@ -24,7 +24,7 @@ import { buildSeedableSyncthingApp, nodeOutpoint } from '../framework/seed-helpe
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { waitFor, assertNoEvent } from '../framework/wait.js';
 import {
-  SYNCTHING_HOME, isDaemonUp, getDeviceId, stopDaemon,
+  SYNCTHING_HOME, isDaemonUp, getConfiguredDevices, getDeviceId, stopDaemon,
 } from '../framework/syncthing-real.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
@@ -141,6 +141,16 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     }, { timeout: 180000, interval: 3000, label: `node ${high} runs a new identity` });
     await assertNoEvent(client(low), 'syncthing:identityRegenerated', () => true, 1000, { afterId: marks[HOLDERS.indexOf(low)] });
     expect(await getDeviceId(client(low)), 'the node that generated it keeps it').to.equal(shared);
+  });
+
+  it('the other holder pairs with a replaced identity at once, not when what it held of the node runs out', async function () {
+    this.timeout(300000);
+    // the last case replaced the higher holder's identity, and the two share an app
+    const replaced = await getDeviceId(client(high));
+    await waitFor(async () => (await getConfiguredDevices(client(low)))
+      .find((device) => device.name.startsWith(`${client(high).ip}:`))?.deviceID === replaced, {
+      timeout: 180000, interval: 3000, label: `node ${low} knows node ${high} by its new identity`,
+    });
   });
 
   it('is replaced on the higher holder when neither can say it generated it', async function () {
