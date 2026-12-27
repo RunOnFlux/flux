@@ -14,6 +14,8 @@ describe('unclaimedEntries', () => {
   let topLevel;
   let published;
   let log;
+  let counted;
+  let replicatedNames;
 
   const app = (...containerData) => ({
     name: 'shop',
@@ -34,6 +36,8 @@ describe('unclaimedEntries', () => {
     mount = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxunclaimed-'));
     await make('appdata/', 'backup/', '.flux-op/', 'lost+found/', '.stfolder/', '.stignore');
     published = [];
+    counted = [];
+    replicatedNames = sinon.stub().resolves(() => false);
     log = { info: sinon.stub(), warn: sinon.stub() };
     topLevel = { NODE_FOLDERS: ['.flux-op', 'backup'], withTopLevelOpen: sinon.stub().callsFake((volume, work) => work()) };
     executor = {
@@ -44,7 +48,8 @@ describe('unclaimedEntries', () => {
     };
     unclaimedEntries = proxyquire('../../ZelBack/src/services/appSystem/unclaimedEntries', {
       '../../lib/log': log,
-      '../utils/fluxEventBus': { publish: (name, data) => published.push([name, data]) },
+      '../utils/fluxEventBus': { publish: (name, data) => published.push([name, data]), count: (...args) => counted.push(args) },
+      './syncthingIgnorePolicy': { replicatedNames },
       './volumeTopLevel': topLevel,
       './volumeExecutor': executor,
       './volumeSession': {
@@ -151,6 +156,34 @@ describe('unclaimedEntries', () => {
       sinon.assert.notCalled(executor.run);
       sinon.assert.notCalled(topLevel.withTopLevelOpen);
       expect(published).to.deep.equal([]);
+    });
+
+    it('leaves an entry syncthing replicates where it is, and moves the others', async () => {
+      await make('html/', 'export.zip');
+      replicatedNames.resolves((name) => name === 'html');
+
+      expect(await unclaimedEntries.moveUnclaimed(spec, spec.compose[0], 'c0_shop', mount)).to.deep.equal(['export.zip']);
+
+      sinon.assert.calledOnceWithExactly(replicatedNames, path.basename(mount));
+      expect(await fs.readdir(mount)).to.include('html');
+      expect(counted).to.deep.equal([['volume:unclaimedStays', 'c0_shop', 'replicates']]);
+    });
+
+    it('moves nothing while syncthing does not say what it replicates', async () => {
+      await make('html/');
+      replicatedNames.resolves(null);
+
+      expect(await unclaimedEntries.moveUnclaimed(spec, spec.compose[0], 'c0_shop', mount)).to.deep.equal([]);
+
+      sinon.assert.notCalled(executor.run);
+      expect(await fs.readdir(mount)).to.include('html');
+      expect(counted).to.deep.equal([['volume:unclaimedStays', 'c0_shop', 'syncthingSilent']]);
+    });
+
+    it('asks syncthing nothing of a volume whose every entry is named', async () => {
+      await unclaimedEntries.moveUnclaimed(spec, spec.compose[0], 'c0_shop', mount);
+
+      sinon.assert.notCalled(replicatedNames);
     });
 
     it('leaves an entry that could not be moved where it is, and moves the others', async () => {

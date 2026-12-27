@@ -1,11 +1,19 @@
 const log = require('../../lib/log');
 const syncthingService = require('../syncthingService');
-const { syncthingIgnoreLines } = require('./volumeReservedNames');
+const { syncthingIgnoreLines, isSyncedRootName } = require('./volumeReservedNames');
 const volumeTopLevel = require('./volumeTopLevel');
 const { appsFolder } = require('../utils/appConstants');
 
 // The ignore lines syncthing is known to hold, by folder id.
 const held = new Map();
+
+// Told a folder's id each time what it replicates has changed: its lines are others,
+// or syncthing no longer has it. serviceManager wires it to the reconciler, which
+// this module cannot require.
+let onReplicationChanged = null;
+function setOnReplicationChanged(callback) {
+  onReplicationChanged = callback;
+}
 
 const linesOf = (read) => (Array.isArray(read.data?.ignore) ? read.data.ignore : []);
 
@@ -94,6 +102,7 @@ async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated =
   }
   held.set(folderId, desired);
   log.info(`ensureStignoreCovers - ${folderId} ignores set to ${desired.join(', ')}`);
+  onReplicationChanged?.(folderId);
   return desired;
 }
 
@@ -114,15 +123,35 @@ async function heldLines(folderId) {
 }
 
 /**
+ * Which names at the top of a volume syncthing replicates now, by what it has
+ * configured and not by what a specification asks for: an update changes the
+ * specification at once, and syncthing's folder after it. A name that replicates is
+ * deleted on every other holder when it leaves the top of the volume here.
+ * @param {string} folderId The volume's folder, had it one.
+ * @returns {Promise<(function(string): boolean)|null>} Tells of one name. Null while
+ *   syncthing does not say: one that is down can come back and send what it finds gone.
+ */
+async function replicatedNames(folderId) {
+  const folders = await syncthingService.getConfigFolders().catch(() => null);
+  if (!Array.isArray(folders)) return null;
+  if (!folders.some((folder) => folder.id === folderId)) return () => false;
+  const lines = await heldLines(folderId);
+  return lines && ((name) => isSyncedRootName(name, lines));
+}
+
+/**
  * Drops what is known of a folder's lines: the folder is no longer syncthing's.
  * @param {string} folderId
  */
 function forgetLines(folderId) {
   held.delete(folderId);
+  onReplicationChanged?.(folderId);
 }
 
 module.exports = {
   ensureStignoreCovers,
   heldLines,
+  replicatedNames,
   forgetLines,
+  setOnReplicationChanged,
 };

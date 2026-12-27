@@ -50,6 +50,7 @@ const tempMessageHold = require('./appMessaging/tempMessageHold');
 const messageStore = require('./appMessaging/messageStore');
 const crontabAndMountsCleanup = require('./appLifecycle/crontabAndMountsCleanup');
 const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
+const syncthingIgnorePolicy = require('./appSystem/syncthingIgnorePolicy');
 const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
@@ -702,6 +703,8 @@ async function startFluxFunctions() {
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));
+    // an entry waiting at the top of a volume until its folder no longer replicates it
+    syncthingIgnorePolicy.setOnReplicationChanged((folderId) => appReconciler.enqueue(folderId));
     // an app the registry stops listing is removed here and its removal told to peers
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
     // the node's address moved, so every app that survived it has to come up on

@@ -250,6 +250,77 @@ describe('syncthingIgnorePolicy tests', () => {
       });
     });
 
+    describe('replicatedNames: what syncthing replicates now', () => {
+      const told = async (names) => {
+        const replicates = await policy.replicatedNames(ID);
+        return replicates && names.filter(replicates);
+      };
+
+      it('is nothing for a volume syncthing has no folder of', async () => {
+        sandbox.stub(syncthingService, 'getConfigFolders').resolves([{ id: 'fluxother_app' }]);
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores');
+
+        expect(await told(['appdata', 'logs'])).to.deep.equal([]);
+        sinon.assert.notCalled(read);
+      });
+
+      it('is each name the lines of its folder admit, or none of them covers', async () => {
+        sandbox.stub(syncthingService, 'getConfigFolders').resolves([{ id: ID }]);
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup', '!/appdata', '!/logs', '/*'] }));
+
+        expect(await told(['appdata', 'logs', 'html', 'backup'])).to.deep.equal(['appdata', 'logs']);
+
+        policy.forgetLines(ID);
+        read.resolves(ok({ ignore: ['/backup'] }));
+        expect(await told(['appdata', 'html', 'backup']), 'lines that ignore no other name').to.deep.equal(['appdata', 'html']);
+      });
+
+      it('is not known while syncthing does not give its folders, or the lines of this one', async () => {
+        const folders = sandbox.stub(syncthingService, 'getConfigFolders').rejects(new Error('connection refused'));
+        sandbox.stub(syncthingService, 'getFolderIgnores').resolves(err('connection refused'));
+
+        expect(await policy.replicatedNames(ID)).to.equal(null);
+        folders.resolves({ message: 'not a list' });
+        expect(await policy.replicatedNames(ID)).to.equal(null);
+        folders.resolves([{ id: ID }]);
+        expect(await policy.replicatedNames(ID)).to.equal(null);
+      });
+    });
+
+    describe('telling that what a folder replicates has changed', () => {
+      let changed;
+
+      beforeEach(() => {
+        changed = sinon.stub();
+        policy.setOnReplicationChanged(changed);
+      });
+
+      afterEach(() => policy.setOnReplicationChanged(null));
+
+      it('tells it once syncthing takes other lines, and not when it refuses them or has them already', async () => {
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup'] }));
+        const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(err('folder paused'));
+        sandbox.stub(log, 'error');
+
+        await policy.ensureStignoreCovers(ID, [], ['appdata']);
+        sinon.assert.notCalled(changed);
+
+        set.resolves(ok({}));
+        await policy.ensureStignoreCovers(ID, [], ['appdata']);
+        sinon.assert.calledOnceWithExactly(changed, ID);
+
+        read.resolves(ok({ ignore: syncthingIgnoreLines([], ['appdata']) }));
+        await policy.ensureStignoreCovers(ID, [], ['appdata']);
+        sinon.assert.calledOnce(changed);
+      });
+
+      it('tells it when the folder is no longer syncthing\'s', () => {
+        policy.forgetLines(ID);
+
+        sinon.assert.calledOnceWithExactly(changed, ID);
+      });
+    });
+
     describe('what it answers: the lines syncthing holds for the folder', () => {
       const desired = syncthingIgnoreLines(['game'], ['appdata']);
 

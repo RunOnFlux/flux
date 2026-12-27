@@ -66,7 +66,6 @@ const volumeServiceMock = {
   ensureAppVolumeMounted: sinon.stub().resolves({ mounted: true, alreadyMounted: true }),
   // every app directory has its volume mounted unless a test says otherwise
   isPathMounted: sinon.stub().resolves(true),
-  moveUnclaimedEntries: sinon.stub().resolves([]),
 };
 
 const appReconcilerMock = {
@@ -231,8 +230,6 @@ describe('syncthingMonitor tests', () => {
 
     volumeServiceMock.ensureAppVolumeMounted.reset();
     volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
-    volumeServiceMock.moveUnclaimedEntries.reset();
-    volumeServiceMock.moveUnclaimedEntries.resolves([]);
     // what a pass's status log reads for each folder it configured
     syncthingServiceMock.getDbStatus.reset();
     syncthingServiceMock.getDbStatus.resolves({ globalBytes: 0, inSyncBytes: 0, state: 'idle' });
@@ -2146,77 +2143,6 @@ describe('syncthingMonitor tests', () => {
       await clock.tickAsync(100);
 
       sinon.assert.calledWithExactly(syncthingIgnorePolicyMock.ensureStignoreCovers, 'testapp', ['game'], ['appdata']);
-    });
-
-    describe('what nothing names at the top of a replicated volume', () => {
-      const HELD = ['/backup', '/lost+found', '!/appdata', '/*'];
-
-      async function pass(installed, folders = [{ id: 'testapp', type: 'sendreceive' }]) {
-        syncthingMonitorHelpersMock.getContainerDataFlags.returns('g');
-        syncthingMonitorHelpersMock.requiresSyncing.returns(true);
-        syncthingServiceMock.getDeviceId.resolves('DEVICE-ID');
-        fluxNetworkHelperMock.getLocalSocketAddress.resolves('10.0.0.1:16127');
-        mockInstalledAppsFn.resolves({ status: 'success', data: [installed] });
-        syncthingServiceMock.getConfigFolders.resolves(folders);
-        syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
-        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
-        await clock.tickAsync(100);
-      }
-
-      it('is moved once syncthing holds the line that ignores every other name, and after it', async () => {
-        syncthingIgnorePolicyMock.ensureStignoreCovers.resolves(HELD);
-
-        await pass(syncingApp);
-
-        sinon.assert.calledOnceWithExactly(volumeServiceMock.moveUnclaimedEntries, syncingApp, syncingApp, 'testapp');
-        sinon.assert.callOrder(syncthingIgnorePolicyMock.ensureStignoreCovers, volumeServiceMock.moveUnclaimedEntries);
-      });
-
-      it('is moved for a component, with the app\'s specification and the component\'s own', async () => {
-        const db = { name: 'db', containerData: 'g:/appdata' };
-        const composed = { name: 'testapp', version: 8, compose: [db] };
-        syncthingIgnorePolicyMock.ensureStignoreCovers.resolves(HELD);
-
-        await pass(composed, [{ id: 'db_testapp', type: 'sendreceive' }]);
-
-        sinon.assert.calledOnceWithExactly(volumeServiceMock.moveUnclaimedEntries, composed, db, 'db_testapp');
-      });
-
-      it('stays where it is while syncthing is not known to hold the folder\'s lines', async () => {
-        syncthingIgnorePolicyMock.ensureStignoreCovers.resolves(null);
-
-        await pass(syncingApp);
-
-        sinon.assert.calledOnce(syncthingIgnorePolicyMock.ensureStignoreCovers);
-        sinon.assert.notCalled(volumeServiceMock.moveUnclaimedEntries);
-      });
-
-      it('stays where it is in a folder whose lines ignore no other name', async () => {
-        syncthingIgnorePolicyMock.ensureStignoreCovers.resolves(['/backup', '/lost+found']);
-
-        await pass(syncingApp);
-
-        sinon.assert.calledOnce(syncthingIgnorePolicyMock.ensureStignoreCovers);
-        sinon.assert.notCalled(volumeServiceMock.moveUnclaimedEntries);
-      });
-
-      it('stays where it is in a folder syncthing does not yet know', async () => {
-        syncthingIgnorePolicyMock.ensureStignoreCovers.resolves(HELD);
-
-        await pass(syncingApp, []);
-
-        sinon.assert.notCalled(volumeServiceMock.moveUnclaimedEntries);
-      });
-
-      it('leaves the pass running when the move fails', async () => {
-        syncthingIgnorePolicyMock.ensureStignoreCovers.resolves(HELD);
-        volumeServiceMock.moveUnclaimedEntries.rejects(new Error('No operation slot is free'));
-
-        await pass(syncingApp);
-
-        sinon.assert.calledOnce(volumeServiceMock.moveUnclaimedEntries);
-        sinon.assert.called(syncthingServiceMock.adjustConfigFolders);
-      });
     });
 
     it('does not converge a folder syncthing does not yet know, so the API is never asked for an unknown folder', async () => {

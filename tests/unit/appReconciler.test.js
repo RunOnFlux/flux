@@ -591,12 +591,12 @@ describe('appReconciler tests', () => {
         });
         afterEach(() => { stubs.globalState.promotedFolderIds = null; });
 
-        it('leaves what nothing names at its top to the syncthing monitor', async () => {
+        it('has what nothing names at its top moved as any volume has, sending or not', async () => {
+          await appReconciler.reconcile('www_App');
           stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
-
           await appReconciler.reconcile('www_App');
 
-          sinon.assert.notCalled(stubs.volumeService.moveUnclaimedEntries);
+          sinon.assert.calledTwice(stubs.volumeService.moveUnclaimedEntries);
         });
 
         it('has its file mounts settled on the node whose folder sends', async () => {

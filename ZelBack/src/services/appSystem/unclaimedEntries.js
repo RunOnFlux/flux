@@ -19,6 +19,10 @@ const {
  * through the file API, it is kept out of replication with the rest of `backup`,
  * and nothing of it is deleted.
  *
+ * A name syncthing replicates stays until it no longer does (syncthingIgnorePolicy),
+ * so that no other holder loses its copy to the move, whether the app replicates or
+ * has just stopped to.
+ *
  * The move is a file operation like any other, run in the volume's own container,
  * so a link among those entries or at `backup` leads nowhere on the node.
  */
@@ -78,8 +82,9 @@ function freeName(taken, name) {
 
 /**
  * Moves every entry at the top of a component's mounted volume that nothing names
- * into `backup/unclaimed`. An entry that cannot be moved now is left where it is
- * and moved by a later call.
+ * and syncthing does not replicate into `backup/unclaimed`. An entry that cannot be
+ * moved now is left where it is and moved by a later call: the reconciler makes one
+ * when what the volume's folder replicates has changed.
  * @param {object} appSpecifications The app's specification.
  * @param {object} component The component's specification.
  * @param {string} identifier The component's identifier (comp_app) or the app's name.
@@ -87,7 +92,12 @@ function freeName(taken, name) {
  * @returns {Promise<string[]>} The entries moved.
  */
 async function moveUnclaimed(appSpecifications, component, identifier, mount) {
-  const unclaimed = await unclaimedIn(mount, appSpecifications, component);
+  const unnamed = await unclaimedIn(mount, appSpecifications, component);
+  if (!unnamed.length) return [];
+  // eslint-disable-next-line global-require
+  const replicates = await require('./syncthingIgnorePolicy').replicatedNames(path.basename(mount));
+  const unclaimed = replicates ? unnamed.filter((name) => !replicates(name)) : [];
+  if (unclaimed.length < unnamed.length) fluxEventBus.count('volume:unclaimedStays', identifier, replicates ? 'replicates' : 'syncthingSilent');
   if (!unclaimed.length) return [];
 
   // eslint-disable-next-line global-require

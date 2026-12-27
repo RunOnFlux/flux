@@ -1128,13 +1128,10 @@ async function reconcile(rawIdentifier) {
     await volumeService.settleFileMounts(spec.appSpec, spec.comp, identifier)
       .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
   }
-  // What nothing names at the top of the volume goes into its backup folder. A
-  // replicated component's entries are moved by the syncthing monitor, once
-  // syncthing holds the ignores that keep the move off the network.
-  if (!replicated) {
-    await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
-      .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
-  }
+  // What nothing names at the top of the volume goes into its backup folder, once
+  // syncthing does not replicate it.
+  await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
+    .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   volumeFaultNoted.delete(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);
