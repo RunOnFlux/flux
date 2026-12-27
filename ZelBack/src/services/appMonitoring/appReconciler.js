@@ -4,6 +4,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const dbHelper = require('../dbHelper');
 const serviceHelper = require('../serviceHelper');
 const dockerService = require('../dockerService');
+const nodeDosState = require('../nodeDosState');
 const volumeService = require('../utils/volumeService');
 const mountParser = require('../utils/mountParser');
 const globalState = require('../utils/globalState');
@@ -96,11 +97,13 @@ let stopped = false; // set by stop(): nothing is enqueued or retried until star
 let heldForDatabase = false;
 let stopDatabaseWatch = null;
 let stopReleaseWatch = null;
+let stopServiceWatch = null;
 
-// False from the loss of FluxOS's Docker event stream until its reconnect. The
-// stream is a local socket that drops only when Docker stops, so the Docker that
-// answers after a loss is one FluxOS has not yet checked; the reconnect checks
-// it, opens this, and reconciles every component.
+// False from the loss of FluxOS's Docker event stream until the Docker behind the
+// restored stream has been checked. The stream is a local socket that drops only when
+// Docker stops, so the Docker that answers after a loss is one FluxOS knows nothing of.
+// Opened by the check whatever it finds: a Docker the node cannot run apps under holds
+// the node out of service (nodeHeld).
 let dockerWatched = true;
 
 // Told of a component whose volume could not be mounted (lostVolumeRecovery):
@@ -411,15 +414,28 @@ function deferUntilReleased(identifier) {
 }
 
 /**
+ * Whether this node is held out of service, by any owner. A held node is giving its
+ * apps up, so nothing is rebuilt or started on it. A stop is still carried out.
+ * @returns {boolean}
+ */
+function nodeHeld() {
+  return nodeDosState.getStickyDosMessage() !== null;
+}
+
+/**
  * Runs a rebuild of the component's container as an operation on its app: taken
  * now or refused, and while it runs nothing else runs on the app. Refused, the
  * component is passed again once the app is free; stopped by a removal, it ends
- * and the removal runs.
+ * and the removal runs. Not run on a node held out of service.
  * @param {string} identifier
  * @param {function(object): Promise<void>} rebuild Given the operation.
  * @returns {Promise<void>}
  */
 async function rebuildHolding(identifier, rebuild) {
+  if (nodeHeld()) {
+    fluxEventBus.count('reconciler:held', identifier, 'nodeHeld');
+    return;
+  }
   const mainAppName = identifier.split('_')[1] || identifier;
   try {
     await operationRegistry.submit(mainAppName, 'rebuild', rebuild, { owner: `appReconciler ${identifier}` });
@@ -545,6 +561,7 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
     }
     if (globalState.receivingFolderIds.has(dockerService.getAppIdentifier(identifier))) return { desired: null, reason: 'awaitsItsFolderToSend', force: false };
   }
+  if (desired && nodeHeld()) return { desired: null, reason: 'nodeHeld', force: false };
   // A start alone waits: one that runs keeps the volume it was started on, and one
   // with no container is created. The syncthing monitor has the component looked at
   // again once the volume has caught up.
@@ -560,9 +577,9 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
  * why — the same spec read, docker probe and policy a reconcile pass uses, so a
  * caller reporting on an operator command never re-derives the decision.
  *
- * `desired` is null for a g:/r: component whose decider has not spoken, and for a
- * stopped one whose shared volume is still catching up: the
- * reconciler takes no action, which is neither running nor stopped.
+ * `desired` is null for a g:/r: component whose decider has not spoken, for one that would
+ * run on a node held out of service, and for a stopped one whose shared volume is still
+ * catching up: the reconciler takes no action, which is neither running nor stopped.
  *
  * Throws what getLocalComponentSpec throws — a transient spec read is not an
  * answer, and reporting one as "not running" would tell an operator their app
@@ -1135,7 +1152,7 @@ async function reconcile(rawIdentifier) {
       }
     }
     log.error(`appReconciler - ${identifier} data volume not mounted (${volumeMount.reason}); deferring all actuation`);
-    if (onVolumeUnavailable) {
+    if (onVolumeUnavailable && !nodeHeld()) {
       onVolumeUnavailable({
         identifier,
         appName: mainAppName,
@@ -1286,9 +1303,9 @@ async function reconcile(rawIdentifier) {
   const opinionWrites = controllerDesired.writes(identifier);
   const { desired, reason, force } = await effectiveDesiredRunning(identifier, spec, actual);
 
-  // null = no controller opinion yet for a g:/r: component, or a volume it mounts is
-  // still catching up: neither start nor stop, leave the container in its current
-  // state until the decider speaks.
+  // null = no controller opinion yet for a g:/r: component, a node held out of service, or
+  // a volume it mounts still catching up: neither start nor stop, leave the container in its
+  // current state until the decider speaks or the hold is lifted.
   if (desired === null) {
     fluxEventBus.count('reconciler:held', identifier, reason);
     return;
@@ -2144,6 +2161,11 @@ async function start() {
     stopAnswering();
     stopCurrent();
   };
+  // What a hold left undone is taken up once the node is back in service.
+  stopServiceWatch = nodeDosState.clearOfDos.onChange((clear) => {
+    // eslint-disable-next-line no-use-before-define
+    if (clear) enqueueAll('inService').catch((err) => log.error(`appReconciler - reconciling back in service: ${err.message}`));
+  });
   await globalState.waitForBootContainerStateSettled();
   // drain everything enqueued during boot now that daemon/DB are ready
   drainPending();
@@ -2170,6 +2192,8 @@ function stop() {
   operationRegistry.setBeforeRun(null);
   stopReleaseWatch?.();
   stopReleaseWatch = null;
+  stopServiceWatch?.();
+  stopServiceWatch = null;
   awaitingRelease.clear();
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();

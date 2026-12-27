@@ -1,4 +1,5 @@
 const { expect } = require('chai');
+const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const sinon = require('sinon');
 const { resetGlobalState } = require('./fixtures/globalState');
@@ -1400,6 +1401,80 @@ describe('appReconciler tests', () => {
         await appReconciler.reconcile('db_App');
         sinon.assert.calledOnceWithExactly(stubs.containerHealthMonitor.recreateMissingContainers, 'db_App', { start: false, signal: sinon.match.instanceOf(AbortSignal) });
         expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+    });
+
+    describe('a node held out of service', () => {
+      const { DOCKER_USERNS_REMAP, DOCKER_FLOOR } = nodeDosState.StickyDosOwner;
+      const missing = () => {
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('Container db_App not found'));
+        stubs.dockerService.dockerListContainers.resolves([]);
+      };
+
+      beforeEach(() => { localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: '/data' }] }; });
+      afterEach(() => { [DOCKER_USERNS_REMAP, DOCKER_FLOOR].forEach((owner) => nodeDosState.clearStickyDos(owner)); });
+
+      [DOCKER_USERNS_REMAP, DOCKER_FLOOR].forEach((owner) => {
+        it(`rebuilds no missing container, nor calls it vanished, held by ${owner}`, async () => {
+          missing();
+          nodeDosState.setStickyDos(owner, 'held');
+          await appReconciler.reconcile('db_App');
+          sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+          sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+        });
+      });
+
+      it('makes no volume it owes a component', async () => {
+        missing();
+        stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+      });
+
+      it('leaves a lost volume to the removal of its app', async () => {
+        const told = sinon.stub().resolves();
+        appReconciler.setOnVolumeUnavailable(told);
+        stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_file_missing' });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(told);
+      });
+
+      it('starts no stopped container', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 1 } });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+        expect(await appReconciler.desiredRunState('db_App')).to.deep.equal({ desired: null, reason: 'nodeHeld', force: false });
+      });
+
+      it('leaves a running container to the removal of its app', async () => {
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+      });
+
+      it('still stops a component its operator stopped', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running' } });
+        stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnce(stubs.dockerService.appDockerStop);
+      });
+
+      it('rebuilds what is missing once the hold is lifted', async () => {
+        const rebuilt = deferred();
+        missing();
+        stubs.appQueryService.installedApps.resolves({ status: 'success', data: [localSpec] });
+        stubs.containerHealthMonitor.recreateMissingContainers.callsFake(async () => { rebuilt.resolve(); });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.start();
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+
+        nodeDosState.clearStickyDos(DOCKER_FLOOR);
+        await rebuilt.promise;
       });
     });
 

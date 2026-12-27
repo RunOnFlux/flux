@@ -414,6 +414,7 @@ const PENDING_REASONS = {
   awaitsSharedVolume: 'a volume it shares with another component is still syncing to this node',
   awaitsItsFolderToSend: 'its data on this node is being checked before it is started',
   awaitsItsFolderToBeRead: 'its data on this node is being checked before it is started',
+  nodeHeld: 'this node is out of service',
 };
 
 /**

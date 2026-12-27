@@ -142,17 +142,16 @@ async function subscribe() {
       streamLost = false;
       // The Docker behind a restored stream has restarted, which is the only point
       // at which it takes up a user namespace setting. A Docker that now remaps
-      // puts the node out of service, and the reconciler stays held.
+      // holds the node out of service before a pass acts under it.
       const info = await dockerService.dockerInfo().catch(() => null);
-      if (fluxNetworkHelper.checkDockerUserNamespace(info?.SecurityOptions ?? null)) {
-        appReconciler.dockerWatchedAgain();
-        // the stream missed every die event while it was down
-        if (globalState.bootContainerStateSettled) {
-          log.info('containerEventsConsumer - stream reconnected, reconciling all components');
-          appReconciler.enqueueAll('reconnect').catch((err) => {
-            log.error(`containerEventsConsumer - reconnect reconcile failed: ${err.message}`);
-          });
-        }
+      fluxNetworkHelper.checkDockerUserNamespace(info?.SecurityOptions ?? null);
+      appReconciler.dockerWatchedAgain();
+      // the stream missed every die event while it was down
+      if (globalState.bootContainerStateSettled) {
+        log.info('containerEventsConsumer - stream reconnected, reconciling all components');
+        appReconciler.enqueueAll('reconnect').catch((err) => {
+          log.error(`containerEventsConsumer - reconnect reconcile failed: ${err.message}`);
+        });
       }
     }
   } catch (err) {

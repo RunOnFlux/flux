@@ -261,8 +261,12 @@ describe('containerEventsConsumer die bridge', () => {
           stubs.fluxNetworkHelper.checkDockerUserNamespace.returns(false);
           await loseAndRestore(clock);
           sinon.assert.calledOnceWithExactly(stubs.fluxNetworkHelper.checkDockerUserNamespace, ['name=userns']);
-          sinon.assert.notCalled(stubs.appReconciler.dockerWatchedAgain);
-          sinon.assert.notCalled(stubs.appReconciler.enqueueAll);
+          // the check holds the node out of service before the reconciler may act again
+          sinon.assert.callOrder(
+            stubs.fluxNetworkHelper.checkDockerUserNamespace,
+            stubs.appReconciler.dockerWatchedAgain,
+            stubs.appReconciler.enqueueAll,
+          );
         } finally {
           containerEventsConsumer.stop();
           clock.restore();
