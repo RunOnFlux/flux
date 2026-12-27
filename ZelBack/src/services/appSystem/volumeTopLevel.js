@@ -35,27 +35,6 @@ const NODE_FOLDERS = [STAGING_ROOT, 'backup'];
 const turns = new Map();
 
 /**
- * Runs work when every earlier turn on the volume has ended.
- * @param {string} mount
- * @param {function(): Promise<*>} work
- * @returns {Promise<*>} What work returned.
- */
-async function inTurn(mount, work) {
-  const earlier = turns.get(mount) ?? Promise.resolve();
-  let end;
-  const mine = new Promise((resolve) => { end = resolve; });
-  const through = earlier.then(() => mine);
-  turns.set(mount, through);
-  await earlier;
-  try {
-    return await work();
-  } finally {
-    end();
-    if (turns.get(mount) === through) turns.delete(mount);
-  }
-}
-
-/**
  * Sets or lifts the immutable flag on a volume's top folder.
  * @param {string} mount
  * @param {boolean} fixed
@@ -91,19 +70,6 @@ async function missingNodeFolders(mount) {
 }
 
 /**
- * Makes the node's folders a volume's top folder does not hold. Within a turn.
- * @param {string} mount
- * @returns {Promise<void>}
- */
-async function makeNodeFolders(mount) {
-  const missing = await missingNodeFolders(mount);
-  if (!missing.length) return;
-  await setFlag(mount, false);
-  const { error } = await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: missing, logError: false });
-  if (error) throw new Error(`The node's folders could not be made in ${path.basename(mount)}: ${error.message}`);
-}
-
-/**
  * Whether a volume's top folder is fixed between container starts.
  * @param {string} mount
  * @returns {Promise<boolean>}
@@ -113,24 +79,69 @@ async function fixedAtRest(mount) {
 }
 
 /**
- * Fixes the top folder with the node's folders in it. Within a turn.
+ * Runs work when every earlier turn on the volume has ended, and owns the flag
+ * for as long as the turn lasts.
+ *
+ * The flag changes only through what work is handed: `open` lifts it, `fix` sets
+ * it with the node's folders made, `rest` leaves the folder as it is kept between
+ * starts. A turn that changed the flag ends by putting the folder at rest,
+ * whether work returned or threw, so nothing that takes a turn has an undoing of
+ * its own to get right. A turn that never touched the flag runs no command.
  * @param {string} mount
- * @returns {Promise<void>}
+ * @param {function({open: Function, fix: Function, rest: Function}): Promise<*>} work
+ * @returns {Promise<*>} What work returned.
+ * @throws {Error} What work threw; when it returned, that the top folder could not be put at rest.
  */
-async function fixNow(mount) {
-  await makeNodeFolders(mount);
-  await setFlag(mount, true);
-}
-
-/**
- * Leaves the top folder as it is kept between starts, with the node's folders
- * in it. Within a turn.
- * @param {string} mount
- * @returns {Promise<void>}
- */
-async function restNow(mount) {
-  await makeNodeFolders(mount);
-  await setFlag(mount, await fixedAtRest(mount));
+async function inTurn(mount, work) {
+  const earlier = turns.get(mount) ?? Promise.resolve();
+  let end;
+  const mine = new Promise((resolve) => { end = resolve; });
+  const through = earlier.then(() => mine);
+  turns.set(mount, through);
+  await earlier;
+  // How this turn last left the flag: undefined while it has not touched it,
+  // null while a change is under way or did not take.
+  let left;
+  const set = async (fixed) => {
+    if (left === fixed) return;
+    left = null;
+    await setFlag(mount, fixed);
+    left = fixed;
+  };
+  const makeNodeFolders = async () => {
+    const missing = await missingNodeFolders(mount);
+    if (!missing.length) return;
+    await set(false);
+    const { error } = await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: missing, logError: false });
+    if (error) throw new Error(`The node's folders could not be made in ${path.basename(mount)}: ${error.message}`);
+  };
+  const top = {
+    open: () => set(false),
+    fix: async () => {
+      await makeNodeFolders();
+      await set(true);
+    },
+    rest: async () => {
+      await makeNodeFolders();
+      await set(await fixedAtRest(mount));
+    },
+  };
+  try {
+    let result;
+    try {
+      result = await work(top);
+    } catch (error) {
+      // What work threw is the cause: a folder that then cannot be put at rest
+      // either does not replace it.
+      if (left !== undefined) await top.rest().catch(() => {});
+      throw error;
+    }
+    if (left !== undefined) await top.rest();
+    return result;
+  } finally {
+    end();
+    if (turns.get(mount) === through) turns.delete(mount);
+  }
 }
 
 /**
@@ -141,7 +152,7 @@ async function restNow(mount) {
  * @throws {Error} When the top folder could not be fixed.
  */
 async function settleTopLevel(mount) {
-  await inTurn(mount, () => restNow(mount));
+  await inTurn(mount, (top) => top.rest());
 }
 
 /**
@@ -155,19 +166,7 @@ async function settleTopLevel(mount) {
  * @throws {Error} What work threw, or that the top folder could not be fixed again.
  */
 async function withTopLevel(mount, work) {
-  return inTurn(mount, async () => {
-    let opened = false;
-    const openTop = async () => {
-      if (opened) return;
-      await setFlag(mount, false);
-      opened = true;
-    };
-    try {
-      return await work(openTop);
-    } finally {
-      if (opened) await restNow(mount);
-    }
-  });
+  return inTurn(mount, (top) => work(top.open));
 }
 
 /**
@@ -198,14 +197,10 @@ async function whileTopLevelsFixed(mounts, work, before) {
   // Always in one order, so two callers naming the same volumes cannot wait on each other.
   const [mount, ...rest] = [...new Set(mounts)].sort();
   if (!mount) return work();
-  return inTurn(mount, async () => {
-    try {
-      if (before) await before(mount, () => setFlag(mount, false));
-      await fixNow(mount);
-      return await whileTopLevelsFixed(rest, work, before);
-    } finally {
-      if (!(await fixedAtRest(mount))) await setFlag(mount, false);
-    }
+  return inTurn(mount, async (top) => {
+    if (before) await before(mount, top.open);
+    await top.fix();
+    return whileTopLevelsFixed(rest, work, before);
   });
 }
 

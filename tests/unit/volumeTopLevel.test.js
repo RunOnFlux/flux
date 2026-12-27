@@ -208,6 +208,30 @@ describe('volumeTopLevel tests', () => {
       expect(seen).to.deep.equal([`before ${mount}`, 'work', `-i ${mount}`, `+i ${mount}`]);
     });
 
+    it('fixes again a top folder that what runs before the fix opened and then threw', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+      const work = sinon.stub().resolves();
+
+      await expect(volumeTopLevel.whileTopLevelsFixed([mount], work, async (volume, openTop) => {
+        await openTop();
+        throw new Error('settings.json in the volume is not a plain file');
+      })).to.be.rejectedWith('not a plain file');
+
+      sinon.assert.notCalled(work);
+      expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+    });
+
+    it('fixes again a top folder the work\'s own start left fixed, when the work throws', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+
+      await expect(volumeTopLevel.whileTopLevelsFixed([mount], async () => { throw new Error('docker said no'); }, async (volume, openTop) => { await openTop(); }))
+        .to.be.rejectedWith('docker said no');
+
+      expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+    });
+
     it('runs no work when what runs before the fix throws', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
       await fs.mkdir(path.join(mount, 'backup'));
@@ -217,6 +241,32 @@ describe('volumeTopLevel tests', () => {
         .to.be.rejectedWith('not a plain file');
 
       sinon.assert.notCalled(work);
+    });
+  });
+
+  describe('a turn that could not put the folder at rest', () => {
+    it('answers what the work threw, not the failed undoing', async () => {
+      let calls = 0;
+      serviceHelper.runCommand.callsFake(async (command, { params }) => {
+        commands.push([command, params]);
+        calls += 1;
+        return { error: calls > 1 ? new Error('Operation not permitted') : null, stdout: '', stderr: '' };
+      });
+
+      await expect(volumeTopLevel.withTopLevelOpen(mount, async () => { throw new Error('the write failed'); })).to.be.rejectedWith('the write failed');
+    });
+
+    it('answers that the folder could not be fixed, when the work returned', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup'));
+      let calls = 0;
+      serviceHelper.runCommand.callsFake(async (command, { params }) => {
+        commands.push([command, params]);
+        calls += 1;
+        return { error: calls > 1 ? new Error('Operation not permitted') : null, stdout: '', stderr: '' };
+      });
+
+      await expect(volumeTopLevel.withTopLevelOpen(mount, async () => 'done')).to.be.rejectedWith('could not be fixed');
     });
   });
 
@@ -273,10 +323,10 @@ describe('volumeTopLevel tests', () => {
         expect(flagCommands()).to.deep.equal([`+i ${mount}`, `-i ${mount}`]);
       });
 
-      it('is open again after a write of the node itself', async () => {
+      it('is left open by a write of the node itself, which lifts the flag once', async () => {
         await volumeTopLevel.withTopLevelOpen(mount, async () => {});
 
-        expect(flagCommands()).to.deep.equal([`-i ${mount}`, `-i ${mount}`]);
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`]);
       });
     });
 
