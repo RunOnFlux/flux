@@ -5,8 +5,11 @@
  * in place of the other.
  *
  * A peer reporting this node's own device ID is a claim, and any node can make
- * one. It is acted on only once the peer's syncthing proves the identity in a
- * TLS handshake, which needs the identity's private key.
+ * one. An identity generated on this node (identityGeneratedOnThisNode) is kept
+ * whatever a peer claims. Any other is replaced only once the identity answers a
+ * TLS handshake at the peer's syncthing port. That says what answers there and not
+ * whose it is: a peer can forward the port to this node. The replacement is
+ * generated on this node, so claims replace a node's identity at most once.
  *
  * Of the two holders, the one whose collateral sorts higher replaces its
  * identity, and each reaches that answer alone from the node list. The other
@@ -72,6 +75,12 @@ async function noteClaimOfOwnDeviceId(peer, ownDeviceId) {
   const last = lastProofAt.get(peer);
   if (last !== undefined && now - last < PROOF_INTERVAL_MS) return;
   lastProofAt.set(peer, now);
+
+  if (await syncthingService.identityGeneratedOnThisNode(ownDeviceId)) {
+    log.warn(`syncthingIdentityClash - ${peer} reports this node's syncthing device ID ${ownDeviceId}, which was generated on this node and is kept`);
+    fluxEventBus.publish('syncthing:identityClaimRefused', { peer, deviceId: ownDeviceId });
+    return;
+  }
 
   // syncthing listens on the API port + 2
   const proven = await presentedDeviceId(extractIp(peer), extractPort(peer) + 2);

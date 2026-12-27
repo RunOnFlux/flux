@@ -393,7 +393,7 @@ export function nodeClient(nodeNum) {
         'syncthing:localChangesKept',
         'syncthing:localChangesChecked',
         'syncthing:devicesResumed',
-        'syncthing:identityClash',
+        'syncthing:identityClash', 'syncthing:identityClaimRefused',
         'syncthing:identityRegenerated',
         'syncthing:sharedIdentitySeen',
         'pm2:killTimeoutRaiseFailed',

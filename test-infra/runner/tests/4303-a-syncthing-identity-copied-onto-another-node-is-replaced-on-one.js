@@ -4,15 +4,16 @@
  *
  * Copied with the record of the node it was made for (flux-identity.json), it is
  * replaced on the copy at that node's first sentinel pass: the record names another
- * collateral. Copied without the record, the copy records it as its own, and it is
- * found only when the two nodes share an app: each reports the other's device ID as
- * its own, proves it in a TLS handshake with the other's syncthing, and the holder
- * whose collateral sorts higher replaces its identity.
+ * collateral. Copied without the record, the copy records it as found in place, and it
+ * is known for a copy only when the two nodes share an app and each reports the other's
+ * device ID as its own. A node that generated its identity itself keeps it. Of two that
+ * cannot say so, as neither can for an identity older than the record, each proves the
+ * other's in a TLS handshake and the holder whose collateral sorts higher replaces it.
  *
  * Both holders are legacy nodes running real syncthing, which FluxOS supervises; the
  * copy is made while the receiving node's FluxOS and syncthing are down, as a disk
- * image is copied. Each node replaces its identity at most once in six hours, so the
- * two cases are arranged to need a replacement on a different node each.
+ * image is copied. A node replaces its identity at most once in six hours of one
+ * FluxOS process, and every case restarts the FluxOS of the node that is to replace it.
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
@@ -65,6 +66,14 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     });
   }
 
+  // The node's identity as one older than the record: FluxOS starts with none.
+  async function forgetRecord(i) {
+    await crashFluxos(client(i).container, { hold: true });
+    const r = await execInContainer(client(i).container, `rm -f "${SYNCTHING_HOME}/${RECORD}"`);
+    expect(r.exitCode, `fixture: remove the record on node ${i}: ${r.output}`).to.equal(0);
+    await releaseFluxos(client(i).container);
+  }
+
   before(async function () {
     this.timeout(900000);
     env = await createTestEnv({
@@ -107,16 +116,41 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     await assertNoEvent(client(high), 'syncthing:identityRegenerated', () => true, 1000, { afterId: marks[HOLDERS.indexOf(high)] });
   });
 
-  it('replaces the identity of the higher holder once the two share an app, when copied without its record', async function () {
+  it('is replaced on the copy, and kept by the node that generated it, when copied without its record', async function () {
     this.timeout(1200000);
-    const shared = await getDeviceId(client(high));
+    // the last case left the lower holder with an identity it generated
+    await waitFor(async () => {
+      const id = await getDeviceId(client(low));
+      return id && JSON.parse(Buffer.from(await readHomeFile(low, RECORD), 'base64').toString()).deviceId === id;
+    }, { timeout: 300000, interval: 3000, label: `node ${low} has recorded the identity it generated` });
+    const shared = await getDeviceId(client(low));
     const marks = HOLDERS.map((i) => client(i).getLastEventId());
-    await copyHome(high, low, IDENTITY);
+    await copyHome(low, high, IDENTITY);
 
     const appName = `e2eclone${Date.now()}`;
     await pushImage(appName, 'v1');
     const app = await buildSeedableSyncthingApp({ name: appName, mode: 'g' });
     await installOnNodes(env, app, HOLDERS);
+
+    await Promise.all([
+      client(low).waitForEvent('syncthing:identityClaimRefused', (d) => d.deviceId === shared, 600000, { afterId: marks[HOLDERS.indexOf(low)] }),
+      client(high).waitForEvent('syncthing:identityRegenerated', () => true, 600000, { afterId: marks[HOLDERS.indexOf(high)] }),
+    ]);
+    await waitFor(async () => {
+      const id = await getDeviceId(client(high));
+      return id && id !== shared;
+    }, { timeout: 180000, interval: 3000, label: `node ${high} runs a new identity` });
+    await assertNoEvent(client(low), 'syncthing:identityRegenerated', () => true, 1000, { afterId: marks[HOLDERS.indexOf(low)] });
+    expect(await getDeviceId(client(low)), 'the node that generated it keeps it').to.equal(shared);
+  });
+
+  it('is replaced on the higher holder when neither can say it generated it', async function () {
+    this.timeout(1200000);
+    await forgetRecord(high);
+    await waitFor(() => isDaemonUp(client(high)), { timeout: 180000, interval: 3000, label: `syncthing up on node ${high}` });
+    const shared = await getDeviceId(client(high));
+    const marks = HOLDERS.map((i) => client(i).getLastEventId());
+    await copyHome(high, low, IDENTITY);
 
     await client(high).waitForEvent('syncthing:identityClash', (d) => d.deviceId === shared, 600000, { afterId: marks[HOLDERS.indexOf(high)] });
     await client(high).waitForEvent('syncthing:identityRegenerated', () => true, 300000, { afterId: marks[HOLDERS.indexOf(high)] });

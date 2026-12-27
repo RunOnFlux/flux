@@ -1549,8 +1549,11 @@ async function syncthingExitsWithin(timeoutMs) {
 }
 
 // The node a syncthing identity was made for, recorded beside it in the
-// syncthing home. A copy of the home carries the record to another node, whose
-// collateral then differs from it.
+// syncthing home: { deviceId, collateral, generatedOnThisNode }. A copy of the home
+// carries the record to another node, whose collateral then differs from it.
+// `generatedOnThisNode` is true for an identity syncthing generated on the node the
+// record names. An identity found in place is recorded without it, as it may have come
+// with a copy.
 const IDENTITY_RECORD_FILE = 'flux-identity.json';
 // However many reasons arrive, the identity is replaced at most once in this
 // window: each replacement costs every peer a re-pairing.
@@ -1596,6 +1599,51 @@ async function regenerateIdentity() {
 }
 
 /**
+ * This node's collateral as an outpoint, or null while it cannot be read.
+ * @returns {Promise<string|null>}
+ */
+async function ownCollateral() {
+  return generalService.obtainNodeCollateralInformation()
+    .then(({ txhash, txindex }) => `${txhash}:${txindex}`, () => null);
+}
+
+/**
+ * @returns {Promise<?object>} The identity record, or null when there is none to read.
+ */
+async function readIdentityRecord() {
+  return fs.readFile(path.join(syncthingHomeDir(), IDENTITY_RECORD_FILE), 'utf8').then(JSON.parse).catch(() => null);
+}
+
+/**
+ * Before syncthing is started: with no key in its home it generates an identity, and the
+ * record says so ahead of it, without the device ID, which checkIdentityRecord adds.
+ * Nothing is recorded while this node's collateral is not known: a machine image taken
+ * then would carry the record, and the identity, to every machine made from it.
+ * @returns {Promise<void>}
+ */
+async function recordIdentityGeneration() {
+  const home = syncthingHomeDir();
+  const keyIsAbsent = await fs.access(path.join(home, 'key.pem')).then(() => false, (error) => error.code === 'ENOENT');
+  if (!keyIsAbsent) return;
+  const collateral = await ownCollateral();
+  if (!collateral) return;
+  await fs.writeFile(path.join(home, IDENTITY_RECORD_FILE), JSON.stringify({ collateral, generatedOnThisNode: true }))
+    .catch((error) => log.warn(`Syncthing is about to generate this node's identity, which could not be recorded: ${error.message}`));
+}
+
+/**
+ * Whether syncthing generated this identity on this node. No other node can then hold it but
+ * by a copy of this one's home, which replaces it there. False when the record does not
+ * say so, or cannot be read.
+ * @param {string} deviceId
+ * @returns {Promise<boolean>}
+ */
+async function identityGeneratedOnThisNode(deviceId) {
+  const record = await readIdentityRecord();
+  return record?.generatedOnThisNode === true && record.deviceId === deviceId;
+}
+
+/**
  * Check the running identity against the node it was made for, once per process
  * and after each replacement. An identity recorded for another collateral, and
  * still the one syncthing runs, came with a copy of another node's syncthing
@@ -1607,17 +1655,19 @@ async function regenerateIdentity() {
  */
 async function checkIdentityRecord(deviceId) {
   if (identityRecordChecked || !deviceId) return;
-  const collateral = await generalService.obtainNodeCollateralInformation()
-    .then(({ txhash, txindex }) => `${txhash}:${txindex}`, () => null);
+  const collateral = await ownCollateral();
   if (!collateral) return;
-  const file = path.join(syncthingHomeDir(), IDENTITY_RECORD_FILE);
-  const record = await fs.readFile(file, 'utf8').then(JSON.parse).catch(() => null);
+  const record = await readIdentityRecord();
   if (record?.deviceId === deviceId && record.collateral !== collateral) {
     if (requestIdentityRegeneration(`it was made for the node with collateral ${record.collateral}`)) identityRecordChecked = true;
     return;
   }
   if (record?.deviceId !== deviceId || record.collateral !== collateral) {
-    await fs.writeFile(file, JSON.stringify({ deviceId, collateral }));
+    const generatedOnThisNode = record?.generatedOnThisNode === true && !record.deviceId && record.collateral === collateral;
+    await fs.writeFile(
+      path.join(syncthingHomeDir(), IDENTITY_RECORD_FILE),
+      JSON.stringify({ deviceId, collateral, ...(generatedOnThisNode && { generatedOnThisNode }) }),
+    );
   }
   identityRecordChecked = true;
 }
@@ -1896,6 +1946,8 @@ async function ensureSyncthingRunning(installed) {
 
   if (!checkedAtStart) await ensureNumericIdTables('launch');
   await fs.mkdir(tables.hostEtc, { recursive: true });
+
+  await recordIdentityGeneration();
 
   log.info('Spawning Syncthing instance...');
 
@@ -2847,6 +2899,8 @@ module.exports = {
   requestIdentityRegeneration,
   regenerateIdentity,
   checkIdentityRecord,
+  identityGeneratedOnThisNode,
+  recordIdentityGeneration,
   resetIdentityState,
   getDeviceId,
   getSystemStatus,

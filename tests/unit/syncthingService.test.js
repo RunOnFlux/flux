@@ -328,6 +328,8 @@ describe('syncthingService tests', () => {
       // the numeric id tables the sentinel writes
       sinon.stub(fs, 'mkdir').resolves();
       sinon.stub(fs, 'writeFile').resolves();
+      // syncthing's key is in its home, unless a test says otherwise
+      sinon.stub(fs, 'access').resolves();
       syncthingService.setNumericIdTablesChecked(false);
 
       fakeMeta = sinon.stub().resolves({
@@ -1290,6 +1292,8 @@ describe('syncthingService tests', () => {
       // the numeric id tables the sentinel writes
       sinon.stub(fs, 'mkdir').resolves();
       sinon.stub(fs, 'writeFile').resolves();
+      // syncthing's key is in its home, unless a test says otherwise
+      sinon.stub(fs, 'access').resolves();
       syncthingService.setNumericIdTablesChecked(false);
       // no collateral yet: the identity record is left for a later pass
       sinon.stub(generalService, 'obtainNodeCollateralInformation').rejects(new Error('daemon not answering'));
@@ -1591,6 +1595,27 @@ describe('syncthingService tests', () => {
         chownedPaths(runCmdStub),
         'the user has to own ~/.config to create the syncthing dir inside it',
       ).to.include('/home/testuser/.config');
+    });
+
+    it('records the identity syncthing is about to generate before it starts it', async () => {
+      const clock = sinon.useFakeTimers();
+      fakeMeta.rejects(Error('Fake Meta Error'));
+      fs.access.rejects(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      generalService.obtainNodeCollateralInformation.resolves({ txhash: 'a'.repeat(64), txindex: 0 });
+      runCmdStub.callsFake(async (cmd) => {
+        if (cmd === 'pgrep') return { stdout: '' };
+        if (cmd === 'syncthing') return { stdout: 'syncthing installed' };
+        if (cmd === 'findmnt') return { stdout: '{"filesystems":[{"target":"/","propagation":"shared"}]}' };
+        return { error: null };
+      });
+
+      const promise = syncthingService.runSyncthingSentinel();
+      await clock.tickAsync(5000);
+      await promise;
+
+      const recorded = fs.writeFile.getCalls().find((call) => path.basename(call.args[0]) === 'flux-identity.json');
+      expect(JSON.parse(recorded.args[1])).to.deep.equal({ collateral: `${'a'.repeat(64)}:0`, generatedOnThisNode: true });
+      expect(recorded.calledBefore(spawnStub.firstCall)).to.equal(true);
     });
 
     // SYNCTHING_PATH relocates syncthing's home, and every step of the repair
@@ -2318,6 +2343,68 @@ describe('syncthingService tests', () => {
         readFileStub.resolves(record(DEVICE, OWN));
         await syncthingService.checkIdentityRecord(OTHER_DEVICE);
         expect(JSON.parse(writeFileStub.lastCall.args[1])).to.deep.equal({ deviceId: OTHER_DEVICE, collateral: OWN });
+      });
+    });
+
+    describe('an identity syncthing generates on this node', () => {
+      const absent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      const generation = JSON.stringify({ collateral: OWN, generatedOnThisNode: true });
+      let accessStub;
+
+      beforeEach(() => { accessStub = sinon.stub(fs, 'access').rejects(absent()); });
+
+      it('is recorded as generated on this node before syncthing starts with no key', async () => {
+        await syncthingService.recordIdentityGeneration();
+        expect(path.basename(accessStub.firstCall.args[0])).to.equal('key.pem');
+        expect(path.basename(writeFileStub.firstCall.args[0])).to.equal('flux-identity.json');
+        expect(writeFileStub.firstCall.args[1]).to.equal(generation);
+      });
+
+      it('is not one with a key in place, nor one whose key could not be looked for', async () => {
+        accessStub.resolves();
+        await syncthingService.recordIdentityGeneration();
+        accessStub.rejects(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+        await syncthingService.recordIdentityGeneration();
+        sinon.assert.notCalled(writeFileStub);
+      });
+
+      it('is not recorded while the collateral is not known, as an image may be taken then', async () => {
+        collateralStub.rejects(new Error('daemon not ready'));
+        await syncthingService.recordIdentityGeneration();
+        sinon.assert.notCalled(writeFileStub);
+      });
+
+      it('leaves syncthing to start when it could not be recorded', async () => {
+        writeFileStub.rejects(new Error('ENOSPC'));
+        await syncthingService.recordIdentityGeneration();
+      });
+
+      it('is recorded whole once syncthing gives its device ID', async () => {
+        readFileStub.resolves(generation);
+        await syncthingService.checkIdentityRecord(DEVICE);
+        expect(JSON.parse(writeFileStub.firstCall.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN, generatedOnThisNode: true });
+      });
+
+      it('is not claimed from the record of another node, nor from that of another identity', async () => {
+        readFileStub.resolves(JSON.stringify({ collateral: ELSEWHERE, generatedOnThisNode: true }));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        syncthingService.resetIdentityState();
+        readFileStub.resolves(JSON.stringify({ deviceId: OTHER_DEVICE, collateral: OWN, generatedOnThisNode: true }));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        writeFileStub.getCalls().forEach((call) => {
+          expect(JSON.parse(call.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN });
+        });
+        expect(writeFileStub.callCount).to.equal(2);
+      });
+
+      it('is known as generated on this node from its own record alone', async () => {
+        readFileStub.resolves(JSON.stringify({ deviceId: DEVICE, collateral: OWN, generatedOnThisNode: true }));
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(true);
+        expect(await syncthingService.identityGeneratedOnThisNode(OTHER_DEVICE)).to.equal(false);
+        readFileStub.resolves(record(DEVICE, OWN));
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(false);
+        readFileStub.rejects(absent());
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(false);
       });
     });
 

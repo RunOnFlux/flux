@@ -19,6 +19,7 @@ describe('syncthingIdentityClash tests', () => {
       networkStateService: { getFluxnodeBySocketAddress: sinon.stub().resolves({ txhash: LOW, outidx: 0 }) },
       syncthingService: {
         ownsSyncthing: sinon.stub().returns(true),
+        identityGeneratedOnThisNode: sinon.stub().resolves(false),
         requestIdentityRegeneration: sinon.stub().returns(true),
       },
       fluxEventBus: { publish: sinon.stub() },
@@ -58,6 +59,15 @@ describe('syncthingIdentityClash tests', () => {
     await clash.noteClaimOfOwnDeviceId(PEER, OWN_DEVICE);
     sinon.assert.calledWithMatch(stubs.fluxEventBus.publish, 'syncthing:identityClash', { peer: PEER, deviceId: OWN_DEVICE });
     sinon.assert.calledOnce(stubs.syncthingService.requestIdentityRegeneration);
+  });
+
+  it('keeps an identity generated on this node, and tests no claim to it', async () => {
+    stubs.syncthingService.identityGeneratedOnThisNode.withArgs(OWN_DEVICE).resolves(true);
+    await clash.noteClaimOfOwnDeviceId(PEER, OWN_DEVICE);
+    clock.tick(clash.LOWER_HOLDER_WAIT_MS);
+    await clash.noteClaimOfOwnDeviceId(PEER, OWN_DEVICE);
+    sinon.assert.notCalled(stubs.syncthingDeviceId.presentedDeviceId);
+    sinon.assert.notCalled(stubs.syncthingService.requestIdentityRegeneration);
   });
 
   describe('the lower holder', () => {
