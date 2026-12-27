@@ -5028,6 +5028,7 @@ describe('advancedWorkflows tests', () => {
     const component = { name: 'frontend', hdd: 1, containerData: '/data' };
     const volumeFile = '/dat/fluxfrontend_TestAppFLUXFSVOL';
     let volGlobalState;
+    let sharedVolumes;
     // Every command succeeds, and the volume's top folder reads back open.
     const commandsSucceed = async (cmd, { params = [] } = {}) => (
       cmd === 'debugfs' && params[0] === '-R' ? { stdout: 'Inode: 2   Type: directory    Mode:  0777   Flags: 0x80000\n' } : {});
@@ -5063,6 +5064,10 @@ describe('advancedWorkflows tests', () => {
         },
       ];
       sinon.stub(volumeService, 'placementVolumesInGib').resolves(oneDisk);
+      // eslint-disable-next-line global-require
+      sharedVolumes = require('../../ZelBack/src/services/appLifecycle/sharedVolumes');
+      sinon.stub(sharedVolumes, 'stopContainersSharing').resolves();
+      sinon.stub(sharedVolumes, 'recheckContainersSharing').resolves();
       sinon.stub(volumeService, 'removeUnfinishedVolume').resolves();
       sinon.stub(appsRuntimeState, 'isVolumeOwed').resolves(false);
       sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
@@ -5132,6 +5137,49 @@ describe('advancedWorkflows tests', () => {
         expect(removedBeforeAllocation()).to.equal(false);
       });
 
+    });
+
+    describe('the containers that share it', () => {
+      let commands;
+      let volumeService;
+
+      beforeEach(() => {
+        const svcHelper = require('../../ZelBack/src/services/serviceHelper');
+        commands = sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
+        // eslint-disable-next-line global-require
+        volumeService = require('../../ZelBack/src/services/utils/volumeService');
+        sinon.stub(volumeService, 'recordNewVolumeImage').resolves();
+        sinon.stub(volumeService, 'useDirectIo').resolves();
+      });
+
+      const create = () => advancedWorkflows.createAppVolume(component, 'TestApp', true, null).then(() => null, (error) => error);
+
+      it('are down before the disk is measured, and looked at again once the volume is mounted', async () => {
+        expect(await create()).to.equal(null);
+
+        sinon.assert.calledOnceWithExactly(sharedVolumes.stopContainersSharing, identifier);
+        sinon.assert.calledOnceWithExactly(sharedVolumes.recheckContainersSharing, identifier);
+        sinon.assert.callOrder(sharedVolumes.stopContainersSharing, volumeService.placementVolumesInGib, commands.withArgs('mount'), sharedVolumes.recheckContainersSharing);
+      });
+
+      it('leave the volume unmade while one will not stop', async () => {
+        armSyncedMark();
+        sharedVolumes.stopContainersSharing.rejects(new Error('in use by fluxweb_TestApp'));
+
+        expect((await create())?.message).to.equal('in use by fluxweb_TestApp');
+
+        sinon.assert.notCalled(commands);
+        sinon.assert.notCalled(sharedVolumes.recheckContainersSharing);
+        expect(volGlobalState.receiveOnlySyncthingAppsCache.has(identifier), 'the synced-mark was stripped').to.equal(true);
+      });
+
+      it('are not looked at while the volume could not be mounted', async () => {
+        commands.callsFake(async (cmd, opts) => (cmd === 'mount' ? { error: new Error('mount failed') } : commandsSucceed(cmd, opts)));
+
+        expect((await create())?.message).to.equal('mount failed');
+
+        sinon.assert.notCalled(sharedVolumes.recheckContainersSharing);
+      });
     });
 
     // The image is built under its build name and moved to its own name only
@@ -5418,6 +5466,8 @@ describe('advancedWorkflows tests', () => {
     const withVolume = (availableGib) => {
       // eslint-disable-next-line global-require
       const volumeService = require('../../ZelBack/src/services/utils/volumeService');
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/appLifecycle/sharedVolumes'), 'stopContainersSharing').resolves();
       sinon.stub(volumeService, 'placementVolumesInGib').resolves([{
         filesystem: '/dev/sda1', mount: '/dat', size: 1000, used: 100, available: availableGib,
       }]);

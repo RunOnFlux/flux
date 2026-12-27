@@ -5,6 +5,7 @@ const verificationHelper = require('../verificationHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
 const imageReaper = require('./imageReaper');
+const sharedVolumes = require('./sharedVolumes');
 const dbHelper = require('../dbHelper');
 const globalState = require('../utils/globalState');
 const fluxosTrial = require('../utils/fluxosTrial');
@@ -354,9 +355,12 @@ async function unmountVolume(appId, entityName, res) {
   // a reason to hold an uninstall open - but only one of these two lines is
   // true, and the stream is the only account an operator gets of what is still
   // mounted.
-  // docker's name for the volume goes with it; what the volume holds is not docker's
+  // docker's name for the volume goes with it; what the volume holds is not
+  // docker's. Docker keeps the name while a stopped container has it, which mounts
+  // whatever volume is there when it next starts.
   await dockerService.removeAppDockerVolume(appId).catch((error) => {
-    log.warn(`The docker volume of ${appId} could not be removed: ${error.message}`);
+    if (error?.statusCode === 409) log.info(`Docker keeps its volume of ${appId} for the containers that mount it`);
+    else log.warn(`The docker volume of ${appId} could not be removed: ${error.message}`);
   });
   const unmount = await serviceHelper.runCommand('umount', {
     runAsRoot: true, hostMountNamespace: true, params: [appsFolder + appId], logError: false,
@@ -586,12 +590,20 @@ async function volumeToRemove(appId, res, owesVolume) {
  * @param {function} stopAppMonitoring - Function to stop monitoring
  * @param {boolean} force - Use aggressive removal (kill + force remove) for stuck containers
  * @param {{owesVolume?: boolean}} [options] owesVolume: it is taken down to be
- *   installed on a new volume, which FluxOS then owes it (volumeToRemove).
+ *   installed on a new volume, which FluxOS then owes it (volumeToRemove). Rejects
+ *   with the component as it was while a container that mounts its volume cannot be stopped.
  * @returns {Promise<void>}
  */
 // eslint-disable-next-line no-shadow
 async function hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
   const componentName = componentSpecifications.name;
+
+  // What mounts its volume comes down before it does. A removal carries on past a
+  // container that will not stop; a new volume cannot be given while one runs.
+  await sharedVolumes.stopContainersSharing(appId, reportTo(res)).catch((error) => {
+    if (owesVolume) throw error;
+    log.warn(`${appId} is removed with its volume in use: ${error.message}`);
+  });
 
   // Stop monitoring and container
   log.info(`Stopping Flux App Component ${componentName}...`);

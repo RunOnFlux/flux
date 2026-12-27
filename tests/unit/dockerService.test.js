@@ -1169,6 +1169,44 @@ describe('dockerService tests', () => {
     });
   });
 
+  describe('containersSharingVolumeOf', () => {
+    const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
+    const volumeOf = (component) => ({ Type: 'volume', Name: `fluxvolume_flux${component}`, Source: '', Destination: '/shared' });
+    const bindOf = (relative) => ({ Type: 'bind', Source: `${apps}${relative}`, Destination: '/shared' });
+    const container = (name, Mounts, State = 'running') => ({ Names: [`/flux${name}`], State, Mounts });
+    const sharing = async (listed) => {
+      const list = sinon.stub(Dockerode.prototype, 'listContainers').resolves(listed);
+      const names = (await dockerService.containersSharingVolumeOf('fluxdb_shop')).map((one) => one.Names[0]);
+      expect(list.firstCall.args[0].all, 'asked for stopped containers too').to.equal(true);
+      return names;
+    };
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('names the app\'s containers on the volume, by docker\'s volume or by a bind of a path in it, running or not', async () => {
+      expect(await sharing([
+        container('web_shop', [volumeOf('web_shop'), volumeOf('db_shop')]),
+        container('jobs_shop', [bindOf('fluxjobs_shop/appdata'), bindOf('fluxdb_shop/appdata')]),
+        container('cron_shop', [bindOf('fluxdb_shop/app.ini')], 'exited'),
+      ])).to.deep.equal(['/fluxweb_shop', '/fluxjobs_shop', '/fluxcron_shop']);
+    });
+
+    it('leaves out the component itself, one on other volumes, and a component whose name begins the same', async () => {
+      expect(await sharing([
+        container('db_shop', [volumeOf('db_shop')]),
+        container('web_shop', [volumeOf('web_shop')]),
+        container('mail_shop', [bindOf('fluxdb_shop2/appdata'), volumeOf('db_shop2')]),
+        container('none_shop', undefined),
+      ])).to.deep.equal([]);
+    });
+
+    it('leaves out another app\'s containers', async () => {
+      expect(await sharing([container('web_shop2', [volumeOf('db_shop')])])).to.deep.equal([]);
+    });
+  });
+
   describe('hostMountsOf', () => {
     const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
 

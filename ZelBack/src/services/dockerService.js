@@ -2416,6 +2416,23 @@ async function getAppContainerObjects(appName) {
 }
 
 /**
+ * The containers of an app, running or not, that mount the volume of one of its
+ * components: every one but that component's own. A container mounts it as a
+ * subpath of the volume docker holds for it, or, made by an earlier release, as a
+ * bind of a path in it.
+ *
+ * @param {string} appId The component's identifier, e.g. fluxweb_myapp.
+ * @returns {Promise<Array<object>>} container summary objects
+ */
+async function containersSharingVolumeOf(appId) {
+  const volume = appVolumeName(appId);
+  const inside = `${path.join(appsFolder, appId)}/`;
+  const containers = await getAppContainerObjects(getBaseAppName(appId).split('_').pop());
+  return containers.filter((container) => !container.Names.includes(`/${appId}`)
+    && (container.Mounts || []).some((mount) => mount.Name === volume || mount.Source?.startsWith(inside)));
+}
+
+/**
  * Returns the docker container names (without leading slash) belonging to a
  * given Flux app. Thin wrapper around getAppContainerObjects.
  *
@@ -2645,6 +2662,7 @@ module.exports = {
   appDockerNetworkConnect,
   getAppContainerNames,
   getAppContainerObjects,
+  containersSharingVolumeOf,
   isAppContainer,
   isFluxOwnedContainer,
   createContainer,

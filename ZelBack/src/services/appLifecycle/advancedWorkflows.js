@@ -24,6 +24,7 @@ const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/add
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
 const volumeResizes = require('./volumeResizes');
+const sharedVolumes = require('./sharedVolumes');
 const shrinkCopies = require('./shrinkCopies');
 const imageReaper = require('./imageReaper');
 const appSwapPoolService = require('./appSwapPoolService');
@@ -651,11 +652,16 @@ async function openVolumeRoot(imageFile) {
  * @param {boolean} isComponent - Whether this is a component
  * @param {object} res - Response object for streaming
  * @param {object} [fullAppSpecs] - The app's specification
- * @returns {Promise<void>}
+ * @returns {Promise<void>} Rejects, making nothing, while a container that mounts the
+ *   component's volume cannot be stopped.
  */
 async function createAppVolume(appSpecifications, appName, isComponent, res, fullAppSpecs = null) {
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const appId = dockerService.getAppIdentifier(identifier);
+
+  // Before the disk is measured: a container still on the volume this one replaces
+  // keeps that volume's space taken.
+  await sharedVolumes.stopContainersSharing(appId);
 
   const searchSpace = {
     status: 'Searching available space...',
@@ -861,6 +867,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
       res.write(serviceHelper.ensureString(mountingStatus2));
       if (res.flush) res.flush();
     }
+
+    await sharedVolumes.recheckContainersSharing(appId);
 
     // No @reboot crontab entry: remounting after reboot is owned by FluxOS
     // itself (startup mount pass + reconciler), which re-asserts the mount as
