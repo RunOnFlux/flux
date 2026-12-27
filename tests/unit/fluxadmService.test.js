@@ -423,6 +423,33 @@ describe('fluxadmService tests', () => {
       sinon.assert.neverCalledWith(runCommandStub, 'systemctl', sinon.match({ params: sinon.match.some(sinon.match('fluxadm-sshd@')) }));
     });
 
+    describe('when sshd\'s privilege separation directory is missing', () => {
+      const makeRunDir = sinon.match({ runAsRoot: true, params: ['-p', '/run/sshd'] });
+      const configInstalled = sinon.match({ params: sinon.match.array.endsWith(['/etc/ssh/fluxadm_sshd_config']) });
+
+      beforeEach(() => {
+        sinon.stub(fs, 'access').resolves();
+        sinon.stub(fs, 'readFile')
+          .withArgs('/etc/ssh/fluxadm_sshd_config', 'utf-8').resolves(null)
+          .withArgs('/etc/systemd/system/fluxadm-sshd.socket', 'utf-8').resolves(fluxadmService.buildSocketUnit(16122))
+          .withArgs('/etc/systemd/system/fluxadm-sshd@.service', 'utf-8').resolves(fluxadmService.buildSessionUnit());
+        // sshd checks no config until the directory exists
+        runCommandStub.withArgs('/usr/sbin/sshd').resolves({ ...cmdFail });
+      });
+
+      it('should make the directory, so the config validates and is installed', async () => {
+        runCommandStub.withArgs('mkdir', makeRunDir).callsFake(async () => {
+          runCommandStub.withArgs('/usr/sbin/sshd').resolves({ ...cmdOk });
+          return { ...cmdOk };
+        });
+
+        const res = await fluxadmService.ensureSshdInstance(16122);
+
+        expect(res).to.equal(true);
+        sinon.assert.calledWith(runCommandStub, 'install', configInstalled);
+      });
+    });
+
     it('should not install a config that fails sshd validation', async () => {
       sinon.stub(fs, 'access').resolves();
       sinon.stub(fs, 'readFile').resolves(null);

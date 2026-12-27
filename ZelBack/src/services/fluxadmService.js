@@ -23,6 +23,10 @@ const sudoersPath = `/etc/sudoers.d/${fluxadmUser}`;
 // ever be read by our dedicated instance.
 const sshdConfigPath = '/etc/ssh/fluxadm_sshd_config';
 const sshdBinaryPath = '/usr/sbin/sshd';
+// sshd's privilege separation directory: without it sshd neither starts nor
+// checks a config. /run is emptied at every boot, and the distribution's own
+// sshd makes the directory only on a node where it runs.
+const sshdRunDir = '/run/sshd';
 // systemd holds the maintenance port and starts one sshd per connection, each
 // in its own instance of the session unit, so every session is a unit.
 const socketName = fluxadmPort.sshdSocket;
@@ -356,7 +360,7 @@ function buildSessionUnit() {
 Description=FluxOS maintenance SSH session (${fluxadmUser})
 
 [Service]
-ExecStartPre=/bin/mkdir -p /run/sshd
+ExecStartPre=/bin/mkdir -p ${sshdRunDir}
 ExecStart=-${sshdBinaryPath} -i -f ${sshdConfigPath}
 StandardInput=socket
 `;
@@ -494,6 +498,7 @@ async function ensureSshdInstance(port) {
   const desiredConfig = buildSshdConfig();
   if ((await readFileIfExists(sshdConfigPath)) !== desiredConfig) {
     const validator = async (stagedPath) => {
+      await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', sshdRunDir] });
       const { error } = await serviceHelper.runCommand(sshdBinaryPath, {
         runAsRoot: true,
         params: ['-t', '-f', stagedPath],
