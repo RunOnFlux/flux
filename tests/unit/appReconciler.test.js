@@ -583,6 +583,18 @@ describe('appReconciler tests', () => {
       expect(stubs.log.warn.getCalls().some((c) => /unclaimed entries not moved/.test(c.args[0]))).to.equal(true);
     });
 
+    ['g:/data', 'r:/data', 's:/data'].forEach((containerData) => {
+      it(`leaves what nothing names at the top of a replicated volume (${containerData}) to the syncthing monitor`, async () => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'www', containerData }] };
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+        await appReconciler.reconcile('www_App');
+
+        sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+        sinon.assert.notCalled(stubs.volumeService.moveUnclaimedEntries);
+      });
+    });
+
     it('carries on with a component whose file mounts could not be settled, and settles none on a volume that is not mounted', async () => {
       stubs.volumeService.settleFileMounts.rejects(new Error('Refused: settings.json in the volume is not a plain file'));
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });

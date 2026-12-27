@@ -1,6 +1,7 @@
 // Set NODE_CONFIG_DIR before any requires
 process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 
+const { expect } = require('chai');
 const sinon = require('sinon');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const log = require('../../ZelBack/src/lib/log');
@@ -205,6 +206,40 @@ describe('syncthingIgnorePolicy tests', () => {
       await policy.ensureStignoreCovers(ID);
 
       sinon.assert.calledOnce(logError);
+    });
+
+    describe('what it answers: the lines syncthing holds for the folder', () => {
+      const desired = syncthingIgnoreLines(['game'], ['appdata']);
+
+      it('answers the lines when the folder already reads that way', async () => {
+        sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: desired }));
+        sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+        expect(await policy.ensureStignoreCovers(ID, ['game'], ['appdata'])).to.deep.equal(desired);
+      });
+
+      it('answers the lines once syncthing has taken them', async () => {
+        sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup'] }));
+        sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+
+        expect(await policy.ensureStignoreCovers(ID, ['game'], ['appdata'])).to.deep.equal(desired);
+      });
+
+      it('answers null when syncthing cannot be asked', async () => {
+        sandbox.stub(syncthingService, 'getFolderIgnores').resolves(err('connection refused'));
+        sandbox.stub(syncthingService, 'setFolderIgnores').resolves(ok({}));
+        sandbox.stub(log, 'error');
+
+        expect(await policy.ensureStignoreCovers(ID, ['game'], ['appdata'])).to.equal(null);
+      });
+
+      it('answers null when syncthing does not take the lines', async () => {
+        sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup'] }));
+        sandbox.stub(syncthingService, 'setFolderIgnores').resolves(err('folder paused'));
+        sandbox.stub(log, 'error');
+
+        expect(await policy.ensureStignoreCovers(ID, ['game'], ['appdata'])).to.equal(null);
+      });
     });
   });
 });

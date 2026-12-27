@@ -36,6 +36,7 @@ const {
 } = require('./syncthingMonitorHelpers');
 const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
 const fileMounts = require('../appSystem/fileMounts');
+const { SYNCTHING_IGNORE_OTHER_NAMES } = require('../appSystem/volumeReservedNames');
 const volumeService = require('../utils/volumeService');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const appReconciler = require('./appReconciler');
@@ -297,6 +298,8 @@ async function processContainerData(params) {
     containerData,
     identifier,
     installedAppName,
+    appSpecifications,
+    component,
     localSocketAddr,
     localDeviceId,
     state,
@@ -350,7 +353,15 @@ async function processContainerData(params) {
   // the one pass where a fresh install is not yet configured. A converged
   // folder posts nothing and triggers no rescan.
   if (syncFolder) {
-    await ensureStignoreCovers(id, mountParser.getUnsyncedSubdirs(containerData), fileMounts.replicatedTopNames(mountParser.getReplicatedMounts(containerData)));
+    const held = await ensureStignoreCovers(id, mountParser.getUnsyncedSubdirs(containerData), fileMounts.replicatedTopNames(mountParser.getReplicatedMounts(containerData)));
+    // What nothing names at the top of the volume goes into its backup folder, and
+    // only here, after syncthing holds the line that keeps those names off the
+    // network: a holder that moves an entry it still replicates deletes it on every
+    // other holder, at once if its folder sends and when it next sends if not.
+    if (held?.includes(SYNCTHING_IGNORE_OTHER_NAMES)) {
+      await volumeService.moveUnclaimedEntries(appSpecifications, component, identifier)
+        .catch((error) => log.warn(`processContainerData - ${appId} unclaimed entries not moved: ${error.message}`));
+    }
   }
 
   // Get and process app locations
@@ -917,6 +928,8 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
           containerData: installedApp.containerData,
           identifier,
           installedAppName: installedApp.name,
+          appSpecifications: installedApp,
+          component: installedApp,
         });
       } else {
         // Newer app (version > 3) - compose with multiple components
@@ -933,6 +946,8 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
               containerData: installedComponent.containerData,
               identifier,
               installedAppName: installedApp.name,
+              appSpecifications: installedApp,
+              component: installedComponent,
               electedFolderIds,
             });
           }

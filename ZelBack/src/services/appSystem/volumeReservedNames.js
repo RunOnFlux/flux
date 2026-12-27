@@ -133,6 +133,10 @@ const SYNCTHING_IGNORE_FILE = '.stignore';
  * LEGACY_STAGING_PREFIX. It is the one line here that still takes names from
  * the owner, which is why it is temporary.
  */
+// The ignore line that keeps every name at a volume's top off the network, bar the
+// names admitted above it.
+const SYNCTHING_IGNORE_OTHER_NAMES = '/*';
+
 const SYNCTHING_IGNORE_LINES = ['/backup', '/lost+found', `/${STAGING_ROOT}`, `/${LEGACY_STAGING_PREFIX}*`];
 
 /**
@@ -164,7 +168,7 @@ function syncthingIgnoreLines(unsyncedSubdirs = [], replicated = null) {
   // isLiteralIgnoreName is defined below; a name that is not one cannot be admitted by a line.
   // eslint-disable-next-line no-use-before-define
   if (!Array.isArray(replicated) || !replicated.every(isLiteralIgnoreName)) return kept;
-  return [...kept, ...replicated.filter((name) => !kept.includes(`/${name}`)).map((name) => `!/${name}`), '/*'];
+  return [...kept, ...replicated.filter((name) => !kept.includes(`/${name}`)).map((name) => `!/${name}`), SYNCTHING_IGNORE_OTHER_NAMES];
 }
 
 /**
@@ -303,6 +307,7 @@ module.exports = {
   SYNCTHING_FOLDER_MARKER,
   SYNCTHING_IGNORE_FILE,
   SYNCTHING_IGNORE_LINES,
+  SYNCTHING_IGNORE_OTHER_NAMES,
   SYNCTHING_INTERNAL_NAMES,
   syncthingIgnoreLines,
   isSyncedRootName,

@@ -67,24 +67,27 @@ const sameLines = (left, right) => left.length === right.length
  * @param {string} folderId - the syncthing folder id (the app identifier)
  * @param {string[]} unsyncedSubdirs - volume-root names the component declared with ml:
  * @param {string[]|null} [replicated] - the volume-root names that replicate (fileMounts.replicatedTopNames)
+ * @returns {Promise<string[]|null>} the lines syncthing holds for the folder, or null
+ *   when it could not be asked or did not take them
  */
 async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated = null) {
   const read = await syncthingService.getFolderIgnores(folderId);
   if (read.status !== 'success') {
     log.error(`ensureStignoreCovers - could not read ignores for ${folderId}: ${read.data?.message ?? 'unknown error'}`);
-    return;
+    return null;
   }
   const desired = syncthingIgnoreLines(unsyncedSubdirs, replicated);
   const current = Array.isArray(read.data?.ignore) ? read.data.ignore : [];
-  if (sameLines(desired, current)) return;
+  if (sameLines(desired, current)) return desired;
 
   // syncthing replaces the file, an entry of the volume's top folder
   const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, desired));
   if (written.status !== 'success') {
     log.error(`ensureStignoreCovers - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
-    return;
+    return null;
   }
   log.info(`ensureStignoreCovers - ${folderId} ignores set to ${desired.join(', ')}`);
+  return desired;
 }
 
 module.exports = {
