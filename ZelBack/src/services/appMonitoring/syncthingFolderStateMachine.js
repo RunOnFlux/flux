@@ -1555,6 +1555,8 @@ async function handleReceiveOnlyTransition(params) {
   } = params;
 
   const folderPath = syncthingFolder.path || `${appsFolder}${appId}/appdata`;
+  // This process may have started after the record was written.
+  if (restoreHeld) folderStates.restoreUnfinished(appId, true);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_HOLDINGS, appId);
 
   // Whether any CONNECTED peer genuinely holds the data. Gates the election (a true
@@ -1596,10 +1598,6 @@ async function handleReceiveOnlyTransition(params) {
   // its owner's start, releases it.
   if (restoreHeld) {
     if (!(await healHeldFolder(appId))) {
-      // a held folder seeds nothing: it claims no holdings, so no peer defers to it,
-      // and a mark it made before the restore goes too
-      folderStates.measured(appId, null);
-      globalState.seedMarks.delete(appId);
       decideType(syncthingFolder, containerDataFlags, 'receiveonly');
       return { syncthingFolder, cache };
     }

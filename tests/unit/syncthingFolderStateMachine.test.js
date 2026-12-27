@@ -1065,9 +1065,27 @@ describe('syncthingFolderStateMachine tests', () => {
         mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
         syncthingServiceMock.getDbStatus.resolves(syncedStatus());
 
+        globalStateMock.folderStates.set('test-app', { state: 'notLookedAt' });
+
         await stateMachine.manageFolderSyncState(mockParams);
 
-        expect(globalStateMock.folderStates.get('test-app')).to.deep.equal({ state: 'noClaim' });
+        expect(globalStateMock.folderStates.get('test-app')).to.deep.equal({ state: 'restoring' });
+      });
+
+      it('claims none at any moment of the pass, whatever it claimed before', async () => {
+        aPeerHoldsTheData();
+        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+        syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+        globalStateMock.folderStates.set('test-app', { state: 'measured', bytes: 7, newestModified: 3 });
+        let whileHealing;
+        syncthingServiceMock.dbRevert.callsFake(async () => {
+          whileHealing = { ...globalStateMock.folderStates.get('test-app') };
+          return { status: 'success', data: {} };
+        });
+
+        await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(whileHealing).to.deep.equal({ state: 'restoring' });
       });
 
       it('stays held, without throwing, when its healed record cannot be cleared', async () => {

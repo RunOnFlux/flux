@@ -96,9 +96,9 @@ describe('an r: or s: component a restore left part replaced sends nothing and h
   }
 
   // Holds the invariant until node i's record is cleared by healing, and checks the
-  // healed copy.
-  async function healsFromPeers(i, app, mark, label, { peers } = {}) {
-    const from = await healed(i, app);
+  // healed copy. `healedBefore` is the count of healings read before the restore failed.
+  async function healsFromPeers(i, app, mark, label, { peers, healedBefore } = {}) {
+    const from = healedBefore ?? await healed(i, app);
     await waitHolding(async () => {
       await heldInvariant(i, app, peers);
       return recordWrites(client(i), app.identifier, mark).includes(false);
@@ -151,6 +151,7 @@ describe('an r: or s: component a restore left part replaced sends nothing and h
   it('turns a held r: copy that was sending receive-only, claims nothing of it, and heals it from its peers', async function () {
     this.timeout(900000);
     const writer = HOLDERS[0];
+    const healedBefore = await healed(writer, R);
     const mark = await damageAndFail(writer, R);
     const auth = await teamAuth(writer);
     await waitHolding(async () => {
@@ -165,8 +166,18 @@ describe('an r: or s: component a restore left part replaced sends nothing and h
       expect(data.seeding?.[R.folder], `the held folder seeds: ${seen}`).to.equal(undefined);
       return true;
     }, { timeout: 300000, interval: 2000, label: 'a folder pass over the held copy' });
+    // At no moment while the record stands. The record is read after the claim, so a
+    // claim that is judged was made while it stood.
+    const claims = new Set();
+    await waitFor(async () => {
+      const { data } = await client(writer).post('/apps/promotedfolders', {}, { zelidauth: auth });
+      if (!(await restoreRecord(writer, R.identifier))) return true;
+      if (data?.holding && R.folder in data.holding) claims.add(JSON.stringify(data.holding[R.folder]));
+      return false;
+    }, { timeout: 600000, interval: 25, label: 'the record of the held copy is cleared' });
+    expect([...claims].filter((claim) => claim !== JSON.stringify(NO_CLAIM)), 'claims made of the held folder while its record stood').to.deep.equal([]);
     await unlockPart(client(writer), R.appName);
-    await healsFromPeers(writer, R, mark, 'the held r: copy heals from its peers');
+    await healsFromPeers(writer, R, mark, 'the held r: copy heals from its peers', { healedBefore });
     await waitFor(() => isUp(writer, R), { timeout: 300000, interval: 3000, label: 'the healed component runs' });
   });
 

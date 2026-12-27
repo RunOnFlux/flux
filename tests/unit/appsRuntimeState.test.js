@@ -85,7 +85,7 @@ describe('appsRuntimeState tests', () => {
     appsRuntimeState = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
       '../../lib/log': logStub,
       '../dbHelper': dbHelperStub,
-      '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, '') },
+      '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, ''), getAppIdentifier: (id) => `flux${id}` },
     });
   });
 
@@ -135,6 +135,22 @@ describe('appsRuntimeState tests', () => {
 
     it('reads as none for a component with no record', async () => {
       expect(await appsRuntimeState.isRestoreUnfinished('nope_App')).to.be.false;
+    });
+
+    ['www_App', 'fluxwww_App'].forEach((identifier) => {
+      it(`is followed by what this node claims of the folder to its peers, named as ${identifier}`, async () => {
+        // eslint-disable-next-line global-require
+        const { folderStates } = require('../../ZelBack/src/services/utils/globalState');
+        folderStates.set('fluxwww_App', { state: 'measured', bytes: 5, newestModified: 1 });
+        try {
+          await appsRuntimeState.setRestoreUnfinished(identifier, true);
+          expect(folderStates.get('fluxwww_App')).to.deep.equal({ state: 'restoring' });
+          await appsRuntimeState.setRestoreUnfinished(identifier, false);
+          expect(folderStates.get('fluxwww_App')).to.deep.equal({ state: 'notLookedAt' });
+        } finally {
+          folderStates.delete('fluxwww_App');
+        }
+      });
     });
 
     it('says when the record was set, and nothing once it is cleared', async () => {

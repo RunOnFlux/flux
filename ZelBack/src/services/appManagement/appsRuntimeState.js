@@ -3,6 +3,7 @@ const log = require('../../lib/log');
 const dbHelper = require('../dbHelper');
 const dockerService = require('../dockerService');
 const fluxEventBus = require('../utils/fluxEventBus');
+const folderStates = require('../appMonitoring/folderStates');
 
 // Node-local, per-component controller state. Sits between the app spec
 // (desired config, in appsInformation) and Docker (actual state). Holds the
@@ -348,8 +349,8 @@ async function setRestoreScanned(identifier, at) {
  * before anything is deleted, in every sync mode) or that its data is whole
  * again or accepted as it is (false: the unpack finished, its owner started it,
  * a new volume replaced it, or it synced from a peer that holds the data). While
- * set, the reconciler keeps the component stopped and no write makes its folder
- * send. No catch: a mark that did not persist must stop the restore before it
+ * set, the reconciler keeps the component stopped, no write makes its folder send,
+ * and this node claims nothing of it to its peers. No catch: a mark that did not persist must stop the restore before it
  * deletes.
  * @param {string} identifier
  * @param {boolean} unfinished
@@ -359,6 +360,7 @@ async function setRestoreUnfinished(identifier, unfinished) {
   await setFields(identifier, {
     restoreUnfinished: unfinished, restoreUnfinishedAt: unfinished ? Date.now() : null, restoreScanned: false,
   });
+  folderStates.restoreUnfinished(dockerService.getAppIdentifier(canonical(identifier)), unfinished);
   fluxEventBus.publish('restore:record', { identifier: canonical(identifier), unfinished });
 }
 
