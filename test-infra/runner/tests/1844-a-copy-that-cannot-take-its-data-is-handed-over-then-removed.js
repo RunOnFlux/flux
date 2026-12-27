@@ -40,7 +40,7 @@ import {
   isDaemonUp, getDeviceId, getFolderConfig, getFolderStatus, getDaemonEvents, lastDaemonEventId, holdsValidVersion,
   scanFolder, stopDaemon, startDaemon, stopWatching,
 } from '../framework/syncthing-real.js';
-import { breakFolderVolume, restoreFolderVolume } from '../framework/volume-fixture.js';
+import { hideFolderVolume, showFolderVolume } from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
 import { lostVolumes, LOST } from '../framework/lost-volume.js';
@@ -113,7 +113,7 @@ describe('a copy that cannot take its data', function () {
     expect(stop.exitCode, `fixture: stopping the app: ${stop.output}`).to.equal(0);
     await a.sh(HOLDER, `mkdir -p ${a.volume}/backup && rm -f ${a.volume}/backup/archive.fill && fallocate -l $(( $(df --output=avail -B1M ${a.volume} | tail -1) - ${ROOM_MB} ))M ${a.volume}/backup/archive.fill`);
     expect(Number(await a.sh(HOLDER, `df --output=avail -B1M ${a.volume} | tail -1`)), 'fixture: MB free on the volume').to.be.within(ROOM_MB - 2, ROOM_MB + 2);
-    await breakFolderVolume(container, a.folderId);
+    await hideFolderVolume(container, a.folderId);
 
     const mark = client(HOLDER).getLastEventId();
     await releaseFluxos(container);
@@ -128,7 +128,7 @@ describe('a copy that cannot take its data', function () {
 
     await volumes.holdMonitor(HOLDER);
     const daemonMark = await lastDaemonEventId(client(HOLDER));
-    await restoreFolderVolume(container, a.folderId);
+    await showFolderVolume(container, a.folderId);
     // The copy is back and behind: one pass at a time until syncthing counts it so.
     await waitFor(async () => {
       await keeps();

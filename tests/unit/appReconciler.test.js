@@ -1,4 +1,6 @@
 const { expect } = require('chai');
+const { VolumeDecision } = require('../../ZelBack/src/services/appLifecycle/unusableVolume');
+const { FilesystemCheck } = require('../../ZelBack/src/services/utils/volumeService');
 const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const sinon = require('sinon');
@@ -72,6 +74,8 @@ describe('appReconciler tests', () => {
         moveUnclaimedEntries: sinon.stub().resolves([]),
         // the heal will not destroy a container whose volume it cannot verify
         verifyAppVolumeMount: sinon.stub().resolves(true),
+        repairVolume: sinon.stub().resolves(FilesystemCheck.REPAIRED),
+        FilesystemCheck,
       },
       appsRuntimeState: {
         operatorStopState: sinon.stub().resolves({ stopped: false, force: false }),
@@ -106,6 +110,8 @@ describe('appReconciler tests', () => {
       appUninstaller: { removeAppLocally: sinon.stub().resolves() },
       appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), isNetworkMissingError: () => false, classifyVolumeFault },
       serviceHelper: { delay: sinon.stub().resolves() },
+      // a volume that does not mount decides nothing by default
+      unusableVolume: { VolumeDecision, decide: sinon.stub().resolves(VolumeDecision.NONE), giveUp: sinon.stub() },
     };
 
     appReconciler = proxyquire('../../ZelBack/src/services/appMonitoring/appReconciler', {
@@ -119,6 +125,7 @@ describe('appReconciler tests', () => {
       '../appQuery/appQueryService': stubs.appQueryService,
       './containerHealthMonitor': stubs.containerHealthMonitor,
       '../appLifecycle/appUninstaller': stubs.appUninstaller,
+      '../appLifecycle/unusableVolume': stubs.unusableVolume,
       '../appTamperingDetectionService': stubs.appTamperingDetectionService,
       '../serviceHelper': stubs.serviceHelper,
       '../utils/appConstants': { localAppsInformation: 'zelappsinformation' },
@@ -689,16 +696,72 @@ describe('appReconciler tests', () => {
       expect(deferredLoud, 'should log the volume defer loudly').to.equal(true);
     });
 
-    it('tells the unavailable-volume handler what the component is and why its volume did not mount', async () => {
-      localSpec = { name: 'App', version: 8, compose: [{ name: 'db', containerData: 'g:/data' }] };
-      const told = sinon.stub().resolves();
-      appReconciler.setOnVolumeUnavailable(told);
-      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_file_missing' });
-      await appReconciler.reconcile('db_App');
-      sinon.assert.calledOnceWithExactly(told, {
-        identifier: 'db_App', appName: 'App', version: 8, synced: true, reason: 'volume_file_missing',
+    describe('a volume that does not mount', () => {
+      const unmounted = (reason) => stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason });
+      const decided = (decision) => stubs.unusableVolume.decide.resolves(decision);
+
+      beforeEach(() => { localSpec = { name: 'App', version: 8, compose: [{ name: 'db', containerData: 'g:/data' }] }; });
+
+      it('is decided by what the component is and why its volume did not mount', async () => {
+        unmounted('volume_file_missing');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.unusableVolume.decide, {
+          identifier: 'db_App', appName: 'App', synced: true, reason: 'volume_file_missing',
+        });
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        sinon.assert.notCalled(stubs.volumeService.repairVolume);
       });
-      expect(stubs.dockerService.appDockerStart.called).to.be.false;
+
+      it('has its app given up, and is not repaired', async () => {
+        unmounted('volume_file_missing');
+        decided(VolumeDecision.GIVE_UP);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.unusableVolume.giveUp, 'db_App', 'App', 'volume_file_missing');
+        sinon.assert.notCalled(stubs.volumeService.repairVolume);
+      });
+
+      it('is repaired holding the app, and passed again to mount', async () => {
+        const mountedAgain = deferred();
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.callsFake(async () => {
+          expect(operationRegistry.isHeld('App'), 'a backup could read the volume under repair').to.equal(true);
+          stubs.volumeService.ensureAppVolumeMounted.callsFake(async () => { mountedAgain.resolve(); return { mounted: true, alreadyMounted: false }; });
+          return FilesystemCheck.REPAIRED;
+        });
+        await appReconciler.reconcile('db_App');
+        await mountedAgain.promise;
+        sinon.assert.calledOnceWithExactly(stubs.volumeService.repairVolume, 'db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+      });
+
+      it('has its app given up when the repair does not make it whole', async () => {
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.resolves(FilesystemCheck.DAMAGED);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithMatch(stubs.unusableVolume.giveUp, 'db_App', 'App');
+      });
+
+      it('is left as it is when the repair could not be made', async () => {
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.resolves(FilesystemCheck.UNANSWERED);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+      });
+
+      it('is not repaired while a backup or restore holds its app', async () => {
+        const done = deferred();
+        const backup = operationRegistry.submit('App', 'backup', () => done.promise, { owner: 'test' });
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.volumeService.repairVolume);
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        done.resolve();
+        await backup;
+      });
     });
 
     it('honors a pending stop even when the data volume cannot be mounted (mount-safety hold)', async () => {
@@ -1432,13 +1495,11 @@ describe('appReconciler tests', () => {
         sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
       });
 
-      it('leaves a lost volume to the removal of its app', async () => {
-        const told = sinon.stub().resolves();
-        appReconciler.setOnVolumeUnavailable(told);
+      it('leaves a volume that does not mount to the removal of its app', async () => {
         stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_file_missing' });
         nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
         await appReconciler.reconcile('db_App');
-        sinon.assert.notCalled(told);
+        sinon.assert.notCalled(stubs.unusableVolume.decide);
       });
 
       it('starts no stopped container', async () => {

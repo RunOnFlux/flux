@@ -17,6 +17,7 @@ const appQueryService = require('../appQuery/appQueryService');
 const containerHealthMonitor = require('./containerHealthMonitor');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
+const unusableVolume = require('../appLifecycle/unusableVolume');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const { localAppsInformation } = require('../utils/appConstants');
 
@@ -98,11 +99,6 @@ let heldForDatabase = false;
 let stopDatabaseWatch = null;
 let stopReleaseWatch = null;
 let stopServiceWatch = null;
-
-// Told of a component whose volume could not be mounted (lostVolumeRecovery):
-// set by serviceManager, as what it does depends on the redeploy code, which
-// depends on this module.
-let onVolumeUnavailable = null;
 
 // while an install/remove/redeploy/backup/restore or a deliberate stop owns a
 // container, defer and re-check shortly (the operation also re-enqueues on
@@ -1034,6 +1030,40 @@ function sendingCopy(identifier) {
   return sending.has(dockerService.getAppIdentifier(identifier)) ? 'sending' : 'received';
 }
 
+/**
+ * Repairs the volume of a component that did not mount, or gives its app up
+ * (unusableVolume). A repair is an operation on the app, as it writes to the volume a
+ * backup or restore reads and replaces. A node held out of service is giving its apps up.
+ * @param {string} identifier
+ * @param {string} mainAppName
+ * @param {object} spec As getLocalComponentSpec gives it.
+ * @param {string} reason Why the volume did not mount.
+ * @returns {Promise<boolean>} Whether the component is settled: false leaves the mount to be
+ *   tried again.
+ */
+async function settleUnusableVolume(identifier, mainAppName, spec, reason) {
+  if (nodeHeld()) return false;
+  const decision = await unusableVolume.decide({
+    identifier, appName: mainAppName, synced: spec.isG || spec.isR, reason,
+  });
+  if (decision === unusableVolume.VolumeDecision.GIVE_UP) {
+    unusableVolume.giveUp(identifier, mainAppName, reason);
+    return true;
+  }
+  if (decision !== unusableVolume.VolumeDecision.REPAIR) return false;
+  let outcome = null;
+  await rebuildHolding(identifier, async () => { outcome = await volumeService.repairVolume(identifier); });
+  if (outcome === volumeService.FilesystemCheck.REPAIRED) {
+    enqueue(identifier); // eslint-disable-line no-use-before-define
+    return true;
+  }
+  if (outcome === volumeService.FilesystemCheck.DAMAGED) {
+    unusableVolume.giveUp(identifier, mainAppName, 'its filesystem could not be repaired');
+    return true;
+  }
+  return false;
+}
+
 // --- the reconcile -------------------------------------------------------
 
 async function reconcile(rawIdentifier) {
@@ -1146,15 +1176,6 @@ async function reconcile(rawIdentifier) {
       }
     }
     log.error(`appReconciler - ${identifier} data volume not mounted (${volumeMount.reason}); deferring all actuation`);
-    if (onVolumeUnavailable && !nodeHeld()) {
-      onVolumeUnavailable({
-        identifier,
-        appName: mainAppName,
-        version: spec.appSpec.version,
-        synced: spec.isG || spec.isR,
-        reason: volumeMount.reason,
-      }).catch((error) => log.error(`appReconciler - the unavailable volume of ${identifier} was not handled: ${error.message}`));
-    }
     fluxEventBus.publish('reconciler:actuated', { identifier, action: 'volumeUnavailable', reason: volumeMount.reason });
     // A mount fault is recorded under the same name the boot sweep uses, so a
     // fleet query for an event sees a node whether the fault was there at boot
@@ -1169,6 +1190,7 @@ async function reconcile(rawIdentifier) {
         `Volume for ${identifier} not mountable: ${volumeMount.reason}`,
       );
     }
+    if (await settleUnusableVolume(identifier, mainAppName, spec, volumeMount.reason)) return;
     scheduleRetry(identifier, VOLUME_MOUNT_RETRY_MS);
     return;
   }
@@ -2105,14 +2127,6 @@ function committedIdentifiers() {
   return [...ids];
 }
 
-/**
- * @param {(component: object) => Promise<void>} fn Told of every component
- *   whose volume could not be mounted.
- */
-function setOnVolumeUnavailable(fn) {
-  onVolumeUnavailable = fn;
-}
-
 // --- lifecycle -----------------------------------------------------------
 
 let started = false;
@@ -2207,7 +2221,6 @@ module.exports = {
   releaseHold,
   isOperationHeld,
   committedIdentifiers,
-  setOnVolumeUnavailable,
   start,
   stop,
   // The one answer to "what is this container actually doing" - it probes the

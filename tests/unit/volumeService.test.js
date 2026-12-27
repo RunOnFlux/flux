@@ -2172,6 +2172,125 @@ describe('volumeService tests', () => {
       expect(result.reason).to.include('mount_host_refused');
     });
 
+    describe('a filesystem the kernel knows and does not mount', () => {
+      const IMAGE = '/dat/fluxapp1FLUXFSVOL';
+      const exits = (code) => ({ error: code ? Object.assign(new Error(`exit ${code}`), { code }) : null, stdout: '', stderr: '' });
+      let mounts;
+      let checks;
+      let behaviours;
+      const ran = (command) => serviceHelperStub.runCommand.getCalls().filter((call) => call.args[0] === command).map((call) => call.args[1].params);
+
+      beforeEach(() => {
+        dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+        mounts = [exits(32)];
+        checks = [exits(0)];
+        const next = (answers) => (answers.length > 1 ? answers.shift() : answers[0]);
+        behaviours = {
+          mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+          mount: async () => next(mounts),
+          blkid: async () => ({ error: null, stdout: 'ext4\n', stderr: '' }),
+          losetup: async () => exits(0),
+          pgrep: async () => exits(1),
+          e2fsck: async () => next(checks),
+        };
+        dispatchRunCommand(behaviours);
+        fsStub.promises.access.rejects(enoent());
+        fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+        fsStub.promises.access.withArgs(IMAGE).resolves();
+        fsStub.promises.readdir.resolves([]);
+      });
+
+      [1, 2, 3].forEach((code) => {
+        it(`is mounted once the check has repaired it (exit ${code})`, async () => {
+          mounts = [exits(32), exits(0)];
+          checks = [exits(code)];
+          expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+          expect(ran('e2fsck'), 'only the repairs that lose nothing').to.deep.equal([['-f', '-p', IMAGE]]);
+        });
+      });
+
+      it('is damaged when the check leaves errors', async () => {
+        checks = [exits(4)];
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+        expect(ran('mount')).to.have.length(1);
+      });
+
+      it('is the host\'s to answer for when the check finds nothing wrong, and is not checked again until it has mounted', async () => {
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        expect(ran('e2fsck')).to.have.length(1);
+
+        mounts = [exits(0)];
+        expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+        mounts = [exits(32)];
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(ran('e2fsck')).to.have.length(2);
+      });
+
+      it('is not called damaged when the check could not be made', async () => {
+        for (const failed of [exits(8), exits(32), exits(127), { error: Object.assign(new Error('timed out'), { killed: true }), stdout: '' }]) {
+          checks = [failed];
+          // eslint-disable-next-line no-await-in-loop
+          expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        }
+      });
+
+      it('is not touched while anything uses the image, nor when that cannot be told', async () => {
+        const inUse = { losetup: async () => ({ error: null, stdout: `/dev/loop3: []: (${IMAGE})\n` }) };
+        const unasked = { losetup: async () => exits(5) };
+        const toolRunning = { pgrep: async () => exits(0) };
+        for (const holder of [inUse, unasked, toolRunning]) {
+          dispatchRunCommand({ ...behaviours, ...holder });
+          // eslint-disable-next-line no-await-in-loop
+          expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+          // eslint-disable-next-line no-await-in-loop
+          expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        }
+        expect(ran('e2fsck')).to.have.length(0);
+      });
+
+      it('is checked by one caller at a time, and mounted by none meanwhile', async () => {
+        let finish;
+        dispatchRunCommand({ ...behaviours, e2fsck: () => new Promise((resolve) => { finish = () => resolve(exits(4)); }) });
+        const first = volumeService.ensureAppVolumeMounted('app1');
+        while (!finish) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+        expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        finish();
+        expect((await first).reason).to.equal('volume_damaged');
+      });
+
+      describe('repairVolume', () => {
+        it('repairs in full, and believes the filesystem rather than the repair', async () => {
+          checks = [exits(1), exits(0)];
+          expect(await volumeService.repairVolume('app1')).to.equal('repaired');
+          expect(ran('e2fsck')).to.deep.equal([['-f', '-y', IMAGE], ['-f', '-n', IMAGE]]);
+        });
+
+        it('says so when the filesystem is still broken, whatever the repair said', async () => {
+          for (const left of [exits(4), exits(12)]) {
+            checks = [exits(1), left];
+            // eslint-disable-next-line no-await-in-loop
+            expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+          }
+        });
+
+        it('says so when the image holds no filesystem', async () => {
+          dispatchRunCommand({ ...behaviours, blkid: async () => exits(2) });
+          checks = [exits(8), exits(8)];
+          expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+        });
+
+        it('cannot tell when the filesystem could not be asked about', async () => {
+          for (const left of [exits(1), exits(8), { error: new Error('spawn failed'), stdout: '' }]) {
+            checks = [exits(1), left];
+            // eslint-disable-next-line no-await-in-loop
+            expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+          }
+        });
+      });
+    });
+
     // The probe runs through the same sudo and the same fork the mount just
     // failed on, so the case where it cannot answer is the case it is asked
     // in. An unanswered probe is not evidence that the image is at fault, and

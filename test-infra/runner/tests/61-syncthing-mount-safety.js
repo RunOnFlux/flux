@@ -15,7 +15,7 @@ import {
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
-import { destroyVolume } from '../framework/volume-fixture.js';
+import { hideFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -240,8 +240,8 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
     expect(await isUp(client, leakName), 'leak app must start running').to.equal(true);
     const afterId = client.getLastEventId();
 
-    // recreate the incident state: volume unmounted and unrepairable (image
-    // gone), with data leaked onto the bare host dir. chattr -i first - the
+    // recreate the incident state: volume unmounted, with an image the node cannot
+    // read and so does not mount again, with data leaked onto the bare host dir. chattr -i first - the
     // leak predates the immutable-mountpoint fix on real incident nodes.
     // Deliberately do NOT stop the container: a die event triggers an
     // immediate reconcile, whose level-based mount ownership re-mounts the
@@ -249,7 +249,7 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
     // self-heal beat this test's teardown in every earlier run). A lazy
     // unmount detaches the dir under the running container instead; stopping
     // the app is then the GUARD's job, which is exactly what this test is for.
-    await destroyVolume(client.container, leakName);
+    await hideFolderVolume(client.container, appId(leakName));
     const r = await execInContainer(client.container, `touch ${dir}/leaked.db`);
     expect(r.exitCode, `leak-state setup failed: ${r.output}`).to.equal(0);
 

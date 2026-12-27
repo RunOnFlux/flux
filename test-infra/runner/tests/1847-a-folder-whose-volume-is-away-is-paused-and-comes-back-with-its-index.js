@@ -47,9 +47,7 @@ import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import {
   isDaemonUp, holdsEveryFile, scanFolder, getFolderStatus, getFolderConfig, setReceiveLimit,
 } from '../framework/syncthing-real.js';
-import {
-  breakFolderVolume, restoreFolderVolume, hideFolderVolume, showFolderVolume,
-} from '../framework/volume-fixture.js';
+import { hideFolderVolume, showFolderVolume } from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
 import { lostVolumes, SAVE } from '../framework/lost-volume.js';
@@ -206,7 +204,7 @@ describe('a folder whose volume is away', function () {
       /* eslint-disable no-await-in-loop */
       const stop = await stopAppContainer(container, a.name);
       expect(stop.exitCode, `stopping ${a.name}: ${stop.output}`).to.equal(0);
-      await breakFolderVolume(container, a.folderId);
+      await hideFolderVolume(container, a.folderId);
       /* eslint-enable no-await-in-loop */
     }
     mark = client(WHOLE).getLastEventId();
@@ -261,7 +259,7 @@ describe('a folder whose volume is away', function () {
     // eslint-disable-next-line no-restricted-syntax
     for (const a of APPS) {
       // eslint-disable-next-line no-await-in-loop
-      await restoreFolderVolume(client(WHOLE).container, a.folderId);
+      await showFolderVolume(client(WHOLE).container, a.folderId);
     }
 
     await waitForUp(client(WHOLE), whole.name, `${whole.name}: its component runs again`, { timeout: 2 * SYNC_MS, interval: 3000 });

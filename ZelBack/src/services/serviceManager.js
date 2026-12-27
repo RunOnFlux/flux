@@ -28,7 +28,6 @@ const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
 const localRemovalQueue = require('./appLifecycle/localRemovalQueue');
-const lostVolumeRecovery = require('./appLifecycle/lostVolumeRecovery');
 const volumeUnmountWatch = require('./utils/volumeUnmountWatch');
 const appController = require('./appManagement/appController');
 const monitoringOrchestrator = require('./appMonitoring/monitoringOrchestrator');
@@ -710,11 +709,6 @@ async function startFluxFunctions() {
     syncthingIgnorePolicy.setOnReplicationChanged((folderId) => appReconciler.enqueue(folderId));
     // an app the registry stops listing is removed here and its removal told to peers
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
-    // an installed component whose volume is gone is rebuilt or its app given up
-    lostVolumeRecovery.setRebuilder(({ appName, componentName }) => (componentName
-      ? advancedWorkflows.hardRedeployComponent(appName, componentName)
-      : advancedWorkflows.hardRedeploy(appName)));
-    appReconciler.setOnVolumeUnavailable((component) => lostVolumeRecovery.recover(component));
     // a volume unmounted under a running node is reconciled as it goes
     volumeUnmountWatch.setOnUnmount((appId) => appReconciler.enqueue(appId));
     // the node's address moved, so every app that survived it has to come up on

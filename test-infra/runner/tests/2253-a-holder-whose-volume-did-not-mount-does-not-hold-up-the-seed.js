@@ -11,7 +11,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { gComponent, watchGComponents } from '../framework/g-components.js';
 import { crashFluxos, releaseFluxos } from '../framework/container.js';
-import { destroyFolderVolume } from '../framework/volume-fixture.js';
+import { hideFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -88,7 +88,7 @@ describe('a holder whose volume did not mount does not hold up the seed', functi
     expect(subnet.nodeIp(LOWEST + 1) < subnet.nodeIp(BROKEN + 1), 'fixture: the broken holder is not the lowest address').to.equal(true);
 
     await crashFluxos(client(BROKEN).container, { hold: true });
-    await destroyFolderVolume(client(BROKEN).container, folder);
+    await hideFolderVolume(client(BROKEN).container, folder);
     await releaseFluxos(client(BROKEN).container);
     await waitFor(async () => await heldOutPasses(BROKEN) >= 1, {
       timeout: 300000, interval: 2000, label: 'the restarted holder holds the folder out',

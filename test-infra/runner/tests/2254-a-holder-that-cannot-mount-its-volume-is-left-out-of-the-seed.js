@@ -7,13 +7,13 @@ import { createTestEnv } from '../framework/test-env.js';
 import { resetSyncState, pinColdStart, pinHolding } from '../framework/syncthing-control.js';
 import { resetFdm } from '../framework/fdm-control.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
-import { waitFor, waitHolding } from '../framework/wait.js';
+import { waitFor, waitForAppRemoved, waitHolding } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { gComponent, watchGComponents } from '../framework/g-components.js';
 import { crashFluxos, releaseFluxos } from '../framework/container.js';
-import { breakFolderVolume, destroyFolderVolume, restoreFolderVolume } from '../framework/volume-fixture.js';
+import { destroyFolderVolume, hideFolderVolume, showFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -23,8 +23,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //
 // A holder whose volume image is still on it may hold the app's only copy: it is left
 // out of the choice, a holder with data seeds, and while no other holder has data
-// nobody seeds until the volume mounts. A holder whose image is gone holds nothing:
-// it is left out, and the rest seed as they would without it.
+// nobody seeds until the volume mounts. A holder whose image is gone gives the app up,
+// and the rest seed as they would without it.
 //
 // Every holder is held before it measures; each broken holder is restarted with its
 // volume broken, and the others are let go once it has held its folder out, so the
@@ -36,7 +36,7 @@ const COMPONENT = 'data';
 const BEFORE_HOLDINGS = 'syncthing:beforeHoldings';
 const SETTLE_PASSES = 6;
 const DATA_BYTES = 5821604997;
-// A broken holder whose image is on it but will not mount, and one whose image is gone.
+// A broken holder whose image is on it, unreadable, and one whose image is gone.
 const UNMOUNTABLE = 'unmountable';
 const GONE = 'gone';
 
@@ -94,9 +94,14 @@ describe('a holder that cannot mount its volume is left out of the seed', functi
           // eslint-disable-next-line no-await-in-loop
           if (broken[i] === GONE) await destroyFolderVolume(client(i).container, folder);
           // eslint-disable-next-line no-await-in-loop
-          else await breakFolderVolume(client(i).container, folder);
+          else await hideFolderVolume(client(i).container, folder);
           // eslint-disable-next-line no-await-in-loop
           await releaseFluxos(client(i).container);
+          if (broken[i] === GONE) {
+            // eslint-disable-next-line no-await-in-loop
+            await waitForAppRemoved(client(i), appName, 300000, { afterId: from[i] });
+            continue; // eslint-disable-line no-continue
+          }
           // eslint-disable-next-line no-await-in-loop
           await waitFor(async () => await count(i, 'syncthing:folderPass', 'mountUnsafe') >= 1, {
             timeout: 300000, interval: 2000, label: `node ${i} holds the folder out`,
@@ -149,7 +154,7 @@ describe('a holder that cannot mount its volume is left out of the seed', functi
     it('takes the broken holder back as a standby once its volume mounts', async function () {
       this.timeout(600000);
       const from = await c.passes(0);
-      await restoreFolderVolume(client(0).container, c.folder);
+      await showFolderVolume(client(0).container, c.folder);
       await waitHolding(async () => {
         await c.oneHolderAtMost();
         return await c.passes(0) >= from + SETTLE_PASSES;
@@ -175,7 +180,7 @@ describe('a holder that cannot mount its volume is left out of the seed', functi
 
     it('seeds once that volume mounts', async function () {
       this.timeout(600000);
-      await restoreFolderVolume(client(2).container, c.folder);
+      await showFolderVolume(client(2).container, c.folder);
       await waitHolding(async () => {
         await c.oneHolderAtMost();
         return (await c.seeders()).length >= 1;
@@ -195,7 +200,6 @@ describe('a holder that cannot mount its volume is left out of the seed', functi
       await c.settle(5, async () => await c.seeded(5) >= 1, 'the other holder seeds, or the passes go by without it');
 
       expect(await c.seeded(5), `the other holder did not seed in ${SETTLE_PASSES} passes`).to.be.at.least(1);
-      expect(await c.cannotSeed(5), 'the other holder never left the broken holder out').to.be.at.least(1);
       expect(await c.waitedOnVolume(5), 'the other holder waited on a volume whose image is gone').to.equal(0);
       expect(await c.seeded(4), 'the broken holder seeded').to.equal(0);
     });

@@ -106,8 +106,8 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
   let mountSafety = await verify(appId, appFolder);
   if (!mountSafety.isSafe && !mountSafety.isMounted) {
     const mountAttempt = await volumeService.ensureAppVolumeMounted(appId);
-    // FluxOS is shrinking the volume and mounts it again itself: asked again on a later pass.
-    if (mountAttempt.reason === 'volume_reshaping') return { ...mountSafety, deferred: true };
+    // FluxOS is shrinking or checking the volume and mounts it again itself: asked again on a later pass.
+    if (['volume_reshaping', 'volume_checking'].includes(mountAttempt.reason)) return { ...mountSafety, deferred: true };
     if (['volume_file_missing', 'volume_removed_by_fluxos', 'volume_owed'].includes(mountAttempt.reason)) {
       return { ...mountSafety, volumeFileMissing: true };
     }

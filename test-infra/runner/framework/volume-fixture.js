@@ -127,17 +127,9 @@ export async function unmountFolderVolume(container, folderId, image) {
   );
 }
 
-const folderImageHeader = (folderId) => `${folderImage(folderId)}.header`;
-
-/**
- * Leaves a component's volume image on the node with nothing able to mount it:
- * unmounted, its directory no longer immutable, and the image's first 4 KiB, which
- * carry its filesystem's superblock, zeroed. The bytes are kept beside the image for
- * restoreFolderVolume. Waits for the loop device to release the image first, so no
- * mount still open on it writes the superblock back.
- * @param {string} folderId The component's identifier, flux<component>_<app>.
- */
-export async function breakFolderVolume(container, folderId) {
+// Unmounts a component's volume and waits until nothing on the node holds its image: a mount
+// still open on it would write over what a fixture does to the image next.
+async function detachFolderVolume(container, folderId) {
   const root = folderRoot(folderId);
   const image = folderImage(folderId);
   await run(container, `umount -l ${sq(root)} && chattr -i ${sq(root)}`, `unmount the volume of ${folderId}`);
@@ -146,24 +138,34 @@ export async function breakFolderVolume(container, folderId) {
     `for i in $(seq 1 60); do [ -z "$(losetup -j ${sq(image)})" ] && exit 0; sleep 1; done; losetup -j ${sq(image)}; exit 1`,
     `wait for the loop device to release the image of ${folderId}`,
   );
-  await run(
-    container,
-    `dd if=${sq(image)} of=${sq(folderImageHeader(folderId))} bs=4096 count=1 status=none && dd if=/dev/zero of=${sq(image)} bs=4096 count=1 conv=notrunc status=none`,
-    `zero the superblock of ${folderId}`,
-  );
-  const probe = await execInContainer(container, `blkid -p ${sq(image)}`);
-  if (probe.exitCode === 0) throw new Error(`breakFolderVolume: ${image} still reads as a filesystem: ${probe.output}`);
 }
 
 /**
- * Puts back what breakFolderVolume zeroed, so the image mounts again.
- * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * Damage to a volume's filesystem, by what repairs it. Each command is given the image as $1.
+ * JOURNAL: e2fsck's repairs that lose nothing. SUPERBLOCK: its full repair alone, from the
+ * superblock's copies. DESTROYED: nothing, as no filesystem is left.
  */
-export async function restoreFolderVolume(container, folderId) {
+export const FilesystemDamage = Object.freeze({
+  JOURNAL: 'bs=$(dumpe2fs -h "$1" 2>/dev/null | sed -n "s/^Block size: *//p"); '
+    + 'j=$(debugfs -R "bmap <8> 0" "$1" 2>/dev/null | tail -1); [ "$j" -gt 0 ] && '
+    + 'dd if=/dev/zero of="$1" bs="$bs" seek="$j" count=1 conv=notrunc status=none',
+  SUPERBLOCK: 'dd if=/dev/zero of="$1" bs=1024 seek=1 count=1 conv=notrunc status=none',
+  DESTROYED: 'dd if=/dev/zero of="$1" bs=1M count="$(( $(stat -c %s "$1") / 1048576 ))" conv=notrunc status=none',
+});
+
+/**
+ * Damages the filesystem of a component's volume, unmounted first, and asserts that it no longer
+ * mounts. Nothing may use the volume: the node's FluxOS down and the container stopped, or the
+ * node mounts it again before it is damaged.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {string} damage One of FilesystemDamage.
+ */
+export async function damageFolderVolume(container, folderId, damage) {
   const image = folderImage(folderId);
-  const header = folderImageHeader(folderId);
-  await run(container, `dd if=${sq(header)} of=${sq(image)} bs=4096 count=1 conv=notrunc status=none && rm -f ${sq(header)}`, `restore the superblock of ${folderId}`);
-  await run(container, `blkid -p ${sq(image)}`, `read the restored image of ${folderId} as a filesystem`);
+  await detachFolderVolume(container, folderId);
+  await run(container, `sh -c ${sq(damage)} damage ${sq(image)}`, `damage the filesystem of ${folderId}`);
+  const mounts = await execInContainer(container, `d=$(mktemp -d); mount -o loop,ro ${sq(image)} "$d" && umount "$d"; r=$?; rmdir "$d"; exit $r`);
+  if (mounts.exitCode === 0) throw new Error(`damageFolderVolume: ${image} still mounts`);
 }
 
 const hiddenImage = (folderId) => `${folderImage(folderId)}.hidden`;

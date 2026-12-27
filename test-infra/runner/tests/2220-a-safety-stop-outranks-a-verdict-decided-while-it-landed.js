@@ -14,7 +14,7 @@ import {
 } from '../framework/syncthing-control.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes, seedSyncScopedData } from '../framework/reconciler-suite.js';
-import { appId, destroyVolume } from '../framework/volume-fixture.js';
+import { appId, hideFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -98,10 +98,10 @@ describe('a safety stop outranks a verdict decided while it landed', function ()
     await client.holdCheckpoint(BEFORE_ADOPT, identifier);
     await client.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_ADOPT && d.key === identifier, 180000, { afterId: beforeRestart });
 
-    // The volume goes away under the running primary: unmounted and its image
-    // removed, so it cannot be repaired, and syncthing raises FolderErrors for it.
+    // The volume goes away under the running primary: unmounted, with an image the node
+    // cannot read, so it keeps the app and does not mount it; syncthing raises FolderErrors for it.
     const beforeBreak = client.getLastEventId();
-    await destroyVolume(client.container, appName);
+    await hideFolderVolume(client.container, appId(appName));
     await injectSyncthingEvent({ ip, type: 'FolderErrors', data: { folder, errors: [{ error: 'folder marker missing' }] } });
     await waitForReconcilerDesiredChanged(client, identifier, 'stopped', 120000, { afterId: beforeBreak });
 

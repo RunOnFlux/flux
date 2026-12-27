@@ -21,7 +21,7 @@ import {
   waitFor, electionDecisionCount, waitForReconcilerDesiredChanged,
 } from '../framework/wait.js';
 import { bootAndPeer, placeGAppInOrder, seedSyncScopedData } from '../framework/reconciler-suite.js';
-import { destroyVolume } from '../framework/volume-fixture.js';
+import { appId, hideFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -230,9 +230,9 @@ describe('a single-writer folder type has one writer', function () {
     try {
       await promoteStandby(a, target);
       await client.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_START && d.key === a.identifier, 300000, { afterId: from });
-      // The volume leaves the directory under the node and cannot be mounted
-      // again, as suite 61 does it; syncthing reports the folder's marker gone.
-      await destroyVolume(client.container, a.appName);
+      // The volume leaves the directory under the node and does not mount again,
+      // as suite 61 does it; syncthing reports the folder's marker gone.
+      await hideFolderVolume(client.container, appId(a.appName));
       await injectSyncthingEvent({ ip: ipOf(target), type: 'FolderErrors', data: { folder: a.folder, errors: [{ error: 'folder marker missing' }] } });
       await waitForReconcilerDesiredChanged(client, a.identifier, 'stopped', 120000, { afterId: from });
     } finally {
@@ -326,7 +326,7 @@ describe('a single-writer folder type has one writer', function () {
       // the promotion's start has run: the volume goes after it, during the scans
       await client.waitForEvent('reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'started',
         120000, { afterId: from });
-      await destroyVolume(client.container, a.appName);
+      await hideFolderVolume(client.container, appId(a.appName));
       unmountedAt = Date.now();
       await injectSyncthingEvent({ ip: ipOf(target), type: 'FolderErrors', data: { folder: a.folder, errors: [{ error: 'folder marker missing' }] } });
 
