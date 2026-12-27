@@ -4,6 +4,11 @@ const { syncthingIgnoreLines } = require('./volumeReservedNames');
 const volumeTopLevel = require('./volumeTopLevel');
 const { appsFolder } = require('../utils/appConstants');
 
+// The ignore lines syncthing is known to hold, by folder id.
+const held = new Map();
+
+const linesOf = (read) => (Array.isArray(read.data?.ignore) ? read.data.ignore : []);
+
 /** Whether two ignore sets are the same policy. Order is part of it: syncthing takes the
  * FIRST pattern that matches, so the same lines in another order are not the same rule. */
 const sameLines = (left, right) => left.length === right.length
@@ -72,12 +77,13 @@ const sameLines = (left, right) => left.length === right.length
  */
 async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated = null) {
   const read = await syncthingService.getFolderIgnores(folderId);
+  if (read.status === 'success') held.set(folderId, linesOf(read));
   if (read.status !== 'success') {
     log.error(`ensureStignoreCovers - could not read ignores for ${folderId}: ${read.data?.message ?? 'unknown error'}`);
     return null;
   }
   const desired = syncthingIgnoreLines(unsyncedSubdirs, replicated);
-  const current = Array.isArray(read.data?.ignore) ? read.data.ignore : [];
+  const current = linesOf(read);
   if (sameLines(desired, current)) return desired;
 
   // syncthing replaces the file, an entry of the volume's top folder
@@ -86,10 +92,37 @@ async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated =
     log.error(`ensureStignoreCovers - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
     return null;
   }
+  held.set(folderId, desired);
   log.info(`ensureStignoreCovers - ${folderId} ignores set to ${desired.join(', ')}`);
   return desired;
 }
 
+/**
+ * The ignore lines syncthing holds for a folder: the lines its index of the folder
+ * is built under, so what is counted on disk against that index is counted under
+ * the same lines. Answered from what syncthing last said or took, and asked of
+ * syncthing the first time.
+ * @param {string} folderId
+ * @returns {Promise<string[]|null>} Null while syncthing has not answered for the folder.
+ */
+async function heldLines(folderId) {
+  if (held.has(folderId)) return held.get(folderId);
+  const read = await syncthingService.getFolderIgnores(folderId);
+  if (read.status !== 'success') return null;
+  held.set(folderId, linesOf(read));
+  return held.get(folderId);
+}
+
+/**
+ * Drops what is known of a folder's lines: the folder is no longer syncthing's.
+ * @param {string} folderId
+ */
+function forgetLines(folderId) {
+  held.delete(folderId);
+}
+
 module.exports = {
   ensureStignoreCovers,
+  heldLines,
+  forgetLines,
 };

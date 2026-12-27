@@ -2,6 +2,7 @@ const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const { syncthingIgnoreLines } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const os = require('node:os');
@@ -19,6 +20,7 @@ describe('volumeSession tests', () => {
   let verificationHelperStub;
   let IOUtilsStub;
   let syncthingServiceStub;
+  let ignorePolicyStub;
   let fsStub;
   let volumeSession;
 
@@ -41,6 +43,8 @@ describe('volumeSession tests', () => {
       lstat: sinon.stub().rejects(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
     };
     syncthingServiceStub = { getConfigFolders: sinon.stub().resolves([]) };
+    // The lines syncthing holds for the folder: those of a spec with no mount but its own.
+    ignorePolicyStub = { heldLines: sinon.stub().resolves(syncthingIgnoreLines()) };
 
     volumeSession = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
       '../deviceHelper': deviceHelperStub,
@@ -54,6 +58,7 @@ describe('volumeSession tests', () => {
       },
       'node:fs/promises': fsStub,
       '../syncthingService': syncthingServiceStub,
+      './syncthingIgnorePolicy': ignorePolicyStub,
     });
   });
 
@@ -775,6 +780,7 @@ describe('volumeSession tests', () => {
           APP_NAME_REGEX_LEGACY: /^[a-zA-Z0-9]+$/,
         },
         '../syncthingService': { getConfigFolders: sinon.stub().resolves([{ id: 'fluxcomp_myapp', type: 'receiveonly' }]) },
+        './syncthingIgnorePolicy': ignorePolicyStub,
       });
       vol = await onDisk.openVolume(reqFor());
     });
@@ -802,6 +808,24 @@ describe('volumeSession tests', () => {
       expect(await refused('appdata/world.sav')).to.equal(true);
       expect(await refused('appdata')).to.equal(true);
       expect(await refused('config.ini')).to.equal(true);
+    });
+
+    it('judges a name at the top by the lines syncthing holds for the folder', async () => {
+      ignorePolicyStub.heldLines.resolves(syncthingIgnoreLines(['cache'], ['appdata', 'mods']));
+
+      expect(await refused('appdata/world.sav')).to.equal(true);
+      expect(await refused('mods/a.pak')).to.equal(true);
+      // Neither admitted by a line nor sent: it stays on this node.
+      expect(await refused('export.zip')).to.equal(false);
+      expect(await refused('cache/pak0.pak')).to.equal(false);
+      sinon.assert.alwaysCalledWith(ignorePolicyStub.heldLines, 'fluxcomp_myapp');
+    });
+
+    it('refuses every write while syncthing has not said which lines it holds', async () => {
+      ignorePolicyStub.heldLines.resolves(null);
+
+      expect(await refused('appdata/world.sav')).to.equal(true);
+      expect(await refused('backup/local/backup_comp.tar.gz')).to.equal(true);
     });
 
     it('refuses the volume root itself', async () => {
@@ -878,6 +902,7 @@ describe('volumeSession tests', () => {
           APP_NAME_REGEX_LEGACY: /^[a-zA-Z0-9]+$/,
         },
         '../syncthingService': { getConfigFolders: sinon.stub().resolves([{ id: 'fluxcomp_myapp', type: 'receiveonly' }]) },
+        './syncthingIgnorePolicy': ignorePolicyStub,
       });
       vol = await behindLink.openVolume(reqFor());
       expect(vol.mount).to.equal(linkedMount);

@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const { Readable, PassThrough, Writable } = require('node:stream');
 const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
+const { syncthingIgnoreLines } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 // Receiving an upload, driven through a REAL multipart body and a real parser.
 //
@@ -307,6 +308,7 @@ describe('fileSystemManager upload tests', () => {
           APP_NAME_REGEX_LEGACY: /^[a-zA-Z0-9]+$/,
         },
         '../syncthingService': { getConfigFolders: sinon.stub().resolves([{ id: 'fluxcomp_myapp', type: 'receiveonly' }]) },
+        './syncthingIgnorePolicy': { heldLines: sinon.stub().resolves(syncthingIgnoreLines()) },
       });
       return proxyquire('../../ZelBack/src/services/appSystem/fileSystemManager', {
         config: { fluxapps: { volumeOperations: { minUploadBitsPerSecond: 64 * 1000, stallTimeoutMs: 10 * 60 * 1000 } } },

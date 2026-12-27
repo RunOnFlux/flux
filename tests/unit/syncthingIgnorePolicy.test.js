@@ -208,6 +208,48 @@ describe('syncthingIgnorePolicy tests', () => {
       sinon.assert.calledOnce(logError);
     });
 
+    describe('heldLines: the lines syncthing holds for a folder', () => {
+      it('asks syncthing the first time and answers from that after', async () => {
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup', '/*'] }));
+
+        expect(await policy.heldLines(ID)).to.deep.equal(['/backup', '/*']);
+        expect(await policy.heldLines(ID)).to.deep.equal(['/backup', '/*']);
+        sinon.assert.calledOnce(read);
+      });
+
+      it('answers null while syncthing does not answer, and asks again the next time', async () => {
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores').resolves(err('connection refused'));
+
+        expect(await policy.heldLines(ID)).to.equal(null);
+        read.resolves(ok({ ignore: ['/backup'] }));
+        expect(await policy.heldLines(ID)).to.deep.equal(['/backup']);
+      });
+
+      it('answers the lines a converge found syncthing to hold, and then the lines it took', async () => {
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup'] }));
+        const set = sandbox.stub(syncthingService, 'setFolderIgnores').resolves(err('folder paused'));
+        sandbox.stub(log, 'error');
+
+        await policy.ensureStignoreCovers(ID, [], ['appdata']);
+        expect(await policy.heldLines(ID), 'the write was refused').to.deep.equal(['/backup']);
+
+        set.resolves(ok({}));
+        await policy.ensureStignoreCovers(ID, [], ['appdata']);
+        expect(await policy.heldLines(ID), 'the write was taken').to.deep.equal(syncthingIgnoreLines([], ['appdata']));
+        sinon.assert.calledTwice(read);
+      });
+
+      it('asks syncthing again for a folder it was told to forget', async () => {
+        const read = sandbox.stub(syncthingService, 'getFolderIgnores').resolves(ok({ ignore: ['/backup'] }));
+
+        await policy.heldLines(ID);
+        policy.forgetLines(ID);
+        await policy.heldLines(ID);
+
+        sinon.assert.calledTwice(read);
+      });
+    });
+
     describe('what it answers: the lines syncthing holds for the folder', () => {
       const desired = syncthingIgnoreLines(['game'], ['appdata']);
 

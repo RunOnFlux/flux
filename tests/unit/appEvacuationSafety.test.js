@@ -361,10 +361,10 @@ describe('appEvacuationSafety tests', () => {
       expect(result.component).to.include({ identifier: 'web_quiet', folderId: 'fluxweb_quiet' });
     });
 
-    it('asks about the folder in the component\'s synced scope', async () => {
+    it('asks about the component\'s folder', async () => {
       await appEvacuationSafety.canSafelyRemoveApp('quiet', deps);
 
-      sinon.assert.calledOnceWithExactly(deps.folderHoldsNothing, 'fluxweb_quiet', ['cache']);
+      sinon.assert.calledOnceWithExactly(deps.folderHoldsNothing, 'fluxweb_quiet');
     });
 
     it('does not ask when a peer already holds the folder', async () => {
@@ -406,7 +406,6 @@ describe('appEvacuationSafety tests', () => {
       expect(result).to.include({ safe: false, code: 'STOP_REQUIRED' });
       expect(result.stop).to.have.length(1);
       expect(result.stop[0]).to.include({ identifier: 'web_multi', folderId: 'fluxweb_multi' });
-      expect(result.stop[0].unsyncedSubdirs).to.deep.equal(['cache']);
     });
 
     it('takes s: as it takes r:', async () => {

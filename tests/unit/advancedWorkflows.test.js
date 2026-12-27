@@ -9452,7 +9452,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
   describe('a copy that can write leaves in one attempt', () => {
     const leavingCopy = require('../../ZelBack/src/services/appLifecycle/leavingCopy');
-    const stop = [{ identifier: 'web_appone', folderId: 'fluxweb_appone', unsyncedSubdirs: [] }];
+    const stop = [{ identifier: 'web_appone', folderId: 'fluxweb_appone' }];
     const proven = { proven: true, code: 'PROVEN', reason: 'held' };
 
     beforeEach(() => {
@@ -9530,7 +9530,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       const isHeld = leavingCopy.stopAndProve.firstCall.args[1];
 
       expect(await isHeld(stop[0])).to.equal(true);
-      sinon.assert.calledWith(syncthingFolderStateMachine.folderHoldsNothing, 'fluxweb_appone', []);
+      sinon.assert.calledWithExactly(syncthingFolderStateMachine.folderHoldsNothing, 'fluxweb_appone');
     });
 
     it('does not prove a copy no peer holds and that holds something', async () => {

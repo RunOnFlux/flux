@@ -13,6 +13,7 @@ const {
   STAGING_ROOT, FILE_MOUNTS_FOLDER, stagingRelative, isReservedName, isSyncedRootName,
 } = require('./volumeReservedNames');
 const fileMounts = require('./fileMounts');
+const { heldLines } = require('./syncthingIgnorePolicy');
 const { measureTree, BLOCK_UNIT } = require('../utils/treeSize');
 const { Privilege, authOf } = require('../utils/privileges');
 const log = require('../../lib/log');
@@ -382,7 +383,10 @@ class VolumeSession {
       // Unknown (a dangling link on the way), the volume root, anything outside
       // it, or under a replicated root name.
       const rootName = landsAt && realMount ? path.relative(realMount, landsAt).split(path.sep)[0] : '';
-      if (!rootName || rootName === '..' || isSyncedRootName(rootName)) {
+      // eslint-disable-next-line no-await-in-loop
+      const lines = await heldLines(this.#identifier);
+      // Not known to be kept off the network is refused as replicated.
+      if (!rootName || rootName === '..' || !lines || isSyncedRootName(rootName, lines)) {
         const error = new Error('This node holds a read-only copy of this app\'s data, which follows the node running the app. Make changes on that node.');
         error.name = 'ReadOnlyCopy';
         error.code = 409;

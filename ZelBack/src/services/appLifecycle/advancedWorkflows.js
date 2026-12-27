@@ -4053,9 +4053,9 @@ async function checkAndRemoveApplicationInstance({
           // since announced its shutdown and a backup are all a moment old by then.
           attempted = safety.stop;
           const exclude = await shuttingDownDevices();
-          const attempt = await leavingCopy.stopAndProve(attempted, async ({ folderId, unsyncedSubdirs }) => (
+          const attempt = await leavingCopy.stopAndProve(attempted, async ({ folderId }) => (
             Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
-            || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs)
+            || syncthingFolderStateMachine.folderHoldsNothing(folderId)
           ));
           fluxEventBus.publish('giveUp:attempt', {
             appName: installedApp.name, reason: decision.reason, proven: attempt.proven, code: attempt.code, detail: attempt.reason,

@@ -34,6 +34,7 @@ const messageHelper = require('../messageHelper');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const operationRegistry = require('../utils/operationRegistry');
 const { isSyncedRootName, FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
+const { heldLines } = require('../appSystem/syncthingIgnorePolicy');
 const primaryRole = require('../appLifecycle/primaryRole');
 const { componentStateOnOtherHolders, PeerComponent } = require('./peerComponent');
 
@@ -277,11 +278,11 @@ async function privilegedSubtreeHoldsContent(dirPath, countDirs, bytesOnly = fal
  * phantom check on different scopes.
  *
  * @param {string} name - a single volume-root path component, not a path
- * @param {string[]} unsyncedSubdirs - volume-root names the spec declared with ml:
+ * @param {string[]} lines - the ignore lines syncthing holds for the folder
  * @returns {boolean}
  */
-function isSyncedPayloadName(name, unsyncedSubdirs = []) {
-  return isSyncedRootName(name, unsyncedSubdirs);
+function isSyncedPayloadName(name, lines) {
+  return isSyncedRootName(name, lines);
 }
 
 /**
@@ -301,7 +302,7 @@ function isSyncedPayloadName(name, unsyncedSubdirs = []) {
  * wipe preserves them, so the volume reads occupied whatever it holds and a stale
  * index over emptied data is never caught.
  * @param {string} dirPath - Directory path to check
- * @param {string[]} unsyncedSubdirs - volume-root names the spec declared with ml:
+ * @param {string[]} lines - the ignore lines syncthing holds for the folder
  * @param {{countDirs?: boolean, limit?: number, bytesOnly?: boolean}} options - whether a
  *   directory is content in its own right, which the caller decides from what the index
  *   claims, how many entries end the walk, and whether only a file with bytes is content
@@ -310,9 +311,9 @@ function isSyncedPayloadName(name, unsyncedSubdirs = []) {
  *   itself (a privileged probe answers the question, never with a number), and
  *   whether the answer was established at all
  */
-async function checkDirectoryHasSyncScopedContent(dirPath, unsyncedSubdirs = [], { countDirs = true, limit = 100, bytesOnly = false } = {}) {
+async function checkDirectoryHasSyncScopedContent(dirPath, lines, { countDirs = true, limit = 100, bytesOnly = false } = {}) {
   const { count, unreadable } = await countFilesUpTo(dirPath, limit, {
-    excludeRoot: (name) => !isSyncedPayloadName(name, unsyncedSubdirs),
+    excludeRoot: (name) => !isSyncedPayloadName(name, lines),
     countDirs,
     bytesOnly,
   });
@@ -366,12 +367,13 @@ async function checkDirectoryHasSyncScopedContent(dirPath, unsyncedSubdirs = [],
  * volume that holds nothing of the owner's.
  *
  * @param {string} folderId
- * @param {string[]} skipNames - volume-root names the spec declared unsynced with ml:
  * @returns {Promise<{bytes: number, newestModified: number}|null>} null when it cannot
  *   be established, which every caller must read as "holds data" - the alternative is
  *   to treat unreadable as empty and seed over data nobody could see.
  */
-async function localHoldings(folderId, skipNames = []) {
+async function localHoldings(folderId) {
+  const lines = await heldLines(folderId);
+  if (!lines) return null;
   let bytes = 0;
   let newestModified = 0;
   // Folded as each page arrives, so what this costs does not follow how many files
@@ -383,7 +385,7 @@ async function localHoldings(folderId, skipNames = []) {
       const topLevel = name.split('/')[0];
       const owned = entry?.type === 'FILE_INFO_TYPE_FILE'
         && entry.deleted !== true
-        && isSyncedPayloadName(topLevel, skipNames);
+        && isSyncedPayloadName(topLevel, lines);
       // An entry with no bytes contributes no timestamp either. The f: mount leaves a
       // zero-length file that FluxOS touches at volume creation, so its mtime is the
       // moment the volume was built - which would make a node holding nothing look more
@@ -429,20 +431,21 @@ async function localHoldings(folderId, skipNames = []) {
  *
  * Anything that cannot be established answers false.
  * @param {string} folderId
- * @param {string[]} [unsyncedSubdirs] volume-root names the spec declared with ml:
  * @param {object} [options]
  * @param {object} [options.status] The sync status the caller decided on.
  * @param {object} [options.holdings] The local holdings the caller read.
  * @returns {Promise<boolean>}
  */
-async function folderHoldsNothing(folderId, unsyncedSubdirs = [], options = {}) {
+async function folderHoldsNothing(folderId, options = {}) {
   const status = options.status === undefined ? await getFolderSyncCompletion(folderId) : options.status;
   if (!status || status.globalBytes !== 0 || status.state !== 'idle') return false;
-  const holdings = options.holdings === undefined ? await localHoldings(folderId, unsyncedSubdirs) : options.holdings;
+  const holdings = options.holdings === undefined ? await localHoldings(folderId) : options.holdings;
   if (!holdings || holdings.bytes !== 0) return false;
+  const lines = await heldLines(folderId);
+  if (!lines) return false;
   const volume = `${appsFolder}${folderId}`;
   if (!(await isPathMounted(volume))) return false;
-  const disk = await checkDirectoryHasSyncScopedContent(volume, unsyncedSubdirs, { countDirs: false, limit: 1, bytesOnly: true });
+  const disk = await checkDirectoryHasSyncScopedContent(volume, lines, { countDirs: false, limit: 1, bytesOnly: true });
   if (disk.hasContent) {
     await syncthingService.scanFolder(folderId)
       .catch((error) => log.warn(`folderHoldsNothing - ${folderId}: could not ask syncthing to scan: ${error.message}`));
@@ -547,12 +550,11 @@ async function verifyFolderMountSafety(appId, folderPath) {
  * check". Read here only when the caller has none.
  * @param {string} appId - App ID (also the syncthing folder id)
  * @param {string} folderPath - Syncthing folder path
- * @param {string[]} [unsyncedSubdirs]
  * @param {object} [options]
  * @param {object} [options.syncStatus] The status the caller decided on.
  * @returns {Promise<{isSafe: boolean, reason: string, isMounted: boolean, hasContent: boolean}>}
  */
-async function verifySendReceiveFolderSafety(appId, folderPath, unsyncedSubdirs = [], { syncStatus: decidedOn } = {}) {
+async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: decidedOn } = {}) {
   const result = await verifyFolderMountSafety(appId, folderPath);
   if (!result.isSafe) return result;
 
@@ -562,7 +564,11 @@ async function verifySendReceiveFolderSafety(appId, folderPath, unsyncedSubdirs 
   // The index claims bytes held in files, so it is answered by files with bytes on
   // disk. The directories and empty files FluxOS builds the volume from survive a
   // wipe, so counting them would answer every volume the same way and decide nothing.
-  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, unsyncedSubdirs, { countDirs: false });
+  // Which names the index counts is not known until syncthing has said which lines
+  // it holds: the folder is left as it stands, as it is when the volume cannot be read.
+  const lines = await heldLines(appId);
+  if (!lines) return result;
+  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false });
   // An empty reading is acted on only where it is an answer. A volume no process on
   // this node could read says nothing about what it holds, and demoting on it stops a
   // running app over the node's own blindness - so it is reported as the fault it is,
@@ -1539,7 +1545,6 @@ async function handleReceiveOnlyTransition(params) {
     runningAppList,
     localSocketAddr,
     containerDataFlags,
-    unsyncedSubdirs,
     syncthingFolder,
     liveness,
     electedSiblings = [],
@@ -1569,7 +1574,7 @@ async function handleReceiveOnlyTransition(params) {
   // from it, and not one byte of what it does hold is the owner's. The last term used
   // to be receiveOnlyChangedFiles === 0, an ITEM count - see localHoldings for why a
   // freshly built volume is never item-free and what that cost.
-  const holdings = await localHoldings(appId, unsyncedSubdirs || []);
+  const holdings = await localHoldings(appId);
   // Published for the peers that ask before promoting one of their own. Recorded where
   // it is already computed rather than read again on demand: /apps/promotedfolders is
   // unauthenticated, so an on-demand read would be an amplifier into syncthing.
@@ -1823,7 +1828,7 @@ async function handleReceiveOnlyTransition(params) {
     // over an empty volume, must never seed: sendreceive would broadcast the
     // missing files as deletions.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_SEED_CHECK, appId);
-    const seedSafety = await verifySendReceiveFolderSafety(appId, folderPath, unsyncedSubdirs || [], { syncStatus });
+    const seedSafety = await verifySendReceiveFolderSafety(appId, folderPath, { syncStatus });
     if (!seedSafety.isSafe) {
       log.warn(`handleReceiveOnlyTransition - ${appId} elected leader but not safe to seed (${seedSafety.reason}); staying receiveonly`);
       fluxEventBus.count('syncthing:seedRefused', appId, seedSafety.reason);
@@ -1912,7 +1917,7 @@ async function handleReceiveOnlyTransition(params) {
       const holdsData = holdings.bytes > 0;
       const joins = holdsData
         ? !containerDataFlags.includes('g')
-        : await folderHoldsNothing(appId, unsyncedSubdirs || [], { status: syncStatus, holdings });
+        : await folderHoldsNothing(appId, { status: syncStatus, holdings });
       if (joins) {
         log.info(`handleReceiveOnlyTransition - ${appId} joins a cluster whose index is empty, ${holdsData ? `publishing ${holdings.bytes} bytes` : 'holding nothing'}`);
         fluxEventBus.count('syncthing:emptyClusterJoin', appId, holdsData ? 'holdsData' : 'holdsNothing');
@@ -1965,7 +1970,7 @@ async function handleReceiveOnlyTransition(params) {
       // from the index, and an index can be stale - promotion requires the disk
       // to actually hold the data the index claims.
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_PROMOTION_CHECK, appId);
-      const promoteSafety = await verifySendReceiveFolderSafety(appId, folderPath, unsyncedSubdirs || [], { syncStatus });
+      const promoteSafety = await verifySendReceiveFolderSafety(appId, folderPath, { syncStatus });
       if (!promoteSafety.isSafe) {
         log.warn(`handleReceiveOnlyTransition - ${appId} is synced but not safe to promote (${promoteSafety.reason}); staying receiveonly`);
         fluxEventBus.count('syncthing:promotionRefused', appId, promoteSafety.reason);
@@ -2168,7 +2173,6 @@ async function decideFolderSyncState(params) {
     identifier,
     syncFolder,
     containerDataFlags,
-    unsyncedSubdirs,
     syncthingAppsFirstRun,
     receiveOnlySyncthingAppsCache,
     appLocation,
@@ -2208,7 +2212,6 @@ async function decideFolderSyncState(params) {
       runningAppList: await appLocation(installedAppName),
       localSocketAddr,
       containerDataFlags,
-      unsyncedSubdirs,
       syncthingFolder,
       liveness,
       electedSiblings,
@@ -2293,7 +2296,6 @@ async function decideFolderSyncState(params) {
       runningAppList,
       localSocketAddr,
       containerDataFlags,
-      unsyncedSubdirs,
       syncthingFolder,
       liveness,
       electedSiblings,

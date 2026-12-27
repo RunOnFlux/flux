@@ -218,8 +218,13 @@ const appsRuntimeStateMock = {
   isVolumeOwed: sinon.stub().resolves(false),
 };
 
+// The ignore lines syncthing holds for a folder: a spec with no ml: mount unless a test says otherwise.
+const syncthingIgnorePolicyMock = { heldLines: sinon.stub() };
+const linesHeld = (unsyncedSubdirs = [], replicated = null) => syncthingIgnorePolicyMock.heldLines.resolves(syncthingIgnoreLines(unsyncedSubdirs, replicated));
+
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
   './localChangeCheck': localChangeCheck,
+  '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
   './syncthingFolderWrites': syncthingFolderWritesMock,
   '../appManagement/appsRuntimeState': appsRuntimeStateMock,
   '../dockerService': dockerServiceMock,
@@ -239,6 +244,8 @@ const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncth
 
 describe('syncthingFolderStateMachine tests', () => {
   beforeEach(() => {
+    syncthingIgnorePolicyMock.heldLines.reset();
+    linesHeld();
     globalStateMock.folderStates.clear();
     syncthingFolderWritesMock.restoreRecord.reset();
     syncthingFolderWritesMock.restoreRecord.resolves(false);
@@ -597,7 +604,7 @@ describe('syncthingFolderStateMachine tests', () => {
         localEntry('appdata/world.db', 4096, '2026-09-16T10:00:00Z'),
         localEntry('appdata/level.dat', 900, '2026-09-16T11:30:00Z'),
       ]);
-      const held = await stateMachine.localHoldings('test-app', []);
+      const held = await stateMachine.localHoldings('test-app');
       expect(held.bytes).to.equal(4996);
       expect(held.newestModified).to.equal(Date.parse('2026-09-16T11:30:00Z'));
     });
@@ -607,7 +614,7 @@ describe('syncthingFolderStateMachine tests', () => {
     // node claims 256 bytes it does not hold and can outrank a real holder.
     it('does not count directories, whatever size syncthing gives them', async () => {
       answer([localDir('logs'), localDir('cache'), localDir('appdata')]);
-      const held = await stateMachine.localHoldings('test-app', []);
+      const held = await stateMachine.localHoldings('test-app');
       expect(held.bytes).to.equal(0);
       expect(held.newestModified).to.equal(0);
     });
@@ -618,14 +625,14 @@ describe('syncthingFolderStateMachine tests', () => {
     // carried its timestamp would hand the seed to the node holding nothing.
     it('takes no timestamp from a zero-length file', async () => {
       answer([localEntry('server.json', 0, '2026-09-16T12:00:00Z')]);
-      const held = await stateMachine.localHoldings('test-app', []);
+      const held = await stateMachine.localHoldings('test-app');
       expect(held.bytes).to.equal(0);
       expect(held.newestModified).to.equal(0);
     });
 
     it('ignores a deleted entry, which is the absence of data', async () => {
       answer([{ ...localEntry('appdata/gone', 5000), deleted: true }]);
-      expect((await stateMachine.localHoldings('test-app', [])).bytes).to.equal(0);
+      expect((await stateMachine.localHoldings('test-app')).bytes).to.equal(0);
     });
 
     // Names in the volume root that belong to something other than the owner.
@@ -643,7 +650,7 @@ describe('syncthingFolderStateMachine tests', () => {
         localEntry('lost+found/recovered', 5000),
         localEntry('.flux-op-b3f1c2de-4a5b-6c7d-8e9f-0a1b2c3d4e5f/staged', 6000),
       ]);
-      expect((await stateMachine.localHoldings('test-app', [])).bytes).to.equal(0);
+      expect((await stateMachine.localHoldings('test-app')).bytes).to.equal(0);
     });
 
     // Its own test rather than one more name in the list above: backup is excluded by a
@@ -652,7 +659,7 @@ describe('syncthingFolderStateMachine tests', () => {
     // folder with its /backup ignore intact never lists it.
     it('ignores the backup directory, which is this node\'s own archive of the data', async () => {
       answer([localEntry('backup/archive.tar', 9000)]);
-      expect((await stateMachine.localHoldings('test-app', [])).bytes).to.equal(0);
+      expect((await stateMachine.localHoldings('test-app')).bytes).to.equal(0);
     });
 
     // An ml: directory holds what the component can obtain again for free. It is on the
@@ -661,7 +668,8 @@ describe('syncthingFolderStateMachine tests', () => {
     // with its ignores intact does not list it either.
     it('ignores a subdirectory the spec declared local, by its top-level name', async () => {
       answer([localEntry('cache/pak0.pak', 8200000000), localEntry('appdata/world.db', 12)]);
-      const held = await stateMachine.localHoldings('test-app', ['cache']);
+      linesHeld(['cache']);
+      const held = await stateMachine.localHoldings('test-app');
       expect(held.bytes).to.equal(12);
     });
 
@@ -672,12 +680,12 @@ describe('syncthingFolderStateMachine tests', () => {
     // elected: two holders each waiting for the other, with the app down throughout.
     it('answers null when the read fails, rather than nothing-held', async () => {
       syncthingServiceMock.eachDbLocalChanged.rejects(new Error('connect ECONNREFUSED'));
-      expect(await stateMachine.localHoldings('test-app', [])).to.equal(null);
+      expect(await stateMachine.localHoldings('test-app')).to.equal(null);
     });
 
     it('answers null when the reply carries no file list at all', async () => {
       syncthingServiceMock.eachDbLocalChanged.callsFake(feed({ total: 0 }));
-      expect(await stateMachine.localHoldings('test-app', [])).to.equal(null);
+      expect(await stateMachine.localHoldings('test-app')).to.equal(null);
     });
   });
 
@@ -3676,7 +3684,7 @@ describe('syncthingFolderStateMachine tests', () => {
       syncthingServiceMock.eachDbLocalChanged.callsFake(feed({
         files: [localEntry('cache/enshrouded_server_000.dat', 257000000, '2026-09-16T23:00:00Z')],
       }));
-      mockParams.unsyncedSubdirs = ['cache'];
+      linesHeld(['cache']);
       peerHoldsOlderData();
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
@@ -3929,7 +3937,7 @@ describe('syncthingFolderStateMachine tests', () => {
       syncthingServiceMock.eachDbLocalChanged.callsFake(feed({
         files: [localDir('appdata'), localEntry('cache/enshrouded_server_000.dat', 257000000)],
       }));
-      mockParams.unsyncedSubdirs = ['cache'];
+      linesHeld(['cache']);
       mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
         restarted: false, numberOfExecutions: 1, leaderStreak: 5,
       });
@@ -4797,6 +4805,42 @@ describe('syncthingFolderStateMachine tests', () => {
   // syncthing indexes it is counted by one and not the other, which misreads the
   // phantom check and the holdings figure - and replicates something that is not
   // the owner's to every node holding the app.
+  describe('the scope of a folder whose lines admit names and ignore every other', () => {
+    const lines = syncthingIgnoreLines(['cache'], ['appdata', 'mods', 'file-mounts']);
+
+    it('counts the names the lines admit, and a name inside one', () => {
+      ['appdata', 'mods', 'file-mounts'].forEach((name) => expect(stateMachine.isSyncedPayloadName(name, lines), name).to.equal(true));
+    });
+
+    it('counts neither a name no line admits nor one kept local, as syncthing indexes neither', () => {
+      ['export.zip', 'html', 'settings.json', 'cache', 'backup', '.flux-op', 'lost+found', '.stfolder', '.syncthing.settings.json.tmp']
+        .forEach((name) => expect(stateMachine.isSyncedPayloadName(name, lines), name).to.equal(false));
+    });
+
+    it('counts every name no line covers in a folder whose lines ignore no other name', () => {
+      const open = syncthingIgnoreLines(['cache']);
+
+      ['appdata', 'export.zip', 'html'].forEach((name) => expect(stateMachine.isSyncedPayloadName(name, open), name).to.equal(true));
+      expect(stateMachine.isSyncedPayloadName('cache', open)).to.equal(false);
+    });
+  });
+
+  describe('a folder whose lines syncthing has yet to say', () => {
+    beforeEach(() => { syncthingIgnorePolicyMock.heldLines.resolves(null); });
+
+    it('has holdings that cannot be established', async () => {
+      expect(await stateMachine.localHoldings('test-app')).to.equal(null);
+    });
+
+    it('is not known to hold nothing', async () => {
+      syncthingServiceMock.getDbStatus.resolves({
+        globalBytes: 0, globalFiles: 0, inSyncBytes: 0, state: 'idle',
+      });
+
+      expect(await stateMachine.folderHoldsNothing('test-app', { holdings: { bytes: 0, newestModified: 0 } })).to.equal(false);
+    });
+  });
+
   describe('what the disk skips and what syncthing indexes are the same set', () => {
     // Syncthing's own, and the whole of them: lib/fs/filesystem.go, `internals`.
     const syncthingInternals = ['.stfolder', '.stignore', '.stversions'];
@@ -4815,7 +4859,7 @@ describe('syncthingFolderStateMachine tests', () => {
       '.syncthing.settings.json.tmp', '~syncthing~settings.json.tmp',
     ].forEach((name) => {
       it(`excludes ${name} on both sides`, () => {
-        expect(stateMachine.isSyncedPayloadName(name, ['cache']), `${name} counted on disk`).to.be.false;
+        expect(stateMachine.isSyncedPayloadName(name, syncthingIgnoreLines(['cache'])), `${name} counted on disk`).to.be.false;
         const lines = syncthingIgnoreLines(['cache']);
         const excluded = syncthingInternals.includes(name) || syncthingTemporary(name) || lines.some((line) => covers(line, name));
         expect(excluded, `${name} is skipped on disk but syncthing indexes it: ${lines.join(', ')}`).to.be.true;
@@ -4829,7 +4873,7 @@ describe('syncthingFolderStateMachine tests', () => {
       syncthingServiceMock.getDbStatus.resetHistory();
       syncthingServiceMock.getDbStatus.resolves({ globalBytes: 0, inSyncBytes: 0, state: 'idle' });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', [], {
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', {
         syncStatus: {
           globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, isSynced: true,
         },
@@ -4916,7 +4960,8 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 0, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', ['cache']);
+      linesHeld(['cache']);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.false;
       expect(result.reason).to.equal('phantom_index_empty_disk');
@@ -4938,7 +4983,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 0, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.false;
       expect(result.reason).to.equal('phantom_index_empty_disk');
@@ -4953,7 +4998,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
     });
@@ -4973,7 +5018,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe, 'a volume of the owner empty files read as wiped').to.be.true;
     });
@@ -4990,7 +5035,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
     });
@@ -5011,7 +5056,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 256, globalFiles: 1, globalDirectories: 2, inSyncBytes: 256, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
     });
@@ -5028,7 +5073,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 256 + 300, globalFiles: 1, globalDirectories: 2, inSyncBytes: 556, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.false;
       expect(result.reason).to.equal('phantom_index_empty_disk');
@@ -5044,7 +5089,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
     });
@@ -5061,7 +5106,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 0, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
     });
@@ -5090,7 +5135,7 @@ describe('syncthingFolderStateMachine tests', () => {
       lockedAppdata();
       serviceHelperMock.runCommand.resolves({ error: null, stdout: '/apps/test-app/appdata/base/world.db\n', stderr: '' });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
       // The probe has to have happened, and on the subtree the walk was refused: a
@@ -5106,7 +5151,7 @@ describe('syncthingFolderStateMachine tests', () => {
       lockedAppdata();
       serviceHelperMock.runCommand.resolves({ error: null, stdout: '', stderr: '' });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(findCall(), 'the refused subtree is asked of root').to.exist;
       expect(result.isSafe).to.be.false;
@@ -5119,7 +5164,7 @@ describe('syncthingFolderStateMachine tests', () => {
       lockedAppdata();
       serviceHelperMock.runCommand.resolves({ error: new Error('command exited with code 1'), stdout: '', stderr: '' });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(result.isSafe).to.be.true;
       expect(appTamperingDetectionServiceMock.recordEvent.calledWith('test-app', 'volume_unreadable')).to.be.true;
@@ -5136,7 +5181,7 @@ describe('syncthingFolderStateMachine tests', () => {
       );
       serviceHelperMock.runCommand.resolves({ error: null, stdout: '/apps/test-app/a\n', stderr: '' });
 
-      const check = await stateMachine.checkDirectoryHasSyncScopedContent('/apps/test-app', [], { countDirs: true });
+      const check = await stateMachine.checkDirectoryHasSyncScopedContent('/apps/test-app', syncthingIgnoreLines(), { countDirs: true });
 
       expect(findCall().args[1].params).to.deep.equal([
         '/apps/test-app', '-mindepth', '1', '-print', '-quit',
@@ -5158,7 +5203,7 @@ describe('syncthingFolderStateMachine tests', () => {
         globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle',
       });
 
-      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', []);
+      const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
       expect(findCall(), 'a missing entry is not asked of root').to.not.exist;
       expect(result.isSafe).to.be.false;
@@ -5176,7 +5221,7 @@ describe('syncthingFolderStateMachine tests', () => {
         Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }),
       );
 
-      const check = await stateMachine.checkDirectoryHasSyncScopedContent('relative-root', [], { countDirs: false });
+      const check = await stateMachine.checkDirectoryHasSyncScopedContent('relative-root', syncthingIgnoreLines(), { countDirs: false });
 
       expect(findCall(), 'a relative path is never handed to find').to.not.exist;
       expect(check.hasContent).to.be.false;
@@ -5195,7 +5240,7 @@ describe('syncthingFolderStateMachine tests', () => {
         dirent('backup', false),
       ]);
 
-      const check = await stateMachine.checkDirectoryHasSyncScopedContent('/apps/test-app', []);
+      const check = await stateMachine.checkDirectoryHasSyncScopedContent('/apps/test-app', syncthingIgnoreLines());
 
       expect(check.fileCount, 'appdata and the backup directory inside it').to.equal(2);
     });

@@ -48,7 +48,6 @@ function syncedComponents(spec) {
       : spec.name;
     acc.push({
       name: component.name || spec.name,
-      unsyncedSubdirs: mountParser.getUnsyncedSubdirs(component.containerData || ''),
       syncMode,
       // The key masterSlaveApps elects on, and the name the container carries
       // once the prefix is stripped - so a caller can ask whether THIS node is
@@ -206,7 +205,7 @@ async function canSafelyRemoveApp(appName, deps) {
       const peer = await findSyncedPeer(component.folderId, { exclude });
       // A copy holding nothing has nothing a peer needs to hold.
       // eslint-disable-next-line no-await-in-loop
-      if (!peer && !(await folderHoldsNothing(component.folderId, component.unsyncedSubdirs))) {
+      if (!peer && !(await folderHoldsNothing(component.folderId))) {
         return {
           safe: false,
           code: 'NO_SYNCED_PEER',

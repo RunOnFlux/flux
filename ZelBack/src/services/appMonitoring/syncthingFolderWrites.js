@@ -4,6 +4,7 @@ const syncthingService = require('../syncthingService');
 const globalState = require('../utils/globalState');
 const folderStates = require('./folderStates');
 const syncthingDroppedDevices = require('./syncthingDroppedDevices');
+const syncthingIgnorePolicy = require('../appSystem/syncthingIgnorePolicy');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { appsFolder } = require('../utils/appConstants');
 const { OWNED_FOLDER_SETTINGS } = require('./syncthingMonitorHelpers');
@@ -478,6 +479,7 @@ function deleteFolder(folderId) {
     if (response.status === 'success') {
       globalState.promotedFolderIds?.delete(folderId);
       recordedTypes.delete(folderId);
+      syncthingIgnorePolicy.forgetLines(folderId);
       await syncthingDroppedDevices.folderRemoved(folderId);
     }
     return response;

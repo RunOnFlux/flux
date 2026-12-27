@@ -203,20 +203,28 @@ function ignoreLineCovers(line, name) {
 /**
  * Whether a volume-root name is inside the scope the syncthing index describes.
  *
- * READ FROM THE IGNORE LINES THEMSELVES, so the disk and the index count one set.
- * Kept off the network but counted on disk, a name makes a volume read occupied over
- * a synced payload that is empty - the reading the phantom guard exists to catch.
- * Counted by the index and skipped on disk, it reads empty over data. A second list
- * of the same names is a second rule that has to agree with this one, which is the
- * shape STAGING_ROOT above records the cost of.
+ * READ FROM THE IGNORE LINES SYNCTHING HOLDS FOR THE FOLDER, so the disk and the
+ * index count one set. Kept off the network but counted on disk, a name makes a
+ * volume read occupied over a synced payload that is empty - the reading the phantom
+ * guard exists to catch. Counted by the index and skipped on disk, it reads empty
+ * over data.
+ *
+ * The lines are read as syncthing reads them: the first that covers the name decides,
+ * `!` admitting it and any other line ignoring it, and a name no line covers is in.
  *
  * @param {string} name - a single volume-root path component, not a path
- * @param {string[]} unsyncedSubdirs - volume-root names the spec declared with ml:
+ * @param {string[]} lines - the folder's ignore lines (syncthingIgnorePolicy.heldLines)
  * @returns {boolean}
  */
-function isSyncedRootName(name, unsyncedSubdirs = []) {
+function isSyncedRootName(name, lines) {
+  // isSyncthingsOwnName and ignoreLineCovers are defined above and below this point of use.
   if (isSyncthingsOwnName(name)) return false;
-  return !syncthingIgnoreLines(unsyncedSubdirs).some((line) => ignoreLineCovers(line, name));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const line of lines) {
+    const admits = line.startsWith('!');
+    if (ignoreLineCovers(admits ? line.slice(1) : line, name)) return admits;
+  }
+  return true;
 }
 
 /**
