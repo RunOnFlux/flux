@@ -45,9 +45,13 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     return r.stdout.trim();
   }
 
-  async function hasRecord(i) {
-    const r = await execInContainer(client(i).container, `test -s "${SYNCTHING_HOME}/${RECORD}"`);
-    return r.exitCode === 0;
+  // The record is written before syncthing generates the identity, and completed with its
+  // device ID once syncthing runs.
+  async function waitForCompleteRecord(i) {
+    await waitFor(async () => {
+      const id = await getDeviceId(client(i));
+      return id && JSON.parse(Buffer.from(await readHomeFile(i, RECORD), 'base64').toString()).deviceId === id;
+    }, { timeout: 300000, interval: 3000, label: `node ${i} has recorded the identity it runs` });
   }
 
   // Copies `files` of one node's syncthing home onto another's, with that node's
@@ -99,9 +103,7 @@ describe('a syncthing identity copied onto another node is replaced on one of th
 
   it('replaces an identity copied with its record on the node it was copied onto', async function () {
     this.timeout(900000);
-    await waitFor(() => hasRecord(high), {
-      timeout: 300000, interval: 3000, label: `node ${high} has recorded its syncthing identity`,
-    });
+    await waitForCompleteRecord(high);
     const original = await getDeviceId(client(high));
     const marks = HOLDERS.map((i) => client(i).getLastEventId());
     await copyHome(high, low, [...IDENTITY, RECORD]);
@@ -119,10 +121,7 @@ describe('a syncthing identity copied onto another node is replaced on one of th
   it('is replaced on the copy, and kept by the node that generated it, when copied without its record', async function () {
     this.timeout(1200000);
     // the last case left the lower holder with an identity it generated
-    await waitFor(async () => {
-      const id = await getDeviceId(client(low));
-      return id && JSON.parse(Buffer.from(await readHomeFile(low, RECORD), 'base64').toString()).deviceId === id;
-    }, { timeout: 300000, interval: 3000, label: `node ${low} has recorded the identity it generated` });
+    await waitForCompleteRecord(low);
     const shared = await getDeviceId(client(low));
     const marks = HOLDERS.map((i) => client(i).getLastEventId());
     await copyHome(low, high, IDENTITY);
