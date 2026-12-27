@@ -702,6 +702,15 @@ describe('appReconciler tests', () => {
 
       beforeEach(() => { localSpec = { name: 'App', version: 8, compose: [{ name: 'db', containerData: 'g:/data' }] }; });
 
+      [['g:/data', true], ['r:/data', true], ['s:/data', true], ['/data', false]].forEach(([containerData, synced]) => {
+        it(`is decided as ${synced ? 'synced' : 'unsynced'} data for ${containerData}`, async () => {
+          localSpec.compose[0].containerData = containerData;
+          unmounted('volume_damaged');
+          await appReconciler.reconcile('db_App');
+          sinon.assert.calledOnceWithMatch(stubs.unusableVolume.decide, { identifier: 'db_App', synced });
+        });
+      });
+
       it('is decided by what the component is and why its volume did not mount', async () => {
         unmounted('volume_file_missing');
         await appReconciler.reconcile('db_App');

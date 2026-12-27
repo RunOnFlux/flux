@@ -7,9 +7,11 @@
  * node that can run it.
  *
  * DAMAGED - its filesystem needs a repair that can lose files without saying so. A synced
- * component whose data another node holds is given up: the good copy is there, and files lost
- * here would be deleted from it. Data no other node holds is repaired, as what the repair saves
- * is all there is; the app is given up only when the repair does not make the filesystem whole.
+ * component is given up when a connected node holds a whole copy: files lost here would be
+ * deleted from it. It is repaired when every other holder holds none of the data, as what the
+ * repair saves is all there is. While another node holds a part, neither is done: the rest may
+ * be only here. Data that does not sync is repaired. The app is given up when the repair does
+ * not make the filesystem whole.
  *
  * Anything else, and anything that cannot be told, decides nothing: the app stays as it is.
  */
@@ -28,31 +30,28 @@ const localRemovalQueue = require('./localRemovalQueue');
 const VolumeDecision = Object.freeze({ NONE: 'none', REPAIR: 'repair', GIVE_UP: 'giveUp' });
 
 /**
- * Whether another node holds a component's data: a copy its syncthing sends, or bytes of a copy
- * it has yet to. Another node listed for the app is no such proof, as after a cold start its
- * copy may be empty and the damaged one here the only one with the owner's data.
- * @param {string} identifier Component identifier.
+ * Whether every other holder of a component says it holds none of its data. Another node listed
+ * for the app may hold any part of it, and a silent one says nothing.
+ * @param {string} folder The component's folder id.
  * @param {string} appName
- * @returns {Promise<boolean|null>} Null when it cannot be told: the app database is not current,
- *   or a holder did not say that it holds none, as one that has not measured its copy or cannot
- *   mount its own volume does not.
+ * @returns {Promise<boolean>} False also when it cannot be told: the app database is not
+ *   current, or a holder did not say.
  */
-async function isDataHeldElsewhere(identifier, appName) {
-  if (!globalState.appDatabase.ready) return null;
+async function everyOtherHolderHoldsNone(folder, appName) {
+  if (!globalState.appDatabase.ready) return false;
   try {
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
-    if (!localSocketAddr) return null;
-    const folder = dockerService.getAppIdentifier(identifier);
+    if (!localSocketAddr) return false;
     const holders = (await registryManager.appLocation(appName)).filter(({ ip }) => !socketAddressesMatch(ip, localSocketAddr));
     const liveness = createPeerFolderLiveness();
     const answers = await Promise.all(holders.map(({ ip }) => liveness.read(ip)));
-    const holdsIt = (answer) => answer.ready && (answer.folders.includes(folder) || (answer.holding[folder]?.bytes || 0) > 0);
-    if (answers.some(holdsIt)) return true;
-    const holdsNone = (answer) => answer.ready && (answer.holding[folder]?.bytes === 0 || answer.volumeGone.includes(folder));
-    return answers.every(holdsNone) ? false : null;
+    // A receiving folder is measured, a sending one holds what the index does, and a volume
+    // whose image is gone holds nothing.
+    return answers.every((answer) => answer.ready && (answer.holding[folder]?.bytes === 0
+      || answer.published[folder] === 0 || answer.volumeGone.includes(folder)));
   } catch (error) {
-    log.warn(`unusableVolume - whether another node holds the data of ${identifier} could not be read: ${error.message}`);
-    return null;
+    log.warn(`unusableVolume - what the other holders of ${folder} hold could not be read: ${error.message}`);
+    return false;
   }
 }
 
@@ -73,7 +72,7 @@ function giveUp(identifier, appName, reason) {
  * @param {object} component
  * @param {string} component.identifier
  * @param {string} component.appName
- * @param {boolean} component.synced Whether the component's data syncs (g: or r:).
+ * @param {boolean} component.synced Whether the component's data syncs, in any mode.
  * @param {string} component.reason Why ensureAppVolumeMounted did not mount it.
  * @returns {Promise<string>} One of VolumeDecision.
  */
@@ -83,9 +82,12 @@ async function decide({
   if (volumeService.isVolumeLost(reason)) return VolumeDecision.GIVE_UP;
   if (!volumeService.isVolumeDamaged(reason)) return VolumeDecision.NONE;
   if (!synced) return VolumeDecision.REPAIR;
-  const heldElsewhere = await isDataHeldElsewhere(identifier, appName);
-  if (heldElsewhere === null) return VolumeDecision.NONE;
-  return heldElsewhere ? VolumeDecision.GIVE_UP : VolumeDecision.REPAIR;
+  // Required here: the state machine requires the reconciler, which requires this module.
+  // eslint-disable-next-line global-require
+  const { findSyncedPeer } = require('../appMonitoring/syncthingFolderStateMachine');
+  const folder = dockerService.getAppIdentifier(identifier);
+  if (await findSyncedPeer(folder)) return VolumeDecision.GIVE_UP;
+  return await everyOtherHolderHoldsNone(folder, appName) ? VolumeDecision.REPAIR : VolumeDecision.NONE;
 }
 
 module.exports = { VolumeDecision, decide, giveUp };

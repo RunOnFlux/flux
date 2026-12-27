@@ -287,7 +287,7 @@ async function getLocalComponentSpec(identifier) {
     }
   }
   return {
-    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', isS: syncMode === 's', invalidSpec, invalidReason,
+    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', isS: syncMode === 's', isSynced: syncMode !== null, invalidSpec, invalidReason,
   };
 }
 
@@ -1044,7 +1044,7 @@ function sendingCopy(identifier) {
 async function settleUnusableVolume(identifier, mainAppName, spec, reason) {
   if (nodeHeld()) return false;
   const decision = await unusableVolume.decide({
-    identifier, appName: mainAppName, synced: spec.isG || spec.isR, reason,
+    identifier, appName: mainAppName, synced: spec.isSynced, reason,
   });
   if (decision === unusableVolume.VolumeDecision.GIVE_UP) {
     unusableVolume.giveUp(identifier, mainAppName, reason);
