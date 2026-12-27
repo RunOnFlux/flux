@@ -2908,7 +2908,8 @@ async function appendRestoreTask(req, res) {
       // eslint-disable-next-line no-await-in-loop
       await volumeArchive.clear(target.mount, { signal }).catch((error) => {
         operationRegistry.throwIfPreempted(signal);
-        throw new Error(`Error: could not clear ${target.name.toLowerCase()} appdata before unpacking, ${error.message}`);
+        log.error(`appendRestoreTask - ${appname} ${target.name} appdata not cleared: ${error.message}`);
+        throw new Error(`Error: could not clear ${target.name.toLowerCase()} appdata before unpacking`);
       });
       // eslint-disable-next-line no-await-in-loop
       await volumeArchive.unpack(target.mount, type, target.name, { signal }).catch((error) => {
