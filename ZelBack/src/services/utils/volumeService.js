@@ -1638,14 +1638,18 @@ async function ensureMountSource(mountPoint, name, isFile) {
 /**
  * Settles the file mounts of a component whose volume is mounted (fileMounts),
  * whether or not its container runs: a volume an earlier release made gets its
- * file-mounts folder, and two copies that have come apart become one file.
- * @param {object} appSpecifications Component (or v<=3 app) specifications.
+ * file-mounts folder, and two copies that have come apart become one file. Its
+ * file mounts are its own and the files other components mount from it.
+ * @param {object} appSpecifications The app's specification.
+ * @param {object} component The component's specification (the app's own, for an app without components).
  * @param {string} identifier Component identifier (comp_app) or app name.
  * @returns {Promise<void>}
  * @throws {Error} When a file mount is not a plain file, or the specification cannot be read.
  */
-async function settleFileMounts(appSpecifications, identifier) {
-  const names = mountParser.replicatedMountsOf(mountParser.parseContainerData(appSpecifications.containerData)).files;
+async function settleFileMounts(appSpecifications, component, identifier) {
+  const mounts = mountParser.volumeMountsOf(appSpecifications, component);
+  if (!mounts) throw new Error(`The specification of ${identifier}'s app cannot be read`);
+  const names = mounts.files;
   if (!names.length) return;
   const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
   await volumeTopLevel.withTopLevel(mountPoint, (openTop) => fileMounts.settle(mountPoint, names, openTop));

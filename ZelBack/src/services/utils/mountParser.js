@@ -507,27 +507,45 @@ function unsyncedSubdirsOf(parsedMounts) {
 }
 
 /**
- * The mounts of a component that are kept at its volume's top and replicate with
- * it: its directory mounts, and its file mounts.
- * @param {object} parsedMounts - Result from parseContainerData
- * @returns {{folders: string[], files: string[]}} names, relative to the volume root
+ * The mounts at the top of a component's volume, read from the whole app's
+ * specification: the component's own directory, local-directory and file mounts,
+ * and each folder and file another component of the app mounts from it.
+ *
+ * Everything that asks what the top of a volume holds reads this one answer: what
+ * replicates, which of its files are file mounts, and which entries nothing names.
+ * A folder the component keeps local (`ml:`) is local whichever component mounts it.
+ *
+ * @param {object} appSpecifications - The app's specification (its own, for an app without components).
+ * @param {object} component - The component's specification.
+ * @returns {{folders: string[], local: string[], files: string[]}|null} Names relative to
+ *   the volume's top, in the specification's order. Null when a containerData of the app
+ *   cannot be read.
  */
-function replicatedMountsOf(parsedMounts) {
-  const named = (type) => parsedMounts.allMounts.filter((mount) => mount.type === type).map((mount) => mount.subdir);
-  return { folders: named(MountType.DIRECTORY), files: named(MountType.FILE) };
-}
-
-/**
- * replicatedMountsOf for a caller holding only the containerData.
- * @param {string} containerData
- * @returns {{folders: string[], files: string[]}|null} Null for a specification that cannot be read.
- */
-function getReplicatedMounts(containerData) {
+function volumeMountsOf(appSpecifications, component) {
+  const compose = Array.isArray(appSpecifications?.compose) ? appSpecifications.compose : [];
+  const found = compose.findIndex((one) => one.name === component.name);
+  const components = found < 0 ? [component] : compose;
+  const index = Math.max(found, 0);
+  const folders = new Set();
+  const local = new Set();
+  const files = new Set();
   try {
-    return replicatedMountsOf(parseContainerData(containerData));
+    components.forEach((one, position) => {
+      parseContainerData(one.containerData).allMounts.forEach((mount) => {
+        if (position === index) {
+          if (mount.type === MountType.DIRECTORY) folders.add(mount.subdir);
+          if (mount.type === MountType.LOCAL_DIRECTORY) local.add(mount.subdir);
+          if (mount.type === MountType.FILE) files.add(mount.subdir);
+        } else if (mount.componentIndex === index) {
+          if (mount.type === MountType.COMPONENT_DIRECTORY) folders.add(mount.subdir);
+          if (mount.type === MountType.COMPONENT_FILE) files.add(mount.subdir);
+        }
+      });
+    });
   } catch (e) {
     return null;
   }
+  return { folders: [...folders].filter((name) => !local.has(name)), local: [...local], files: [...files] };
 }
 
 /**
@@ -623,8 +641,7 @@ module.exports = {
   getRequiredLocalPaths,
   getUnsyncedSubdirs,
   unsyncedSubdirsOf,
-  replicatedMountsOf,
-  getReplicatedMounts,
+  volumeMountsOf,
   isLocalMount,
   getPrimaryFlags,
   hasFlag,

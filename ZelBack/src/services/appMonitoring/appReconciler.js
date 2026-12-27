@@ -1097,7 +1097,7 @@ async function reconcile(rawIdentifier) {
   // Whether or not the container runs: a file mount's two names are one file
   // before anything reads either. A mount that is not a plain file is refused
   // again where a start looks at it.
-  await volumeService.settleFileMounts(spec.comp, identifier)
+  await volumeService.settleFileMounts(spec.appSpec, spec.comp, identifier)
     .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
   // What nothing names at the top of the volume goes into its backup folder. A
   // replicated component's entries are moved by the syncthing monitor, once

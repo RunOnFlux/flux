@@ -568,9 +568,10 @@ async function checkAndRemoveEnterpriseAppsOnNonArcane() {
  * @param {object} appSpecifications - The component's specification.
  * @param {string} contentsDir - The folder, which must not exist.
  * @param {object} res - Response object for streaming
+ * @param {object} [fullAppSpecs] - The app's specification, whose other components' mounts from this volume replicate with it.
  * @returns {Promise<void>}
  */
-async function stageVolumeContents(appSpecifications, contentsDir, res) {
+async function stageVolumeContents(appSpecifications, contentsDir, res, fullAppSpecs = null) {
   const tell = (status) => {
     log.info({ status });
     if (res) {
@@ -619,7 +620,7 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
     // scan indexes whatever it finds: an ml: directory populated before the
     // first converge pass would be replicated once, and unwinding that costs a
     // db/revert.
-    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts), fileMounts.replicatedTopNames(mountParser.replicatedMountsOf(parsedMounts)));
+    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts), fileMounts.replicatedTopNames(mountParser.volumeMountsOf(fullAppSpecs || appSpecifications, appSpecifications)));
     await fs.promises.writeFile(path.join(contentsDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
   }
   tell('Application data directories and files created');
@@ -649,9 +650,10 @@ async function openVolumeRoot(imageFile) {
  * @param {string} appName - Application name
  * @param {boolean} isComponent - Whether this is a component
  * @param {object} res - Response object for streaming
+ * @param {object} [fullAppSpecs] - The app's specification
  * @returns {Promise<void>}
  */
-async function createAppVolume(appSpecifications, appName, isComponent, res) {
+async function createAppVolume(appSpecifications, appName, isComponent, res, fullAppSpecs = null) {
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const appId = dockerService.getAppIdentifier(identifier);
 
@@ -770,7 +772,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       if (res.flush) res.flush();
     }
 
-    await stageVolumeContents(appSpecifications, contentsDir, res);
+    await stageVolumeContents(appSpecifications, contentsDir, res, fullAppSpecs);
 
     const makeFilesystem = {
       status: 'Creating filesystem...',

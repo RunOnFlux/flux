@@ -569,7 +569,7 @@ describe('appReconciler tests', () => {
       await appReconciler.reconcile('www_App');
 
       sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
-      expect(stubs.volumeService.settleFileMounts.firstCall.args[1]).to.equal('www_App');
+      expect(stubs.volumeService.settleFileMounts.firstCall.args).to.deep.equal([localSpec, localSpec.compose[0], 'www_App']);
     });
 
     it('moves what nothing names at the top of a mounted volume, and carries on when it cannot', async () => {

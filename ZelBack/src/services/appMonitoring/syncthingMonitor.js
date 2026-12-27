@@ -353,7 +353,7 @@ async function processContainerData(params) {
   // the one pass where a fresh install is not yet configured. A converged
   // folder posts nothing and triggers no rescan.
   if (syncFolder) {
-    const held = await ensureStignoreCovers(id, mountParser.getUnsyncedSubdirs(containerData), fileMounts.replicatedTopNames(mountParser.getReplicatedMounts(containerData)));
+    const held = await ensureStignoreCovers(id, mountParser.getUnsyncedSubdirs(containerData), fileMounts.replicatedTopNames(mountParser.volumeMountsOf(appSpecifications, component)));
     // What nothing names at the top of the volume goes into its backup folder, and
     // only here, after syncthing holds the line that keeps those names off the
     // network: a holder that moves an entry it still replicates deletes it on every

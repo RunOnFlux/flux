@@ -50,7 +50,7 @@ function folderRelative(name) {
  * The names at the top of a component's volume that replicate: appdata, its
  * directory mounts, the file-mounts folder when it has file mounts, and, while a
  * node on an earlier release can hold the app, each file mount's own name.
- * @param {{folders: string[], files: string[]}|null} mounts From mountParser.replicatedMountsOf.
+ * @param {{folders: string[], files: string[]}|null} mounts From mountParser.volumeMountsOf.
  * @returns {string[]|null} Null when the mounts are not known.
  */
 function replicatedTopNames(mounts) {

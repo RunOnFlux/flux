@@ -2192,18 +2192,25 @@ describe('volumeService tests', () => {
 
     it('settleFileMounts settles a component\'s file mounts in its volume\'s turn, and asks nothing of one without any', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
-      mountParserStub.parseContainerData.returns({});
-      mountParserStub.replicatedMountsOf = sinon.stub().returns({ folders: ['mods'], files: ['config.yaml', 'node-id'] });
+      const app = { name: 'testapp', compose: [{ name: 'webserver' }, { name: 'sidecar' }] };
+      mountParserStub.volumeMountsOf = sinon.stub().returns({ folders: ['mods'], local: [], files: ['config.yaml', 'node-id'] });
 
-      await volumeService.settleFileMounts({ name: 'webserver', containerData: '/data|f:config.yaml:/etc/config.yaml|f:node-id:/id' }, 'webserver_testapp');
+      await volumeService.settleFileMounts(app, app.compose[0], 'webserver_testapp');
+
+      sinon.assert.calledOnceWithExactly(mountParserStub.volumeMountsOf, app, app.compose[0]);
 
       sinon.assert.calledOnceWithExactly(fileMountsStub.settle, `${APPS_FOLDER}fluxwebserver_testapp`, ['config.yaml', 'node-id'], openTopStub);
 
       fileMountsStub.settle.resetHistory();
-      mountParserStub.replicatedMountsOf.returns({ folders: ['mods'], files: [] });
-      await volumeService.settleFileMounts({ name: 'webserver', containerData: '/data|m:mods:/mods' }, 'webserver_testapp');
+      mountParserStub.volumeMountsOf.returns({ folders: ['mods'], local: [], files: [] });
+      await volumeService.settleFileMounts(app, app.compose[0], 'webserver_testapp');
       sinon.assert.notCalled(fileMountsStub.settle);
       sinon.assert.calledOnce(topLevelStub.withTopLevel);
+
+      mountParserStub.volumeMountsOf.returns(null);
+      const refused = await volumeService.settleFileMounts(app, app.compose[0], 'webserver_testapp').then(() => null, (error) => error);
+      expect(refused, 'a specification that cannot be read').to.be.an('error');
+      sinon.assert.notCalled(fileMountsStub.settle);
     });
 
     it('creates nothing for an app whose file mount could not be settled', async () => {

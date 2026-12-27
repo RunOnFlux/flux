@@ -818,7 +818,7 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   // eslint-disable-next-line global-require
   const advancedWorkflows = require('./advancedWorkflows');
   operationRegistry.throwIfPreempted(signal);
-  await advancedWorkflows.createAppVolume(appSpecifications, appName, isComponent, res);
+  await advancedWorkflows.createAppVolume(appSpecifications, appName, isComponent, res, fullAppSpecs);
 
   // Verify that the volume was mounted successfully
   const verifyingMount = {
@@ -949,7 +949,7 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
     await ensureStignoreCovers(
       dockerService.getAppIdentifier(identifier),
       unsyncedSubdirs,
-      fileMounts.replicatedTopNames(mountParser.getReplicatedMounts(appSpecifications.containerData)),
+      fileMounts.replicatedTopNames(mountParser.volumeMountsOf(fullAppSpecs || appSpecifications, appSpecifications)),
     );
   }
 

@@ -26,8 +26,6 @@ const {
 // Where the entries go, relative to the volume's top.
 const UNCLAIMED_FOLDER = path.posix.join('backup', 'unclaimed');
 
-const { MountType } = mountParser;
-
 /**
  * The names the app's specification gives the top of a component's volume.
  * @param {object} appSpecifications The app's specification.
@@ -35,28 +33,9 @@ const { MountType } = mountParser;
  * @returns {Set<string>|null} Null when a containerData of the app cannot be read.
  */
 function namesTheSpecificationGives(appSpecifications, component) {
-  const components = Array.isArray(appSpecifications?.compose) ? appSpecifications.compose : [component];
-  const index = components.findIndex((one) => one.name === component.name);
-  const names = new Set(['appdata']);
-  const give = (mount) => {
-    names.add(mount.subdir);
-    if (mount.isFile) names.add(FILE_MOUNTS_FOLDER);
-  };
-  try {
-    components.forEach((one, position) => {
-      const { allMounts } = mountParser.parseContainerData(one.containerData);
-      allMounts.forEach((mount) => {
-        const own = position === index
-          && [MountType.DIRECTORY, MountType.LOCAL_DIRECTORY, MountType.FILE].includes(mount.type);
-        const fromHere = mount.componentIndex === index
-          && [MountType.COMPONENT_DIRECTORY, MountType.COMPONENT_FILE].includes(mount.type);
-        if (own || fromHere) give(mount);
-      });
-    });
-  } catch (error) {
-    return null;
-  }
-  return names;
+  const mounts = mountParser.volumeMountsOf(appSpecifications, component);
+  if (!mounts) return null;
+  return new Set(['appdata', ...mounts.folders, ...mounts.local, ...mounts.files, ...(mounts.files.length ? [FILE_MOUNTS_FOLDER] : [])]);
 }
 
 /**
