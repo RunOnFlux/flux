@@ -251,6 +251,24 @@ async function holds(mount, name) {
 }
 
 /**
+ * Where to read a file mount named by either of its names, `<name>` or
+ * `file-mounts/<name>`. The two are one file on a node whose folder sends; on one
+ * that receives, syncthing brings them one by one, or only one of them.
+ * @param {string} mount Where the volume is mounted.
+ * @param {string} relative A path in the volume.
+ * @returns {Promise<string>} The path in the volume of the copy that is the mount;
+ *   `relative` itself when it names no file mount.
+ */
+async function currentCopy(mount, relative) {
+  const name = path.dirname(relative) === FILE_MOUNTS_FOLDER ? path.basename(relative) : relative;
+  if (!name || name.includes(path.sep) || !(await holds(mount, name))) return relative;
+  const [root, kept] = await Promise.all([lookAt(path.join(mount, name)), lookAt(path.join(mount, FILE_MOUNTS_FOLDER, name))]);
+  if (!root || (root.ino === kept.ino && root.dev === kept.dev)) return folderRelative(name);
+  // Both changing: the name at the top is the one every release writes.
+  return (await copyThatIsTheMount(mount, name)) === 'folder' ? folderRelative(name) : name;
+}
+
+/**
  * Whether an entry of the file-mounts folder is a file mount's file: a plain
  * file of its name is at the volume's top, where settling a mount puts it.
  * @param {string} mount Where the volume is mounted.
@@ -355,6 +373,7 @@ module.exports = {
   requirePlainFolderFiles,
   fileMountsAmong,
   holds,
+  currentCopy,
   isMountFile,
   nameFollowsFolder,
 };

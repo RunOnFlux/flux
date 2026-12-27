@@ -366,6 +366,61 @@ describe('fileMounts', () => {
     });
   });
 
+  describe('currentCopy', () => {
+    const NAMES = ['settings.json', 'file-mounts/settings.json'];
+    const read = (module) => Promise.all(NAMES.map((name) => module.currentCopy(mount, name)));
+    const apart = async () => {
+      await withFolder();
+      await fs.writeFile(atRoot(), 'at the top');
+      await fs.writeFile(inFolder(), 'in the folder');
+    };
+
+    it('is the folder\'s file by either name while the two are one file, or only the folder has it', async () => {
+      await withFolder();
+      await fs.writeFile(inFolder(), '');
+      expect(await read(bridging())).to.deep.equal([NAMES[1], NAMES[1]]);
+
+      await fs.link(inFolder(), atRoot());
+      expect(await read(bridging())).to.deep.equal([NAMES[1], NAMES[1]]);
+    });
+
+    it('is the copy that is the mount once they have come apart, by either name, and settles nothing', async () => {
+      await apart();
+
+      sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+      expect(await read(bridging()), 'the name at the top changed last').to.deep.equal([NAMES[0], NAMES[0]]);
+
+      sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+      expect(await read(bridging()), 'the folder\'s changed last').to.deep.equal([NAMES[1], NAMES[1]]);
+
+      expect(commands).to.deep.equal([]);
+      expect(await fs.readFile(atRoot(), 'utf8')).to.equal('at the top');
+    });
+
+    it('is the folder\'s where every holder keeps file mounts there, whatever changed last', async () => {
+      await apart();
+      sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+
+      expect(await read(final())).to.deep.equal([NAMES[1], NAMES[1]]);
+    });
+
+    it('is the name at the top while both are changing', async () => {
+      await apart();
+      sequences = { 'settings.json': 40, 'file-mounts/settings.json': 35 };
+      unrecorded = [...NAMES];
+
+      expect(await read(bridging())).to.deep.equal([NAMES[0], NAMES[0]]);
+    });
+
+    it('is the path asked for when it names no file mount', async () => {
+      await apart();
+      await fs.mkdir(path.join(mount, 'mods'));
+
+      const asked = ['', 'mods', 'mods/settings.json', 'file-mounts', 'file-mounts/other.json', 'missing.json', 'mods/file-mounts/settings.json'];
+      expect(await Promise.all(asked.map((name) => bridging().currentCopy(mount, name)))).to.deep.equal(asked);
+    });
+  });
+
   describe('secondNames', () => {
     it('names none without the folder, or with it empty', async () => {
       expect(await final().secondNames(mount)).to.deep.equal([]);

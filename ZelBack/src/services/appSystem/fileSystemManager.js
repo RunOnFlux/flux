@@ -421,6 +421,8 @@ async function downloadAppsFile(req, res) {
         // Use appid level to access appdata and all other mount points
         // Sanitize file path to prevent directory traversal attacks
         filepath = sanitizePath(file, mounts[0].mount);
+        // A file mount is downloaded by either of its names, whichever holds it now.
+        filepath = path.join(mounts[0].mount, await fileMounts.currentCopy(mounts[0].mount, path.relative(mounts[0].mount, filepath)));
         // Verify real path after symlink resolution to prevent symlink escape attacks
         const realPath = await verifyRealPathOfExistingPath(filepath, mounts[0].mount);
         // Inside the volume is not the same as the owner's - see getAppsFolder.
