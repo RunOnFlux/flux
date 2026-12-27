@@ -23,7 +23,7 @@ describe('containerEventsConsumer die bridge', () => {
       })(),
       appsRuntimeState: { recordExit: sinon.stub().resolves(), recordStopRequested: sinon.stub().resolves() },
       appReconciler: {
-        enqueue: sinon.stub(), enqueueAll: sinon.stub().resolves(), dockerUnwatched: sinon.stub(), dockerWatchedAgain: sinon.stub(),
+        enqueue: sinon.stub(), enqueueAll: sinon.stub().resolves(),
       },
     };
     containerEventsConsumer = proxyquire('../../ZelBack/src/services/appMonitoring/containerEventsConsumer', {
@@ -208,99 +208,130 @@ describe('containerEventsConsumer die bridge', () => {
       });
     });
 
-    // The stream is a local socket that drops only when Docker stops: the reconciler
-    // is held from the loss until the Docker behind the restored stream is checked.
-    describe('the reconciler is held while the stream is lost', () => {
-      async function loseAndRestore(clock) {
+    // The stream is a local socket that drops only when Docker stops, so what a check
+    // says holds for the connection it was asked over, and for no other.
+    describe('the Docker behind each connection is checked', () => {
+      const flush = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => { setImmediate(resolve); }); }; // eslint-disable-line no-await-in-loop
+      const answer = (options) => ({ SecurityOptions: options });
+      const checked = () => stubs.globalState.dockerChecked.ready;
+      let clock;
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
+        stubs.globalState.dockerChecked.close('test');
+      });
+      afterEach(() => { containerEventsConsumer.stop(); clock.restore(); });
+
+      it('checks the first connection, then lets the reconciler act, then has every component passed', async () => {
+        const openAtSweep = [];
+        stubs.appReconciler.enqueueAll.callsFake(async () => { openAtSweep.push(checked()); });
+        stubs.fluxNetworkHelper.checkDockerUserNamespace.callsFake(() => { expect(checked(), 'let go before the check').to.equal(false); return true; });
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        await containerEventsConsumer.start();
+        sinon.assert.calledOnceWithExactly(
+          stubs.fluxNetworkHelper.checkDockerUserNamespace,
+          ['name=apparmor', 'name=seccomp,profile=builtin', 'name=cgroupns'],
+        );
+        sinon.assert.calledOnceWithExactly(stubs.appReconciler.enqueueAll, 'reconnect');
+        expect(openAtSweep).to.deep.equal([true]);
+      });
+
+      it('passes no component before boot has settled the containers', async () => {
+        stubs.globalState.bootContainerStateSettled = false;
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        await containerEventsConsumer.start();
+        expect(checked()).to.equal(true);
+        sinon.assert.notCalled(stubs.appReconciler.enqueueAll);
+      });
+
+      it('lets the reconciler act again under a Docker that remaps, whose check holds the node', async () => {
+        stubs.dockerService.dockerInfo.resolves(answer(['name=userns']));
+        stubs.fluxNetworkHelper.checkDockerUserNamespace.returns(false);
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        await containerEventsConsumer.start();
+        sinon.assert.calledOnceWithExactly(stubs.fluxNetworkHelper.checkDockerUserNamespace, ['name=userns']);
+        expect(checked()).to.equal(true);
+      });
+
+      it('takes no security options for an answer', async () => {
+        stubs.dockerService.dockerInfo.resolves(answer(null));
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        await containerEventsConsumer.start();
+        sinon.assert.calledOnceWithExactly(stubs.fluxNetworkHelper.checkDockerUserNamespace, []);
+        expect(checked()).to.equal(true);
+      });
+
+      it('holds the reconciler from the loss of the connection until the next is checked', async () => {
         const first = makeStream();
         stubs.dockerService.dockerGetEvents.resolves(makeStream());
         stubs.dockerService.dockerGetEvents.onFirstCall().resolves(first);
         await containerEventsConsumer.start();
         first.emit('close');
-        sinon.assert.calledOnce(stubs.appReconciler.dockerUnwatched);
+        expect(checked()).to.equal(false);
         clock.tick(1000);
-        await new Promise((resolve) => { setImmediate(resolve); });
-        await new Promise((resolve) => { setImmediate(resolve); });
-      }
-
-      it('holds nothing and checks nothing on the first connection', async () => {
-        try {
-          stubs.dockerService.dockerGetEvents.resolves(makeStream());
-          await containerEventsConsumer.start();
-          sinon.assert.notCalled(stubs.appReconciler.dockerUnwatched);
-          sinon.assert.notCalled(stubs.fluxNetworkHelper.checkDockerUserNamespace);
-        } finally {
-          containerEventsConsumer.stop();
-        }
+        await flush();
+        expect(checked()).to.equal(true);
+        sinon.assert.calledTwice(stubs.fluxNetworkHelper.checkDockerUserNamespace);
       });
 
-      it('checks the restored Docker, then releases the reconciler, then reconciles every component', async () => {
-        const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-        try {
-          await loseAndRestore(clock);
-          sinon.assert.calledOnceWithExactly(
-            stubs.fluxNetworkHelper.checkDockerUserNamespace,
-            ['name=apparmor', 'name=seccomp,profile=builtin', 'name=cgroupns'],
-          );
-          sinon.assert.callOrder(
-            stubs.fluxNetworkHelper.checkDockerUserNamespace,
-            stubs.appReconciler.dockerWatchedAgain,
-            stubs.appReconciler.enqueueAll,
-          );
-          sinon.assert.calledOnceWithExactly(stubs.appReconciler.enqueueAll, 'reconnect');
-        } finally {
-          containerEventsConsumer.stop();
-          clock.restore();
-        }
+      it('lets nothing act on an answer about a Docker that has since stopped', async () => {
+        let answerFirst;
+        const first = makeStream();
+        stubs.dockerService.dockerInfo.onFirstCall().returns(new Promise((resolve) => { answerFirst = resolve; }));
+        stubs.dockerService.dockerInfo.onSecondCall().returns(new Promise(() => {}));
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        stubs.dockerService.dockerGetEvents.onFirstCall().resolves(first);
+        const started = containerEventsConsumer.start();
+        await flush();
+        first.emit('end');
+        clock.tick(1000);
+        await flush();
+
+        answerFirst(answer(['name=cgroupns']));
+        await started;
+        expect(checked()).to.equal(false);
+        sinon.assert.notCalled(stubs.fluxNetworkHelper.checkDockerUserNamespace);
+        sinon.assert.notCalled(stubs.appReconciler.enqueueAll);
       });
 
-      it('keeps the reconciler held under a Docker that now remaps', async () => {
-        const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-        try {
-          stubs.dockerService.dockerInfo.resolves({ SecurityOptions: ['name=userns'] });
-          stubs.fluxNetworkHelper.checkDockerUserNamespace.returns(false);
-          await loseAndRestore(clock);
-          sinon.assert.calledOnceWithExactly(stubs.fluxNetworkHelper.checkDockerUserNamespace, ['name=userns']);
-          // the check holds the node out of service before the reconciler may act again
-          sinon.assert.callOrder(
-            stubs.fluxNetworkHelper.checkDockerUserNamespace,
-            stubs.appReconciler.dockerWatchedAgain,
-            stubs.appReconciler.enqueueAll,
-          );
-        } finally {
-          containerEventsConsumer.stop();
-          clock.restore();
-        }
+      it('connects again though the check of the connection it lost never ends', async () => {
+        const first = makeStream();
+        stubs.dockerService.dockerInfo.onFirstCall().returns(new Promise(() => {}));
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        stubs.dockerService.dockerGetEvents.onFirstCall().resolves(first);
+        containerEventsConsumer.start();
+        await flush();
+        first.emit('end');
+        clock.tick(1000);
+        await flush();
+        sinon.assert.calledTwice(stubs.dockerService.dockerGetEvents);
+        expect(checked()).to.equal(true);
       });
 
-      it('asks with null when Docker does not answer the check', async () => {
-        const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-        try {
-          stubs.dockerService.dockerInfo.rejects(new Error('connect ENOENT /var/run/docker.sock'));
-          await loseAndRestore(clock);
-          sinon.assert.calledOnceWithExactly(stubs.fluxNetworkHelper.checkDockerUserNamespace, null);
-        } finally {
-          containerEventsConsumer.stop();
-          clock.restore();
-        }
+      it('drops the connection to a Docker that does not answer, and checks the next', async () => {
+        const first = makeStream();
+        stubs.dockerService.dockerInfo.onFirstCall().rejects(new Error('timeout'));
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        stubs.dockerService.dockerGetEvents.onFirstCall().resolves(first);
+        await containerEventsConsumer.start();
+        sinon.assert.calledOnce(first.destroy);
+        expect(checked()).to.equal(false);
+        sinon.assert.notCalled(stubs.fluxNetworkHelper.checkDockerUserNamespace);
+
+        clock.tick(1000);
+        await flush();
+        expect(checked()).to.equal(true);
+        sinon.assert.calledOnce(stubs.fluxNetworkHelper.checkDockerUserNamespace);
       });
 
-      it('holds the reconciler from a first subscribe that fails until one succeeds', async () => {
-        const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-        try {
-          stubs.dockerService.dockerGetEvents.resolves(makeStream());
-          stubs.dockerService.dockerGetEvents.onFirstCall().rejects(new Error('connect ECONNREFUSED'));
-          await containerEventsConsumer.start();
-          sinon.assert.calledOnce(stubs.appReconciler.dockerUnwatched);
-          clock.tick(1000);
-          await new Promise((resolve) => { setImmediate(resolve); });
-          await new Promise((resolve) => { setImmediate(resolve); });
-          sinon.assert.calledOnce(stubs.appReconciler.dockerWatchedAgain);
-          sinon.assert.calledOnceWithExactly(stubs.appReconciler.enqueueAll, 'reconnect');
-        } finally {
-          containerEventsConsumer.stop();
-          clock.restore();
-        }
+      it('holds the reconciler from a first subscribe that fails until one is checked', async () => {
+        stubs.dockerService.dockerGetEvents.resolves(makeStream());
+        stubs.dockerService.dockerGetEvents.onFirstCall().rejects(new Error('connect ECONNREFUSED'));
+        await containerEventsConsumer.start();
+        expect(checked()).to.equal(false);
+        clock.tick(1000);
+        await flush();
+        expect(checked()).to.equal(true);
       });
     });
   });

@@ -99,13 +99,6 @@ let stopDatabaseWatch = null;
 let stopReleaseWatch = null;
 let stopServiceWatch = null;
 
-// False from the loss of FluxOS's Docker event stream until the Docker behind the
-// restored stream has been checked. The stream is a local socket that drops only when
-// Docker stops, so the Docker that answers after a loss is one FluxOS knows nothing of.
-// Opened by the check whatever it finds: a Docker the node cannot run apps under holds
-// the node out of service (nodeHeld).
-let dockerWatched = true;
-
 // Told of a component whose volume could not be mounted (lostVolumeRecovery):
 // set by serviceManager, as what it does depends on the redeploy code, which
 // depends on this module.
@@ -1045,8 +1038,9 @@ function sendingCopy(identifier) {
 
 async function reconcile(rawIdentifier) {
   const identifier = canonical(rawIdentifier);
-  if (!dockerWatched) {
-    fluxEventBus.count('reconciler:deferred', identifier, 'dockerUnwatched');
+  // Every component is passed again once Docker is checked (containerEventsConsumer).
+  if (!globalState.dockerChecked.ready) {
+    fluxEventBus.count('reconciler:deferred', identifier, 'dockerUnchecked');
     return;
   }
   if (isManagedElsewhere(identifier)) {
@@ -2119,21 +2113,6 @@ function setOnVolumeUnavailable(fn) {
   onVolumeUnavailable = fn;
 }
 
-/**
- * FluxOS's Docker event stream was lost: no pass acts until it is back.
- */
-function dockerUnwatched() {
-  dockerWatched = false;
-}
-
-/**
- * The event stream is back and the Docker behind it has been checked. Passes act
- * again; the caller reconciles every component.
- */
-function dockerWatchedAgain() {
-  dockerWatched = true;
-}
-
 // --- lifecycle -----------------------------------------------------------
 
 let started = false;
@@ -2198,7 +2177,6 @@ function stop() {
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();
-  dockerWatched = true;
   inFlight.clear();
   dirty.clear();
   bootPending.clear();
@@ -2229,8 +2207,6 @@ module.exports = {
   releaseHold,
   isOperationHeld,
   committedIdentifiers,
-  dockerUnwatched,
-  dockerWatchedAgain,
   setOnVolumeUnavailable,
   start,
   stop,

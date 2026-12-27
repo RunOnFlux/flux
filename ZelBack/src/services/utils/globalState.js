@@ -28,6 +28,10 @@ function readAppDatabase() {
 appDatabaseSyncedGate.onChange(readAppDatabase);
 appMessagesWrittenGate.onChange(readAppDatabase);
 const policyReadyGate = new AsyncGate();
+// The Docker this node is connected to has been checked for what its apps need of it
+// (containerEventsConsumer): closed from FluxOS's start until the first check, and from
+// each loss of the connection until the Docker behind the next one is checked.
+const dockerCheckedGate = new AsyncGate('dockerChecked');
 let appStateAuthoritative = false;
 let appSyncState = 'INITIALIZING';
 let updateSyncthingRunning = false;
@@ -226,6 +230,7 @@ module.exports = {
   get localDatabase() { return localDatabaseGate; },
   get appDatabase() { return appDatabaseGate; },
   get appDatabaseSynced() { return appDatabaseSyncedGate; },
+  get dockerChecked() { return dockerCheckedGate; },
   get appMessagesWritten() { return appMessagesWrittenGate; },
 
   // Whether this node may act on the network policy: it holds a verified bundle AND has

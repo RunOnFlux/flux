@@ -96,8 +96,8 @@ describe('a node whose Docker remaps container users is out of service', functio
     await client.waitForEvent('checkpoint:held', (d) => d.name === RESUBSCRIBE && d.key === 'docker', 60000, { afterId: beforeRemap });
 
     // The canary: a pass for the component ran, deferred or acting.
-    const deferredBefore = await client.getDecisionCount('reconciler:deferred', identifier, 'dockerUnwatched');
-    const passRan = async () => (await client.getDecisionCount('reconciler:deferred', identifier, 'dockerUnwatched')) > deferredBefore
+    const deferredBefore = await client.getDecisionCount('reconciler:deferred', identifier, 'dockerUnchecked');
+    const passRan = async () => (await client.getDecisionCount('reconciler:deferred', identifier, 'dockerUnchecked')) > deferredBefore
       || client.getEventBuffer().some((e) => e.event === 'reconciler:actuated' && e.id > beforeRemap && e.data?.identifier === identifier);
     client.getAuthed(`/apps/apprestart/${appName}`, auth.zelidauth).catch(() => {});
     await waitFor(passRan, { timeout: 60000, interval: 1000, label: "the owner's restart reached the reconciler" });

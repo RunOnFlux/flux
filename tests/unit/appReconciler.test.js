@@ -2047,14 +2047,14 @@ describe('appReconciler tests', () => {
     });
   });
 
-  describe('while Docker is unwatched', () => {
-    it('acts on nothing and reads nothing, and acts again once watched', async () => {
-      appReconciler.dockerUnwatched();
+  describe('while the Docker connected is not checked', () => {
+    it('acts on nothing and reads nothing, and acts again once it is', async () => {
+      stubs.globalState.dockerChecked.close('test');
       await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.dockerContainerInspect.called).to.be.false;
       expect(stubs.dockerService.appDockerStart.called).to.be.false;
 
-      appReconciler.dockerWatchedAgain();
+      stubs.globalState.dockerChecked.open('test');
       await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.dockerContainerInspect.called).to.be.true;
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;

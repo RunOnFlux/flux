@@ -45,12 +45,13 @@ function resetGlobalState() {
     }
   }
   operationRegistry.clear();
-  // The local database answers and the app database is not yet synced: a node
-  // whose mongo is up, before its first sync.
+  // The local database answers, Docker is checked and the app database is not yet
+  // synced: a node whose mongo and Docker are up, before its first sync.
   globalState.appMessagesWritten.open('reset');
   globalState.appDatabaseSynced.close('reset');
   globalState.appDatabase.close('reset');
   globalState.localDatabase.open('reset');
+  globalState.dockerChecked.open('reset');
   return globalState;
 }
 
