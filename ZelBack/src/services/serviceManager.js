@@ -709,8 +709,16 @@ async function startFluxFunctions() {
     syncthingIgnorePolicy.setOnReplicationChanged((folderId) => appReconciler.enqueue(folderId));
     // an app the registry stops listing is removed here and its removal told to peers
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
-    // a volume unmounted under a running node is reconciled as it goes
-    volumeUnmountWatch.setOnUnmount((appId) => appReconciler.enqueue(appId));
+    // a volume unmounted under a running node is reconciled as it goes, and every volume once
+    // the watch has missed a while; before boot settles its own pass over them is still to come
+    volumeUnmountWatch.start({
+      onUnmount: (appId) => appReconciler.enqueue(appId),
+      onRestarted: () => {
+        if (!globalState.bootContainerStateSettled) return;
+        appReconciler.enqueueAll('unmountWatchRestarted')
+          .catch((error) => log.error(`volumeUnmountWatch - the volumes were not looked at after a gap: ${error.message}`));
+      },
+    });
     // the node's address moved, so every app that survived it has to come up on
     // the new one - asked for durably here rather than driven from the network
     // layer, which sits underneath the reconciler and cannot require it

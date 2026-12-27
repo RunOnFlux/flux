@@ -4,111 +4,117 @@ const { EventEmitter } = require('node:events');
 const proxyquire = require('proxyquire').noCallThru();
 
 describe('volumeUnmountWatch tests', () => {
-  const ROOT = '/apps/fluxdb_App';
-  let stubs;
+  const unmount = (target) => `ACTION="umount" TARGET="${target}"`;
+  let clock;
+  let children;
+  let spawn;
   let unmountWatch;
-  let watchers;
-  let devices;
+  let callbacks;
 
   beforeEach(() => {
-    watchers = [];
-    // the volume root is a filesystem of its own unless a test says otherwise
-    devices = { [ROOT]: 2, '/apps': 1 };
-    stubs = {
-      fs: {
-        watch: sinon.stub().callsFake((dir, listener) => {
-          const watcher = new EventEmitter();
-          watcher.dir = dir;
-          watcher.listener = listener;
-          watcher.close = sinon.stub();
-          watchers.push(watcher);
-          return watcher;
-        }),
-        promises: {
-          stat: sinon.stub().callsFake(async (dir) => {
-            if (!(dir in devices)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-            return { dev: devices[dir] };
-          }),
-        },
-      },
-      log: { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
-    };
+    clock = sinon.useFakeTimers();
+    children = [];
+    spawn = sinon.stub().callsFake(() => {
+      const child = new EventEmitter();
+      child.stdout = Object.assign(new EventEmitter(), { setEncoding: sinon.stub() });
+      child.kill = sinon.stub();
+      children.push(child);
+      return child;
+    });
+    callbacks = { onUnmount: sinon.stub(), onRestarted: sinon.stub() };
     unmountWatch = proxyquire('../../ZelBack/src/services/utils/volumeUnmountWatch', {
-      'node:fs': stubs.fs,
-      '../../lib/log': stubs.log,
+      'node:child_process': { spawn },
+      '../../lib/log': { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
+      './appConstants': { appsFolderPath: '/apps' },
     });
+    unmountWatch.start(callbacks);
   });
 
-  afterEach(() => sinon.restore());
-
-  it('watches a mounted volume at its root', async () => {
-    expect(await unmountWatch.watchVolume('fluxdb_App', ROOT)).to.equal(true);
-    sinon.assert.calledOnce(stubs.fs.watch);
-    expect(watchers[0].dir).to.equal(ROOT);
-    expect(unmountWatch.watchedVolumes()).to.deep.equal(['fluxdb_App']);
+  afterEach(() => {
+    unmountWatch.stop();
+    clock.restore();
+    sinon.restore();
   });
 
-  it('tells of the unmount, an event named for the root itself, and stops watching', async () => {
-    const told = sinon.stub();
-    unmountWatch.setOnUnmount(told);
-    await unmountWatch.watchVolume('fluxdb_App', ROOT);
-    watchers[0].listener('rename', 'fluxdb_App');
-    sinon.assert.calledOnceWithExactly(told, 'fluxdb_App');
-    sinon.assert.calledOnce(watchers[0].close);
-    expect(unmountWatch.watchedVolumes()).to.deep.equal([]);
+  const latest = () => children[children.length - 1];
+  const says = (text) => latest().stdout.emit('data', text);
+
+  it('watches the whole mount table with one process', () => {
+    unmountWatch.start(callbacks);
+    sinon.assert.calledOnce(spawn);
+    expect(spawn.firstCall.args.slice(0, 2)).to.deep.equal(['findmnt', ['--poll=umount', '--pairs', '--output', 'ACTION,TARGET']]);
   });
 
-  it('takes nothing from entries changing in the root', async () => {
-    const told = sinon.stub();
-    unmountWatch.setOnUnmount(told);
-    await unmountWatch.watchVolume('fluxdb_App', ROOT);
-    ['backup', '.flux-op', 'lost+found', 'appdata', null].forEach((name) => watchers[0].listener('rename', name));
-    watchers[0].listener('change', '.stignore');
-    sinon.assert.notCalled(told);
-    expect(unmountWatch.watchedVolumes()).to.deep.equal(['fluxdb_App']);
+  it('tells of each volume unmounted, with or without a newline after each', () => {
+    says(unmount('/apps/fluxdb_App'));
+    says(`${unmount('/apps/fluxweb_App')}\n${unmount('/apps/fluxApp2')}\n`);
+    expect(callbacks.onUnmount.args).to.deep.equal([['fluxdb_App'], ['fluxweb_App'], ['fluxApp2']]);
   });
 
-  it('does not watch a directory that is not a mount root', async () => {
-    devices[ROOT] = 1;
-    expect(await unmountWatch.watchVolume('fluxdb_App', ROOT)).to.equal(false);
-    sinon.assert.notCalled(stubs.fs.watch);
+  it('tells once of a change that arrives in two pieces', () => {
+    const text = unmount('/apps/fluxdb_App');
+    says(text.slice(0, 25));
+    sinon.assert.notCalled(callbacks.onUnmount);
+    says(text.slice(25));
+    says(unmount('/other'));
+    sinon.assert.calledOnceWithExactly(callbacks.onUnmount, 'fluxdb_App');
   });
 
-  it('drops a watch set on a volume unmounted while it was being set', async () => {
-    let calls = 0;
-    stubs.fs.promises.stat.callsFake(async (dir) => {
-      if (dir === ROOT) { calls += 1; return { dev: calls === 1 ? 2 : 1 }; }
-      return { dev: 1 };
+  it('takes nothing from mounts that are not a volume\'s', () => {
+    ['/dat', '/apps', '/apps/fluxdb_App/appdata', '/elsewhere/fluxdb_App'].forEach((target) => says(unmount(target)));
+    sinon.assert.notCalled(callbacks.onUnmount);
+  });
+
+  it('is set again when its process ends, and tells its caller of the gap', () => {
+    latest().emit('spawn');
+    sinon.assert.notCalled(callbacks.onRestarted);
+    latest().emit('exit', null, 'SIGKILL');
+    clock.tick(999);
+    sinon.assert.calledOnce(spawn);
+    clock.tick(1);
+    sinon.assert.calledTwice(spawn);
+    sinon.assert.notCalled(callbacks.onRestarted);
+    latest().emit('spawn');
+    sinon.assert.calledOnce(callbacks.onRestarted);
+    says(unmount('/apps/fluxdb_App'));
+    sinon.assert.calledOnceWithExactly(callbacks.onUnmount, 'fluxdb_App');
+  });
+
+  it('is set again once for a process that both fails and ends', () => {
+    latest().emit('error', new Error('ENOENT'));
+    latest().emit('exit', 1, null);
+    clock.tick(60000);
+    sinon.assert.calledTwice(spawn);
+  });
+
+  it('is set again ever later, up to five minutes, until it has told of something', () => {
+    const delays = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300];
+    delays.forEach((seconds, k) => {
+      latest().emit('exit', 1, null);
+      clock.tick(seconds * 1000 - 1);
+      expect(spawn.callCount, `start ${k + 2}, before ${seconds} s`).to.equal(k + 1);
+      clock.tick(1);
+      expect(spawn.callCount, `start ${k + 2}, at ${seconds} s`).to.equal(k + 2);
     });
-    expect(await unmountWatch.watchVolume('fluxdb_App', ROOT)).to.equal(false);
-    sinon.assert.calledOnce(watchers[0].close);
-    expect(unmountWatch.watchedVolumes()).to.deep.equal([]);
+    says(unmount('/dat'));
+    latest().emit('exit', 1, null);
+    clock.tick(1000);
+    expect(spawn.callCount).to.equal(delays.length + 2);
   });
 
-  it('watches a volume once however often it is found mounted', async () => {
-    await unmountWatch.watchVolume('fluxdb_App', ROOT);
-    await unmountWatch.watchVolume('fluxdb_App', ROOT);
-    sinon.assert.calledOnce(stubs.fs.watch);
+  it('ends its process when stopped, and starts no other', () => {
+    const only = latest();
+    unmountWatch.stop();
+    sinon.assert.calledOnce(only.kill);
+    only.emit('exit', null, 'SIGTERM');
+    clock.tick(600000);
+    sinon.assert.calledOnce(spawn);
   });
 
-  it('watches it again once it is mounted after an unmount', async () => {
-    unmountWatch.setOnUnmount(sinon.stub());
-    await unmountWatch.watchVolume('fluxdb_App', ROOT);
-    watchers[0].listener('rename', 'fluxdb_App');
-    expect(await unmountWatch.watchVolume('fluxdb_App', ROOT)).to.equal(true);
-    sinon.assert.calledTwice(stubs.fs.watch);
-  });
-
-  it('stops watching a volume whose watch fails, so the next mount check sets it again', async () => {
-    await unmountWatch.watchVolume('fluxdb_App', ROOT);
-    watchers[0].emit('error', new Error('EMFILE'));
-    expect(unmountWatch.watchedVolumes()).to.deep.equal([]);
-    expect(await unmountWatch.watchVolume('fluxdb_App', ROOT)).to.equal(true);
-  });
-
-  it('answers false, and throws nothing, when the watch cannot be set', async () => {
-    stubs.fs.watch.throws(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }));
-    expect(await unmountWatch.watchVolume('fluxdb_App', ROOT)).to.equal(false);
-    expect(unmountWatch.watchedVolumes()).to.deep.equal([]);
+  it('starts no other when stopped while it waits to', () => {
+    latest().emit('exit', 1, null);
+    unmountWatch.stop();
+    clock.tick(600000);
+    sinon.assert.calledOnce(spawn);
   });
 });

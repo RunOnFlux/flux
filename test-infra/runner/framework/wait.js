@@ -521,7 +521,7 @@ export async function waitForReconcilerDesiredChanged(node, identifier, state, t
   );
 }
 
-// reason: 'reconnect' | 'hourly' | 'boot' | 'resync' (omit to match any)
+// reason: 'reconnect' | 'hourly' | 'boot' | 'resync' | 'unmountWatchRestarted' (omit to match any)
 export async function waitForReconcileSwept(node, reason, timeout = 60000, opts) {
   return node.waitForEvent(
     'reconciler:swept',
