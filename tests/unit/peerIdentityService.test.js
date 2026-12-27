@@ -423,6 +423,34 @@ describe('peerIdentityService', () => {
         .to.deep.equal({ socketAddress: ADDR.b, pubKey: pub.b, deviceId: 'DEVICE-B' });
     });
 
+    describe('from a peer this node holds an answer of', () => {
+      beforeEach(async () => {
+        peerAnswers((challenge) => signedAnswer('b', { challenge }));
+        await peerIdentityService.verifyPeer(ADDR.b);
+      });
+      const asksAgain = async () => {
+        axios.post.resetHistory();
+        await peerIdentityService.verifyPeer(ADDR.b);
+        return axios.post.callCount;
+      };
+
+      it('has the peer asked again when it names another device, as it has replaced its identity', async () => {
+        await askedWith(introductionFrom('b', { deviceId: 'DEVICE-B-NEW' }));
+        expect(await asksAgain()).to.equal(1);
+      });
+
+      [
+        ['the device held', () => introductionFrom('b')],
+        ['no device, as one whose syncthing has not answered it', () => introductionFrom('b', { deviceId: null })],
+        ['another device, without proving it is that peer', () => ({ ...introductionFrom('b'), deviceId: 'DEVICE-B-NEW' })],
+      ].forEach(([what, introduction]) => {
+        it(`leaves what is held when it names ${what}`, async () => {
+          await askedWith(introduction());
+          expect(await asksAgain()).to.equal(0);
+        });
+      });
+    });
+
     it('finds a partner under a bare address as the default port', async () => {
       await askedWith(introductionFrom('b'));
 
@@ -549,6 +577,33 @@ describe('peerIdentityService', () => {
         await peerIdentityService.verifyPeer(ADDR.b);
         sinon.assert.calledTwice(axios.post);
       });
+    });
+
+    it('asks again once this node has another device, which the ask tells the peer', async () => {
+      peerAnswers((challenge) => signedAnswer('b', { challenge }));
+      await peerIdentityService.verifyPeer(ADDR.b);
+
+      syncthingService.heldDeviceId.returns(null);
+      await peerIdentityService.verifyPeer(ADDR.b);
+      sinon.assert.calledOnce(axios.post);
+
+      syncthingService.heldDeviceId.returns('DEVICE-A-NEW');
+      syncthingService.getDeviceId.resolves('DEVICE-A-NEW');
+      await peerIdentityService.verifyPeer(ADDR.b);
+      await peerIdentityService.verifyPeer(ADDR.b);
+      sinon.assert.calledTwice(axios.post);
+      expect(axios.post.secondCall.args[1].introduction.deviceId).to.equal('DEVICE-A-NEW');
+    });
+
+    it('asks again when this node\'s device changed while it was asking', async () => {
+      const post = peerAnswers((challenge) => signedAnswer('b', { challenge }));
+      post.onFirstCall().callsFake(async (_url, body) => {
+        syncthingService.heldDeviceId.returns('DEVICE-A-NEW');
+        return { data: { status: 'success', data: signedAnswer('b', { challenge: body.challenge }) } };
+      });
+      await peerIdentityService.verifyPeer(ADDR.b);
+      await peerIdentityService.verifyPeer(ADDR.b);
+      sinon.assert.calledTwice(axios.post);
     });
 
     it('holds silence only briefly', async () => {

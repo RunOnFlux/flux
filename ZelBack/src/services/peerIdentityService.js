@@ -91,8 +91,9 @@ const IdentityVerdict = Object.freeze({
 
 const TIMEOUT_MS = config.fluxapps.peerIdentityTimeoutMs ?? 5 * 1000;
 
-// How long each verdict is reused. A verified identity changes only when the
-// address changes hands, so it is held longest. A misroute is rechecked soon,
+// How long each verdict is reused. Who a verified address is changes only when it
+// changes hands, and a peer whose syncthing device changes says so (acceptIntroduction),
+// so it is held longest. A misroute is rechecked soon,
 // because the fault is on this node's side and its operator is expected to fix
 // it. A peer too old to answer is not asked again every pass. Silence is held
 // only briefly: long enough that a pass reaching one dead peer from several
@@ -163,8 +164,9 @@ function monotonicMs() {
 }
 
 /**
- * address -> { result, at }. One entry per dialled address, whatever asked.
- * @type {Map<string, {result: object, at: number}>}
+ * address -> { result, at, askedAs }. One entry per dialled address, whatever asked.
+ * `askedAs` is this node's own syncthing device at the time, which the ask told the peer.
+ * @type {Map<string, {result: object, at: number, askedAs: string|null}>}
  */
 const verdicts = new Map();
 
@@ -262,6 +264,11 @@ async function acceptIntroduction(introduction) {
     identity: { socketAddress: introducer, ...signerOf(introduction), deviceId: introduction.deviceId || null },
     at: monotonicMs(),
   });
+  // A peer calling in with another device than the one held for it has replaced its syncthing
+  // identity since: it is asked again at the next need.
+  const held = verdicts.get(introducer)?.result;
+  if (introduction.deviceId && held?.verdict === IdentityVerdict.VERIFIED
+    && held.identity.deviceId !== introduction.deviceId) verdicts.delete(introducer);
   fluxEventBus.count('peerIdentity:introduced', introducer, 'accepted');
   return true;
 }
@@ -509,10 +516,11 @@ async function askIdentity(dialled) {
  *
  * @param {string} dialled Normalised socket address.
  * @param {object} result A verdict result.
+ * @param {string|null} askedAs This node's own device when it asked.
  * @returns {void}
  */
-function recordVerdict(dialled, result) {
-  verdicts.set(dialled, { result, at: monotonicMs() });
+function recordVerdict(dialled, result, askedAs) {
+  verdicts.set(dialled, { result, at: monotonicMs(), askedAs });
   fluxEventBus.count('peerIdentity:verdict', dialled, result.verdict);
   if (result.verdict === IdentityVerdict.MISROUTED) {
     log.warn(`peerIdentity - a call to ${dialled} was answered by ${result.answeredAs}; `
@@ -527,6 +535,7 @@ function recordVerdict(dialled, result) {
  * @returns {Promise<object>} A verdict result.
  */
 async function askAndRecord(dialled) {
+  const askedAs = syncthingService.heldDeviceId();
   let result;
   try {
     result = await askIdentity(dialled);
@@ -534,8 +543,23 @@ async function askAndRecord(dialled) {
     result = { verdict: IdentityVerdict.UNVERIFIABLE, reason: error.message };
   }
   // A node starting or out of service says so on every call.
-  if (TTL_MS[result.verdict] !== undefined) recordVerdict(dialled, result);
+  if (TTL_MS[result.verdict] !== undefined) recordVerdict(dialled, result, askedAs);
   return result;
+}
+
+/**
+ * The verdict held for an address, while it may be reused: not past its time, and only while
+ * this node has the syncthing device it had when it asked. The ask is what tells the peer that
+ * device, so a new one is told to every peer at the next need of it. A device not known at
+ * this moment is no new one.
+ * @param {string} dialled Normalised socket address.
+ * @returns {object|null} A verdict result.
+ */
+function heldVerdict(dialled) {
+  const held = verdicts.get(dialled);
+  if (!held || monotonicMs() - held.at >= TTL_MS[held.result.verdict]) return null;
+  const ownDevice = syncthingService.heldDeviceId();
+  return !ownDevice || ownDevice === held.askedAs ? held.result : null;
 }
 
 /**
@@ -550,8 +574,8 @@ async function verifyPeer(socketAddress, options = {}) {
   if (!dialled) return { verdict: IdentityVerdict.UNVERIFIABLE, reason: 'no address' };
 
   if (!options.fresh) {
-    const held = verdicts.get(dialled);
-    if (held && monotonicMs() - held.at < TTL_MS[held.result.verdict]) return held.result;
+    const held = heldVerdict(dialled);
+    if (held) return held;
     const pending = inFlight.get(dialled);
     if (pending) return pending;
   }
@@ -637,7 +661,7 @@ async function askSigned(socketAddress, path, purpose, body = {}, options = {}) 
     }));
     if (judged.verdict === IdentityVerdict.VERIFIED) return { verdict: IdentityVerdict.VERIFIED, answer };
     if (judged.verdict === IdentityVerdict.MISROUTED) {
-      recordVerdict(dialled, judged);
+      recordVerdict(dialled, judged, syncthingService.heldDeviceId());
       return judged;
     }
   }
