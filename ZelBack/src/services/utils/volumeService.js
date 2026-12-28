@@ -703,9 +703,12 @@ async function wouldShrink(appId, sizeGib) {
 
 const SHRINK_IMAGE_SUFFIX = '.shrink';
 
-// The docker app ids of the volumes that did not mount and whose filesystem was found clean: the
-// host refuses the mount, and the filesystem is not read through again at each attempt.
-const foundClean = new Set();
+// What the check of a volume that did not mount found, by docker app id: CLEAN, so the host refuses the
+// mount, or DAMAGED. Each attempt that follows tries the mount and not the check, which reads through
+// the whole filesystem and says the same until something changes it. A volume put right by hand
+// mounts at the next attempt. Forgotten once the volume is mounted, or repaired in full. A check that
+// did not finish found nothing, and is made again.
+const lastFound = new Map();
 
 /**
  * What a check of a volume's filesystem says.
@@ -737,7 +740,10 @@ const FEATURE_64BIT = 0x80;
 
 // Why a volume did not mount, by what becomes of its app (appLifecycle/unusableVolume). Every
 // other reason describes the node, or work of FluxOS's own, and may pass.
-// Not on this node, or on a disk that is lost or failing: there is nothing here to repair.
+// Not on this node, or on a disk that is lost or failing: there is nothing here to repair. An
+// absent disk is not waited for. systemd starts FluxOS once every disk in fstab is mounted, waits
+// for each itself, and starts no FluxOS when one does not come. One absent after that is taken as
+// gone.
 const VOLUME_LOST_REASONS = new Set([
   'volume_file_missing', 'volume_incomplete_install', 'volume_image_unrecognised', 'host_filesystem_absent', 'host_filesystem_readonly',
 ]);
@@ -1355,6 +1361,7 @@ async function repairVolumeHeld(appId, signal) {
     });
     return beyondRepair ? FilesystemCheck.DAMAGED : FilesystemCheck.FAILED;
   };
+  lastFound.delete(appId);
   const repair = await runE2fsck(FsckMode.FULL, image, signal);
   // The filesystem is not checked after a repair that did not finish: it reads as broken then,
   // whether or not it can be repaired.
@@ -1380,10 +1387,10 @@ async function repairVolumeHeld(appId, signal) {
  * @returns {Promise<string>} One of FilesystemCheck.
  */
 async function checkUnmountedVolume(appId, image, turn) {
-  if (foundClean.has(appId)) return FilesystemCheck.CLEAN;
+  if (lastFound.has(appId)) return lastFound.get(appId);
   turn.markBusy('volume_checking');
   const found = await checkFilesystem(image, turn.signal);
-  if (found === FilesystemCheck.CLEAN) foundClean.add(appId);
+  if (found === FilesystemCheck.CLEAN || found === FilesystemCheck.DAMAGED) lastFound.set(appId, found);
   if (found === FilesystemCheck.REPAIRED) {
     log.warn(`ensureAppVolumeMounted - the filesystem of ${appId} was damaged, and is repaired`);
     fluxEventBus.publish('volume:repaired', { identifier: appId, full: false });
@@ -1550,8 +1557,7 @@ async function getVolumeFilePath(appId) {
     };
   }
 
-  // A search cannot rule an image out of a filesystem that is not mounted: the
-  // disk this node put it on may not be up yet.
+  // A search cannot rule an image out of a filesystem that is not mounted.
   if (!blocked && recorded?.hostFilesystem && mounted && !mounted.some((mount) => filesystemIdentity(mount) === recorded.hostFilesystem)) {
     blocked = 'host_filesystem_absent';
     log.warn(`getVolumeFilePath - ${appId}'s image was on filesystem ${recorded.hostFilesystem}, which is not mounted, so the image is not ruled out`);
@@ -1703,6 +1709,7 @@ async function mountVolumeHeld(appId, turn) {
   });
 
   if (await isPathMounted(mountPoint)) {
+    lastFound.delete(appId);
     // The stamp is checked when THIS node mounts the volume, below. One already
     // mounted is trusted as it is: a mismatch found here could not be acted on -
     // unmounting a running app's volume destroys its live data - and re-reading
@@ -1942,7 +1949,7 @@ async function mountVolumeHeld(appId, turn) {
   }
 
   log.info(`ensureAppVolumeMounted - mounted ${volumeFile} at ${mountPoint}`);
-  foundClean.delete(appId);
+  lastFound.delete(appId);
   await useDirectIo(mountPoint);
   // An image found by the search is recorded now that it is known to mount, so
   // the search runs once for it and the lookup answers ever after.

@@ -2328,6 +2328,52 @@ describe('volumeService tests', () => {
         expect(ran('e2fsck')).to.have.length(2);
       });
 
+      describe('found damaged, and left alone', () => {
+        const pass = () => volumeService.ensureAppVolumeMounted('app1');
+
+        beforeEach(async () => {
+          checks = [exits(4)];
+          expect((await pass()).reason).to.equal('volume_damaged');
+        });
+
+        it('is tried again without being checked again', async () => {
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+          expect(ran('e2fsck')).to.have.length(1);
+          expect(ran('mount')).to.have.length(3);
+        });
+
+        it('mounts once it was put right by hand, and is checked when it is damaged again', async () => {
+          mounts = [exits(0)];
+          expect(await pass()).to.include({ mounted: true });
+          mounts = [exits(32)];
+          await pass();
+          expect(ran('e2fsck')).to.have.length(2);
+        });
+
+        it('is checked when it does not mount after something else had it mounted', async () => {
+          dispatchRunCommand({ ...behaviours, mountpoint: async () => exits(0) });
+          expect(await pass()).to.include({ mounted: true, alreadyMounted: true });
+          dispatchRunCommand(behaviours);
+          await pass();
+          expect(ran('e2fsck')).to.have.length(2);
+        });
+
+        it('is checked when it does not mount after a full repair', async () => {
+          checks = [exits(1), exits(0), exits(4)];
+          expect(await volumeService.repairVolume('app1')).to.equal('repaired');
+          await pass();
+          expect(ran('e2fsck').map(([, mode]) => mode)).to.deep.equal(['-p', '-y', '-n', '-p']);
+        });
+      });
+
+      it('is checked again when its check did not finish', async () => {
+        checks = [exits(8), exits(4)];
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.equal('volume_check_unfinished');
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.equal('volume_damaged');
+        expect(ran('e2fsck')).to.have.length(2);
+      });
+
       it('is repaired or given up as a damaged one when its check does not finish', async () => {
         for (const failed of [exits(8), exits(32), exits(127), { error: Object.assign(new Error('timed out'), { killed: true }), stdout: '' }]) {
           checks = [failed];

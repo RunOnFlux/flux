@@ -117,9 +117,8 @@ const MANAGED_RETRY_MS = 5000;
 // permanent fault from becoming a five-second log loop forever.
 const UNHANDLED_FAILURE_RETRIES = 3;
 
-// an unmountable volume usually means its host filesystem is still coming up
-// (e.g. the encrypted data partition after a reboot) - retry on a pace that
-// won't spam, and keep deferring until it mounts
+// How often a volume that did not mount is tried again, when its app is neither repaired nor given
+// up for it: what stands in the way is the node's own trouble, or FluxOS's own work, and may pass.
 const VOLUME_MOUNT_RETRY_MS = 30 * 1000;
 
 // identifiers whose missing backing image was already recorded as a tampering
