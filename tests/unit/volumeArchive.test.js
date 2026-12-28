@@ -114,12 +114,10 @@ describe('volumeArchive tests', () => {
     expect(ran()[2]).to.deep.equal(['find', '/work/appdata', '-mindepth', '1', '-delete']);
   });
 
-  it('clearBackupFolder empties one backup folder, making it when it is not there', async () => {
+  it('clearBackupFolder empties one backup folder, and makes none', async () => {
     await volumeArchive.clearBackupFolder(MOUNT, 'remote');
 
-    const [, , argv] = ran();
-    expect(argv[2]).to.equal('mkdir -p "$1" && find "$1" -mindepth 1 -delete');
-    expect(argv.slice(3)).to.deep.equal(['clear', '/work/backup/remote']);
+    expect(ran()[2]).to.deep.equal(['find', '/work/backup/remote', '-mindepth', '1', '-delete']);
   });
 
   it('unpack keeps the owners the archive records as numbers', async () => {
@@ -128,13 +126,12 @@ describe('volumeArchive tests', () => {
     expect(ran()[2]).to.deep.equal(['tar', '--numeric-owner', '-xzf', '/work/backup/upload/backup_web.tar.gz', '-C', '/work/appdata']);
   });
 
-  it('pack removes the archive an earlier backup left, then gives the new one its name only once it is complete', async () => {
+  it('pack removes the archive an earlier backup left, then gives the new one its name only once it is complete, and makes no folder', async () => {
     await volumeArchive.pack(MOUNT, 'Web');
 
     const [, , argv] = ran();
     expect(argv.slice(0, 2)).to.deep.equal(['sh', '-c']);
     expect(argv[2].split('\n')).to.deep.equal([
-      'mkdir -p "$(dirname "$1")" || exit $?',
       'rm -f "$1" "$1.partial" || exit $?',
       'tar --numeric-owner -czf "$1.partial" -C "$2" . || { status=$?; rm -f "$1.partial"; exit $status; }',
       'mv -f "$1.partial" "$1"',

@@ -2554,6 +2554,9 @@ async function appendBackupTask(req, res) {
           if (mountError || !mounts.length) {
             throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
           }
+          // the node's folders are there, made by the node, before the archive is written into one
+          // eslint-disable-next-line no-await-in-loop
+          await volumeTopLevel.settleTopLevel(mounts[0].mount);
           // eslint-disable-next-line no-await-in-loop
           await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
           // eslint-disable-next-line no-await-in-loop
@@ -2810,6 +2813,9 @@ async function appendRestoreTask(req, res) {
         if (!target.url) {
           throw new Error(`Refused: no url given for ${target.name}`);
         }
+        // the node's folders are there, made by the node, before the download is written into one
+        // eslint-disable-next-line no-await-in-loop
+        await volumeTopLevel.settleTopLevel(target.mount);
         // eslint-disable-next-line no-await-in-loop
         await requirePlainDirectories(target.mount, ['appdata', 'backup', 'backup/remote']);
         // eslint-disable-next-line no-await-in-loop

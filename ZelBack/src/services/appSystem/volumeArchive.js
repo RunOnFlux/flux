@@ -99,13 +99,14 @@ async function clear(mount, { signal } = {}) {
 
 /**
  * Removes everything one of the volume's backup folders holds, and leaves the folder.
+ * The folder is there already: this makes none.
  * @param {string} mount
  * @param {string} type The backup folder: local, remote or upload.
  * @param {{signal?: AbortSignal}} [options]
  * @returns {Promise<void>}
  */
 async function clearBackupFolder(mount, type, { signal } = {}) {
-  await onVolume(mount, ['sh', '-c', 'mkdir -p "$1" && find "$1" -mindepth 1 -delete', 'clear', `${WORK_ROOT}/backup/${type}`], signal);
+  await onVolume(mount, ['find', `${WORK_ROOT}/backup/${type}`, '-mindepth', '1', '-delete'], signal);
 }
 
 /**
@@ -124,7 +125,8 @@ async function unpack(mount, type, component, { signal } = {}) {
  * Packs appdata into the component's local archive. The one a previous backup left
  * goes first, so a backup needs room for one archive beside the data. The new one
  * takes its name only once it is complete: a run that stops part way leaves no
- * archive that looks whole.
+ * archive that looks whole. The folder the archive goes in is there already:
+ * this makes none.
  * @param {string} mount
  * @param {string} component
  * @param {{signal?: AbortSignal}} [options]
@@ -132,7 +134,6 @@ async function unpack(mount, type, component, { signal } = {}) {
  */
 async function pack(mount, component, { signal } = {}) {
   const script = [
-    'mkdir -p "$(dirname "$1")" || exit $?',
     'rm -f "$1" "$1.partial" || exit $?',
     'tar --numeric-owner -czf "$1.partial" -C "$2" . || { status=$?; rm -f "$1.partial"; exit $status; }',
     'mv -f "$1.partial" "$1"',

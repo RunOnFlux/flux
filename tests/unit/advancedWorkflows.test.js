@@ -14,6 +14,7 @@ const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const volumeArchive = require('../../ZelBack/src/services/appSystem/volumeArchive');
 const volumeExecutor = require('../../ZelBack/src/services/appSystem/volumeExecutor');
+const volumeTopLevel = require('../../ZelBack/src/services/appSystem/volumeTopLevel');
 const imageUpdateService = require('../../ZelBack/src/services/imageUpdateService');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
@@ -5748,6 +5749,7 @@ describe('advancedWorkflows tests', () => {
       releaseVolume = sinon.stub();
       sinon.stub(volumeExecutor, 'reserveVolume').returns(releaseVolume);
       sinon.stub(volumeArchive, 'pack').resolves();
+      sinon.stub(volumeTopLevel, 'settleTopLevel').resolves();
       sinon.stub(IOUtils, 'getVolumeInfo').resolves({ error: null, mounts: [{ mount: '/mnt/appdata/flux-apps/fluxpalworld_x' }] });
       sinon.stub(log, 'info');
       sinon.stub(log, 'warn');
@@ -6097,6 +6099,13 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.calledOnce(volumeArchive.pack);
       });
 
+      it('has the node make its folders in the volume before the archive is written', async () => {
+        await advancedWorkflows.appendBackupTask(backupReq(), makeRes());
+
+        sinon.assert.calledWith(volumeTopLevel.settleTopLevel, tmp);
+        sinon.assert.callOrder(volumeTopLevel.settleTopLevel, volumeArchive.pack);
+      });
+
       it('refuses when backup/local is a link', async () => {
         nodeFs.mkdirSync(nodePath.join(tmp, 'backup'));
         nodeFs.symlinkSync(nodePath.join(tmp, 'elsewhere'), nodePath.join(tmp, 'backup', 'local'));
@@ -6328,6 +6337,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(volumeExecutor, 'reserveVolume').returns(releaseVolume);
       sinon.stub(volumeArchive, 'clear').resolves();
       sinon.stub(volumeArchive, 'clearBackupFolder').resolves();
+      sinon.stub(volumeTopLevel, 'settleTopLevel').resolves();
       sinon.stub(IOUtils, 'downloadFileFromUrl').resolves(true);
       sinon.stub(IOUtils, 'getRemoteFileSize').resolves(4096);
       sinon.stub(IOUtils, 'getFileSize').resolves(4096);
@@ -7078,6 +7088,13 @@ describe('advancedWorkflows tests', () => {
 
         sinon.assert.calledWithExactly(IOUtils.removeFile, `${mount}/backup/remote/backup_palworld.tar.gz`);
         sinon.assert.callOrder(volumeArchive.unpack, appReconciler.releaseHold, IOUtils.removeFile);
+      });
+
+      it('has the node make its folders in the volume before the download\'s folder is emptied', async () => {
+        await advancedWorkflows.appendRestoreTask(restoreReq(), makeRes());
+
+        sinon.assert.calledWith(volumeTopLevel.settleTopLevel, mount);
+        sinon.assert.callOrder(volumeTopLevel.settleTopLevel, volumeArchive.clearBackupFolder, IOUtils.downloadFileFromUrl);
       });
 
       it('lifts its hold on the components it stopped when the app\'s spec cannot be read at the end', async () => {

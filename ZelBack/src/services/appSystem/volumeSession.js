@@ -13,10 +13,36 @@ const {
   STAGING_ROOT, FILE_MOUNTS_FOLDER, stagingRelative, isReservedName, isSyncedRootName,
 } = require('./volumeReservedNames');
 const fileMounts = require('./fileMounts');
+const volumeTopLevel = require('./volumeTopLevel');
 const { heldLines } = require('./syncthingIgnorePolicy');
 const { measureTree, BLOCK_UNIT } = require('../utils/treeSize');
 const { Privilege, authOf } = require('../utils/privileges');
 const log = require('../../lib/log');
+
+// The node's folders below the top folder, relative to the mount.
+const NODE_FOLDERS_BELOW_TOP = volumeTopLevel.NODE_FOLDERS.filter((name) => path.dirname(name) !== '.');
+
+/**
+ * The node's folder below the top folder that a path is, if it is one.
+ * @param {string} realMount Where the mount really is.
+ * @param {string} landsAt Where the path lands.
+ * @returns {string|undefined} The folder's name relative to the mount.
+ */
+function nodeFolderAt(realMount, landsAt) {
+  return NODE_FOLDERS_BELOW_TOP.find((name) => landsAt === path.join(realMount, name));
+}
+
+/**
+ * The refusal of a change to one of the node's folders in a volume.
+ * @param {string} name The folder, relative to the mount.
+ * @returns {Error}
+ */
+function nodeFolderIsFixed(name) {
+  const error = new Error(`${name} is the node's own folder, and only the node makes or removes it. Work inside it.`);
+  error.name = 'NodeFolderFixed';
+  error.code = 409;
+  return error;
+}
 
 /**
  * The refusal of a change to the entries of a volume's top folder.
@@ -494,8 +520,11 @@ class VolumeSession {
    * target is followed to the end: a folder already at the top is written INTO,
    * which is allowed; anything else there would have to be made or replaced.
    *
+   * The node's folders below the top (volumeTopLevel.NODE_FOLDERS) are held the
+   * same way: one that is there is written INTO, and nothing else is put at its name.
+   *
    * @param {...VolumePath} targets - every path the operation creates, writes into or replaces
-   * @throws {Error} When a target is the top folder, or an entry of it that is not a folder there.
+   * @throws {Error} When a target is the top folder, or an entry of it or the name of one of the node's folders that is not a folder there.
    */
   async refuseTopLevelWrite(...targets) {
     const realMount = await realLandingPath(this.#mount, this.#mount);
@@ -505,10 +534,11 @@ class VolumeSession {
       // eslint-disable-next-line no-await-in-loop
       const landsAt = await realLandingPath(target.hostPath, this.#mount);
       if (!landsAt || landsAt === realMount) throw topLevelIsFixed();
-      if (path.dirname(landsAt) === realMount) {
+      const nodeFolder = nodeFolderAt(realMount, landsAt);
+      if (path.dirname(landsAt) === realMount || nodeFolder) {
         // eslint-disable-next-line no-await-in-loop
         const isFolder = await fs.stat(landsAt).then((stats) => stats.isDirectory(), () => false);
-        if (!isFolder) throw topLevelIsFixed();
+        if (!isFolder) throw nodeFolder ? nodeFolderIsFixed(nodeFolder) : topLevelIsFixed();
       }
     }
   }
@@ -538,8 +568,12 @@ class VolumeSession {
    * refuseTopLevelWrite for entries an operation takes away - a remove's
    * target, a rename's or a move's source - judged by where the ENTRY is.
    *
+   * One of the node's folders below the top stays as well. Anything else at such
+   * a name is the owner's to remove: a volume can hold a link or a file there
+   * from before the node made the folder.
+   *
    * @param {...VolumePath} entries
-   * @throws {Error} When an entry is one of the top folder's, or a file mount's file in the file-mounts folder.
+   * @throws {Error} When an entry is one of the top folder's, a file mount's file in the file-mounts folder, or one of the node's folders.
    */
   async refuseTopLevelRemoval(...entries) {
     const realMount = await realLandingPath(this.#mount, this.#mount);
@@ -552,6 +586,10 @@ class VolumeSession {
       // A file mount's file stays where its mount is, as the entries of the top folder do.
       // eslint-disable-next-line no-await-in-loop
       if (parent === path.join(realMount, FILE_MOUNTS_FOLDER) && await fileMounts.isMountFile(realMount, path.basename(entry.hostPath))) throw topLevelIsFixed();
+      const landsAt = path.join(parent, path.basename(entry.hostPath));
+      const nodeFolder = nodeFolderAt(realMount, landsAt);
+      // eslint-disable-next-line no-await-in-loop
+      if (nodeFolder && await fs.lstat(landsAt).then((stats) => stats.isDirectory(), () => false)) throw nodeFolderIsFixed(nodeFolder);
     }
   }
 

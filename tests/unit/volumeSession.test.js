@@ -611,16 +611,18 @@ describe('volumeSession tests', () => {
       if (tmpRoot) await realFs.rm(tmpRoot, { recursive: true, force: true });
     });
 
-    const refusedBy = (check) => async (relative) => {
+    const refusedBy = (check, name = 'TopLevelFixed') => async (relative) => {
       const target = await vol.resolve(relative, { allowRoot: true });
       return vol[check](target).then(() => false, (error) => {
         expect(error.code).to.equal(409);
-        expect(error.name).to.equal('TopLevelFixed');
+        expect(error.name).to.equal(name);
         return true;
       });
     };
     const writeRefused = refusedBy('refuseTopLevelWrite');
     const removalRefused = refusedBy('refuseTopLevelRemoval');
+    const nodeFolderWriteRefused = refusedBy('refuseTopLevelWrite', 'NodeFolderFixed');
+    const nodeFolderRemovalRefused = refusedBy('refuseTopLevelRemoval', 'NodeFolderFixed');
 
     describe('a file mount', () => {
       beforeEach(async () => {
@@ -739,6 +741,52 @@ describe('volumeSession tests', () => {
       expect(await removalRefused('appdata')).to.equal(true);
       expect(await removalRefused('backup')).to.equal(true);
       expect(await removalRefused('note.txt')).to.equal(true);
+    });
+
+    describe('the node\'s folders below it', () => {
+      beforeEach(async () => {
+        await realFs.mkdir(nodePath.join(mount, 'backup', 'remote'));
+      });
+
+      it('cannot be taken away, and what they hold can', async () => {
+        await realFs.writeFile(nodePath.join(mount, 'backup', 'local', 'backup_comp.tar.gz'), 'x');
+        await realFs.mkdir(nodePath.join(mount, 'backup', 'upload'));
+
+        expect(await nodeFolderRemovalRefused('backup/local')).to.equal(true);
+        expect(await nodeFolderRemovalRefused('backup/remote')).to.equal(true);
+        expect(await nodeFolderRemovalRefused('backup/local/backup_comp.tar.gz')).to.equal(false);
+        // a folder of the owner's beside them
+        expect(await nodeFolderRemovalRefused('backup/upload')).to.equal(false);
+      });
+
+      it('are written into, and nothing is put at their names', async () => {
+        expect(await nodeFolderWriteRefused('backup/local')).to.equal(false);
+        expect(await nodeFolderWriteRefused('backup/local/backup_comp.tar.gz')).to.equal(false);
+
+        await realFs.rmdir(nodePath.join(mount, 'backup', 'remote'));
+        expect(await nodeFolderWriteRefused('backup/remote')).to.equal(true);
+        // below a name the node has not filled yet, as an upload's folders are made
+        expect(await nodeFolderWriteRefused('backup/remote/new.tar.gz')).to.equal(false);
+      });
+
+      it('leave a link or a file at one of their names the owner\'s to remove, and to nothing else', async () => {
+        await realFs.rmdir(nodePath.join(mount, 'backup', 'remote'));
+        await realFs.rmdir(nodePath.join(mount, 'backup', 'local'));
+        await realFs.symlink('../appdata', nodePath.join(mount, 'backup', 'remote'));
+        await realFs.writeFile(nodePath.join(mount, 'backup', 'local'), 'a file');
+
+        expect(await nodeFolderRemovalRefused('backup/remote')).to.equal(false);
+        expect(await nodeFolderRemovalRefused('backup/local')).to.equal(false);
+        expect(await nodeFolderWriteRefused('backup/local')).to.equal(true);
+      });
+
+      it('are judged by where the entry is, not how it is spelled', async () => {
+        await realFs.symlink('../backup', nodePath.join(mount, 'appdata', 'b'));
+
+        expect(await nodeFolderRemovalRefused('appdata/b/local')).to.equal(true);
+        // the link itself is an entry of appdata
+        expect(await nodeFolderRemovalRefused('appdata/b')).to.equal(false);
+      });
     });
 
     it('judges a removal by where the entry is, not how it is spelled or where it points', async () => {
