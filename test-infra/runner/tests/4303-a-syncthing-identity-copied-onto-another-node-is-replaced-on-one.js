@@ -76,6 +76,14 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     });
   }
 
+  // A node whose availability is checked while its syncthing is being replaced is out of service,
+  // and refuses its API's callers, until the next check.
+  async function waitInService(i) {
+    await waitFor(async () => (await client(i).getHealth())?.status === 'success', {
+      timeout: 300000, interval: 2000, label: `node ${i} is in service`,
+    });
+  }
+
   // The node's identity as one older than the record: FluxOS starts with none.
   async function forgetRecord(i) {
     await crashFluxos(client(i).container, { hold: true });
@@ -135,6 +143,7 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     const appName = `e2eclone${Date.now()}`;
     await pushImage(appName, 'v1');
     const app = await buildSeedableSyncthingApp({ name: appName, mode: 'g' });
+    await Promise.all(HOLDERS.map(waitInService));
     await installOnNodes(env, app, HOLDERS);
 
     await Promise.all([
