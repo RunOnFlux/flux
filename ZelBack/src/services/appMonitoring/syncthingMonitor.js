@@ -156,7 +156,15 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
 
   const verifyOne = async (appId, appName) => {
     const appFolder = `${appsFolder}${appId}`;
-    const mountSafety = await verifyAppFolderMountWithRepair(appId, appFolder, sendingFolderIds.has(appId));
+    let mountSafety;
+    try {
+      mountSafety = await verifyAppFolderMountWithRepair(appId, appFolder, sendingFolderIds.has(appId));
+    } catch (error) {
+      // No verdict for this component: its check stays owed or flagged, and every other component gets its own.
+      log.error(`checkAppFolderMounts - ${appId} mount check failed: ${error.message}`);
+      fluxEventBus.count('syncthing:folderPass', appId, 'mountCheckFailed');
+      return;
+    }
     if (mountSafety.deferred) {
       fluxEventBus.count('syncthing:folderPass', appId, 'mountDeferred');
       return;

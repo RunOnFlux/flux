@@ -1788,6 +1788,25 @@ describe('syncthingMonitor tests', () => {
       expect(mountCheckOwed.owedIds()).to.deep.equal([]);
     });
 
+    it('gives a component whose check fails no verdict, and every other component its own', async () => {
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp').rejects(new Error('syncthing did not answer'));
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(verified(), 'asked of both on the first pass').to.deep.equal(['heldapp', 'otherapp']);
+      expect(mountCheckOwed.owedIds(), 'still owed its check').to.deep.equal(['heldapp']);
+      expect(decided(), 'the folders the pass went on to decide').to.deep.equal(['otherapp']);
+      expect(mockState.syncthingAppsFirstRun, 'the first pass ended').to.equal(false);
+
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp').resolves({ isSafe: true, isMounted: true, fileCount: 1 });
+      forgetCalls();
+      await clock.tickAsync(30000);
+
+      expect(verified(), 'asked again on the next pass').to.deep.equal(['heldapp']);
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
     it('demotes on a later pass a sending folder found unsafe once its app is released', async () => {
       const rebuild = operationRegistry.acquire('heldapp', 'rebuild', 'test');
       syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp')
