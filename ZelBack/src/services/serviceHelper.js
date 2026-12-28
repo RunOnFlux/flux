@@ -529,40 +529,27 @@ function terminateAsRoot(pid) {
 }
 
 /**
- * Runs a command whose output is consumed as it arrives, rather than collected
- * and returned.
+ * Runs a command that may print any amount and take any time: its output is read and
+ * dropped as it arrives, and it has no time limit. A limit on either stops the largest
+ * inputs first, for work whose size follows its data.
  *
- * Two things follow from streaming, and both are the point. The output is never
- * held whole, so a listing of any length costs the same and there is no buffer
- * ceiling to breach. And every chunk that arrives is evidence the command is
- * still working, which is what makes `idleTimeout` mean "stopped doing
- * anything" rather than "taking a while" - the distinction that matters for
- * work whose duration is set by how much data it was given. A total timeout can
- * only kill the largest inputs, which are the ones the caller most needs to
- * succeed.
- *
- * Root is the only reason these run as a child process at all: app data is
- * written by containers as root and this process is not root. That needs sudo,
- * not a shell - so the command is argv throughout and a path is never parsed as
- * syntax.
+ * argv throughout, no shell: a path is never parsed as syntax.
  *
  * `signal` stops the command and settles the call at once, with the signal's
  * reason as the error. The command's end is not waited for: one waiting on a disk
  * that does not answer ends only when the disk does, whatever it is sent.
  *
  * @param {string} userCmd - Command to run
- * @param {object} options - runAsRoot, params, onLine, idleTimeout, signal, logError
- * @returns {Promise<{error: Error|null, stderr: string, idleKilled: boolean, code: number|null}>}
+ * @param {object} options - runAsRoot, params, signal, logError
+ * @returns {Promise<{error: Error|null, stderr: string, code: number|null}>}
  *   `code` is the command's exit status, null when it left none or was not waited for.
  */
 async function runStreamingCommand(userCmd, options = {}) {
   const {
-    runAsRoot = false, params = [], onLine = null, idleTimeout = 0, signal = null, logError,
+    runAsRoot = false, params = [], signal = null, logError,
   } = options;
 
-  const res = {
-    error: null, stderr: '', idleKilled: false, code: null,
-  };
+  const res = { error: null, stderr: '', code: null };
 
   if (signal?.aborted) {
     res.error = signal.reason;
@@ -600,106 +587,43 @@ async function runStreamingCommand(userCmd, options = {}) {
       return;
     }
 
-    let idleTimer = null;
-    let idleKilled = false;
     let settled = false;
-    let remainder = '';
     // Enough of stderr to explain a failure, and no more: a command that fails
     // on every entry must not be able to grow this without limit.
     const STDERR_CAP = 8192;
 
-    const killChild = () => {
-      if (runAsRoot) {
-        terminateAsRoot(child.pid);
-      } else {
-        child.kill();
-      }
-    };
-
     const stop = () => {
-      killChild();
+      if (runAsRoot) terminateAsRoot(child.pid);
+      else child.kill();
       // eslint-disable-next-line no-use-before-define
       finish(signal.reason);
-    };
-
-    const bump = () => {
-      if (!idleTimeout || idleKilled) return;
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        idleKilled = true;
-        killChild();
-      }, idleTimeout);
     };
 
     const finish = (error) => {
       if (settled) return;
       settled = true;
-      if (idleTimer) clearTimeout(idleTimer);
       signal?.removeEventListener('abort', stop);
-      // Two facts can be true at once - the idle timer fired AND something else
-      // failed - and they must not compete for one slot: a real error (a
-      // consumer throw, a spawn failure) always wins the error field, with the
-      // idle kill carried separately on res.idleKilled. The idle message is the
-      // error only when the kill is the sole cause (close() passes no error for
-      // the exit the kill itself provoked).
-      if (idleKilled) res.idleKilled = true;
-      if (error) {
-        res.error = error;
-      } else if (idleKilled) {
-        res.error = new Error(`command produced no output for ${idleTimeout}ms and was stopped`);
-      }
-      if (res.error && logError !== false) log.error(res.error);
+      res.error = error;
+      if (error && logError !== false) log.error(error);
       resolve(res);
     };
 
-    child.on('error', (err) => finish(err));
+    child.on('error', finish);
     // One short of files is given no output to read.
     if (!child.stdout || !child.stderr) return;
 
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      if (settled) return;
-      bump();
-      if (!onLine) return;
-      remainder += chunk;
-      const lines = remainder.split('\n');
-      remainder = lines.pop();
-      try {
-        lines.forEach((line) => { if (line) onLine(line); });
-      } catch (err) {
-        // A consumer that cannot take the output ends the run: swallowed, the
-        // caller would read success off output nothing consumed; unhandled,
-        // the promise never settles and the operation hangs on it.
-        killChild();
-        finish(err);
-      }
-    });
-
+    child.stdout.resume();
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
-      if (settled) return;
-      bump();
-      if (res.stderr.length < STDERR_CAP) res.stderr += chunk;
+      if (!settled && res.stderr.length < STDERR_CAP) res.stderr += chunk;
     });
 
     signal?.addEventListener('abort', stop, { once: true });
 
     child.on('close', (code) => {
       if (!settled) res.code = code;
-      if (remainder && onLine && !idleKilled && !settled) {
-        try {
-          onLine(remainder);
-        } catch (err) {
-          finish(err);
-          return;
-        }
-      }
-      // After an idle kill the non-zero exit is the kill's own consequence, not
-      // a second fact - the idle cause is the truthful report, so no error here.
-      finish(code === 0 || idleKilled ? null : new Error(`command exited with code ${code}`));
+      finish(code === 0 ? null : new Error(`command exited with code ${code}`));
     });
-
-    bump();
   });
 }
 
