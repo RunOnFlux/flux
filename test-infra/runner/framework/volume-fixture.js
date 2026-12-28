@@ -324,9 +324,11 @@ export async function seedManyFiles(container, folderId, count) {
 const repairOn = (target) => `[e]2fsck -f -y ${target}`;
 
 /**
- * Freezes the full repair of a component's volume as soon as it runs, and leaves it frozen: like
+ * Freezes the full repair of a component's volume once it is at work, and leaves it frozen: like
  * one waiting on a disk that does not answer, it does nothing and does not end when it is asked to.
- * Started before the repair is; resolves once one is frozen. The repair has to last long enough to
+ * Started before the repair is; resolves once one is frozen. At work is having written: e2fsck opens
+ * a device more than once as it starts, and has it to itself from the last of those on, before it
+ * writes anything. The repair has to last long enough to
  * be caught: FilesystemDamage.TALKATIVE.
  * @param {string} folderId The component's identifier, flux<component>_<app>.
  * @returns {Promise<string>} What the repair runs on: a loop device of the image, or the image itself.
@@ -336,7 +338,8 @@ export async function freezeRepair(container, folderId) {
   const target = await run(
     container,
     `end=$(( $(date +%s) + 240 )); while [ $(date +%s) -lt $end ]; do for t in ${image} $(losetup -j ${image} | cut -d: -f1); do `
-    + `pkill -STOP -x -f "${repairOn('$t')}" && echo "$t" && exit 0; done; sleep 0.05; done; exit 1`,
+    + `for p in $(pgrep -x -f "${repairOn('$t')}"); do w=$(sed -n "s/^wchar: //p" /proc/$p/io 2>/dev/null); `
+    + '[ "${w:-0}" -ge 4096 ] && kill -STOP $p && echo "$t" && exit 0; done; done; sleep 0.05; done; exit 1',
     `freeze the repair of ${folderId}`,
   );
   return target.trim();
