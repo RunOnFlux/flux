@@ -2328,6 +2328,68 @@ describe('volumeService tests', () => {
         expect(ran('e2fsck')).to.have.length(2);
       });
 
+      describe('for a caller that waits for no check', () => {
+        const pass = () => volumeService.ensureAppVolumeMounted('app1', { awaitCheck: false });
+        let finishCheck;
+        let ended;
+
+        beforeEach(() => {
+          finishCheck = null;
+          ended = Promise.withResolvers();
+          volumeService.setOnUnawaitedCheckEnded((appId, result) => ended.resolve({ appId, result }));
+          dispatchRunCommand({
+            ...behaviours,
+            e2fsck: () => new Promise((resolve) => { finishCheck = (code) => resolve(exits(code)); }),
+          });
+        });
+        afterEach(() => volumeService.setOnUnawaitedCheckEnded(() => {}));
+
+        it('is being checked, and mounts once the check has repaired it', async () => {
+          mounts = [exits(32), exits(0)];
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+          await until(() => finishCheck);
+          expect(ran('mount'), 'not mounted beside its check').to.have.length(1);
+
+          finishCheck(1);
+
+          const { appId, result } = await ended.promise;
+          expect(appId).to.equal('fluxapp1');
+          expect(result).to.include({ mounted: true });
+          expect(ran('mount')).to.have.length(2);
+        });
+
+        it('is told damaged once the check ends so', async () => {
+          await pass();
+          await until(() => finishCheck);
+
+          finishCheck(4);
+
+          expect((await ended.promise).result).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+        });
+
+        it('is being checked after a shrink cut short, too', async () => {
+          appsRuntimeStateStub.getShrinkingInPlace.resolves(true);
+          mounts = [exits(0)];
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+          await until(() => finishCheck);
+
+          finishCheck(0);
+
+          expect((await ended.promise).result).to.include({ mounted: true });
+        });
+
+        it('is answered with the mount itself when nothing has to be checked', async () => {
+          let told = false;
+          volumeService.setOnUnawaitedCheckEnded(() => { told = true; });
+          mounts = [exits(0)];
+
+          expect(await pass()).to.include({ mounted: true, alreadyMounted: false });
+          await new Promise((resolve) => { setImmediate(resolve); });
+
+          expect(told).to.equal(false);
+        });
+      });
+
       describe('found damaged, and left alone', () => {
         const pass = () => volumeService.ensureAppVolumeMounted('app1');
 

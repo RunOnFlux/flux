@@ -50,6 +50,7 @@ const { AppSyncOrchestrator } = require('./appMessaging/appSyncOrchestrator');
 const tempMessageHold = require('./appMessaging/tempMessageHold');
 const messageStore = require('./appMessaging/messageStore');
 const crontabAndMountsCleanup = require('./appLifecycle/crontabAndMountsCleanup');
+const checkedVolume = require('./appLifecycle/checkedVolume');
 const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
 const syncthingIgnorePolicy = require('./appSystem/syncthingIgnorePolicy');
 const networkRecovery = require('./appSystem/networkRecovery');
@@ -709,6 +710,8 @@ async function startFluxFunctions() {
     syncthingIgnorePolicy.setOnReplicationChanged((folderId) => appReconciler.enqueue(folderId));
     // an app the registry stops listing is removed here and its removal told to peers
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
+    // a volume whose check outlasted the caller that started it
+    volumeService.setOnUnawaitedCheckEnded(checkedVolume.settled);
     // a volume unmounted under a running node is reconciled as it goes, and every volume once
     // the watch has missed a while; before boot settles its own pass over them is still to come
     volumeUnmountWatch.start({

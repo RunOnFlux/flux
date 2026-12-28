@@ -17,6 +17,21 @@ describe('volumeTurn tests', () => {
     return work;
   }
 
+  it('says that its volume is busy once it is, and not before', async () => {
+    const work = holding(ID, null);
+    let told = null;
+    work.turn.busied.then((answer) => { told = answer; });
+    await tick();
+    expect(told).to.equal(null);
+
+    work.turn.markBusy('volume_checking');
+    await tick();
+
+    expect(told).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+    work.resolve();
+    await work.done;
+  });
+
   it('is held by one at a time, in the order asked for', async () => {
     const works = [1, 2, 3].map(() => holding(ID, 'volume_checking'));
     for (const [index, work] of works.entries()) {

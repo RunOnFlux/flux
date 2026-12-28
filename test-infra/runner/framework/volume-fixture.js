@@ -358,6 +358,33 @@ export async function endFrozenRepair(container, target) {
   await execInContainer(container, `pkill -KILL -x -f ${sq(repairOn(target))}`);
 }
 
+const CHECKS_HELD = '/run/flux-e2e-checks-held';
+
+/**
+ * Has every e2fsck started on a node from now on wait, before it reads anything, until
+ * releaseFilesystemChecks: a check of a volume that takes longer than the case can. It is then the
+ * node's own e2fsck, with the arguments it was given.
+ * @param {object} container node container
+ */
+export async function holdFilesystemChecks(container) {
+  const wrapper = `#!/bin/bash\nwhile [ -e ${CHECKS_HELD} ]; do sleep 0.2; done\nexec -a e2fsck "$0.real" "$@"\n`;
+  await run(
+    container,
+    `touch ${CHECKS_HELD}; tool=$(readlink -f "$(command -v e2fsck)"); [ -e "$tool.real" ] || { mv "$tool" "$tool.real" && printf ${sq(wrapper)} > "$tool" && chmod 755 "$tool"; }`,
+    'hold the node\'s filesystem checks',
+  );
+}
+
+/** @returns {Promise<boolean>} Whether a check holdFilesystemChecks holds is waiting on the node. */
+export async function filesystemCheckWaits(container) {
+  return (await execInContainer(container, `[ -e ${CHECKS_HELD} ] && pgrep -f "[b]in/e2fsck -f -p"`)).exitCode === 0;
+}
+
+/** Lets the checks holdFilesystemChecks holds go on, and those after them start at once. */
+export async function releaseFilesystemChecks(container) {
+  await run(container, `rm -f ${CHECKS_HELD}`, 'release the node\'s filesystem checks');
+}
+
 /**
  * Tries to mount a component's volume beside whatever has it, from the first copy of its
  * superblock, as its own is not written before a repair ends, and unmounts it again.

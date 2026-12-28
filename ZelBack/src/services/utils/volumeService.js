@@ -1679,6 +1679,10 @@ async function volumeOwed(appId) {
   });
 }
 
+// The volumes whose top folder this process has settled since each was mounted. Mounting one
+// takes it off: another image may be at the path.
+const topLevelsFixed = new Set();
+
 /**
  * Ensures an app component's data volume is loop-mounted at its app dir - the
  * level-based desired state FluxOS itself owns (a rw mount replays a dirty
@@ -1688,17 +1692,46 @@ async function volumeOwed(appId) {
  * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
  * While other work has the volume, the answer is that it does (volume_checking, volume_reshaping,
  * volume_removed_by_fluxos). While another caller mounts it, the answer is what comes of that.
+ * @param {object} options
+ * @param {boolean} options.awaitCheck As ensureAppVolumeMounted takes it.
  * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
  */
-async function mountAppVolume(identifier) {
+async function mountAppVolume(identifier, { awaitCheck }) {
   const appId = dockerService.getAppIdentifier(identifier);
   const held = volumeTurn.heldOn(appId);
   if (held) return held.answer;
-  return volumeTurn.hold(appId, null, async (turn) => {
+  const mounting = volumeTurn.hold(appId, null, async (turn) => {
     const result = await mountVolumeHeld(appId, turn);
+    if (result.mounted && !result.alreadyMounted) topLevelsFixed.delete(path.join(appsFolder, appId));
     turn.tell(result);
     return result;
   });
+  if (awaitCheck) return mounting;
+  // Taken in the step above, as nothing held it.
+  const turn = volumeTurn.heldOn(appId);
+  const first = await Promise.race([mounting, turn.busied]);
+  if (turn.busy) reportUnawaitedCheck(appId, mounting);
+  return first;
+}
+
+let onUnawaitedCheckEnded = () => {};
+
+/**
+ * @param {function(string, {mounted: boolean, imageMoved?: boolean, reason?: string}): (void|Promise<void>)} callback
+ *   Given the docker app id and what came of the mount, once a check no caller waited for has ended.
+ */
+function setOnUnawaitedCheckEnded(callback) {
+  onUnawaitedCheckEnded = callback;
+}
+
+async function reportUnawaitedCheck(appId, mounting) {
+  try {
+    const result = await mounting;
+    log.info(`ensureAppVolumeMounted - the check of ${appId} has ended: ${result.mounted ? 'mounted' : result.reason}`);
+    await onUnawaitedCheckEnded(appId, result);
+  } catch (error) {
+    log.error(`ensureAppVolumeMounted - what the check of ${appId} led to was not carried out: ${error.message}`);
+  }
 }
 
 async function mountVolumeHeld(appId, turn) {
@@ -1975,10 +2008,6 @@ async function mountVolumeHeld(appId, turn) {
   return { mounted: true, alreadyMounted: false, imageMoved };
 }
 
-// The mounted volumes whose top folder this process has settled. A volume this
-// process mounts is settled whatever this says: another image may be at the path.
-const topLevelsFixed = new Set();
-
 /**
  * Puts the top folder of a volume just mounted at an app's path as it is kept
  * between starts (volumeTopLevel). Every mount of a filesystem new to the path
@@ -2000,10 +2029,14 @@ async function settleMountedVolume(mountPoint) {
  * starts (volumeTopLevel): a volume whose top folder cannot be fixed is not one a
  * container may be given.
  * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
+ * @param {object} [options]
+ * @param {boolean} [options.awaitCheck] False for a caller with other volumes or apps to see to: a
+ *   mount that has to check the filesystem first answers volume_checking as the check starts. The
+ *   check goes on, and what comes of it is given to setOnUnawaitedCheckEnded's callback.
  * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
  */
-async function ensureAppVolumeMounted(identifier) {
-  const result = await mountAppVolume(identifier);
+async function ensureAppVolumeMounted(identifier, { awaitCheck = true } = {}) {
+  const result = await mountAppVolume(identifier, { awaitCheck });
   if (!result.mounted) return result;
   const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
   if (result.alreadyMounted && topLevelsFixed.has(mountPoint)) return result;
@@ -2292,6 +2325,7 @@ module.exports = {
   swapInShrinkCopy,
   removeShrinkCopy,
   removeShrinkLeftovers,
+  setOnUnawaitedCheckEnded,
   resolveShrinkIntent,
   shrinkMountPoint,
   imageFsType,

@@ -851,7 +851,7 @@ describe('syncthingMonitor tests', () => {
       );
       await clock.tickAsync(100);
 
-      sinon.assert.calledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp');
+      sinon.assert.calledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp', { awaitCheck: false });
       sinon.assert.notCalled(demote);
       sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
       sinon.assert.neverCalledWith(syncthingEventsConsumerMock.resolveMountVerify, 'testapp');

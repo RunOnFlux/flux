@@ -105,7 +105,9 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
   const verify = checkData ? verifySendReceiveFolderSafety : verifyFolderMountSafety;
   let mountSafety = await verify(appId, appFolder);
   if (!mountSafety.isSafe && !mountSafety.isMounted) {
-    const mountAttempt = await volumeService.ensureAppVolumeMounted(appId);
+    // No check is waited for: it would hold up every other folder's pass, and the primary election
+    // behind the first one.
+    const mountAttempt = await volumeService.ensureAppVolumeMounted(appId, { awaitCheck: false });
     // FluxOS is shrinking or checking the volume and mounts it again itself: asked again on a later pass.
     if (['volume_reshaping', 'volume_checking'].includes(mountAttempt.reason)) return { ...mountSafety, deferred: true };
     if (['volume_file_missing', 'volume_removed_by_fluxos', 'volume_owed'].includes(mountAttempt.reason)) {

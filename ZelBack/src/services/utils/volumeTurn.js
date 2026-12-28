@@ -14,6 +14,8 @@ class VolumeTurn {
 
   #answer = Promise.withResolvers();
 
+  #busied = Promise.withResolvers();
+
   #end = Promise.withResolvers();
 
   /** @param {string|null} busy As markBusy takes it. */
@@ -32,6 +34,11 @@ class VolumeTurn {
     return this.#answer.promise;
   }
 
+  /** Resolves, with what callers are then told, once the volume is busy: never if it is not. */
+  get busied() {
+    return this.#busied.promise;
+  }
+
   /** Resolves once the turn is given back. */
   get ended() {
     return this.#end.promise;
@@ -44,6 +51,7 @@ class VolumeTurn {
   markBusy(reason) {
     this.busy = reason;
     this.#answer.resolve({ mounted: false, reason });
+    this.#busied.resolve({ mounted: false, reason });
   }
 
   /**

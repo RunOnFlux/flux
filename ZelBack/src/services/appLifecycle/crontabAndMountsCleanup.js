@@ -106,12 +106,17 @@ function extractMountPoint(command) {
  * from the installed-apps database and deterministic image discovery only -
  * deliberately independent of the crontab, whose silent loss is exactly how
  * volumes stayed unmounted after a reboot.
- * @returns {Promise<{mounted: string[], alreadyMounted: string[], failed: Array<{appId: string, reason: string}>}>}
+ *
+ * Boot waits for this, and has a deadline it removes the apps at, so no check of a volume is
+ * waited for: it lasts as long as the volume is large, and goes on by itself
+ * (checkedVolume.settled).
+ * @returns {Promise<{mounted: string[], alreadyMounted: string[], checking: string[], failed: Array<{appId: string, reason: string}>}>}
  */
 async function ensureInstalledAppVolumesMounted() {
   const results = {
     mounted: [],
     alreadyMounted: [],
+    checking: [],
     failed: [],
   };
 
@@ -121,8 +126,11 @@ async function ensureInstalledAppVolumesMounted() {
   // eslint-disable-next-line no-restricted-syntax
   for (const appId of installedAppIds) {
     // eslint-disable-next-line no-await-in-loop
-    const mountResult = await volumeService.ensureAppVolumeMounted(appId);
-    if (!mountResult.mounted) {
+    const mountResult = await volumeService.ensureAppVolumeMounted(appId, { awaitCheck: false });
+    if (mountResult.reason === 'volume_checking') {
+      log.warn(`ensureInstalledAppVolumesMounted - the filesystem of ${appId} is being checked; it is mounted once that ends`);
+      results.checking.push(appId);
+    } else if (!mountResult.mounted) {
       log.error(`ensureInstalledAppVolumesMounted - ${appId} volume could not be mounted: ${mountResult.reason}`);
       results.failed.push({ appId, reason: mountResult.reason });
       // A host fault weighs nothing - a node's score is a plain sum, and a host
@@ -238,7 +246,9 @@ async function removeLegacyMountCrontabEntries() {
 async function cleanupCrontabAndMounts() {
   const results = {
     crontab: { removed: [], kept: [], errors: [] },
-    mounts: { mounted: [], alreadyMounted: [], failed: [] },
+    mounts: {
+      mounted: [], alreadyMounted: [], checking: [], failed: [],
+    },
   };
 
   try {
@@ -248,7 +258,7 @@ async function cleanupCrontabAndMounts() {
 
     log.info(
       'cleanupCrontabAndMounts - Done. '
-      + `Mounts: mounted ${results.mounts.mounted.length}, already mounted ${results.mounts.alreadyMounted.length}, failed ${results.mounts.failed.length}. `
+      + `Mounts: mounted ${results.mounts.mounted.length}, already mounted ${results.mounts.alreadyMounted.length}, being checked ${results.mounts.checking.length}, failed ${results.mounts.failed.length}. `
       + `Crontab: removed ${results.crontab.removed.length} legacy entr(ies), kept ${results.crontab.kept.length}, errors ${results.crontab.errors.length}`,
     );
 
