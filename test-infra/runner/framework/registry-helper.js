@@ -8,6 +8,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import axios from 'axios';
+import { execInContainer } from './container.js';
 import { getSubnetConfig, REGISTRY_ALIAS, REGISTRY_REPO_HOST } from './subnet-config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -517,6 +518,18 @@ export function executorImageIds() {
 export function executorAcceptedIds(architecture) {
   const { imageIds, indexId } = publishedExecutorPin();
   return [imageIds && imageIds[architecture], indexId].filter(Boolean);
+}
+
+/**
+ * Puts the file operation image on a node, as one that has made a file operation has it. A node
+ * fetches the image for its first operation, which waits for it for seconds only: a shrink that
+ * comes before the image is made in place, and not by a copy.
+ * @param {object} container The node's container.
+ */
+export async function holdExecutorImage(container) {
+  const image = executorImageReference();
+  const pulled = await execInContainer(container, `docker pull -q ${image} && docker image inspect ${image} >/dev/null`);
+  if (pulled.exitCode !== 0) throw new Error(`holdExecutorImage: ${image} is not on the node: ${pulled.output}`);
 }
 
 /**

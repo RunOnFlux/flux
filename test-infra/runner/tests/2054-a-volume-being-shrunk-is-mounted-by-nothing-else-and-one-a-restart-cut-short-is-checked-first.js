@@ -23,6 +23,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { bootAndPeer, seedSyncthingApp } from '../framework/reconciler-suite.js';
+import { holdExecutorImage } from '../framework/registry-helper.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { stopTicker } from '../framework/daemon-control.js';
@@ -110,6 +111,7 @@ describe('a volume being shrunk', function () {
     this.timeout(900000);
     env = await createTestEnv({ hookCtx: this, nodes: 3, appDiskGib: { [HOLDER]: 4096 } });
     await bootAndPeer(env);
+    await holdExecutorImage(node());
     ({ app } = await seedSyncthingApp(env, { name: appName, mode: 'r', index: HOLDER }));
     await waitFor(running, { timeout: 300000, interval: 2000, label: 'the app runs' });
     await stopTicker();
