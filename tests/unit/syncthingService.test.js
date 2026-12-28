@@ -2390,6 +2390,33 @@ describe('syncthingService tests', () => {
         sinon.assert.notCalled(writeFileStub);
       });
 
+      it('is recorded as generated on this node once the collateral is known, by the process that started syncthing', async () => {
+        readFileStub.rejects(absent());
+        collateralStub.rejects(new Error('daemon not ready'));
+        await syncthingService.recordIdentityGeneration();
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.notCalled(writeFileStub);
+
+        collateralStub.resolves(COLLATERAL);
+        await syncthingService.checkIdentityRecord(DEVICE);
+
+        expect(JSON.parse(writeFileStub.firstCall.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN, generatedOnThisNode: true });
+      });
+
+      it('is said of no identity found in place after it', async () => {
+        readFileStub.rejects(absent());
+        await syncthingService.recordIdentityGeneration();
+        await syncthingService.checkIdentityRecord(DEVICE);
+        syncthingService.requestIdentityRegeneration('test');
+        await syncthingService.regenerateIdentity(); // checked again from here
+
+        accessStub.resolves(); // a key is in place as syncthing starts
+        await syncthingService.recordIdentityGeneration();
+        await syncthingService.checkIdentityRecord(OTHER_DEVICE);
+
+        expect(JSON.parse(writeFileStub.lastCall.args[1])).to.deep.equal({ deviceId: OTHER_DEVICE, collateral: OWN });
+      });
+
       it('leaves syncthing to start when it could not be recorded', async () => {
         writeFileStub.rejects(new Error('ENOSPC'));
         await syncthingService.recordIdentityGeneration();

@@ -1562,6 +1562,8 @@ let identityRegenerationReason = null;
 let lastIdentityRegenerationAt = null;
 let identityRecordChecked = false;
 let lastIdentityFailure = null;
+// Syncthing was started with no key by this process, and the identity it generated is not recorded whole.
+let generatedByThisProcess = false;
 
 /**
  * Ask for this node's syncthing identity to be replaced on the sentinel's next
@@ -1641,13 +1643,15 @@ async function readIdentityRecord() {
  * Before syncthing is started: with no key in its home it generates an identity, and the
  * record says so ahead of it, without the device ID, which checkIdentityRecord adds.
  * Nothing is recorded while this node's collateral is not known: a machine image taken
- * then would carry the record, and the identity, to every machine made from it.
+ * then would carry the record, and the identity, to every machine made from it. This
+ * process remembers it instead, and checkIdentityRecord records it once the collateral is.
  * @returns {Promise<void>}
  */
 async function recordIdentityGeneration() {
   const home = syncthingHomeDir();
   const keyIsAbsent = await fs.access(path.join(home, 'key.pem')).then(() => false, (error) => error.code === 'ENOENT');
   if (!keyIsAbsent) return;
+  generatedByThisProcess = true;
   const collateral = await ownCollateral();
   if (!collateral) return;
   await fs.writeFile(path.join(home, IDENTITY_RECORD_FILE), JSON.stringify({ collateral, generatedOnThisNode: true }))
@@ -1688,12 +1692,14 @@ async function checkIdentityRecord(deviceId) {
     return;
   }
   if (record?.deviceId !== deviceId || record.collateral !== collateral) {
-    const generatedOnThisNode = record?.generatedOnThisNode === true && !record.deviceId && record.collateral === collateral;
+    const recordedAhead = record?.generatedOnThisNode === true && !record.deviceId && record.collateral === collateral;
+    const generatedOnThisNode = generatedByThisProcess || recordedAhead;
     await fs.writeFile(
       path.join(syncthingHomeDir(), IDENTITY_RECORD_FILE),
       JSON.stringify({ deviceId, collateral, ...(generatedOnThisNode && { generatedOnThisNode }) }),
     );
   }
+  generatedByThisProcess = false;
   identityRecordChecked = true;
 }
 
@@ -2917,6 +2923,7 @@ function resetIdentityState() {
   lastIdentityRegenerationAt = null;
   identityRecordChecked = false;
   lastIdentityFailure = null;
+  generatedByThisProcess = false;
 }
 
 module.exports = {
