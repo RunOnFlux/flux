@@ -835,7 +835,9 @@ function statusInFileBytes(status, entry) {
   return {
     ...status,
     globalFileBytes: fileBytesOf(status.globalBytes, status.globalDirectories, status.globalSymlinks, entry),
-    needFileBytes: fileBytesOf(status.needBytes, status.needDirectories, status.needSymlinks, entry),
+    needFileBytes: Number.isFinite(status.needBytes)
+      ? fileBytesOf(status.needBytes, status.needDirectories, status.needSymlinks, entry)
+      : null,
     inSyncFileBytes: fileBytesOf(
       status.inSyncBytes,
       inSync(status.globalDirectories, status.needDirectories),

@@ -625,6 +625,13 @@ describe('syncthingService tests', () => {
       expect((await syncthingService.getDbStatusInFileBytes(folder)).localFileBytes).to.equal(null);
     });
 
+    it('gives no need figure when syncthing gave none', async () => {
+      version = 'v2.1.5';
+      status = { globalBytes: 1000, inSyncBytes: 1000, localBytes: 0 };
+
+      expect((await syncthingService.getDbStatusInFileBytes(folder)).needFileBytes).to.equal(null);
+    });
+
     it('takes nothing off from v2.1.2, where directories count 0', async () => {
       version = 'v2.1.5';
       status = {

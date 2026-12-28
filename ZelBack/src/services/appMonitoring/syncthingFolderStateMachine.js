@@ -537,19 +537,23 @@ async function verifyFolderMountSafety(appId, folderPath) {
 
 /**
  * Whether syncthing's account of this node's own copy is of a copy that is empty and
- * whole: its index holds no file bytes, has recorded no deletion, and needs nothing
- * from the cluster.
+ * whole: its index holds no file bytes, differs from the cluster's in nothing (no
+ * file, directory, symlink or deletion changed here), and needs nothing from the
+ * cluster.
  *
- * A sending folder tells the other holders to delete only what this node's own index
- * holds and the disk does not, or what it has already recorded as deleted. The
- * cluster's index does not say which that is: it also counts entries of other
- * holders that this node's ignore lines leave out. A figure syncthing did not give
- * answers false.
+ * A sending folder tells the other holders to take only what this node's own index
+ * holds that theirs does not: an entry the disk no longer has, or one changed or
+ * deleted here. The cluster's index does not say which that is: it also counts
+ * entries of other holders that this node's ignore lines leave out. A figure
+ * syncthing did not give answers false.
  * @param {object} syncStatus getFolderSyncCompletion's answer
  * @returns {boolean}
  */
 function ownCopyIsEmptyAndWhole(syncStatus) {
-  return syncStatus.localBytes === 0 && syncStatus.receiveOnlyChangedDeletes === 0 && syncStatus.needBytes === 0;
+  return [
+    syncStatus.localBytes, syncStatus.needBytes, syncStatus.receiveOnlyChangedFiles, syncStatus.receiveOnlyChangedDirectories,
+    syncStatus.receiveOnlyChangedSymlinks, syncStatus.receiveOnlyChangedDeletes,
+  ].every((figure) => figure === 0);
 }
 
 /**
@@ -632,9 +636,9 @@ async function probeFolderSyncCompletion(folderId) {
     // so a folder of empty directories would read as holding data.
     const {
       globalFileBytes: globalBytes = 0, globalFiles = 0, inSyncFileBytes: inSyncBytes = 0, state,
-      localFileBytes: localBytes = null, needFileBytes: needBytes = 0,
-      receiveOnlyChangedFiles = 0, receiveOnlyChangedDirectories = 0, receiveOnlyChangedSymlinks = 0,
-      receiveOnlyChangedDeletes = 0, receiveOnlyChangedBytes = 0,
+      localFileBytes: localBytes = null, needFileBytes: needBytes = null,
+      receiveOnlyChangedFiles, receiveOnlyChangedDirectories, receiveOnlyChangedSymlinks,
+      receiveOnlyChangedDeletes, receiveOnlyChangedBytes,
     } = await syncthingService.getDbStatusInFileBytes(folderId);
 
     const syncPercentage = globalBytes > 0 ? (inSyncBytes / globalBytes) * 100 : 100;
@@ -649,11 +653,13 @@ async function probeFolderSyncCompletion(folderId) {
       // What this node's own index holds in files, in bytes, under its own ignore
       // lines; null when syncthing gave no local figure.
       localBytes,
-      // What this node has yet to take of the cluster's files, in bytes.
+      // What this node has yet to take of the cluster's files, in bytes; null when
+      // syncthing gave no need figure.
       needBytes,
       state,
       // local additions/modifications in a receiveonly folder; invisible to the
-      // completion metrics above (they only count cluster data)
+      // completion metrics above (they only count cluster data). Each of the five
+      // change figures is as syncthing gave it, undefined when it gave none.
       receiveOnlyChangedFiles,
       // Directories are counted apart from files. A directory whose owner or mode
       // differs from the cluster's is a local change like any other.

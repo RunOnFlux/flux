@@ -4923,8 +4923,11 @@ describe('syncthingFolderStateMachine tests', () => {
     describe('over a disk that holds no data, by what this node\'s own index says', () => {
       // What the cluster's index holds is the same in every case: 5000 bytes in one file.
       const cluster = { globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, state: 'idle' };
+      const unchanged = {
+        receiveOnlyChangedFiles: 0, receiveOnlyChangedDirectories: 0, receiveOnlyChangedSymlinks: 0, receiveOnlyChangedDeletes: 0,
+      };
       const own = {
-        localBytes: 0, localDirectories: 1, needBytes: 0, receiveOnlyChangedDeletes: 0,
+        localBytes: 0, localDirectories: 1, needBytes: 0, ...unchanged,
       };
       beforeEach(() => {
         fsMock.promises.readdir.resolves([]);
@@ -4937,7 +4940,7 @@ describe('syncthingFolderStateMachine tests', () => {
         return stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
       };
 
-      it('is safe when it holds no bytes, has recorded no deletion and needs nothing', async () => {
+      it('is safe when it holds no bytes, has changed nothing and needs nothing', async () => {
         expect((await verdict({})).isSafe).to.be.true;
       });
 
@@ -4952,8 +4955,13 @@ describe('syncthingFolderStateMachine tests', () => {
       [
         ['it holds bytes the disk does not', { localBytes: 5000 }],
         ['it has recorded a deletion', { receiveOnlyChangedDeletes: 1 }],
+        ['a file was changed here', { receiveOnlyChangedFiles: 1 }],
+        ['a directory was changed here', { receiveOnlyChangedDirectories: 1, localDirectories: 2 }],
+        ['a symlink was changed here', { receiveOnlyChangedSymlinks: 1 }],
         ['it still needs bytes from the cluster', { needBytes: 5000, inSyncBytes: 0 }],
         ['syncthing gave no local figure', { localBytes: undefined }],
+        ['syncthing gave no need figure', { needBytes: undefined }],
+        ...Object.keys(unchanged).map((figure) => [`syncthing gave no ${figure}`, { [figure]: undefined }]),
       ].forEach(([when, figures]) => {
         it(`is unsafe when ${when}`, async () => {
           const result = await verdict(figures);
@@ -4966,7 +4974,7 @@ describe('syncthingFolderStateMachine tests', () => {
         syncthingServiceMock.getDbStatus.resolves({ ...cluster, ...own, localBytes: 5000 });
         const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', {
           syncStatus: {
-            globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, isSynced: true, localBytes: 0, needBytes: 0, receiveOnlyChangedDeletes: 0,
+            globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, isSynced: true, localBytes: 0, needBytes: 0, ...unchanged,
           },
         });
         expect(result.isSafe).to.be.true;
