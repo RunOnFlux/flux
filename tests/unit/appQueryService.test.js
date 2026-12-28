@@ -923,6 +923,7 @@ describe('appQueryService tests', () => {
       dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxwww_App'] }]);
       sinon.stub(appReconciler, 'committedIdentifiers').returns([]);
       sinon.stub(appsRuntimeState, 'operatorHeldIdentifiers').resolves([]);
+      sinon.stub(appsRuntimeState, 'operatorStoppedIdentifiers').resolves([]);
       messageHelperStub.createDataMessage.callsFake((data) => ({ status: 'success', data }));
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
       sealWith((fields) => Promise.resolve({ ...fields, sealed: true }));
@@ -933,7 +934,12 @@ describe('appQueryService tests', () => {
 
       const answer = await appQueryService.heldComponentsAnswer(req, res());
 
-      expect(answer).to.deep.equal({ status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], sealed: true } });
+      expect(answer).to.deep.equal({
+        status: 'success',
+        data: {
+          held: ['fluxwww_App'], decided: ['fluxwww_App'], startable: [], sealed: true,
+        },
+      });
       sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'held', req.body);
     });
 
@@ -968,6 +974,48 @@ describe('appQueryService tests', () => {
       expect(answer.data.decided).to.deep.equal(['fluxwww_App']);
     });
 
+    describe('what it could start', () => {
+      // Containers here, up or down, and the ones that are up.
+      const containers = (all, up = []) => {
+        const listed = (names) => names.map((name) => ({ Names: [`/${name}`] }));
+        dockerServiceStub.dockerListContainers.callsFake(async (every) => listed(every ? all : up));
+      };
+      const startable = async () => (await appQueryService.heldComponentsAnswer({}, res())).data.startable;
+
+      beforeEach(() => {
+        installedAppsAre([twoElected, oneElected]);
+      });
+
+      it('names each g: component whose container is here and down, and no other component', async () => {
+        containers(['fluxcache_App', 'fluxdb_App', 'fluxweb_App', 'fluxweb_Solo']);
+
+        expect(await startable()).to.deep.equal(['fluxdb_App', 'fluxweb_App']);
+      });
+
+      it('leaves out one it holds', async () => {
+        containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo'], ['fluxgame_Solo']);
+
+        expect(await startable()).to.deep.equal(['fluxdb_App', 'fluxweb_App']);
+      });
+
+      it('leaves out one its operator stopped', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        appsRuntimeState.operatorStoppedIdentifiers.resolves(['web_App']);
+
+        expect(await startable()).to.deep.equal(['fluxdb_App']);
+      });
+
+      it('says nothing of it, and still what it holds, while the stops cannot be read', async () => {
+        containers(['fluxgame_Solo'], ['fluxgame_Solo']);
+        appsRuntimeState.operatorStoppedIdentifiers.rejects(new Error('no primary available'));
+
+        const answer = await appQueryService.heldComponentsAnswer({}, res());
+
+        expect(answer.data.startable).to.equal(undefined);
+        expect(answer.data.decided).to.deep.equal(['fluxgame_Solo']);
+      });
+    });
+
     it('answers that it cannot say yet, unsigned, while syncthing cannot say which folders send here', async () => {
       syncthingServiceStub.getConfigFolders.rejects(new Error('connect ECONNREFUSED'));
       const seal = sinon.spy((fields) => Promise.resolve(fields));
@@ -984,12 +1032,12 @@ describe('appQueryService tests', () => {
       await appQueryService.heldComponentsAnswer({}, res());
       nowNs += 999n * 10n ** 6n;
       await appQueryService.heldComponentsAnswer({}, res());
-      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(1);
       expect(syncthingServiceStub.getConfigFolders.callCount).to.equal(1);
+      const { callCount } = dockerServiceStub.dockerListContainers;
 
       nowNs += 10n ** 6n;
       await appQueryService.heldComponentsAnswer({}, res());
-      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(2);
+      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(2 * callCount);
       expect(syncthingServiceStub.getConfigFolders.callCount).to.equal(2);
     });
 

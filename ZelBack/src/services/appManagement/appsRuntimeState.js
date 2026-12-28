@@ -585,6 +585,21 @@ async function operatorHeldIdentifiers() {
 }
 
 /**
+ * Components locked down on this node by their operator, whatever the lock holds. Throws
+ * when the locks cannot be read.
+ * @returns {Promise<string[]>} bare component identifiers, unprefixed
+ */
+async function operatorStoppedIdentifiers() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { operatorStopped: true },
+    { projection: { _id: 0, identifier: 1 } },
+  );
+  return docs.map((doc) => doc.identifier).filter(Boolean);
+}
+
+/**
  * Whether the restarts already recorded fill the burst window, read before the
  * current attempt is appended - so it answers "have there already been enough",
  * and the restart asking is the one that carries the count over.
@@ -850,6 +865,18 @@ async function recordRebuildFailure(identifier, { paced = false } = {}) {
     log.error(`appsRuntimeState - a failed rebuild of ${identifier} was not recorded: ${err.message}`);
     return 0;
   }
+}
+
+/**
+ * Whether the component's container is gone and the last rebuild of it failed. Rejects when
+ * the record cannot be read.
+ *
+ * @param {string} identifier
+ * @returns {Promise<boolean>}
+ */
+async function hasFailedRebuild(identifier) {
+  const state = await getState(identifier);
+  return (state?.failedRebuilds ?? 0) > 0;
 }
 
 /**
@@ -1452,6 +1479,7 @@ module.exports = {
   storeHoldsNotStored,
   releaseDataHold,
   operatorHeldIdentifiers,
+  operatorStoppedIdentifiers,
   recordRestart,
   requestRestart,
   recordRestartGeneration,
@@ -1464,6 +1492,7 @@ module.exports = {
   setRemovedByFluxOs,
   isRemovedByFluxOs,
   recordRebuildFailure,
+  hasFailedRebuild,
   isUnbuildable,
   recordContainerCreated,
   recordExit,

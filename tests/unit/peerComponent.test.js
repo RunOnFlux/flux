@@ -9,7 +9,7 @@ const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const {
-  PeerComponent, componentStateOnPeers, componentStateOnOtherHolders, peerComponentState, peerUndecided,
+  PeerComponent, componentStateOnPeers, componentStateOnOtherHolders, peerComponentState, peerUndecided, holdersThatCanStart,
 } = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 
 describe('peerComponent tests', () => {
@@ -218,6 +218,29 @@ describe('peerComponent tests', () => {
         answers(['fluxweb_b']);
 
         expect(await peerUndecided(PEER, appCtx)).to.equal(true);
+      });
+    });
+
+    describe('holdersThatCanStart', () => {
+      const SELF = '1.1.1.1:16127';
+      const OTHER = '3.3.3.3:16137';
+      const GS = ['fluxdb_a', 'fluxweb_a'];
+      const says = (startable) => ({ verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer: { held: [], decided: [], startable } });
+      const able = () => holdersThatCanStart([{ ip: SELF }, { ip: PEER }, { ip: OTHER }], SELF, GS);
+
+      it('names the holders that can start every g: component, and never asks this node', async () => {
+        peerIdentityService.askSigned.withArgs(PEER).resolves(says(['fluxdb_a']));
+        peerIdentityService.askSigned.withArgs(OTHER).resolves(says([...GS, 'fluxdb_b']));
+
+        expect(await able()).to.deep.equal([OTHER]);
+        sinon.assert.neverCalledWith(peerIdentityService.askSigned, SELF);
+      });
+
+      it('names no holder whose release does not say, or whose answer is not proven its own', async () => {
+        peerIdentityService.askSigned.withArgs(PEER).resolves(says(undefined));
+        peerIdentityService.askSigned.withArgs(OTHER).resolves({ ...says(GS), verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE });
+
+        expect(await able()).to.deep.equal([]);
       });
     });
   });

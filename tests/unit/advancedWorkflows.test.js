@@ -3792,6 +3792,152 @@ describe('advancedWorkflows tests', () => {
       });
     });
 
+    describe('a primary with a g: component it could not rebuild', () => {
+      const APP = 'unbuiltapp';
+      const DB = `db_${APP}`;
+      const WEB = `web_${APP}`;
+      const SELF = '192.168.1.5:16127';
+      const PEER = '192.168.1.90:16127';
+      const OTHER = '192.168.1.91:16137';
+      const REASON = 'a container of the app could not be rebuilt here';
+      let setDesired;
+      let publish;
+      let committed;
+      let failedRebuild;
+      let locks;
+      let missing;
+      // What each holder signs that it could start, and holds in full, by address.
+      let startable;
+      let whole;
+
+      const namesNode = (ip) => ({ data: { status: 'success', data: { ips: [ip] } } });
+      const runPass = () => advancedWorkflows.masterSlaveApps(globalState, sinon.stub().resolves({
+        status: 'success',
+        data: [{
+          name: APP,
+          version: 8,
+          compose: [{ name: 'cache', containerData: '/c' }, { name: 'db', containerData: 'g:/d' }, { name: 'web', containerData: 'g:/w' }],
+        }],
+      }), https);
+      const stoodDown = (holder = PEER) => {
+        expect(setDesired.args).to.deep.equal([[DB, 'stopped', REASON], [WEB, 'stopped', REASON]]);
+        sinon.assert.calledWith(publish, 'masterSlave:stoodDownUnbuilt', { appName: APP, missing: [WEB], holder });
+      };
+
+      beforeEach(() => {
+        committed = [DB, WEB];
+        failedRebuild = [WEB];
+        locks = {};
+        missing = [WEB];
+        startable = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
+        whole = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
+        serviceHelperStub.resolves(fdmNoPrimary());
+        fluxNetworkHelperStub.resolves(SELF);
+        dockerServiceStub.callsFake((identifier) => `flux${identifier}`);
+        registryManagerStub.resolves([SELF, PEER, OTHER].map((ip, n) => ({ name: APP, ip, runningSince: `2026-01-01T00:0${n}:00.000Z` })));
+        syncthingServiceStub.resolves([]);
+        syncthingDevicesStub.resolves([{ deviceID: 'P', name: PEER }, { deviceID: 'O', name: OTHER }]);
+        dockerActualStub.callsFake(async (identifier) => ({
+          reachable: true, exists: !missing.includes(identifier), running: !missing.includes(identifier),
+        }));
+        peerIdentityService.askSigned.callsFake(async (ip) => ({
+          verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer: { held: [], decided: [], startable: startable[ip] },
+        }));
+        sinon.stub(syncthingFolderStateMachine, 'findSyncedPeer').callsFake(async (folder, { exclude }) => (
+          [[PEER, 'P'], [OTHER, 'O']].some(([ip, device]) => whole[ip].includes(folder) && !exclude.has(device)) ? { deviceID: 'x' } : null));
+        sinon.stub(syncthingFolderStateMachine, 'folderHoldsNothing').resolves(false);
+        sinon.stub(appsRuntimeState, 'operatorStopState').callsFake(async (identifier) => locks[identifier] ?? UNLOCKED);
+        sinon.stub(appsRuntimeState, 'hasFailedRebuild').callsFake(async (identifier) => failedRebuild.includes(identifier));
+        sinon.stub(appReconciler, 'committedIdentifiers').callsFake(() => committed);
+        sinon.stub(appReconciler, 'hasControllerOpinion').returns(true);
+        setDesired = sinon.stub(appReconciler, 'setControllerDesired');
+        publish = sinon.stub(fluxEventBus, 'publish');
+        sinon.stub(primaryRole, 'promote').returns(true);
+        sinon.stub(primaryRole, 'holdAsPrimary').resolves();
+      });
+
+      it('stops every g: component of the app while FDM names no primary', async () => {
+        await runPass();
+
+        stoodDown();
+        sinon.assert.notCalled(primaryRole.promote);
+      });
+
+      it('stops them while FDM names this node', async () => {
+        serviceHelperStub.resolves(namesNode('192.168.1.5'));
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      it('takes a holder further down the list when the first cannot start the app', async () => {
+        startable = { [PEER]: [], [OTHER]: startable[PEER] };
+        whole = { [PEER]: [], [OTHER]: whole[PEER] };
+
+        await runPass();
+
+        stoodDown(OTHER);
+      });
+
+      it('takes a folder that holds nothing as held in full', async () => {
+        whole[PEER] = [`flux${WEB}`];
+        syncthingFolderStateMachine.folderHoldsNothing.withArgs(`flux${DB}`).resolves(true);
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      [
+        ['no rebuild has failed', () => { failedRebuild = []; }],
+        ['the container came back while the holders were asked', () => { missing = []; }],
+        ['no holder can start every g: component', () => { startable[PEER] = [`flux${DB}`]; }],
+        ['no holder says what it could start', () => { startable[PEER] = undefined; }],
+        ['the holder that can start it lacks part of one component\'s data', () => { whole[PEER] = [`flux${DB}`]; }],
+        ['one holder has the data and another the containers', () => { whole = { [PEER]: [], [OTHER]: whole[PEER] }; }],
+        ['the holder that can take over is shutting down', () => { shuttingDownNodesStub.resolves([PEER]); }],
+        ['its operator stopped a g: component here', () => { locks[DB] = LOCKED; }],
+        ['a g: component is changing its role', () => { sinon.stub(primaryRole, 'inTransition').withArgs(DB).returns('promoting'); }],
+        ['whether a rebuild failed cannot be read', () => { appsRuntimeState.hasFailedRebuild.rejects(new Error('database unavailable')); }],
+        ['it is not the primary', () => { committed = []; }],
+      ].forEach(([when, arrange]) => {
+        it(`stops nothing when ${when}`, async () => {
+          arrange();
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+          sinon.assert.neverCalledWith(publish, 'masterSlave:stoodDownUnbuilt');
+        });
+      });
+
+      [
+        ['its containers are there', () => { failedRebuild = []; }],
+        ['it is not the primary', () => { committed = []; }],
+      ].forEach(([when, arrange]) => {
+        it(`asks nobody whether it could take the app over while ${when}`, async () => {
+          arrange();
+
+          await runPass();
+
+          sinon.assert.notCalled(syncthingFolderStateMachine.findSyncedPeer);
+        });
+      });
+
+      it('leaves it to the ordinary stand-down when FDM names another node', async () => {
+        const standDown = sinon.stub(primaryRole, 'standDown').returns(true);
+        serviceHelperStub.resolves(namesNode('192.168.1.90'));
+        const answer = { held: startable[PEER], decided: startable[PEER], startable: startable[PEER] };
+        peerIdentityService.askSigned.callsFake(async () => ({ verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer }));
+
+        await runPass();
+
+        sinon.assert.notCalled(setDesired);
+        sinon.assert.calledTwice(standDown);
+      });
+    });
+
     it('counts a pass FDM names this node primary on while its folder is not ready yet', async () => {
       const appName = 'notreadyprimaryapp';
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);

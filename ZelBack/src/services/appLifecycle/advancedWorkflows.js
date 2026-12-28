@@ -64,7 +64,7 @@ const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
-  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided,
+  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided, holdersThatCanStart,
 } = require('../appMonitoring/peerComponent');
 const syncthingFolderStateMachine = require('../appMonitoring/syncthingFolderStateMachine');
 const strandedIndex = require('../appMonitoring/strandedIndex');
@@ -5149,6 +5149,81 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
 }
 
 /**
+ * The holder a primary may stand down for: it can start every g: component of the app
+ * (holdersThatCanStart), is connected and staying up, and has each one's data in full.
+ * @param {object} installedApp Installed app specification, decrypted.
+ * @param {object[]} members The app's g: components.
+ * @param {string} localSocketAddr
+ * @returns {Promise<string|null>} Its socket address, or null while there is none.
+ */
+async function holderToTakeOver(installedApp, members, localSocketAddr) {
+  // eslint-disable-next-line global-require
+  const evacuationSafety = require('./appEvacuationSafety');
+  const locations = await registryManagerModule.appLocation(installedApp.name);
+  const able = await holdersThatCanStart(locations, localSocketAddr, members.map((member) => member.appId));
+  if (!able.length) return null;
+  const [departing, devices] = await Promise.all([shuttingDownDevices(), syncthingServiceModule.getConfigDevices()]);
+  const folders = evacuationSafety.syncedComponents(installedApp).filter((component) => component.syncMode === 'g');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const holder of able) {
+    const exclude = new Set((devices || [])
+      .filter((device) => departing.has(device.deviceID) || !socketAddressesMatch(holder, device.name))
+      .map((device) => device.deviceID));
+    // eslint-disable-next-line no-await-in-loop
+    const whole = await Promise.all(folders.map(async ({ folderId, unsyncedSubdirs }) => (
+      Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
+      || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs)
+    )));
+    if (whole.every(Boolean)) return holder;
+  }
+  return null;
+}
+
+/**
+ * Stands this node down as the primary of an app when a g: component of it has no
+ * container here and the rebuild failed, and another holder can take the app over. Every
+ * g: component goes, as one node runs them all. While one is held by its operator's stop
+ * no other holder may start the app, so it stays.
+ *
+ * This node keeps the app and goes on rebuilding the container; built, it is a standby.
+ * Each folder goes on sending until the syncthing monitor finds its component not held here
+ * and makes it receive, scanned first (primaryRole.holdAsStandby): what was written here
+ * goes out, and until then the other holders read this node as holding the app.
+ * @param {object} installedApp Installed app specification, decrypted.
+ * @param {object[]} members The app's g: components.
+ * @param {string} localSocketAddr
+ * @returns {Promise<boolean>} Whether this node stood down.
+ */
+async function standDownUnbuilt(installedApp, members, localSocketAddr) {
+  const { name } = installedApp;
+  const committed = appReconciler.committedIdentifiers();
+  const held = members.filter((member) => committed.includes(member.identifier));
+  if (!held.length || members.some((member) => member.stop.stopped || primaryRole.inTransition(member.identifier))) return false;
+  try {
+    const failures = await Promise.all(members.map((member) => appsRuntimeState.hasFailedRebuild(member.identifier)));
+    const unbuilt = members.filter((_member, index) => failures[index]);
+    if (!unbuilt.length) return false;
+    const { identifier } = members[0];
+    const holder = await holderToTakeOver(installedApp, members, localSocketAddr);
+    if (!holder) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'unbuiltKept');
+      log.info(`masterSlaveApps: app:${name} has no container for ${unbuilt.map((member) => member.identifier).join(', ')} here, and no other holder is shown able to take it over; staying its primary`);
+      return false;
+    }
+    // Rebuilt while the holders were asked, it runs here.
+    const missing = await membersWithoutContainer(unbuilt);
+    if (!missing.length) return false;
+    log.warn(`masterSlaveApps: standing down as primary of app:${name} - ${missing.join(', ')} could not be rebuilt here, and ${holder} can run it`);
+    held.forEach((member) => appReconciler.setControllerDesired(member.identifier, 'stopped', 'a container of the app could not be rebuilt here'));
+    fluxEventBus.publish('masterSlave:stoodDownUnbuilt', { appName: name, missing, holder });
+    return true;
+  } catch (error) {
+    log.warn(`masterSlaveApps: whether app:${name} can be handed over could not be read: ${error.message}`);
+    return false;
+  }
+}
+
+/**
  * Begins the start of each given g: component this node may run, in compose
  * order: an operator-started one through its stop lock, any other as primary.
  * @param {object[]} members The components to start.
@@ -5379,6 +5454,7 @@ async function electApp(installedApp, { globalStateParam, axiosOptions, liveness
         // nothing to mastersRunningGSyncthingApps, so without this line the
         // two ways of having no entry stay indistinguishable.
         primaryElectionCheckedAt.set(identifier, Date.now());
+        if ((!ip || ipsMatch(localSocketAddr, ip)) && await standDownUnbuilt(installedApp, members, localSocketAddr)) return;
         if ((!ip)) {
           log.info(`masterSlaveApps: app:${installedApp.name} has currently no primary set`);
           if (!runsHere) {

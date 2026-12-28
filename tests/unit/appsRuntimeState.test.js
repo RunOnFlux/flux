@@ -518,6 +518,15 @@ describe('appsRuntimeState tests', () => {
       });
     });
 
+    it('operatorStoppedIdentifiers lists every lock, a standby\'s included', async () => {
+      await appsRuntimeState.setOperatorStopped('www_App', true, { asPrimary: true });
+      await appsRuntimeState.setOperatorStopped('db_App', true);
+      await appsRuntimeState.setOperatorStopped('web_App', true);
+      await appsRuntimeState.setOperatorStopped('web_App', false);
+
+      expect((await appsRuntimeState.operatorStoppedIdentifiers()).sort()).to.deep.equal(['db_App', 'www_App']);
+    });
+
     // The set, not one component at a time. This is what a peer is told this node
     // owns, so it is read on an unauthenticated route at election cadence.
     describe('operatorHeldIdentifiers', () => {
@@ -1510,6 +1519,14 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
 
       expect(await failures()).to.equal(2);
+    });
+
+    it('a rebuild has failed from the first failure until the container exists', async () => {
+      expect(await appsRuntimeState.hasFailedRebuild('www_App')).to.equal(false);
+      await appsRuntimeState.recordRebuildFailure('www_App');
+      expect(await appsRuntimeState.hasFailedRebuild('fluxwww_App')).to.equal(true);
+      await appsRuntimeState.recordContainerCreated('www_App');
+      expect(await appsRuntimeState.hasFailedRebuild('www_App')).to.equal(false);
     });
 
     it('a component with no record is buildable', async () => {

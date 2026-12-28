@@ -407,19 +407,19 @@ async function sendingFolderIds() {
 }
 
 /**
- * The container names of the g: components of each installed app that has more
- * than one, anchor first (mountParser.anchorComponentIdentifier).
+ * The container names of the g: components of each installed app that has any,
+ * anchor first (mountParser.anchorComponentIdentifier).
  *
  * Throws when the installed apps cannot be read.
  * @returns {Promise<string[][]>}
  */
-async function multiComponentElectedApps() {
+async function electedApps() {
   const installed = await installedApps();
   if (installed.status !== 'success') throw new Error('the installed apps cannot be read');
   const { inPlace } = await decryptEnterpriseApps(installed.data);
   return inPlace
     .map((app) => mountParser.gComponentIdentifiers(app).map((identifier) => dockerService.getAppIdentifier(identifier)))
-    .filter((names) => names.length > 1);
+    .filter((names) => names.length > 0);
 }
 
 /**
@@ -430,7 +430,7 @@ async function multiComponentElectedApps() {
  * anchor has not started yet, has stopped on its own, or failed to start -
  * holds nothing, and it starts the app beside it.
  * @param {string[]} holding Container names.
- * @param {string[][]} apps As multiComponentElectedApps.
+ * @param {string[][]} apps As electedApps.
  * @returns {string[]}
  */
 function withAnchors(holding, apps) {
@@ -450,18 +450,41 @@ function withAnchors(holding, apps) {
  * component of (withAnchors).
  *
  * Throws when the lock store or the installed apps cannot be read.
- * @returns {Promise<{decided: string[], held: string[]}|null>} null while
- *   syncthing cannot say which folders send here
+ * @returns {Promise<{decided: string[], held: string[], apps: string[][]}|null>}
+ *   `apps` as electedApps; null while syncthing cannot say which folders send here
  */
 async function holdingsAccount() {
   const sending = await sendingFolderIds();
   if (sending === null) return null;
   const decided = await ownHoldings();
-  const apps = await multiComponentElectedApps();
+  const apps = await electedApps();
   return {
     decided: withAnchors(decided, apps),
     held: withAnchors([...decided, ...sending], apps),
+    apps,
   };
+}
+
+/**
+ * The g: components this node could start and does not hold: each has a container
+ * here, and no operator stop. What a primary that cannot run its app asks before
+ * it stands down for this node.
+ * @param {{held: string[], apps: string[][]}} account As holdingsAccount.
+ * @returns {Promise<string[]|undefined>} undefined while docker or the locks cannot say
+ */
+async function startableComponents({ held, apps }) {
+  try {
+    const [containers, stopped] = await Promise.all([
+      dockerService.dockerListContainers(true),
+      appsRuntimeState.operatorStoppedIdentifiers(),
+    ]);
+    const built = new Set(containers.flatMap((container) => (container.Names || []).map((name) => name.replace(/^\//, ''))));
+    const unavailable = new Set([...held, ...stopped.map((identifier) => dockerService.getAppIdentifier(identifier))]);
+    return apps.flat().filter((name) => built.has(name) && !unavailable.has(name));
+  } catch (error) {
+    log.warn(`heldComponents - which components could start here cannot be read: ${error.message}`);
+    return undefined;
+  }
 }
 
 /**
@@ -533,12 +556,13 @@ const HELD_FOR_PEERS_TTL_MS = 1000;
 let heldForPeers = null;
 
 /**
- * heldComponents as a peer asks it: `{ held, decided }` (see holdingsAccount),
- * signed over the challenge the request body carries.
+ * heldComponents as a peer asks it: `{ held, decided }` (see holdingsAccount) and
+ * `startable` (see startableComponents), signed over the challenge the request
+ * body carries.
  *
  * @param {object} req Request.
  * @param {object} res Response.
- * @returns {Promise<object>} Message carrying the signed `{ held, decided }`.
+ * @returns {Promise<object>} Message carrying the signed `{ held, decided, startable }`.
  */
 async function heldComponentsAnswer(req, res) {
   try {
@@ -550,9 +574,10 @@ async function heldComponentsAnswer(req, res) {
     if (!heldForPeers || now - heldForPeers.at >= HELD_FOR_PEERS_TTL_MS) {
       const account = await holdingsAccount();
       if (!account) return res.json(notKnownYet());
-      heldForPeers = { ...account, at: now };
+      const { held, decided } = account;
+      heldForPeers = { answer: { held, decided, startable: await startableComponents(account) }, at: now };
     }
-    return res.json(messageHelper.createDataMessage(await seal({ held: heldForPeers.held, decided: heldForPeers.decided })));
+    return res.json(messageHelper.createDataMessage(await seal(heldForPeers.answer)));
   } catch (error) {
     log.error(error);
     return res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));
