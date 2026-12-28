@@ -17,10 +17,11 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // single-writer (g:) component, on real syncthing daemons.
 //
 // Each holder applies it in place: it redeploys the sibling and then restarts the
-// app. The restart bounces what this node runs and starts nothing it keeps
-// stopped, so the standby's g: component stays down through the update and after
-// it, and the primary goes on running it. Started, the app would run on both
-// nodes. The plain sibling runs on every holder throughout.
+// component it kept, which may hold the address of the sibling's old container. The
+// restart bounces what this node runs and starts nothing it keeps stopped, so the
+// standby's g: component stays down through the update and after it, and the primary
+// goes on running it. Started, the app would run on both nodes. The sibling's new
+// container is not restarted: it runs on every holder from the moment it is made.
 //
 // DRIVEN BY BLOCKS: each holder switches at a block in its slot (updateRollout.js).
 
@@ -52,12 +53,10 @@ describe('an update applied in place leaves a standby\'s g: component stopped', 
   };
   const redeployed = (i, from) => client(i).getEventBuffer().some((e) => e.id > from
     && e.event === 'app:componentRedeployed' && e.data?.name === appName && e.data?.component === 'web');
-  // Whether node i has restarted each named component on request since event `from`.
-  const restartedSince = (i, names, from) => names.every((name) => client(i).getEventBuffer().some((e) => e.id > from
-    && e.event === 'reconciler:actuated' && e.data?.identifier === `${name}_${appName}`
-    && e.data?.action === 'restarted' && e.data?.reason === 'operatorRequested'));
-  // What each holder runs, and so restarts when the update ends.
-  const RUNS = { [PRIMARY]: ['db', 'web'], [STANDBY]: ['web'] };
+  // The components node i has restarted on request since event `from`.
+  const restartedSince = (i, from) => client(i).getEventBuffer().filter((e) => e.id > from
+    && e.event === 'reconciler:actuated' && e.data?.action === 'restarted' && e.data?.reason === 'operatorRequested')
+    .map((e) => e.data.identifier);
 
   before(async function () {
     this.timeout(900000);
@@ -112,16 +111,24 @@ describe('an update applied in place leaves a standby\'s g: component stopped', 
         await oneHolderAtMost();
         const hashes = await Promise.all(HOLDERS.map(installedHash));
         return hashes.every((hash) => hash === updated.hash) && HOLDERS.every((i) => redeployed(i, from[i]))
-          && HOLDERS.every((i) => restartedSince(i, RUNS[i], from[i]));
+          && restartedSince(PRIMARY, from[PRIMARY]).includes(`db_${appName}`);
       } catch (error) {
         if (error?.name !== 'AssertionError') throw error;
         breach = error;
         return true;
       }
-    }, { blocks: 216, label: 'both holders redeployed the sibling in place at the new specification and restarted what they run' });
+    }, { blocks: 216, label: 'both holders redeployed the sibling in place at the new specification, and the primary restarted db' });
     if (breach) throw breach;
 
     await holdsFor(60000, { [PRIMARY]: ['db'], [STANDBY]: [] });
+    expect(restartedSince(PRIMARY, from[PRIMARY]), 'restarted by the update on the primary').to.deep.equal([`db_${appName}`]);
+    expect(restartedSince(STANDBY, from[STANDBY]), 'restarted by the update on the standby').to.deep.equal([]);
+    // Until its switch is over a holder counts as down for the app's other holders.
+    const since = client(PRIMARY).getEventBuffer().filter((e) => e.id > from[PRIMARY]);
+    const restart = since.find((e) => e.event === 'reconciler:actuated' && e.data?.action === 'restarted' && e.data?.identifier === `db_${appName}`);
+    const switched = since.find((e) => e.event === 'update:switched' && e.data?.name === appName && e.data?.hash === updated.hash);
+    expect(switched, 'the primary\'s switch ended').to.not.equal(undefined);
+    expect(restart.id, 'the primary\'s switch was over before it had restarted db').to.be.below(switched.id);
     expect((await getFolderConfig(client(STANDBY), folderOf('db')))?.type, 'the standby\'s db folder').to.equal('receiveonly');
     expect((await getFolderConfig(client(PRIMARY), folderOf('db')))?.type, 'the primary\'s db folder').to.equal('sendreceive');
     for (const i of HOLDERS) {
