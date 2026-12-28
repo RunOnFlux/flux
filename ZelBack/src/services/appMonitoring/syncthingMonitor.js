@@ -838,9 +838,11 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
         .filter((folder) => folder.type === 'sendreceive' && ownedByUnreadableApp(folder.id))
         .map((folder) => folder.id));
     }
-    // A component no longer installed is owed nothing, and neither is a folder of
-    // an unreadable app that no longer sends: only a sending one is verified by id.
-    mountCheckOwed.keepOnly((id) => installedComponentIds.has(id) || (ownedByUnreadableApp(id) && sendingFolderIds.has(id)));
+    // A component no longer installed is owed nothing. One of an app whose
+    // specification cannot be read this pass is not known to be gone: it stays
+    // owed, and is checked by id while its folder sends, or as a component once
+    // the specification reads.
+    mountCheckOwed.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
     const pendingFolderIds = syncthingEventsConsumer.mountVerifyPendingIds();
     const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds()]);
     const appsToVerify = appsMatchingFolderIds(appsInstalled.data, [...idsToVerify]);

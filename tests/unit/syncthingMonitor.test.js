@@ -1882,6 +1882,34 @@ describe('syncthingMonitor tests', () => {
       expect(mountCheckOwed.owedIds()).to.deep.equal([]);
     });
 
+    it('keeps the check of a held app whose specification then cannot be read, and makes it once it reads', async () => {
+      // a pass keeps only the readable apps in the list it was handed
+      mockInstalledAppsFn.callsFake(async () => ({ status: 'success', data: [held, other] }));
+      const rebuild = operationRegistry.acquire('heldapp', 'rebuild', 'test');
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+      expect(mountCheckOwed.owedIds()).to.deep.equal(['heldapp']);
+
+      // released, its specification unreadable and its folder receiving: nothing verifies it by id
+      operationRegistry.release('heldapp', rebuild);
+      appQueryServiceMock.decryptEnterpriseApps.callsFake(async (apps) => ({
+        readable: apps.filter((app) => app.name !== 'heldapp'), unreadable: apps.filter((app) => app.name === 'heldapp'), inPlace: apps.filter((app) => app.name !== 'heldapp'),
+      }));
+      syncthingServiceMock.getConfigFolders.resolves([
+        { id: 'heldapp', path: '/apps/heldapp', type: 'receiveonly' },
+        { id: 'otherapp', path: '/apps/otherapp', type: 'sendreceive' },
+      ]);
+      forgetCalls();
+      await clock.tickAsync(30000);
+      expect(verified(), 'verified while its specification cannot be read').to.deep.equal([]);
+      expect(mountCheckOwed.owedIds(), 'still owed').to.deep.equal(['heldapp']);
+
+      appQueryServiceMock.decryptEnterpriseApps.callsFake(async (apps) => ({ readable: apps, unreadable: [], inPlace: apps }));
+      await clock.tickAsync(30000);
+      expect(verified(), 'verified once its specification reads').to.deep.equal(['heldapp']);
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
     it('verifies nothing on a later pass once every component has its verdict', async () => {
       monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
       await clock.tickAsync(100);
