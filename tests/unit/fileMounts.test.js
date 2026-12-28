@@ -450,6 +450,7 @@ describe('fileMounts', () => {
     const FILE = 'FILE_INFO_TYPE_FILE';
     let listed;
     let records;
+    let globals;
     let failing;
     const withIndex = (floor) => proxyquire('../../ZelBack/src/services/appSystem/fileMounts', {
       config: { minimumFluxOSAllowedVersion: floor, fileMountsInFolderFrom: RELEASE },
@@ -463,7 +464,7 @@ describe('fileMounts', () => {
         getDbFile: async (folder, file) => {
           if (failing === file) throw new Error('syncthing did not answer');
           if (!records[file]) throw Object.assign(new Error('No such object in the index'), { httpStatus: 404 });
-          return { local: records[file], global: {}, availability: [] };
+          return { local: records[file], global: globals[file] ?? records[file], availability: [] };
         },
       },
     });
@@ -472,17 +473,18 @@ describe('fileMounts', () => {
     beforeEach(() => {
       listed = [{ name: 'settings.json', type: FILE, size: 0 }, { name: 'limits.conf', type: FILE, size: 0 }];
       records = {};
+      globals = {};
       failing = null;
     });
 
     it('counts each empty file the index lists in the file-mounts folder, once every holder keeps them there', async () => {
       records = { 'file-mounts/settings.json': emptyFile, 'file-mounts/limits.conf': emptyFile, 'settings.json': emptyFile };
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.equal(2);
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 2, global: 2 });
     });
 
     it('counts each under its name at the top as well, while an earlier release can hold the app', async () => {
       records = { 'file-mounts/settings.json': emptyFile, 'file-mounts/limits.conf': emptyFile, 'settings.json': emptyFile };
-      expect(await withIndex('8.25.0').emptyFilesIndexed('fluxweb_shop')).to.equal(3);
+      expect(await withIndex('8.25.0').emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 3, global: 3 });
     });
 
     it('leaves out a file with bytes, a deleted one, one this node\'s index does not list, and what is not a file', async () => {
@@ -492,12 +494,18 @@ describe('fileMounts', () => {
         'file-mounts/limits.conf': { type: FILE, size: 0, deleted: true },
         'file-mounts/sub': emptyFile,
       };
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.equal(0);
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 0, global: 0 });
+    });
+
+    it('counts this node\'s index and the cluster\'s apart', async () => {
+      records = { 'file-mounts/settings.json': { type: FILE, size: 12, deleted: false }, 'file-mounts/limits.conf': emptyFile };
+      globals = { 'file-mounts/settings.json': emptyFile };
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 1, global: 2 });
     });
 
     it('counts none when the index lists nothing in the folder', async () => {
       listed = [];
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.equal(0);
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 0, global: 0 });
     });
 
     it('answers null when syncthing does not say, of the folder or of one file', async () => {

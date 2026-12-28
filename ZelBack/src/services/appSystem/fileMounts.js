@@ -121,34 +121,36 @@ async function recordOf(folderId, relative) {
 }
 
 /**
- * How many empty files this node's syncthing index lists under a file mount's
- * names: in the file-mounts folder and, while an earlier release can hold the
- * app, under each one's own name at the volume's top. The node makes a file mount
- * as an empty file, and syncthing counts an empty file as a file, once for each
- * of its names: these are the files of a volume that are there before the app or
- * its owner has written anything.
+ * How many empty files syncthing's indexes list under a file mount's names: in
+ * the file-mounts folder and, while an earlier release can hold the app, under
+ * each one's own name at the volume's top. The node makes a file mount as an
+ * empty file, and syncthing counts an empty file as a file, once for each of its
+ * names: these are the files of a volume that are there before the app or its
+ * owner has written anything.
  * @param {string} folderId The synced folder, named as the volume is.
- * @returns {Promise<number|null>} Null when syncthing does not say.
+ * @returns {Promise<{local: number, global: number}|null>} Those this node's own index lists, and those the cluster's does. Null when syncthing does not say.
  */
 async function emptyFilesIndexed(folderId) {
   // eslint-disable-next-line global-require
   const syncthingService = require('../syncthingService');
-  const isFile = (entry) => entry?.type === 'FILE_INFO_TYPE_FILE';
+  const isEmptyFile = (entry) => entry?.type === 'FILE_INFO_TYPE_FILE' && entry.deleted !== true && entry.size === 0;
   try {
-    const names = (await syncthingService.getDbBrowse(folderId, FILE_MOUNTS_FOLDER)).filter(isFile).map((entry) => entry.name);
+    const names = (await syncthingService.getDbBrowse(folderId, FILE_MOUNTS_FOLDER))
+      .filter((entry) => entry?.type === 'FILE_INFO_TYPE_FILE').map((entry) => entry.name);
     const paths = names.flatMap((name) => (keptInFolder() ? [folderRelative(name)] : [folderRelative(name), name]));
-    let empty = 0;
+    const counted = { local: 0, global: 0 };
     // eslint-disable-next-line no-restricted-syntax
     for (const relative of paths) {
       // eslint-disable-next-line no-await-in-loop
-      const local = await syncthingService.getDbFile(folderId, relative).then((record) => record?.local, (error) => {
-        // no record of the path is an answer: the index does not list it
+      const record = await syncthingService.getDbFile(folderId, relative).catch((error) => {
+        // no record of the path is an answer: no index lists it
         if (error?.httpStatus === 404) return null;
         throw error;
       });
-      if (isFile(local) && local.deleted !== true && local.size === 0) empty += 1;
+      if (isEmptyFile(record?.local)) counted.local += 1;
+      if (isEmptyFile(record?.global)) counted.global += 1;
     }
-    return empty;
+    return counted;
   } catch (error) {
     return null;
   }

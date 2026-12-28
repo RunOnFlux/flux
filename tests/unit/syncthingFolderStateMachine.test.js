@@ -290,7 +290,7 @@ describe('syncthingFolderStateMachine tests', () => {
     syncthingServiceMock.getDbFile.reset();
     syncthingServiceMock.getDbFile.resolves({ global: { localFlags: 0 }, local: { localFlags: 8 } });
     fileMountsMock.emptyFilesIndexed.reset();
-    fileMountsMock.emptyFilesIndexed.resolves(0);
+    fileMountsMock.emptyFilesIndexed.resolves({ local: 0, global: 0 });
     syncthingServiceMock.scanFolder.reset();
     syncthingServiceMock.scanFolder.resolves({});
     // default: this node's syncthing has never been connected to any peer
@@ -513,6 +513,48 @@ describe('syncthingFolderStateMachine tests', () => {
         inSyncBytes: 500,
         state: 'syncing',
         isSynced: false,
+      });
+    });
+
+    describe('of an index that holds no bytes', () => {
+      const emptyFiles = (figures) => syncthingServiceMock.getDbStatus.resolves({
+        globalBytes: 0, inSyncBytes: 0, state: 'idle', globalFiles: 3, localFiles: 3, needFiles: 0, ...figures,
+      });
+
+      it('is synced when the index lists empty files of the owner\'s and this node needs none', async () => {
+        emptyFiles({});
+        fileMountsMock.emptyFilesIndexed.withArgs('test-folder').resolves({ local: 1, global: 1 });
+
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: 2, isSynced: true });
+      });
+
+      it('is not synced while this node still needs one of them', async () => {
+        emptyFiles({ localFiles: 2, needFiles: 1 });
+        fileMountsMock.emptyFilesIndexed.withArgs('test-folder').resolves({ local: 1, global: 1 });
+
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: 2, isSynced: false });
+      });
+
+      it('is not synced when every file it lists is a file mount\'s own empty one', async () => {
+        emptyFiles({});
+        fileMountsMock.emptyFilesIndexed.withArgs('test-folder').resolves({ local: 3, global: 3 });
+
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: 0, isSynced: false });
+      });
+
+      it('is not synced when syncthing does not say which of its files are file mounts\'', async () => {
+        emptyFiles({});
+        fileMountsMock.emptyFilesIndexed.withArgs('test-folder').resolves(null);
+
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: null, isSynced: false });
+      });
+
+      it('asks nothing of the file mounts for an index that lists no file, or one with bytes', async () => {
+        emptyFiles({ globalFiles: 0, localFiles: 0 });
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: 0, isSynced: false });
+        syncthingServiceMock.getDbStatus.resolves({ globalBytes: 1000, inSyncBytes: 1000, state: 'idle', globalFiles: 3 });
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: 0, isSynced: true });
+        sinon.assert.notCalled(fileMountsMock.emptyFilesIndexed);
       });
     });
 
@@ -4486,6 +4528,15 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(await stateMachine.folderHoldsNothing('test-app')).to.equal(true);
     });
 
+    it('answers false for an index that lists an empty file of the owner\'s, and true for one that lists only a file mount\'s', async () => {
+      syncthingServiceMock.getDbStatus.resolves({ ...emptyIndex, globalFiles: 2, localFiles: 2, needFiles: 0 });
+      fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves({ local: 1, global: 1 });
+      expect(await stateMachine.folderHoldsNothing('test-app')).to.equal(false);
+
+      fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves({ local: 2, global: 2 });
+      expect(await stateMachine.folderHoldsNothing('test-app')).to.equal(true);
+    });
+
     it('answers false from the index without touching the disk', async () => {
       syncthingServiceMock.getDbStatus.resolves({ ...emptyIndex, globalBytes: 4096, globalFiles: 1 });
 
@@ -4953,12 +5004,12 @@ describe('syncthingFolderStateMachine tests', () => {
         const emptyFiles = { globalBytes: 0, globalFiles: 3, inSyncBytes: 0, localFiles: 3 };
 
         it('is safe when every file it lists is a file mount\'s own empty one', async () => {
-          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(3);
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves({ local: 3, global: 3 });
           expect((await verdict(emptyFiles)).isSafe).to.be.true;
         });
 
         it('is unsafe when it lists empty files that are not a file mount\'s and the disk holds none', async () => {
-          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(1);
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves({ local: 1, global: 1 });
           const result = await verdict(emptyFiles);
           expect(result.isSafe).to.be.false;
           expect(result.reason).to.equal('phantom_index_empty_disk');
@@ -4980,7 +5031,7 @@ describe('syncthingFolderStateMachine tests', () => {
         });
 
         it('counts a file mount\'s empty files beside bytes the cluster holds in entries this node ignores', async () => {
-          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(2);
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves({ local: 2, global: 2 });
           expect((await verdict({ localFiles: 2 })).isSafe).to.be.true;
           expect((await verdict({ localFiles: 3 })).isSafe).to.be.false;
         });
@@ -5152,7 +5203,7 @@ describe('syncthingFolderStateMachine tests', () => {
         localBytes: 256, localFiles: 1, localDirectories: 2, needBytes: 0,
         receiveOnlyChangedFiles: 0, receiveOnlyChangedDirectories: 0, receiveOnlyChangedSymlinks: 0, receiveOnlyChangedDeletes: 0,
       });
-      fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(1);
+      fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves({ local: 1, global: 1 });
 
       const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
@@ -5456,6 +5507,47 @@ describe('syncthingFolderStateMachine tests', () => {
   // syncthing before v2.1.2 counts each directory as 128 bytes, so a peer whose copy
   // is only directories reports bytes. It holds no data, and a peer holding none is
   // not a source to revert to.
+  // Completion is of bytes: 100 for every peer of an index that holds none.
+  describe('findSyncedPeer for a folder of the owner\'s empty files', () => {
+    const peers = (...ids) => syncthingServiceMock.getConfig.resolves({
+      folders: [{ id: 'fluxappone', devices: [{ deviceID: 'LOCAL-DEVICE' }, ...ids.map((deviceID) => ({ deviceID }))] }],
+    });
+    const completionOf = (byPeer) => syncthingServiceMock.getDbCompletion.callsFake(async ({ device }) => byPeer[device]);
+
+    beforeEach(() => {
+      syncthingServiceMock.getDbStatus.resolves({
+        globalBytes: 0, inSyncBytes: 0, state: 'idle', globalFiles: 3, localFiles: 1, needFiles: 2,
+      });
+      fileMountsMock.emptyFilesIndexed.withArgs('fluxappone').resolves({ local: 1, global: 1 });
+    });
+
+    it('takes a connected peer that needs none of the items, and passes over one that does', async () => {
+      peers('BEHIND', 'WHOLE');
+      completionOf({
+        BEHIND: { completion: 100, remoteState: 'valid', needItems: 2, needDeletes: 0 },
+        WHOLE: { completion: 100, remoteState: 'valid', needItems: 0, needDeletes: 0 },
+      });
+
+      expect((await stateMachine.findSyncedPeer('fluxappone')).deviceID).to.equal('WHOLE');
+    });
+
+    it('finds no peer when none says how many items it needs', async () => {
+      peers('SILENT');
+      completionOf({ SILENT: { completion: 100, remoteState: 'valid' } });
+
+      expect(await stateMachine.findSyncedPeer('fluxappone')).to.equal(null);
+    });
+
+    it('finds no peer for a folder that lists only its file mounts\' own empty files', async () => {
+      fileMountsMock.emptyFilesIndexed.withArgs('fluxappone').resolves({ local: 1, global: 3 });
+      peers('WHOLE');
+      completionOf({ WHOLE: { completion: 100, remoteState: 'valid', needItems: 0, needDeletes: 0 } });
+
+      expect(await stateMachine.findSyncedPeer('fluxappone')).to.equal(null);
+      sinon.assert.notCalled(syncthingServiceMock.getDbCompletion);
+    });
+  });
+
   describe('findSyncedPeer on syncthing before v2.1.2', () => {
     beforeEach(() => {
       syncthingServiceMock.syncthingVersion = 'v2.0.15';

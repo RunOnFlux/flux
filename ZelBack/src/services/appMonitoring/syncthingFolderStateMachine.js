@@ -426,8 +426,9 @@ async function localHoldings(folderId) {
  * Each read is the proof of a different failure, and they run cheapest first. The index
  * says what syncthing has seen, the local changes what this node holds that the cluster
  * does not, and the disk what neither has scanned. A file only the disk shows is handed
- * to syncthing, so the next pass answers it from the index without walking. Nothing here
- * is bytes-free data: an empty file holds none, and a peer holds the ones the index lists.
+ * to syncthing, so the next pass answers it from the index without walking. An index
+ * that lists an empty file of the owner's holds something: only a file mount's own empty
+ * file, which the node makes, is nothing.
  *
  * Anything that cannot be established answers false.
  * @param {string} folderId
@@ -438,7 +439,7 @@ async function localHoldings(folderId) {
  */
 async function folderHoldsNothing(folderId, options = {}) {
   const status = options.status === undefined ? await getFolderSyncCompletion(folderId) : options.status;
-  if (!status || status.globalBytes !== 0 || status.state !== 'idle') return false;
+  if (!status || status.globalBytes !== 0 || status.ownedEmptyFiles !== 0 || status.state !== 'idle') return false;
   const holdings = options.holdings === undefined ? await localHoldings(folderId) : options.holdings;
   if (!holdings || holdings.bytes !== 0) return false;
   const lines = await heldLines(folderId);
@@ -564,7 +565,7 @@ async function ownCopyIsEmptyAndWhole(folderId, syncStatus) {
   if (syncStatus.localFiles === 0) return true;
   const fileMountsEmpty = await fileMounts.emptyFilesIndexed(folderId);
   if (fileMountsEmpty === null) return null;
-  return syncStatus.localFiles <= fileMountsEmpty;
+  return syncStatus.localFiles <= fileMountsEmpty.local;
 }
 
 /**
@@ -651,12 +652,24 @@ async function probeFolderSyncCompletion(folderId) {
     // so a folder of empty directories would read as holding data.
     const {
       globalFileBytes: globalBytes = 0, globalFiles = 0, inSyncFileBytes: inSyncBytes = 0, state,
-      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles,
+      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles, needFiles,
       receiveOnlyChangedFiles, receiveOnlyChangedDirectories, receiveOnlyChangedSymlinks,
       receiveOnlyChangedDeletes, receiveOnlyChangedBytes,
     } = await syncthingService.getDbStatusInFileBytes(folderId);
 
     const syncPercentage = globalBytes > 0 ? (inSyncBytes / globalBytes) * 100 : 100;
+    // An index with no bytes can still list files of the owner's: empty ones. The
+    // empty files a file mount is made as are the node's own and are left out. Null
+    // when syncthing does not say which they are.
+    let ownedEmptyFiles = 0;
+    if (globalBytes === 0 && globalFiles > 0) {
+      const fileMountsEmpty = await fileMounts.emptyFilesIndexed(folderId);
+      ownedEmptyFiles = fileMountsEmpty === null ? null : Math.max(0, globalFiles - fileMountsEmpty.global);
+    }
+    // What the cluster's index describes of the owner's: bytes, or empty files.
+    const describesData = globalBytes > 0 || ownedEmptyFiles > 0;
+    // Every byte is here, and of an index of empty files every file.
+    const holdsAllOfIt = syncPercentage === SYNC_COMPLETE_PERCENTAGE && (globalBytes > 0 || needFiles === 0);
 
     const status = {
       syncPercentage,
@@ -664,6 +677,9 @@ async function probeFolderSyncCompletion(folderId) {
       globalBytes,
       // How many of the indexed entries are FILES, empty ones included.
       globalFiles,
+      // Of an index that holds no bytes, how many of those files are the owner's and
+      // not a file mount's; 0 for an index with bytes, null when it cannot be said.
+      ownedEmptyFiles,
       inSyncBytes,
       // What this node's own index holds in files, in bytes, under its own ignore
       // lines; null when syncthing gave no local figure.
@@ -687,15 +703,15 @@ async function probeFolderSyncCompletion(folderId) {
       receiveOnlyChangedSymlinks,
       receiveOnlyChangedDeletes,
       receiveOnlyChangedBytes,
-      // An EMPTY global index (globalBytes 0) means "unknown / not yet synced",
-      // never "done": a node holding the only copy before its peers reconnect
-      // reads globalBytes 0, and syncPercentage defaults to 100 there (vacuous).
-      // Gating on globalBytes > 0 stops the promotion gate from reverting (which
-      // would delete the only copy) or promoting unverified data against an empty
-      // global; such a folder falls through to the wait branch instead. The
-      // leader/cold-start path (the legitimate empty-folder seed) is exempt and
-      // handled separately above.
-      isSynced: globalBytes > 0 && syncPercentage === SYNC_COMPLETE_PERCENTAGE,
+      // A global index that describes nothing of the owner's (no bytes, and no file
+      // but a file mount's empty one) means "unknown / not yet synced", never "done":
+      // a node holding the only copy before its peers reconnect reads it so, and
+      // syncPercentage defaults to 100 there (vacuous). Gating on what the index
+      // describes stops the promotion gate from reverting (which would delete the
+      // only copy) or promoting unverified data against an empty global; such a
+      // folder falls through to the wait branch instead. The leader/cold-start path
+      // (the legitimate empty-folder seed) is exempt and handled separately above.
+      isSynced: describesData && holdsAllOfIt,
     };
 
     return { status, reason: 'ok' };
@@ -1199,9 +1215,13 @@ async function findSyncedPeer(folderId, { exclude = new Set() } = {}) {
     // seed would otherwise count as holding it, and the caller would remove the
     // good local copy in its favour. Bytes in FILES: before syncthing v2.1.2 a
     // folder of empty directories carries bytes of its own.
-    const { globalFileBytes: globalBytes = 0 } = await syncthingService.getDbStatusInFileBytes(folderId);
-    if (globalBytes <= 0) {
-      log.warn(`findSyncedPeer - ${folderId}: the folder holds no file bytes; no peer is a synced source`);
+    // A folder of the owner's empty files holds no bytes and is something a peer
+    // can hold: there a peer is a source when it needs none of the items.
+    const { status: held } = await probeFolderSyncCompletion(folderId);
+    const globalBytes = held?.globalBytes ?? 0;
+    const emptyFilesOnly = globalBytes <= 0 && held?.ownedEmptyFiles > 0;
+    if (globalBytes <= 0 && !emptyFilesOnly) {
+      log.warn(`findSyncedPeer - ${folderId}: the folder holds nothing of the owner's; no peer is a synced source`);
       return null;
     }
 
@@ -1237,10 +1257,17 @@ async function findSyncedPeer(folderId, { exclude = new Set() } = {}) {
       }
       try {
         // eslint-disable-next-line no-await-in-loop
-        const { completion = 0, remoteState = 'unknown' } = await syncthingService.getDbCompletion({
+        const {
+          completion = 0, remoteState = 'unknown', needItems, needDeletes,
+        } = await syncthingService.getDbCompletion({
           folder: folderId,
           device: device.deviceID,
         });
+        // Completion is of bytes, and 100 for any peer of an index that holds none.
+        if (emptyFilesOnly && !(needItems === 0 && needDeletes === 0)) {
+          // eslint-disable-next-line no-continue
+          continue;
+        }
         // A peer is a safe source only if it is CONNECTED (remoteState 'valid') and
         // reports 100%. db/completion is computed from the peer's last-known index,
         // so a dead or offline peer still reports completion 100. Trusting that
@@ -1859,7 +1886,7 @@ async function handleReceiveOnlyTransition(params) {
     // app ends up with 5.8 GB on one node and both instances down. A partial copy is one
     // that is missing part of a KNOWN global, and only that still waits.
     const holdsPartialOfAKnownGlobal = !syncStatus
-      || (syncStatus.globalBytes > 0 && !syncStatus.isSynced);
+      || ((syncStatus.globalBytes > 0 || syncStatus.ownedEmptyFiles > 0) && !syncStatus.isSynced);
     if (holdsPartialOfAKnownGlobal) {
       log.info(`handleReceiveOnlyTransition - ${appId} is the confirmed designated leader but holds a partial copy (${syncStatus ? `${syncStatus.syncPercentage.toFixed(2)}% synced` : 'sync status unreadable'}); staying receiveonly until synced`);
       return notSeeding();
@@ -1950,7 +1977,7 @@ async function handleReceiveOnlyTransition(params) {
   // of a writable copy ends the wait rather than a sync. Every holder this node can
   // read has to show it: one answer that a peer published nothing says nothing about
   // the next peer, whose index may not have arrived.
-  if (syncStatus?.globalBytes === 0 && syncStatus.state === 'idle' && holdings
+  if (syncStatus?.globalBytes === 0 && syncStatus.ownedEmptyFiles === 0 && syncStatus.state === 'idle' && holdings
     && writableHolders.length && !notLookedAt.length && !leftOut.length) {
     const publishedNothing = await Promise.all(electionList
       .filter((peer) => !socketAddressesMatch(peer.ip, localSocketAddr))
