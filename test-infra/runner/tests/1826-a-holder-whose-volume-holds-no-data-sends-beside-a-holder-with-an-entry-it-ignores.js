@@ -22,6 +22,13 @@
  *     takes over: its folder sends and its component runs;
  *   - the holder on the release has its entries of both apps throughout.
  *
+ * Two more `r:` apps on the two holders of this build, each with a file mount, hold
+ * no bytes at all: one nothing but its file mount's empty file, the other two empty
+ * files of the owner's in `appdata` as well. Syncthing counts an empty file as a
+ * file. Both still send and run when FluxOS starts again; the second, with its
+ * volume emptied on one holder, is stopped there and sends nothing until its files
+ * are back, and the other holder has them throughout.
+ *
  * Real syncthing, because what each holder's index says of its own copy and of the
  * other's entry is the subject.
  */
@@ -35,7 +42,9 @@ import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { isDaemonUp, getFolders, scanFolder } from '../framework/syncthing-real.js';
+import {
+  isDaemonUp, getFolders, getFolderStatus, scanFolder,
+} from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -51,6 +60,8 @@ const GIVEN = 3; // on this build, given each app once the entries exist
 const SYNC_MS = 300000;
 const PHANTOM = 'phantom_index_empty_disk';
 const SAVE = 'appdata/world.sav';
+const EMPTY_FILES = ['appdata/a.lock', 'appdata/b.marker'];
+const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
 
 describe('a holder whose volume holds no data sends beside a holder with an entry it ignores', function () {
   let env;
@@ -66,12 +77,20 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
   const r = app(`e2enodatar${ts}`);
   const g = app(`e2enodatag${ts}`);
   const saved = app(`e2enodatasave${ts}`);
+  const marked = app(`e2enodatamark${ts}`); // a file mount and two empty files of the owner's
+  const bare = app(`e2enodatabare${ts}`); // a file mount and nothing else
   const client = (node) => env.clients[node];
   const isUp = (node, a) => isAppContainerRunning(client(node).container, a.name);
   const folderType = async (node, a) => (await getFolders(client(node))).find((folder) => folder.id === a.folderId)?.type;
   const count = (node, a, name, decision) => client(node).getDecisionCount(name, a.folderId, decision);
   // Files with bytes under the names that replicate on a holder of this build.
   const dataFiles = async (node, a) => Number(await a.sh(node, `find ${a.volume}/appdata -type f -size +0 | wc -l`));
+  const holdsEmptyFiles = async (node, a) => (await a.sh(node, `cd ${a.volume} && ls ${EMPTY_FILES.join(' ')} 2>/dev/null | wc -l`)) === String(EMPTY_FILES.length);
+  // A folder of empty files holds no bytes: whole when the node's index lists every file the cluster's does.
+  const holdsEveryFile = (node, a) => waitFor(async () => {
+    const status = await getFolderStatus(client(node), a.folderId);
+    return status.globalFiles >= EMPTY_FILES.length && status.localFiles === status.globalFiles && status.needFiles === 0;
+  }, { timeout: SYNC_MS, interval: 2000, label: `node ${node}'s index lists every file of ${a.name}` });
   const refusals = async (node, a) => (await count(node, a, 'syncthing:promotionRefused', PHANTOM)) + (await count(node, a, 'syncthing:seedRefused', PHANTOM));
 
   before(async function () {
@@ -92,7 +111,7 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
       timeout: 180000, interval: 3000, label: `syncthing daemon up on node ${i}`,
     })));
     await resetFdm();
-    await Promise.all([r, g, saved].map((a) => pushBusybox(a.name, 'v1')));
+    await Promise.all([r, g, saved, marked, bare].map((a) => pushBusybox(a.name, 'v1')));
 
     rApp = await buildSeedableSyncthingApp({ name: r.name, mode: 'r', instances: 3 });
     await installOnNodes(env, rApp, [RELEASE, UPGRADED]);
@@ -134,6 +153,25 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     await scanFolder(client(UPGRADED), saved.folderId);
     await saved.arrives(GIVEN, SAVE, 'world-1', 'the save');
     await saved.inSync(GIVEN);
+
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of [marked, bare]) {
+      // eslint-disable-next-line no-await-in-loop
+      await installOnNodes(env, await buildSeedableSyncthingApp({ name: a.name, mode: 'r', instances: 2, extraMounts: [FILE_MOUNT] }), [UPGRADED, GIVEN]);
+      // eslint-disable-next-line no-await-in-loop
+      await a.strays.types([UPGRADED, GIVEN], ['sendreceive', 'sendreceive'], `fixture: both holders of ${a.name} send and receive`);
+      // eslint-disable-next-line no-await-in-loop
+      await Promise.all([UPGRADED, GIVEN].map((node) => waitForUp(client(node), a.name, `fixture: ${a.name} runs on node ${node}`, { timeout: SYNC_MS, interval: 3000 })));
+    }
+    await marked.sh(UPGRADED, `cd ${marked.volume} && touch ${EMPTY_FILES.join(' ')}`);
+    await scanFolder(client(UPGRADED), marked.folderId);
+    await waitFor(() => holdsEmptyFiles(GIVEN, marked), { timeout: SYNC_MS, interval: 2000, label: 'fixture: the empty files reach the other holder' });
+    await holdsEveryFile(GIVEN, marked);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of [marked, bare]) {
+      // eslint-disable-next-line no-await-in-loop
+      expect(Number(await a.sh(UPGRADED, `find ${a.volume}/appdata ${a.volume}/file-mounts -type f -size +0 | wc -l`)), `fixture: ${a.name}: files with bytes`).to.equal(0);
+    }
   });
 
   afterTeardown(async function () {
@@ -144,12 +182,12 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     await env?.teardown();
   });
 
-  it('still sends and runs both components after FluxOS starts again on the holder that moved its entries away', async function () {
-    this.timeout(SYNC_MS + 300000);
+  it('still sends and runs every component after FluxOS starts again on the holder that moved its entries away', async function () {
+    this.timeout(2 * SYNC_MS + 300000);
     await crashFluxos(client(UPGRADED).container, { hold: true });
     await releaseFluxos(client(UPGRADED).container);
     // eslint-disable-next-line no-restricted-syntax
-    for (const a of [r, g]) {
+    for (const a of [r, g, marked, bare]) {
       // The first pass after a start judges every sending folder: it either holds the
       // folder out as unsafe or goes on to evaluate it.
       // eslint-disable-next-line no-await-in-loop
@@ -198,6 +236,29 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     }, { timeout: 2 * SYNC_MS, interval: 1000, label: 'the emptied holder has the save again and sends' });
     await waitForUp(emptied, saved.name, 'the component runs again on the holder that was emptied', { timeout: SYNC_MS, interval: 3000 });
     await saved.inSync(UPGRADED);
+    await keeps();
+  });
+
+  it('stops the component and sends nothing from a holder whose empty files went with its volume, until they are back', async function () {
+    this.timeout(3 * SYNC_MS + 300000);
+    const emptied = client(GIVEN);
+    await crashFluxos(emptied.container, { hold: true });
+    await marked.sh(GIVEN, `cd ${marked.volume} && rm -rf .stfolder ${EMPTY_FILES.join(' ')}`);
+    const mark = emptied.getLastEventId();
+    await releaseFluxos(emptied.container);
+    const keeps = async () => expect(await holdsEmptyFiles(UPGRADED, marked), 'the empty files on the other holder').to.equal(true);
+
+    await waitFor(async () => {
+      await keeps();
+      return emptied.getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:desiredChanged'
+        && e.data?.identifier === marked.identifier && e.data.state === 'stopped' && String(e.data.reason).includes(PHANTOM));
+    }, { timeout: SYNC_MS, interval: 1000, label: 'the emptied holder stops its component over a stale index' });
+    await waitFor(async () => {
+      await keeps();
+      return (await holdsEmptyFiles(GIVEN, marked)) && (await folderType(GIVEN, marked)) === 'sendreceive';
+    }, { timeout: 2 * SYNC_MS, interval: 1000, label: 'the emptied holder has its empty files again and sends' });
+    await waitForUp(emptied, marked.name, 'the component runs again on the holder that was emptied', { timeout: SYNC_MS, interval: 3000 });
+    await holdsEveryFile(UPGRADED, marked);
     await keeps();
   });
 
