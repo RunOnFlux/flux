@@ -208,7 +208,7 @@ describe('daemonServiceUtils tests', () => {
             return rpcport === null ? null : { rpcport, rpccookie: '/run/fluxd/rpc.cookie', rpcsockets: state.sockets ?? null };
           },
           // The socket fluxd serves to FluxOS, where this process may open it.
-          fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/fluxos.sock` : null),
+          fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/node.sock` : null),
         },
       });
       return {
@@ -311,7 +311,7 @@ describe('daemonServiceUtils tests', () => {
       it('calls over the socket, with no login', async () => {
         const { module, state } = served();
         await module.buildFluxdClient();
-        expect(state.clients[0].socketPath).to.equal('/run/fluxd/fluxos.sock');
+        expect(state.clients[0].socketPath).to.equal('/run/fluxd/node.sock');
         expect(state.clients[0].auth).to.equal(undefined);
         expect(state.cookieReads).to.equal(0);
         expect(module.socketsShut()).to.equal(null);
@@ -337,7 +337,7 @@ describe('daemonServiceUtils tests', () => {
         state.sockets = '/run/fluxd';
         await module.followFluxd();
         expect(state.clients).to.have.length(2);
-        expect(module.getFluxdClient().socketPath).to.equal('/run/fluxd/fluxos.sock');
+        expect(module.getFluxdClient().socketPath).to.equal('/run/fluxd/node.sock');
 
         await module.followFluxd();
         expect(state.clients).to.have.length(2);
