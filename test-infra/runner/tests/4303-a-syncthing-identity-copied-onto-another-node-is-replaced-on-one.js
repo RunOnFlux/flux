@@ -10,6 +10,10 @@
  * cannot say so, as neither can for an identity older than the record, each proves the
  * other's in a TLS handshake and the holder whose collateral sorts higher replaces it.
  *
+ * A copy whose key cannot be removed keeps its syncthing running, and replaces the identity once
+ * it can be, in the same FluxOS process. The key is held by the immutable attribute, which stops
+ * root as a disk that takes no writes does.
+ *
  * Both holders are legacy nodes running real syncthing, which FluxOS supervises; the
  * copy is made while the receiving node's FluxOS and syncthing are down, as a disk
  * image is copied. A node replaces its identity at most once in six hours of one
@@ -56,7 +60,8 @@ describe('a syncthing identity copied onto another node is replaced on one of th
 
   // Copies `files` of one node's syncthing home onto another's, with that node's
   // FluxOS and syncthing down, then brings its FluxOS back.
-  async function copyHome(from, to, files) {
+  // `beforeStart` runs on the receiving node with the copy in place and FluxOS still down.
+  async function copyHome(from, to, files, beforeStart = () => {}) {
     const contents = await Promise.all(files.map((file) => readHomeFile(from, file)));
     await crashFluxos(client(to).container, { hold: true });
     await stopDaemon(client(to));
@@ -64,6 +69,7 @@ describe('a syncthing identity copied onto another node is replaced on one of th
       const r = await execInContainer(client(to).container, `echo ${contents[k]} | base64 -d > "${SYNCTHING_HOME}/${file}"`);
       expect(r.exitCode, `fixture: write ${file} on node ${to}: ${r.output}`).to.equal(0);
     }));
+    await beforeStart();
     await releaseFluxos(client(to).container);
     await waitFor(async () => (await getDeviceId(client(to))) === (await getDeviceId(client(from))), {
       timeout: 180000, interval: 3000, label: `node ${to}'s syncthing runs node ${from}'s identity`,
@@ -171,5 +177,41 @@ describe('a syncthing identity copied onto another node is replaced on one of th
     // the higher holder's replacement settles it: the lower keeps the identity
     await assertNoEvent(client(low), 'syncthing:identityRegenerated', () => true, 1000, { afterId: marks[HOLDERS.indexOf(low)] });
     expect(await getDeviceId(client(low)), 'the lower holder keeps the identity').to.equal(shared);
+  });
+
+  it('keeps syncthing running while a copied key cannot be removed, and replaces it once it can', async function () {
+    this.timeout(1200000);
+    const { container } = client(low);
+    const keyIs = async (flag) => {
+      const r = await execInContainer(container, `chattr ${flag}i "${SYNCTHING_HOME}/key.pem"`);
+      expect(r.exitCode, `fixture: chattr ${flag}i: ${r.output}`).to.equal(0);
+    };
+    // Each pass of the sentinel supervises syncthing once, and tries the replacement first.
+    const passes = async () => (await client(low).getTestCounters())['syncthing:supervisionPass'] ?? 0;
+    const daemon = async () => (await execInContainer(container, 'pgrep -o -x syncthing')).stdout.trim();
+
+    await waitForCompleteRecord(high);
+    const original = await getDeviceId(client(high));
+    const mark = client(low).getLastEventId();
+    await copyHome(high, low, [...IDENTITY, RECORD], () => keyIs('+'));
+    try {
+      const running = await daemon();
+      expect(running, 'syncthing runs').to.not.equal('');
+      const from = await passes();
+      await waitFor(async () => (await passes()) >= from + 3, { timeout: 600000, interval: 2000, label: 'three passes with the key held' });
+      expect(await daemon(), 'the syncthing that ran is running').to.equal(running);
+      expect(await getDeviceId(client(low))).to.equal(original);
+    } finally {
+      await keyIs('-');
+    }
+
+    await client(low).waitForEvent('syncthing:identityRegenerated', () => true, 300000, { afterId: mark });
+    await waitFor(async () => {
+      const id = await getDeviceId(client(low));
+      return id && id !== original;
+    }, { timeout: 180000, interval: 3000, label: `node ${low} runs a new identity` });
+    expect(await getDeviceId(client(high)), 'the node it was copied from keeps its identity').to.equal(original);
+    const counters = await client(low).getTestCounters();
+    expect(counters['syncthing:identityReplacement']?.failed, 'tries the held key failed').to.be.above(0);
   });
 });

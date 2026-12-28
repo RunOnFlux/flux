@@ -1419,6 +1419,22 @@ describe('syncthingService tests', () => {
       }
     });
 
+    it('goes on with its pass when the identity could not be replaced, and logs that once', async () => {
+      syncthingService.resetIdentityState();
+      runCmdStub.withArgs('rm').resolves({ error: new Error('Operation not permitted') });
+      const errors = sinon.spy(log, 'error');
+      syncthingService.requestIdentityRegeneration('test');
+      try {
+        expect(await syncthingService.runSyncthingSentinel(), 'the pass went on').to.equal(config.syncthing.sentinelIntervalMs);
+        expect(await syncthingService.runSyncthingSentinel()).to.equal(config.syncthing.sentinelIntervalMs);
+
+        expect(runCmdStub.withArgs('rm').callCount, 'tried on each pass').to.equal(2);
+        sinon.assert.calledOnce(errors.withArgs(sinon.match('Syncthing identity not replaced')));
+      } finally {
+        syncthingService.resetIdentityState();
+      }
+    });
+
     it('never asks syncthing whether a restart is required', async () => {
       // requiresRestart is a one-way latch FluxOS cannot set: it is written only
       // for auditEnabled/auditFile, which FluxOS never touches. So a true here is
@@ -2303,7 +2319,7 @@ describe('syncthingService tests', () => {
         sinon.assert.notCalled(writeFileStub);
 
         await syncthingService.regenerateIdentity();
-        expect(removedKeys()).to.deep.equal([['cert.pem', 'key.pem']]);
+        expect(removedKeys()).to.deep.equal([['key.pem'], ['cert.pem']]);
         sinon.assert.calledWithMatch(publishStub, 'syncthing:identityRegenerated', { reason: sinon.match(ELSEWHERE) });
       });
 
@@ -2403,19 +2419,53 @@ describe('syncthingService tests', () => {
         expect(await syncthingService.identityGeneratedOnThisNode(OTHER_DEVICE)).to.equal(false);
         readFileStub.resolves(record(DEVICE, OWN));
         expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(false);
+        readFileStub.resolves(JSON.stringify({ deviceId: DEVICE, collateral: ELSEWHERE, generatedOnThisNode: true }));
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE), 'the record of the node it was copied from').to.equal(false);
         readFileStub.rejects(absent());
         expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(false);
       });
     });
 
     describe('replacing the identity', () => {
-      it('stops syncthing before removing its key pair', async () => {
+      const commands = () => runCmdStub.getCalls().map((call) => call.args[0]);
+      const refuseToRemove = (file, message) => runCmdStub
+        .withArgs('rm', sinon.match({ params: sinon.match((params) => path.basename(params[1]) === file) }))
+        .resolves({ error: new Error(message) });
+
+      it('removes its key pair as root, then stops syncthing', async () => {
         syncthingService.requestIdentityRegeneration('test');
         await syncthingService.regenerateIdentity();
-        const commands = runCmdStub.getCalls().map((call) => call.args[0]);
-        expect(commands.indexOf('pgrep'), 'syncthing is looked for before the keys go').to.be.within(0, commands.indexOf('rm'));
-        expect(removedKeys()).to.deep.equal([['cert.pem', 'key.pem']]);
+        expect(commands().indexOf('pgrep'), 'syncthing is looked for once the keys have gone').to.be.above(commands().lastIndexOf('rm'));
+        expect(removedKeys()).to.deep.equal([['key.pem'], ['cert.pem']]);
         expect(runCmdStub.getCalls().find((call) => call.args[0] === 'rm').args[1].runAsRoot).to.equal(true);
+      });
+
+      it('leaves syncthing and its certificate alone when the key cannot be removed, and is still to be made', async () => {
+        refuseToRemove('key.pem', 'Operation not permitted');
+        syncthingService.requestIdentityRegeneration('test');
+
+        const error = await syncthingService.regenerateIdentity().catch((err) => err);
+
+        expect(error.message).to.equal('Operation not permitted');
+        expect(commands()).to.deep.equal(['rm']);
+        refuseToRemove('key.pem', 'again');
+        const again = await syncthingService.regenerateIdentity().catch((err) => err);
+        expect(again.message, 'tried again').to.equal('again');
+      });
+
+      it('a try that failed does not start the six hours', async () => {
+        refuseToRemove('key.pem', 'Operation not permitted');
+        syncthingService.requestIdentityRegeneration('first');
+        await syncthingService.regenerateIdentity().catch(() => {});
+
+        expect(syncthingService.requestIdentityRegeneration('second')).to.equal(true);
+      });
+
+      it('an identity that came with a copy is asked to be replaced on every pass until it is', async () => {
+        readFileStub.resolves(record(DEVICE, ELSEWHERE));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.calledTwice(readFileStub);
       });
 
       it('replaces it at most once in six hours, whatever asks', async () => {

@@ -1561,6 +1561,7 @@ const IDENTITY_REGENERATION_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
 let identityRegenerationReason = null;
 let lastIdentityRegenerationAt = null;
 let identityRecordChecked = false;
+let lastIdentityFailure = null;
 
 /**
  * Ask for this node's syncthing identity to be replaced on the sentinel's next
@@ -1578,24 +1579,46 @@ function requestIdentityRegeneration(reason) {
 }
 
 /**
- * Replace this node's syncthing identity: syncthing is stopped and its key pair
- * removed, and the start that follows generates a new one.
- * @returns {Promise<void>}
+ * Replace this node's syncthing identity: its key pair is removed and syncthing stopped, and the
+ * start that follows generates a new one.
+ *
+ * The key goes first. Syncthing reads it only as it starts, so one that cannot be removed leaves a
+ * syncthing that runs, and the replacement still asked for. Past the key, a syncthing that does not
+ * stop is found running the old identity by checkIdentityRecord, which asks again.
+ * @returns {Promise<void>} Rejects when the identity was not replaced.
  */
 async function regenerateIdentity() {
   const reason = identityRegenerationReason;
-  identityRegenerationReason = null;
-  lastIdentityRegenerationAt = monotonicMs();
-  await stopSyncthing();
   const home = syncthingHomeDir();
-  const { error } = await serviceHelper.runCommand('rm', {
-    runAsRoot: true,
-    params: ['-f', path.join(home, 'cert.pem'), path.join(home, 'key.pem')],
-  });
-  if (error) throw error;
+  // eslint-disable-next-line no-restricted-syntax
+  for (const file of ['key.pem', 'cert.pem']) {
+    // eslint-disable-next-line no-await-in-loop
+    const { error } = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-f', path.join(home, file)], logError: false });
+    if (error) throw error;
+  }
+  identityRegenerationReason = null;
   identityRecordChecked = false;
+  await stopSyncthing();
+  lastIdentityRegenerationAt = monotonicMs();
   log.warn(`Syncthing identity removed (${reason}); syncthing starts with a new one`);
   fluxEventBus.publish('syncthing:identityRegenerated', { reason });
+}
+
+/**
+ * regenerateIdentity for the sentinel, which supervises syncthing whatever comes of it, and tries
+ * again on its next pass. A failure is logged once, until another kind or a replacement.
+ * @returns {Promise<void>}
+ */
+async function tryRegenerateIdentity() {
+  try {
+    await regenerateIdentity();
+    lastIdentityFailure = null;
+  } catch (error) {
+    fluxEventBus.count('syncthing:identityReplacement', 'failed');
+    if (error.message === lastIdentityFailure) return;
+    lastIdentityFailure = error.message;
+    log.error(`Syncthing identity not replaced, tried again on each pass: ${error.message}`);
+  }
 }
 
 /**
@@ -1634,20 +1657,22 @@ async function recordIdentityGeneration() {
 /**
  * Whether syncthing generated this identity on this node. No other node can then hold it but
  * by a copy of this one's home, which replaces it there. False when the record does not
- * say so, or cannot be read.
+ * say so of this node, as one that came with a copy does not, or when it or this node's
+ * collateral cannot be read.
  * @param {string} deviceId
  * @returns {Promise<boolean>}
  */
 async function identityGeneratedOnThisNode(deviceId) {
   const record = await readIdentityRecord();
-  return record?.generatedOnThisNode === true && record.deviceId === deviceId;
+  if (record?.generatedOnThisNode !== true || record.deviceId !== deviceId) return false;
+  return record.collateral === await ownCollateral();
 }
 
 /**
  * Check the running identity against the node it was made for, once per process
  * and after each replacement. An identity recorded for another collateral, and
  * still the one syncthing runs, came with a copy of another node's syncthing
- * home, and is replaced. Any other difference is recorded as it now stands.
+ * home: its replacement is asked for on every pass until it is made. Any other difference is recorded as it now stands.
  * Waits, unrecorded, for syncthing's device ID and the node's collateral.
  * @param {?string} deviceId The device ID syncthing runs, or null before it has
  *   answered.
@@ -1659,7 +1684,7 @@ async function checkIdentityRecord(deviceId) {
   if (!collateral) return;
   const record = await readIdentityRecord();
   if (record?.deviceId === deviceId && record.collateral !== collateral) {
-    if (requestIdentityRegeneration(`it was made for the node with collateral ${record.collateral}`)) identityRecordChecked = true;
+    requestIdentityRegeneration(`it was made for the node with collateral ${record.collateral}`);
     return;
   }
   if (record?.deviceId !== deviceId || record.collateral !== collateral) {
@@ -1995,7 +2020,7 @@ async function runSyncthingSentinel() {
 
   try {
     if (fluxosSupervisesSyncthing) {
-      if (identityRegenerationReason !== null) await regenerateIdentity();
+      if (identityRegenerationReason !== null) await tryRegenerateIdentity();
       await ensureSyncthingRunning(installed);
       fluxEventBus.count('syncthing:supervisionPass');
     }
@@ -2891,6 +2916,7 @@ function resetIdentityState() {
   identityRegenerationReason = null;
   lastIdentityRegenerationAt = null;
   identityRecordChecked = false;
+  lastIdentityFailure = null;
 }
 
 module.exports = {
