@@ -791,10 +791,16 @@ async function removeDirectory(rpath, directory = false) {
     // argv, not a command string. Callers build this path from names they did
     // not choose, so a component containing $( ) or a backtick must reach find
     // as a literal argument and never as shell input - this runs as root.
+    // -maxdepth 1: rm -r does the descending. A find that descends too enters
+    // directories an earlier rm batch already removed, and exits 1 although
+    // everything was deleted.
+    // timeout 0: stopping find at the default time limit leaves its rm deleting,
+    // which would run on into whatever the next restore unpacks.
     const result = directory
       ? await serviceHelper.runCommand('find', {
         runAsRoot: true,
-        params: [rpath, '-mindepth', '1', '-exec', 'rm', '-rf', '{}', '+'],
+        params: [rpath, '-mindepth', '1', '-maxdepth', '1', '-exec', 'rm', '-rf', '{}', '+'],
+        timeout: 0,
       })
       : await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', rpath] });
 
