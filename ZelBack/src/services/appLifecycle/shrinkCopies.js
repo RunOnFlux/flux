@@ -7,8 +7,8 @@
 // then makes a last pass with nothing writing and puts the copy in the volume's place. A volume
 // whose copy has no room, or whose passes stop getting shorter while still too long, is shrunk in
 // place instead, by a switch that waits for another holder to be on the new version
-// (updateRollout). One whose data does not fit the new size keeps its size, and the size stays
-// owed.
+// (updateRollout). So is one on a node that cannot get the image the copy is made with. One whose
+// data does not fit the new size keeps its size, and the size stays owed.
 //
 // A copy that is ready is passed again at each block, so its last pass stays short however long
 // the switch waits. Nothing copies while an operation holds the app: the switch makes its own
@@ -141,6 +141,16 @@ async function passOnce(appId, job) {
 
 async function start(appId, job) {
   try {
+    // The copy is made in a container of the file operation image. The app runs while a node that
+    // does not hold it yet fetches it, and is down for all of a shrink in place, so the fetch is
+    // waited for however long it takes, and before the copy takes any disk.
+    const fetched = await volumeExecutor.fetchImage();
+    if (!isCurrent(appId, job)) return;
+    if (!fetched) {
+      await drop(appId, jobs.get(appId), 'inPlace', 'the file operation image could not be fetched from a peer or the registry');
+      onSettled(job.appName);
+      return;
+    }
     const copy = await volumeService.makeShrinkCopy(appId, job.image, job.hdd);
     if (!isCurrent(appId, job)) {
       await volumeService.removeShrinkCopy(appId).catch(() => {});

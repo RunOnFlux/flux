@@ -848,6 +848,47 @@ describe('volumeExecutor tests', () => {
       ).to.equal(true);
     });
 
+    describe('fetchImage', () => {
+      it('answers at once on a node that holds the image, asking nobody', async () => {
+        pulled = true;
+        expect(await volumeExecutor.fetchImage()).to.equal(true);
+        sinon.assert.notCalled(networkStateStub.getRandomSocketAddress);
+        sinon.assert.notCalled(dockerServiceStub.pullImage);
+      });
+
+      it('waits for a slow pull past what an operation waits, and says the image is held', async () => {
+        pulled = false;
+        networkStateStub.getRandomSocketAddress.resolves(null);
+        let finishPull;
+        dockerServiceStub.pullImage.callsFake(() => new Promise((resolve) => { finishPull = () => { pulled = true; resolve(); }; }));
+        serviceHelperStub.delay = sinon.stub().resolves(); // the wait of an operation runs out at once
+
+        let answer = null;
+        const fetching = volumeExecutor.fetchImage().then((held) => { answer = held; });
+        while (!finishPull) await settleTick(); // eslint-disable-line no-await-in-loop
+        const refused = await volumeExecutor.ensureImage().then(() => null, (error) => error);
+
+        expect(refused?.kind, 'canary: an operation does not wait').to.equal('busy');
+        expect(answer, 'answered before the pull ended').to.equal(null);
+        finishPull();
+        await fetching;
+        expect(answer).to.equal(true);
+        sinon.assert.calledOnce(dockerServiceStub.pullImage);
+      });
+
+      it('says so once peers and the registry were asked in vain, and does not search again for the next caller', async () => {
+        pulled = false;
+        networkStateStub.getRandomSocketAddress.resolves(null);
+        dockerServiceStub.pullImage.rejects(new Error('offline'));
+        serviceHelperStub.delay = sinon.stub().resolves();
+        expect(await volumeExecutor.fetchImage()).to.equal(false);
+        const asked = dockerServiceStub.pullImage.callCount;
+        expect(asked).to.equal(2);
+        expect(await volumeExecutor.fetchImage()).to.equal(false);
+        expect(dockerServiceStub.pullImage.callCount).to.equal(asked);
+      });
+    });
+
     it('does not ask itself for the image', async () => {
       // Every other caller of getRandomSocketAddress passes its own address so
       // the draw can skip it; this passed null, which never matches, so a node

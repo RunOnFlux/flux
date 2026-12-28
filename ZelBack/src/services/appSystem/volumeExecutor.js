@@ -1100,6 +1100,23 @@ function stopImagePrefetch() {
 }
 
 /**
+ * Put the executor image on this node, for as long as that takes.
+ *
+ * It ends by itself: a peer that does not answer or stops sending, and a pull that makes no
+ * progress, each fail, and the search asks a set number of them. A search that has just failed
+ * is not made again for a caller (IMAGE_FAILURE_SILENCE_MS).
+ *
+ * @returns {Promise<boolean>} Whether the node holds the image: false when a whole search, of
+ *   peers and of the registry, ended without it.
+ */
+async function fetchImage() {
+  if (await heldImageId()) return true;
+  if (failedAt && monotonicMs() - failedAt < IMAGE_FAILURE_SILENCE_MS) return false;
+  const [expected] = expectedImageIds();
+  return acquireImage(expected, { registry: true, thenRetry: true });
+}
+
+/**
  * Make sure the executor image is on this node.
  *
  * Creating a container does not pull - docker answers 404 for an image it does
@@ -1115,7 +1132,8 @@ function stopImagePrefetch() {
  * own image by its configured reference and pinned ids, whether or not a file
  * operation is running.
  *
- * A caller waits a short while and is then told to come back. It does not wait
+ * A caller waits a short while and is then told to come back; work nobody waits on
+ * waits for fetchImage first. It does not wait
  * for the fetch's own patience - a peer has two minutes to hand over thirteen
  * megabytes and nobody clicking a button has two minutes - and the fetch is not
  * abandoned because a caller stopped waiting. A cycle that has just failed
@@ -1147,9 +1165,7 @@ async function ensureImage(onProgress = null) {
   }
 
   if (onProgress) onProgress('Fetching the file operation image...');
-  const [expected] = expectedImageIds();
-  const cycle = acquireImage(expected, { registry: true, thenRetry: true });
-  await Promise.race([cycle, serviceHelper.delay(IMAGE_WAIT_MS)]);
+  await Promise.race([fetchImage(), serviceHelper.delay(IMAGE_WAIT_MS)]);
 
   const arrived = await heldImageId();
   if (arrived) return arrived;
@@ -2503,6 +2519,7 @@ module.exports = {
   runOnHeldVolume,
   removeLeftoverContainers,
   ensureImage,
+  fetchImage,
   serveImageToPeer,
   startImagePrefetch,
   stopImagePrefetch,
