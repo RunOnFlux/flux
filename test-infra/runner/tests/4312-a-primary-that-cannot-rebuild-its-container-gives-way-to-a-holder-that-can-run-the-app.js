@@ -12,6 +12,7 @@
  *   no holder can pull              both containers are gone: nothing moves, and once the
  *                                   registry answers the first holder rebuilt runs the app
  *   the app has written nothing     there is no data to hold: the standby takes over
+ *   all it holds is an empty file   that file is the owner's data: it takes over once it has it
  *   the registry answers at once    the rebuild works while the app is being handed over: one
  *                                   holder runs it, and both have their container
  *
@@ -47,8 +48,8 @@ describe('a g: primary that cannot rebuild its container', function () {
     this.timeout(1500000);
     env = await createHandoverFleet({ hookCtx: this });
     await bootHandoverFleet(env);
-    await Promise.all(['takes', 'cut', 'stopped', 'nobody', 'empty', 'blip'].map(async (key) => {
-      apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, ['game'], { writes: key !== 'empty' });
+    await Promise.all(['takes', 'cut', 'stopped', 'nobody', 'empty', 'blank', 'blip'].map(async (key) => {
+      apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, ['game'], { writes: !['empty', 'blank'].includes(key) });
     }));
   });
 
@@ -162,6 +163,21 @@ describe('a g: primary that cannot rebuild its container', function () {
     await app.loseContainer(FIRST, 'game');
     await app.waitForRunsAll(SECOND);
     expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
+  });
+
+  it('a standby takes over an app whose only data is an empty file, once it has the file', async function () {
+    this.timeout(1200000);
+    const app = apps.blank;
+    const mark = client(FIRST).getLastEventId();
+    await app.write(FIRST, 'game', 'whitelist.txt', '');
+    await closeRegistryApart(client(FIRST).container, 'REJECT');
+    await app.loseContainer(FIRST, 'game');
+    await app.waitForRunsAll(SECOND);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
+    await waitFor(async () => (await app.read(SECOND, 'game', 'whitelist.txt')) === '', {
+      timeout: 60000, interval: 2000, label: 'the empty file is on the new primary',
+    });
+    expect(await app.read(FIRST, 'game', 'whitelist.txt'), 'and still on the old one').to.equal('');
   });
 
   it('one holder runs the app when the rebuild works while it is being handed over', async function () {
