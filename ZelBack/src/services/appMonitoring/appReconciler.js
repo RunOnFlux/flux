@@ -393,6 +393,9 @@ const CONSTRUCTING = new Set(['install', 'remove', 'redeploy', 'rebuild']);
 // app to end
 const awaitingRelease = new Map();
 
+// Component identifiers whose rebuild waits for the network policy to be confirmed.
+const awaitingPolicy = new Set();
+
 /**
  * Whether the component's app is being built or torn down: an install, removal,
  * redeploy or rebuild of that app holds it, or a removal of it is pending - the
@@ -454,6 +457,30 @@ async function rebuildHolding(identifier, rebuild) {
     }
     throw error;
   }
+}
+
+function passAwaitingPolicy() {
+  const identifiers = [...awaitingPolicy];
+  awaitingPolicy.clear();
+  identifiers.forEach((identifier) => enqueue(identifier)); // eslint-disable-line no-use-before-define
+}
+
+/**
+ * rebuildHolding for a rebuild that creates a container. The blocked images are in the network
+ * policy, so none is created before this node has confirmed it: the component is passed again
+ * once it has.
+ * @param {string} identifier
+ * @param {function(object): Promise<void>} rebuild Given the operation.
+ * @returns {Promise<void>}
+ */
+async function rebuildContainer(identifier, rebuild) {
+  if (!globalState.policyReady) {
+    if (!awaitingPolicy.size) globalState.waitForPolicyReady().then(passAwaitingPolicy);
+    awaitingPolicy.add(identifier);
+    fluxEventBus.count('reconciler:deferred', identifier, 'policyUnconfirmed');
+    return;
+  }
+  await rebuildHolding(identifier, rebuild);
 }
 
 // An install, redeploy or removal takes down every component of its app, so once
@@ -601,30 +628,40 @@ async function desiredRunState(rawIdentifier, actual) {
 }
 
 /**
+ * Whether an app one of whose containers could not be rebuilt is a failed install, to be
+ * removed: the component is meant to run, and no component of the app has run here.
+ *
+ * An app that syncs data is never one. Its copy holds the owner's data before any component has
+ * run - a standby's, or one still receiving - so whether the copy may go is the give-up pass's
+ * question, which asks what the other holders hold.
+ *
+ * Rejects when a record or the installed specification cannot be read.
+ * @param {string} mainAppName
+ * @param {string} identifier The component not rebuilt, counted whatever the specification names.
+ * @returns {Promise<boolean>}
+ */
+async function isFailedInstall(mainAppName, identifier) {
+  const { desired } = await desiredRunState(identifier);
+  if (desired !== true) return false;
+  const installed = await appQueryService.installedApps(mainAppName);
+  if (installed?.status !== 'success') throw new Error(`the installed specification of ${mainAppName} could not be read`);
+  const { readable, unreadable } = await appQueryService.decryptEnterpriseApps(installed.data, { formatSpecs: false });
+  if (unreadable.length) throw new Error(`the installed specification of ${mainAppName} could not be decrypted`);
+  if (readable.some((app) => mountParser.syncedComponentIdentifiers(app).length > 0)) return false;
+  const ids = new Set([identifier, ...readable.flatMap(mountParser.componentIdentifiers)]);
+  const states = await Promise.all([...ids].map((id) => appsRuntimeState.getState(id)));
+  return !states.some((state) => state?.hasSuccessfullyStarted === true);
+}
+
+/**
  * Recreates a vanished container (no Docker event fires for absence), recording
- * the tampering signals. When the recreate fails, a component that has run on
- * this node is kept, down, and retried on the restart ladder; the app of one that
- * never ran here is removed, as a step of the rebuild.
+ * the tampering signals. When the recreate fails, the app is kept, the component
+ * down and its recreate tried again (appsRuntimeState.recordRebuildFailure), unless
+ * it is a failed install, which is removed as a step of the rebuild.
  * @param {string} identifier
  * @param {object} op The rebuild operation holding the app.
  * @returns {Promise<void>}
  */
-/**
- * Whether any component of an app has run here: its own runtime record, or that of
- * any component the installed specification names.
- * Rejects when a record or the installed specification cannot be read.
- * @param {string} mainAppName
- * @param {string} identifier The component asking, counted whatever the specification names.
- * @returns {Promise<boolean>}
- */
-async function appHasRunHere(mainAppName, identifier) {
-  const installed = await appQueryService.installedApps(mainAppName);
-  if (installed?.status !== 'success') throw new Error(`the installed specification of ${mainAppName} could not be read`);
-  const ids = new Set([identifier, ...await componentIdsOf(installed.data)]);
-  const states = await Promise.all([...ids].map((id) => appsRuntimeState.getState(id)));
-  return states.some((state) => state?.hasSuccessfullyStarted === true);
-}
-
 async function recreateMissing(identifier, op) {
   const mainAppName = identifier.split('_')[1] || identifier;
 
@@ -693,23 +730,20 @@ async function recreateMissing(identifier, op) {
     if (appTamperingDetectionService.isNetworkMissingError(err.message)) {
       await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Docker network missing during recreation: ${err.message}`);
     }
-    // An app with a component that has run here is kept, the failed component down
-    // and its recreate retried on the ladder: a recreate that fails (an image that
-    // cannot be pulled, a bad update) is no reason to delete an established app and
-    // its data. An app none of whose components has run here is a failed install,
-    // and is removed. A record that cannot be read decides nothing.
-    let ranHere;
+    // A recreate that fails (an image that cannot be pulled, a bad update) is no
+    // reason to delete an established app and its data. A record that cannot be
+    // read decides nothing.
+    let failedInstall;
     try {
-      ranHere = await appHasRunHere(mainAppName, identifier);
+      failedInstall = await isFailedInstall(mainAppName, identifier);
     } catch (stateError) {
-      log.warn(`appReconciler - whether ${mainAppName} has run here could not be read (${stateError.message}); retrying, not removing`);
+      log.warn(`appReconciler - whether ${mainAppName} is a failed install could not be read (${stateError.message}); retrying, not removing`);
       scheduleRetry(identifier, MANAGED_RETRY_MS);
       return;
     }
-    if (ranHere) {
-      await appsRuntimeState.recordRestart(identifier);
-      const keptWait = Math.max(await appsRuntimeState.restartWaitMs(identifier).catch(() => 0), MANAGED_RETRY_MS);
-      log.warn(`appReconciler - ${identifier} could not be recreated but ${mainAppName} has run here; kept down, retrying in ${Math.round(keptWait / 1000)}s`);
+    if (!failedInstall) {
+      const keptWait = Math.max(await appsRuntimeState.recordRebuildFailure(identifier), MANAGED_RETRY_MS);
+      log.warn(`appReconciler - ${identifier} could not be recreated; ${mainAppName} is kept, retrying in ${Math.round(keptWait / 1000)}s`);
       fluxEventBus.publish('reconciler:actuated', { identifier, action: 'recreateFailedKept', waitMs: keptWait });
       scheduleRetry(identifier, keptWait);
       return;
@@ -756,6 +790,7 @@ async function recreateForNetworkHeal(identifier, op) {
       networkPrunedNoted.add(identifier);
       await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Docker network missing while recreating ${identifier}: ${err.message}`).catch(() => {});
     }
+    await appsRuntimeState.recordRebuildFailure(identifier, { paced: true });
     scheduleRetry(identifier, MANAGED_RETRY_MS);
   }
 }
@@ -917,7 +952,7 @@ async function healDetachedNetwork(identifier, mainAppName, spec) {
   }
   // The remove and the recreate are one rebuild, an operation on the app: a backup
   // or restore reads and replaces the volume it rebuilds the container over.
-  await rebuildHolding(identifier, (op) => clearStaleEndpoint(identifier, mainAppName, op));
+  await rebuildContainer(identifier, (op) => clearStaleEndpoint(identifier, mainAppName, op));
 }
 
 /**
@@ -1169,7 +1204,7 @@ async function reconcile(rawIdentifier) {
     if (owedActual.reachable && !owedActual.exists) {
       fluxEventBus.publish('reconciler:actuated', { identifier, action: 'volumeOwed' });
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
-      await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
+      await rebuildContainer(identifier, (op) => rebuildMissing(identifier, op));
       return;
     }
   }
@@ -1354,7 +1389,7 @@ async function reconcile(rawIdentifier) {
     // mounted rebuilds it, under the archive being read or the data being replaced.
     // The checkpoint stands before the app is taken.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
-    await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
+    await rebuildContainer(identifier, (op) => rebuildMissing(identifier, op));
     return;
   }
 
@@ -2233,6 +2268,7 @@ function stop() {
   stopServiceWatch?.();
   stopServiceWatch = null;
   awaitingRelease.clear();
+  awaitingPolicy.clear();
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();

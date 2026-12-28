@@ -1465,6 +1465,58 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('rebuilds of a missing container that failed', () => {
+    const { BACKOFF_DELAYS_MS } = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+    let clock;
+    beforeEach(() => { clock = sinon.useFakeTimers({ now: 1_000_000_000, toFake: ['Date'] }); });
+    afterEach(() => clock.restore());
+
+    const failures = async () => (await appsRuntimeState.getState('www_App')).failedRebuilds;
+
+    it('waits a rung longer after each', async () => {
+      const waits = [];
+      for (let rung = 1; rung <= BACKOFF_DELAYS_MS.length; rung += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        const wait = await appsRuntimeState.recordRebuildFailure('www_App');
+        waits.push(wait);
+        clock.tick(wait);
+      }
+      expect(waits).to.deep.equal([...BACKOFF_DELAYS_MS.slice(1), BACKOFF_DELAYS_MS.at(-1)]);
+    });
+
+    it('is unbuildable once every rung has gone by, and not before', async () => {
+      for (let rung = 1; rung < BACKOFF_DELAYS_MS.length; rung += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        clock.tick(await appsRuntimeState.recordRebuildFailure('www_App'));
+      }
+      expect(await appsRuntimeState.isUnbuildable('www_App')).to.equal(false);
+
+      await appsRuntimeState.recordRebuildFailure('www_App');
+
+      expect(await appsRuntimeState.isUnbuildable('www_App')).to.equal(true);
+    });
+
+    // Passes come from the election, sweeps and owners too.
+    it('does not count a failure inside the wait of the one before, and answers what is left of it', async () => {
+      const wait = await appsRuntimeState.recordRebuildFailure('www_App');
+      clock.tick(1000);
+
+      expect(await appsRuntimeState.recordRebuildFailure('www_App')).to.equal(wait - 1000);
+      expect(await failures()).to.equal(1);
+    });
+
+    it('counts a failure its caller paced', async () => {
+      await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
+      await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
+
+      expect(await failures()).to.equal(2);
+    });
+
+    it('a component with no record is buildable', async () => {
+      expect(await appsRuntimeState.isUnbuildable('nope_App')).to.equal(false);
+    });
+  });
+
   describe('removedByFluxOs (FluxOS took the container down)', () => {
     it('persists the record and reads it back', async () => {
       await appsRuntimeState.setRemovedByFluxOs('fluxwww_App', true);
@@ -1480,6 +1532,15 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordContainerCreated('www_App');
       expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.false;
       expect((await appsRuntimeState.getState('www_App')).containerCreated).to.be.true;
+    });
+
+    it('ends the failed rebuilds once the container exists', async () => {
+      await appsRuntimeState.recordContainerCreated('www_App');
+      await appsRuntimeState.recordRebuildFailure('www_App');
+
+      await appsRuntimeState.recordContainerCreated('www_App');
+
+      expect((await appsRuntimeState.getState('www_App')).failedRebuilds).to.equal(0);
     });
 
     it('a read failure rejects rather than answering "not FluxOS"', async () => {

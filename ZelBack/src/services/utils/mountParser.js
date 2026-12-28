@@ -588,6 +588,18 @@ function gComponentIdentifiers(appSpec) {
 }
 
 /**
+ * Every component of an app, in compose order, as `<component>_<app>` (the app name for a
+ * v1-3 app).
+ * @param {object} appSpec - Installed app specification, decrypted.
+ * @returns {string[]}
+ */
+function componentIdentifiers(appSpec) {
+  if (!appSpec) return [];
+  if (appSpec.version <= 3) return [appSpec.name];
+  return (appSpec.compose || []).map((comp) => `${comp.name}_${appSpec.name}`);
+}
+
+/**
  * The components of an app whose data is synced (g:/r:/s:), in compose order, as
  * `<component>_<app>` (the app name for a v1-3 app). Empty when it has none.
  * @param {object} appSpec - Installed app specification, decrypted.
@@ -648,6 +660,7 @@ module.exports = {
   getComponentSyncMode,
   isGComponent,
   gComponentIdentifiers,
+  componentIdentifiers,
   syncedComponentIdentifiers,
   anchorComponentIdentifier,
   isSyncedComponent,

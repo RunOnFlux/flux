@@ -452,6 +452,21 @@ describe('mountParser tests', () => {
   // The election decides the app and runs every g: component on its primary; an
   // operator start defers to it for the same set. Both read it here, so they
   // cannot disagree.
+  describe('componentIdentifiers', () => {
+    it('names every component, whatever its data', () => {
+      const spec = { name: 'App', version: 8, compose: [{ name: 'www', containerData: '/data' }, { name: 'db', containerData: 'g:/data' }] };
+      expect(mountParser.componentIdentifiers(spec)).to.deep.equal(['www_App', 'db_App']);
+    });
+
+    it('names a v1-3 app by its name', () => {
+      expect(mountParser.componentIdentifiers({ name: 'Old', version: 3, containerData: '/data' })).to.deep.equal(['Old']);
+    });
+
+    it('names none of an app that is not there', () => {
+      expect(mountParser.componentIdentifiers(null)).to.deep.equal([]);
+    });
+  });
+
   describe('syncedComponentIdentifiers', () => {
     it('names every synced component of a composed app, in compose order', () => {
       const spec = {

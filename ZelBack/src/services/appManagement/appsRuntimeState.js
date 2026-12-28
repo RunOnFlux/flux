@@ -812,20 +812,72 @@ async function isRemovedByFluxOs(rawIdentifier) {
   return state?.removedByFluxOs === true;
 }
 
+// How long until a rebuild that fails counts again.
+function rebuildFailureWaitMs(state, now) {
+  const failures = state?.failedRebuilds ?? 0;
+  if (failures === 0) return 0;
+  const index = Math.min(failures, BACKOFF_DELAYS_MS.length - 1);
+  return Math.max(0, BACKOFF_DELAYS_MS[index] - (now - state.lastFailedRebuildAt));
+}
+
+/**
+ * Records that the component's missing container could not be rebuilt, and answers how long to
+ * wait before the next try: the crash ladder's waits, one rung per failure.
+ *
+ * Passes come from the election, sweeps and owners as well as from that wait, so a failure
+ * inside the wait of the one before is not another: the failures counted are spread over the
+ * ladder, whatever asked for the tries. Kept across a FluxOS restart, and cleared once the
+ * container exists.
+ *
+ * @param {string} identifier
+ * @param {{paced?: boolean}} [options] paced: the caller waited out a ladder of its own before
+ *   this try, so its failure counts.
+ * @returns {Promise<number>} ms until the next try.
+ */
+async function recordRebuildFailure(identifier, { paced = false } = {}) {
+  try {
+    const state = await getState(identifier);
+    const now = Date.now();
+    const waitMs = rebuildFailureWaitMs(state, now);
+    if (waitMs > 0 && !paced) return waitMs;
+    const counted = {
+      failedRebuilds: Math.min((state?.failedRebuilds ?? 0) + 1, BACKOFF_DELAYS_MS.length),
+      lastFailedRebuildAt: now,
+    };
+    await setFields(identifier, counted);
+    return rebuildFailureWaitMs(counted, now);
+  } catch (err) {
+    log.error(`appsRuntimeState - a failed rebuild of ${identifier} was not recorded: ${err.message}`);
+    return 0;
+  }
+}
+
+/**
+ * Whether this node cannot build the component's container: every rung of the ladder has gone
+ * by with its rebuild failing. Rejects when the record cannot be read.
+ *
+ * @param {string} identifier
+ * @returns {Promise<boolean>}
+ */
+async function isUnbuildable(identifier) {
+  const state = await getState(identifier);
+  return (state?.failedRebuilds ?? 0) >= BACKOFF_DELAYS_MS.length;
+}
+
 /**
  * Records that the component's container exists on this node: from now on its
- * absence is one to account for, and a removal FluxOS recorded is over. Reads
- * first, so a container already recorded costs a lookup, not a write. A record
- * that fails is written by the next create, or the next pass that finds the
- * container.
+ * absence is one to account for, and a removal FluxOS recorded and the rebuilds
+ * that failed are over. Reads first, so a container already recorded costs a
+ * lookup, not a write. A record that fails is written by the next create, or the
+ * next pass that finds the container.
  *
  * @param {string} identifier
  */
 async function recordContainerCreated(identifier) {
   try {
     const state = await getState(identifier);
-    if (state?.containerCreated === true && state?.removedByFluxOs !== true) return;
-    await setFields(identifier, { containerCreated: true, removedByFluxOs: false });
+    if (state?.containerCreated === true && state?.removedByFluxOs !== true && !state?.failedRebuilds) return;
+    await setFields(identifier, { containerCreated: true, removedByFluxOs: false, failedRebuilds: 0 });
   } catch (err) {
     log.error(`appsRuntimeState - that the container of ${identifier} exists was not recorded: ${err.message}`);
   }
@@ -1411,6 +1463,8 @@ module.exports = {
   clearNetworkHeal,
   setRemovedByFluxOs,
   isRemovedByFluxOs,
+  recordRebuildFailure,
+  isUnbuildable,
   recordContainerCreated,
   recordExit,
   setSuccessfullyStarted,

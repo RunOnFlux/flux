@@ -614,11 +614,14 @@ export async function waitForInstanceCount(env, appName, target, {
 // writes sync-scoped disk data, so a folder any test later pins synced already
 // holds the data its index claims (see seedSyncScopedData). Whether/when to pin the
 // SUBJECT synced stays the caller's choice.
+//
+// repotag: the image under another name the harness registry answers to, such as
+// REGISTRY_FAULTS_HOST's, whose pulls a suite can fail.
 export async function seedSyncthingApp(env, {
-  name, mode = 'r', forceNonLeader = false, index = 0, extraMounts = [],
+  name, mode = 'r', forceNonLeader = false, index = 0, extraMounts = [], repotag,
 }) {
   await pushImage(name, 'v1');
-  const app = await buildSeedableSyncthingApp({ name, mode, extraMounts });
+  const app = await buildSeedableSyncthingApp({ name, mode, extraMounts, repotag });
   const folder = `flux${name}_${name}`;
   const identifier = `${name}_${name}`;
 

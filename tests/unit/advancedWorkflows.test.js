@@ -2105,7 +2105,7 @@ describe('advancedWorkflows tests', () => {
           await runPass();
 
           sinon.assert.notCalled(promote);
-          expect(linesMatching(logInfo, `not ready yet (syncthing not synced for ${WEB})`)).to.have.lengthOf(1);
+          expect(linesMatching(logInfo, `not ready yet (no container, or syncthing not synced for ${WEB})`)).to.have.lengthOf(1);
         });
 
         // A peer running only the later component is the app's primary: starting
@@ -3762,6 +3762,34 @@ describe('advancedWorkflows tests', () => {
 
       sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'notReady');
       sinon.assert.neverCalledWith(count, 'masterSlave:decision', appName, 'staggerBooked');
+    });
+
+    describe('a node whose container of the app is gone', () => {
+      const GONE = { reachable: true, exists: false, running: false, exitCode: null };
+      let promote;
+
+      beforeEach(() => {
+        promote = sinon.stub(primaryRole, 'promote').returns(true);
+        sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      });
+
+      [
+        ['while FDM names none', 'gonenoprimary', () => fdmNoPrimary()],
+        ['when FDM names it', 'gonenamedprimary', () => ({ data: { status: 'success', data: { ips: ['192.168.1.5'] } } })],
+      ].forEach(([when, appName, fdmAnswer]) => {
+        it(`does not become its primary ${when}, and does once the container is back`, async () => {
+          const runPass = electionFixture(appName);
+          serviceHelperStub.resolves(fdmAnswer());
+          dockerActualStub.resolves(GONE);
+
+          await runPass();
+          sinon.assert.notCalled(promote);
+
+          dockerActualStub.resolves({ ...GONE, exists: true });
+          await runPass();
+          sinon.assert.calledOnceWithExactly(promote, appName, `flux${appName}`);
+        });
+      });
     });
 
     it('counts a pass FDM names this node primary on while its folder is not ready yet', async () => {
@@ -10777,6 +10805,114 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
 
     standsDownWhileLeaving(() => ownTurn(), () => unsuited.resolves(null));
+  });
+
+  describe('leaving a synced app a container of which this node cannot rebuild', () => {
+    const PASS_S = 1320;
+    let isUnbuildable;
+
+    const turnOwnedBy = (key) => {
+      let turn = residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
+      while (!handbackTurns.ownsTurn(HOLDERS, holderOf(key), turn)) turn += 1;
+      return turn;
+    };
+    const passInto = (turn, offsetS) => {
+      const time = ((turn * residentialNodeDosService.TURN_MS) / 1000) + offsetS;
+      return { ...GIVE_UP_PASS, time, previousTime: time - PASS_S };
+    };
+    const ownTurn = () => passInto(turnOwnedBy(OWN_KEY), 2 * PASS_S);
+    const installedAs = (compose) => {
+      const spec = {
+        name: 'appone', version: 8, instances: 3, hash: 'samehash', compose,
+      };
+      dbHelper.findInDatabase.resolves([spec]);
+      registryManager.getApplicationGlobalSpecifications.resolves(spec);
+    };
+
+    beforeEach(() => {
+      installedAs([{ name: 'www', containerData: '/data' }, { name: 'db', containerData: 'g:/data' }]);
+      registryManager.appLocation.resolves(locations('5.6.7.8:16127', '9.9.9.9:16127', LOCAL));
+      isUnbuildable = sinon.stub(appsRuntimeState, 'isUnbuildable').resolves(false);
+      isUnbuildable.withArgs('db_appone').resolves(true);
+    });
+
+    it('removes the app in a turn it owns', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      expect(appUninstaller.removeAppLocally.firstCall.args[0]).to.equal('appone');
+    });
+
+    it('removes it for a component that does not sync, too', async () => {
+      isUnbuildable.withArgs('db_appone').resolves(false);
+      isUnbuildable.withArgs('www_appone').resolves(true);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+    });
+
+    it('waits while another holder owns the turn', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(turnOwnedBy('key-b'), 2 * PASS_S));
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps the copy the safety gate refuses to let go', async () => {
+      evacuationSafety.canSafelyRemoveApp.resolves({ safe: false, code: 'NO_SYNCED_PEER', reason: 'no peer' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(evacuationSafety.canSafelyRemoveApp);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app that syncs nothing', async () => {
+      installedAs([{ name: 'db', containerData: '/data' }]);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app whose containers this node can rebuild', async () => {
+      isUnbuildable.withArgs('db_appone').resolves(false);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app whose container was rebuilt after the pass read its record', async () => {
+      isUnbuildable.withArgs('db_appone').onSecondCall().resolves(false);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledTwice(isUnbuildable.withArgs('db_appone'));
+      sinon.assert.notCalled(evacuationSafety.canSafelyRemoveApp);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app whose record cannot be read', async () => {
+      isUnbuildable.withArgs('db_appone').rejects(new Error('database unavailable'));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('names UNBUILDABLE, and holds while the app is short of its count', async () => {
+      const decision = await advancedWorkflows.reasonToGiveUpApp(
+        { name: 'appone', instances: 3 },
+        locations(LOCAL, '5.6.7.8:16127'),
+        LOCAL,
+        { turn: { ...TURN, holders: HOLDERS.slice(0, 2) }, unbuildable: 'db_appone' },
+      );
+
+      expect(decision).to.include({ giveUp: false, reason: advancedWorkflows.GiveUpReason.UNBUILDABLE, code: 'BELOW_INSTANCE_COUNT' });
+    });
+
+    standsDownWhileLeaving(() => ownTurn(), () => isUnbuildable.withArgs('db_appone').resolves(false));
   });
 
   describe('leaving an app whose geolocation no longer admits this node', () => {
