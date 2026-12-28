@@ -1978,6 +1978,21 @@ describe('syncthingMonitor tests', () => {
 
     // The pass decides from what it read when it began. An operation that took the
     // app after that, and has ended, left the reading false.
+    it('passes over an app whose operation, running when the pass began, ended during it', async () => {
+      writesAFolder();
+      const redeploy = operationRegistry.acquire('testapp', 'redeploy', 'test');
+      mockInstalledAppsFn.callsFake(async () => {
+        operationRegistry.release('testapp', redeploy);
+        return { status: 'success', data: [syncingApp, { name: 'otherapp', version: 3, containerData: 'g:/appdata' }] };
+      });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const asked = syncthingFolderStateMachineMock.manageFolderSyncState.getCalls().map((call) => call.args[0].appId);
+      expect(asked, 'the folders the pass decided').to.deep.equal(['otherapp']);
+    });
+
     describe('an app an operation took and released after the pass began', () => {
       const redeployedMeanwhile = (apps) => async () => {
         operationRegistry.release('testapp', operationRegistry.acquire('testapp', 'redeploy', 'test'));

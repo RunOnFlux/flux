@@ -1053,6 +1053,20 @@ describe('advancedWorkflows tests', () => {
         expect(serviceHelperStub.callCount - asksBefore, 'requests made to decide the app').to.equal(0);
       });
 
+      it('passes over an app whose operation, running when the pass began, ended during it', async () => {
+        const redeploy = operationRegistry.acquire(appName, 'redeploy', 'test');
+        const installedApps = sinon.stub().callsFake(async () => {
+          operationRegistry.release(appName, redeploy);
+          return { status: 'success', data: [{ name: appName, version: 3, containerData: 'g:/data' }] };
+        });
+        serviceHelperStub.resolves(fdmNoPrimary());
+        const asksBefore = serviceHelperStub.callCount;
+
+        await advancedWorkflows.masterSlaveApps(globalState, installedApps, https);
+
+        expect(serviceHelperStub.callCount - asksBefore, 'requests made to decide the app').to.equal(0);
+      });
+
       it('leaves an app whose removal is pending undecided', async () => {
         const count = sinon.stub(fluxEventBus, 'count');
         globalState.departingApps.enter(appName);

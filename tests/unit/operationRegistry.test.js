@@ -167,6 +167,24 @@ describe('operationRegistry tests', () => {
       expect((await operationRegistry.pass('app1', since, async () => 'acted')).acted).to.equal(false);
     });
 
+    it('does not act on an app an operation held at the mark and has released since', async () => {
+      const lease = operationRegistry.acquire('app1', 'redeploy', 'test');
+      const since = operationRegistry.mark();
+      operationRegistry.release('app1', lease);
+
+      expect(operationRegistry.freeSince('app1', since)).to.equal(false);
+      expect((await operationRegistry.pass('app1', since, async () => 'acted')).acted).to.equal(false);
+      expect((await operationRegistry.pass('app1', operationRegistry.mark(), async () => 'acted')).acted, 'a pass begun after the release').to.equal(true);
+    });
+
+    it('still acts on an app whose heal, held at the mark, has ended since', async () => {
+      const lease = operationRegistry.acquire('app1', 'heal', 'test');
+      const since = operationRegistry.mark();
+      operationRegistry.release('app1', lease);
+
+      expect(operationRegistry.freeSince('app1', since)).to.equal(true);
+    });
+
     it('acts on an app taken and released before the mark, and on another app whatever was taken since', async () => {
       operationRegistry.release('app1', operationRegistry.acquire('app1', 'redeploy', 'test'));
       const since = operationRegistry.mark();

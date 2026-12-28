@@ -22,10 +22,10 @@
 //
 // What acts on an app without being an operation - a pass of the syncthing monitor
 // or of the primary election - acts through pass(): not while an operation holds
-// the app, nor on what it read before an operation took the app, and an operation
-// that takes the app down waits for the passes in flight on it. So an operation and
-// a pass never act on one app at once, and a pass never acts on a reading an
-// operation has since made false.
+// the app, nor on what it read before an operation took or released the app, and an
+// operation that takes the app down waits for the passes in flight on it. So an
+// operation and a pass never act on one app at once, and a pass never acts on a
+// reading made before or while an operation changed the app.
 
 const fluxEventBus = require('./fluxEventBus');
 
@@ -71,7 +71,8 @@ const releasedListeners = [];
 // awaited once an operation has taken its app, before the operation runs
 let beforeRun = null;
 let nextToken = 0;
-// key -> the count of takes, over every app, when the app was last taken
+// key -> the count of takes and releases, over every app, when the app was last
+// taken or released
 const lastTaken = new Map();
 let takes = 0;
 // key -> the passes in flight on the app
@@ -119,6 +120,12 @@ function release(key, token) {
   const lease = leases.get(key);
   if (!lease || !token || lease.token !== token) return false;
   leases.delete(key);
+  // What a pass read of the app while the operation ran describes it no better
+  // than what it read before the operation began.
+  if (!TAKEN_WITHIN_A_PASS.has(lease.type)) {
+    takes += 1;
+    lastTaken.set(key, takes);
+  }
   fluxEventBus.publish('app:operationEnded', { appName: key, operation: lease.type });
   releasedListeners.forEach((listener) => listener(key));
   // eslint-disable-next-line no-use-before-define
@@ -163,7 +170,7 @@ function mark() {
 /**
  * @param {string} key
  * @param {number} since A mark().
- * @returns {boolean} Whether no operation holds the app or has taken it since the mark.
+ * @returns {boolean} Whether no operation holds the app, or has taken or released it since the mark.
  */
 function freeSince(key, since) {
   return !leases.has(key) && (lastTaken.get(key) ?? 0) <= since;
@@ -171,7 +178,7 @@ function freeSince(key, since) {
 
 /**
  * Acts on an app for something that is not an operation. `fn` is not called while
- * an operation holds the app, or when one has taken it since `since`: what the
+ * an operation holds the app, or when one has taken or released it since `since`: what the
  * caller read of the app before then no longer describes it. While `fn` runs, an
  * install, a redeploy or a removal that takes the app waits for it, so `fn` must
  * not wait for one of those on its own app.
