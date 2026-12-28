@@ -26,9 +26,14 @@ const fileMounts = require('./fileMounts');
  * reason of its own.
  */
 
-// The folders the node keeps at the top of every volume: where file operations
-// stage their work, and where backup archives go.
-const NODE_FOLDERS = [STAGING_ROOT, 'backup'];
+// The folders the node keeps in every volume: where file operations stage their
+// work, and where backup archives go. A parent comes before what is in it.
+//
+// FluxOS itself writes and removes archives, as the account it runs under, so the
+// backup folders belong to that account. The staging folder is used only by file
+// operation containers, which are root.
+const OWN_FOLDERS = ['backup', 'backup/local', 'backup/remote'];
+const NODE_FOLDERS = [STAGING_ROOT, ...OWN_FOLDERS];
 
 // One turn at a time per volume, so the flag is never set under a write the node
 // is making at the top, nor lifted under a start that has just read it.
@@ -49,24 +54,58 @@ async function setFlag(mount, fixed) {
 }
 
 /**
- * The node's folders a volume's top folder does not hold yet. A name taken by
- * anything else is left as it is: what uses the folder refuses what is there.
+ * The node's folders a volume does not hold yet. A name taken by anything else is
+ * left as it is, and so is everything under it: what uses the folder refuses what
+ * is there, and nothing is made through a name that is not a plain directory.
  * @param {string} mount
- * @returns {Promise<string[]>} Host paths.
+ * @returns {Promise<string[]>} Names relative to the mount, a parent before what is in it.
  */
 async function missingNodeFolders(mount) {
   const missing = [];
+  const notPlainDirectories = new Set();
   // eslint-disable-next-line no-restricted-syntax
   for (const name of NODE_FOLDERS) {
-    const folder = path.join(mount, name);
+    if (notPlainDirectories.has(path.dirname(name))) {
+      notPlainDirectories.add(name);
+      // eslint-disable-next-line no-continue
+      continue;
+    }
     // eslint-disable-next-line no-await-in-loop
-    const present = await fs.lstat(folder).then(() => true, (error) => {
-      if (error.code === 'ENOENT') return false;
+    const stats = await fs.lstat(path.join(mount, name)).catch((error) => {
+      if (error.code === 'ENOENT') return null;
       throw error;
     });
-    if (!present) missing.push(folder);
+    if (!stats) missing.push(name);
+    else if (!stats.isDirectory()) notPlainDirectories.add(name);
   }
   return missing;
+}
+
+/**
+ * Makes the node's folders a volume does not hold yet, each owned by the account
+ * that uses it.
+ * @param {string} mount Where the volume is mounted, or where its contents are staged.
+ * @param {function(): Promise<void>} [beforeMaking] Runs once before the first folder is made.
+ * @returns {Promise<void>}
+ * @throws {Error} When a folder could not be made.
+ */
+async function makeNodeFolders(mount, beforeMaking = async () => {}) {
+  const missing = await missingNodeFolders(mount);
+  if (!missing.length) return;
+  await beforeMaking();
+  const hostPaths = (names) => names.map((name) => path.join(mount, name));
+  const own = missing.filter((name) => OWN_FOLDERS.includes(name));
+  const roots = missing.filter((name) => !OWN_FOLDERS.includes(name));
+  const commands = [
+    roots.length && ['mkdir', hostPaths(roots)],
+    own.length && ['install', ['-d', '-m', '755', '-o', String(process.getuid()), '-g', String(process.getgid()), ...hostPaths(own)]],
+  ].filter(Boolean);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const [command, params] of commands) {
+    // eslint-disable-next-line no-await-in-loop
+    const { error } = await serviceHelper.runCommand(command, { runAsRoot: true, params, logError: false });
+    if (error) throw new Error(`The node's folders could not be made in ${path.basename(mount)}: ${error.message}`);
+  }
 }
 
 /**
@@ -108,21 +147,14 @@ async function inTurn(mount, work) {
     await setFlag(mount, fixed);
     left = fixed;
   };
-  const makeNodeFolders = async () => {
-    const missing = await missingNodeFolders(mount);
-    if (!missing.length) return;
-    await set(false);
-    const { error } = await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: missing, logError: false });
-    if (error) throw new Error(`The node's folders could not be made in ${path.basename(mount)}: ${error.message}`);
-  };
   const top = {
     open: () => set(false),
     fix: async () => {
-      await makeNodeFolders();
+      await makeNodeFolders(mount, () => set(false));
       await set(true);
     },
     rest: async () => {
-      await makeNodeFolders();
+      await makeNodeFolders(mount, () => set(false));
       await set(await fixedAtRest(mount));
     },
   };
@@ -206,6 +238,7 @@ async function whileTopLevelsFixed(mounts, work, before) {
 
 module.exports = {
   NODE_FOLDERS,
+  makeNodeFolders,
   settleTopLevel,
   withTopLevel,
   withTopLevelOpen,

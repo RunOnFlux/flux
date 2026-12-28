@@ -34,6 +34,8 @@ describe('volumeTopLevel tests', () => {
     sinon.stub(serviceHelper, 'runCommand').callsFake(async (command, { params }) => {
       commands.push([command, params]);
       if (command === 'mkdir') await Promise.all(params.map((folder) => fs.mkdir(folder)));
+      // eslint-disable-next-line no-restricted-syntax, no-await-in-loop
+      if (command === 'install') for (const folder of params.slice(params.indexOf('-g') + 2)) await fs.mkdir(folder);
       return { error: null, stdout: '', stderr: '' };
     });
   });
@@ -48,14 +50,16 @@ describe('volumeTopLevel tests', () => {
       await volumeTopLevel.settleTopLevel(mount);
 
       expect((await fs.readdir(mount)).sort()).to.deep.equal(['.flux-op', 'appdata', 'backup']);
-      expect(commands.map(([command]) => command)).to.deep.equal(['chattr', 'mkdir', 'chattr']);
+      expect((await fs.readdir(path.join(mount, 'backup'))).sort()).to.deep.equal(['local', 'remote']);
+      expect(commands.map(([command]) => command)).to.deep.equal(['chattr', 'mkdir', 'install', 'chattr']);
       expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
       expect(commands.every(([, params]) => Array.isArray(params))).to.equal(true);
     });
 
     it('only sets the flag on a volume that has the node\'s folders', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
 
       await volumeTopLevel.settleTopLevel(mount);
 
@@ -69,11 +73,44 @@ describe('volumeTopLevel tests', () => {
 
       expect(await fs.readlink(path.join(mount, 'backup'))).to.equal('/somewhere');
       expect(commands.filter(([command]) => command === 'mkdir').map(([, params]) => params)).to.deep.equal([[path.join(mount, '.flux-op')]]);
+      expect(commands.filter(([command]) => command === 'install'), 'folders made through a name that is a link').to.deep.equal([]);
+    });
+
+    it('makes the backup folders as the account FluxOS runs under, and the staging folder as root', async () => {
+      await volumeTopLevel.settleTopLevel(mount);
+
+      const owner = ['-o', String(process.getuid()), '-g', String(process.getgid())];
+      expect(commands.find(([command]) => command === 'install')[1]).to.deep.equal([
+        '-d', '-m', '755', ...owner, ...['backup', 'backup/local', 'backup/remote'].map((name) => path.join(mount, name)),
+      ]);
+      expect(commands.find(([command]) => command === 'mkdir')[1]).to.deep.equal([path.join(mount, '.flux-op')]);
+    });
+
+    it('makes only the backup folder a volume lacks', async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+
+      await volumeTopLevel.settleTopLevel(mount);
+
+      expect(commands.filter(([command]) => command === 'mkdir')).to.deep.equal([]);
+      expect(commands.find(([command]) => command === 'install')[1].at(-1)).to.equal(path.join(mount, 'backup', 'remote'));
+      expect(commands.find(([command]) => command === 'install')[1]).to.not.include(path.join(mount, 'backup', 'local'));
+    });
+
+    it('makes nothing in a backup folder whose name an owner took', async () => {
+      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.symlink('/somewhere', path.join(mount, 'backup', 'local'));
+
+      await volumeTopLevel.settleTopLevel(mount);
+
+      expect(await fs.readlink(path.join(mount, 'backup', 'local'))).to.equal('/somewhere');
+      expect(commands.find(([command]) => command === 'install')[1].slice(7)).to.deep.equal([path.join(mount, 'backup', 'remote')]);
     });
 
     it('throws when the filesystem does not take the flag', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       serviceHelper.runCommand.resolves({ error: new Error('Operation not supported'), stdout: '', stderr: '' });
 
       await expect(volumeTopLevel.settleTopLevel(mount)).to.be.rejectedWith(`The top folder of ${path.basename(mount)} could not be fixed: Operation not supported`);
@@ -83,7 +120,8 @@ describe('volumeTopLevel tests', () => {
   describe('withTopLevelOpen', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
     });
 
     it('lifts the flag for the work and sets it again after', async () => {
@@ -118,7 +156,8 @@ describe('volumeTopLevel tests', () => {
   describe('turns on one volume', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
     });
 
     it('a start reads the top folder with the flag on, however a write there is timed', async () => {
@@ -186,7 +225,8 @@ describe('volumeTopLevel tests', () => {
 
     it('runs no work when a top folder could not be fixed', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       serviceHelper.runCommand.resolves({ error: new Error('Operation not supported'), stdout: '', stderr: '' });
       const work = sinon.stub().resolves();
 
@@ -197,7 +237,8 @@ describe('volumeTopLevel tests', () => {
 
     it('hands each volume to what runs before its fix, in its turn, able to open its top folder', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       const seen = [];
 
       await volumeTopLevel.whileTopLevelsFixed([mount], async () => { seen.push('work', ...flagCommands()); }, async (volume, openTop) => {
@@ -210,7 +251,8 @@ describe('volumeTopLevel tests', () => {
 
     it('fixes again a top folder that what runs before the fix opened and then threw', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       const work = sinon.stub().resolves();
 
       await expect(volumeTopLevel.whileTopLevelsFixed([mount], work, async (volume, openTop) => {
@@ -224,7 +266,8 @@ describe('volumeTopLevel tests', () => {
 
     it('fixes again a top folder the work\'s own start left fixed, when the work throws', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
 
       await expect(volumeTopLevel.whileTopLevelsFixed([mount], async () => { throw new Error('docker said no'); }, async (volume, openTop) => { await openTop(); }))
         .to.be.rejectedWith('docker said no');
@@ -234,7 +277,8 @@ describe('volumeTopLevel tests', () => {
 
     it('runs no work when what runs before the fix throws', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       const work = sinon.stub().resolves();
 
       await expect(volumeTopLevel.whileTopLevelsFixed([mount], work, async () => { throw new Error('settings.json in the volume is not a plain file'); }))
@@ -258,7 +302,8 @@ describe('volumeTopLevel tests', () => {
 
     it('answers that the folder could not be fixed, when the work returned', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       let calls = 0;
       serviceHelper.runCommand.callsFake(async (command, { params }) => {
         commands.push([command, params]);
@@ -273,7 +318,8 @@ describe('volumeTopLevel tests', () => {
   describe('withTopLevel', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
     });
 
     it('leaves the flag alone for work that never asks to open the top folder', async () => {
@@ -297,7 +343,8 @@ describe('volumeTopLevel tests', () => {
   describe('a volume with file mounts', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       await fs.mkdir(path.join(mount, 'file-mounts'));
       await fs.writeFile(path.join(mount, 'file-mounts', 'settings.json'), '');
     });
@@ -358,7 +405,8 @@ describe('volumeTopLevel tests', () => {
   describe('a volume without file mounts, while an earlier release can hold the app', () => {
     it('is fixed at rest and stays fixed after a start', async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));
-      await fs.mkdir(path.join(mount, 'backup'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
       sinon.stub(fileMounts, 'keptInFolder').returns(false);
 
       await volumeTopLevel.settleTopLevel(mount);
