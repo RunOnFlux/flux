@@ -35,12 +35,16 @@ import { authenticate } from '../auth.js';
 import { appOwnerKey, fluxTeamKey } from '../framework/keys.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { loadSharedConfig } from '../framework/coupled-knobs.js';
 
 const API_PORT = 16127;
 const SYNCTHING_PORT = API_PORT + 2;
 const RESTORED = Object.freeze({ 'restored.txt': 'restored' });
 const NO_CLAIM = Object.freeze({ unreadable: true });
 const AFTER_FOLDER_READ = 'syncthing:afterFolderRead';
+// A node asks its peers whether it is available this often, and sooner after a refusal.
+const { availabilityCheckIntervalMs, availabilityRecheckMs } = loadSharedConfig().fluxapps;
+const AVAILABILITY_MS = 2 * (availabilityCheckIntervalMs + availabilityRecheckMs);
 
 describe('an r: or s: component a restore left part replaced sends nothing and heals from its peers', function () {
   let env;
@@ -282,6 +286,11 @@ describe('an r: or s: component a restore left part replaced sends nothing and h
     const [restorer, , held] = HOLDERS;
     const others = HOLDERS.filter((i) => i !== held);
     // a node whose syncthing no peer reaches refuses logins, so the sessions come first
+    // A node whose syncthing port did not answer was called unavailable by the peers it
+    // asked, and is out of service, refusing logins, until they next call it available.
+    await Promise.all(HOLDERS.map((i) => waitFor(async () => (await client(i).getDOSState()).data.dosState === 0, {
+      timeout: AVAILABILITY_MS, interval: 2000, label: `node ${i} is in service`,
+    })));
     const heldAuth = await ownerAuth(held);
     // its syncthing reaches no peer, so nothing heals it meanwhile
     await blockTraffic(client(held).container, others.map((i) => client(i).ip), SYNCTHING_PORT);

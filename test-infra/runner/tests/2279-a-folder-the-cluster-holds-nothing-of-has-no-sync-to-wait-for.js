@@ -105,6 +105,8 @@ describe('a folder the cluster holds nothing of has no sync to wait for', functi
     await installOnNodes(env, await buildSeedableApp({
       env, name: spareApp, instances: 2, compose: compose(spareApp),
     }), HOLDERS);
+    // A copy still on its way up when another leaves says nothing of what the leaving did to it.
+    await waitFor(() => allRunning(spareApp), { timeout: 240000, interval: 2000, label: 'three copies of the spare app up' });
     await stopTicker();
     const eventsOf = (i, name, predicate) => env.clients[i].getEventBuffer()
       .filter((e) => e.event === name && e.id > marks[i] && predicate(e.data));
