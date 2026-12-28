@@ -930,6 +930,17 @@ async function getDbFile(folder, file) {
 }
 
 /**
+ * The entries of one directory of a folder, as the cluster's index lists them.
+ * @param {string} folder Folder ID.
+ * @param {string} prefix The directory's path within the folder.
+ * @returns {Promise<Array<{name: string, size: number, type: string}>>} Empty when the index lists nothing there.
+ */
+async function getDbBrowse(folder, prefix) {
+  const listed = await request('get', `/rest/db/browse?${queryString({ folder, prefix, levels: 0 })}`);
+  return Array.isArray(listed) ? listed : [];
+}
+
+/**
  * A folder's local changes, handed to a caller one page at a time.
  *
  * The paging is syncthing's, so it is answered here rather than by each caller: a
@@ -2792,6 +2803,7 @@ module.exports = {
   refetchesDroppedDevicesForVersion,
   statusInFileBytes,
   getDbFile,
+  getDbBrowse,
   getDbLocalChanged,
   getDbRemoteNeed,
   eachDbLocalChanged,

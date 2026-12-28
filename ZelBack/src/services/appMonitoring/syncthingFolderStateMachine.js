@@ -30,6 +30,7 @@ const folderStates = require('./folderStates');
 const localChangeCheck = require('./localChangeCheck');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
 const messageHelper = require('../messageHelper');
+const fileMounts = require('../appSystem/fileMounts');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const operationRegistry = require('../utils/operationRegistry');
 const { isSyncedRootName, FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
@@ -536,23 +537,34 @@ async function verifyFolderMountSafety(appId, folderPath) {
 
 /**
  * Whether syncthing's account of this node's own copy is of a copy that is empty and
- * whole: its index holds no file bytes, differs from the cluster's in nothing (no
- * file, directory, symlink or deletion changed here), and needs nothing from the
- * cluster.
+ * whole: its index holds no file bytes and no file but a file mount's empty one,
+ * differs from the cluster's in nothing (no file, directory, symlink or deletion
+ * changed here), and needs nothing from the cluster.
  *
  * A sending folder tells the other holders to take only what this node's own index
  * holds that theirs does not: an entry the disk no longer has, or one changed or
  * deleted here. The cluster's index does not say which that is: it also counts
  * entries of other holders that this node's ignore lines leave out. A figure
  * syncthing did not give answers false.
+ *
+ * Syncthing counts an empty file as a file, so bytes alone do not say an index
+ * lists nothing. The empty files a volume holds before its app has written
+ * anything are its file mounts', which the node makes: those are left out
+ * (fileMounts.emptyFilesIndexed), and any other is the owner's data.
+ * @param {string} folderId
  * @param {object} syncStatus getFolderSyncCompletion's answer
- * @returns {boolean}
+ * @returns {Promise<boolean|null>} Null when syncthing does not say which of the files it lists are file mounts'.
  */
-function ownCopyIsEmptyAndWhole(syncStatus) {
-  return [
+async function ownCopyIsEmptyAndWhole(folderId, syncStatus) {
+  const unchangedAndOwedNothing = [
     syncStatus.localBytes, syncStatus.needBytes, syncStatus.receiveOnlyChangedFiles, syncStatus.receiveOnlyChangedDirectories,
     syncStatus.receiveOnlyChangedSymlinks, syncStatus.receiveOnlyChangedDeletes,
   ].every((figure) => figure === 0);
+  if (!unchangedAndOwedNothing || !Number.isInteger(syncStatus.localFiles)) return false;
+  if (syncStatus.localFiles === 0) return true;
+  const fileMountsEmpty = await fileMounts.emptyFilesIndexed(folderId);
+  if (fileMountsEmpty === null) return null;
+  return syncStatus.localFiles <= fileMountsEmpty;
 }
 
 /**
@@ -582,12 +594,16 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
   if (!result.isSafe) return result;
 
   const syncStatus = decidedOn === undefined ? await getFolderSyncCompletion(appId) : decidedOn;
-  if (!syncStatus || syncStatus.globalBytes === 0) return result;
-  if (ownCopyIsEmptyAndWhole(syncStatus)) return result;
+  // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
+  if (!syncStatus || (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0))) return result;
+  // Not known: the folder is left as it stands, as it is when its lines are not known.
+  if (await ownCopyIsEmptyAndWhole(appId, syncStatus) !== false) return result;
 
-  // The index claims bytes held in files, so it is answered by files with bytes on
-  // disk. The directories and empty files FluxOS builds the volume from survive a
-  // wipe, so counting them would answer every volume the same way and decide nothing.
+  // The index claims files, so it is answered by files on disk, on the same terms:
+  // any file below a directory the app mounts, and where file mounts are kept only
+  // one with bytes. The directories and the file mounts' empty files that FluxOS
+  // builds the volume from survive a wipe, so counting them would answer every
+  // volume the same way and decide nothing.
   // Which names the index counts is not known until syncthing has said which lines
   // it holds: the folder is left as it stands, as it is when the volume cannot be read.
   const lines = await heldLines(appId);
@@ -635,7 +651,7 @@ async function probeFolderSyncCompletion(folderId) {
     // so a folder of empty directories would read as holding data.
     const {
       globalFileBytes: globalBytes = 0, globalFiles = 0, inSyncFileBytes: inSyncBytes = 0, state,
-      localFileBytes: localBytes = null, needFileBytes: needBytes = null,
+      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles,
       receiveOnlyChangedFiles, receiveOnlyChangedDirectories, receiveOnlyChangedSymlinks,
       receiveOnlyChangedDeletes, receiveOnlyChangedBytes,
     } = await syncthingService.getDbStatusInFileBytes(folderId);
@@ -652,6 +668,9 @@ async function probeFolderSyncCompletion(folderId) {
       // What this node's own index holds in files, in bytes, under its own ignore
       // lines; null when syncthing gave no local figure.
       localBytes,
+      // How many FILES this node's own index lists, empty ones included; undefined
+      // when syncthing gave no such figure.
+      localFiles,
       // What this node has yet to take of the cluster's files, in bytes; null when
       // syncthing gave no need figure.
       needBytes,

@@ -221,8 +221,12 @@ const appsRuntimeStateMock = {
 const syncthingIgnorePolicyMock = { heldLines: sinon.stub() };
 const linesHeld = (unsyncedSubdirs = [], replicated = null) => syncthingIgnorePolicyMock.heldLines.resolves(syncthingIgnoreLines(unsyncedSubdirs, replicated));
 
+// How many of the files the index lists are a file mount's own empty ones: none unless a test says otherwise.
+const fileMountsMock = { emptyFilesIndexed: sinon.stub() };
+
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
   './localChangeCheck': localChangeCheck,
+  '../appSystem/fileMounts': fileMountsMock,
   '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
   './syncthingFolderWrites': syncthingFolderWritesMock,
   '../appManagement/appsRuntimeState': appsRuntimeStateMock,
@@ -285,6 +289,8 @@ describe('syncthingFolderStateMachine tests', () => {
     syncthingServiceMock.getConfigFolders.resolves({ id: 'test-app', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PRIMARY-DEVICE' }] });
     syncthingServiceMock.getDbFile.reset();
     syncthingServiceMock.getDbFile.resolves({ global: { localFlags: 0 }, local: { localFlags: 8 } });
+    fileMountsMock.emptyFilesIndexed.reset();
+    fileMountsMock.emptyFilesIndexed.resolves(0);
     syncthingServiceMock.scanFolder.reset();
     syncthingServiceMock.scanFolder.resolves({});
     // default: this node's syncthing has never been connected to any peer
@@ -4897,7 +4903,7 @@ describe('syncthingFolderStateMachine tests', () => {
         receiveOnlyChangedFiles: 0, receiveOnlyChangedDirectories: 0, receiveOnlyChangedSymlinks: 0, receiveOnlyChangedDeletes: 0,
       };
       const own = {
-        localBytes: 0, localDirectories: 1, needBytes: 0, ...unchanged,
+        localBytes: 0, localFiles: 0, localDirectories: 1, needBytes: 0, ...unchanged,
       };
       beforeEach(() => {
         fsMock.promises.readdir.resolves([]);
@@ -4930,6 +4936,8 @@ describe('syncthingFolderStateMachine tests', () => {
         ['a symlink was changed here', { receiveOnlyChangedSymlinks: 1 }],
         ['it still needs bytes from the cluster', { needBytes: 5000, inSyncBytes: 0 }],
         ['syncthing gave no local figure', { localBytes: undefined }],
+        ['syncthing gave no count of its files', { localFiles: undefined }],
+        ['it lists empty files of the owner\'s', { localFiles: 3 }],
         ['syncthing gave no need figure', { needBytes: undefined }],
         ...Object.keys(unchanged).map((figure) => [`syncthing gave no ${figure}`, { [figure]: undefined }]),
       ].forEach(([when, figures]) => {
@@ -4940,11 +4948,49 @@ describe('syncthingFolderStateMachine tests', () => {
         });
       });
 
+      describe('with empty files in the index', () => {
+        // The cluster's index holds three empty files and no bytes.
+        const emptyFiles = { globalBytes: 0, globalFiles: 3, inSyncBytes: 0, localFiles: 3 };
+
+        it('is safe when every file it lists is a file mount\'s own empty one', async () => {
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(3);
+          expect((await verdict(emptyFiles)).isSafe).to.be.true;
+        });
+
+        it('is unsafe when it lists empty files that are not a file mount\'s and the disk holds none', async () => {
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(1);
+          const result = await verdict(emptyFiles);
+          expect(result.isSafe).to.be.false;
+          expect(result.reason).to.equal('phantom_index_empty_disk');
+        });
+
+        it('is safe when the disk holds an empty file of the owner\'s below a directory the app mounts', async () => {
+          fsMock.promises.readdir.withArgs('/apps/test-app/appdata').resolves([dirent('a.lock')]);
+          expect((await verdict(emptyFiles)).isSafe).to.be.true;
+        });
+
+        it('is left as it stands when syncthing does not say which of its files are file mounts\'', async () => {
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(null);
+          expect((await verdict(emptyFiles)).isSafe).to.be.true;
+        });
+
+        it('is safe, and asks nothing more, when the cluster\'s index lists no file at all', async () => {
+          expect((await verdict({ globalBytes: 0, globalFiles: 0, inSyncBytes: 0, localFiles: 0 })).isSafe).to.be.true;
+          sinon.assert.notCalled(fileMountsMock.emptyFilesIndexed);
+        });
+
+        it('counts a file mount\'s empty files beside bytes the cluster holds in entries this node ignores', async () => {
+          fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(2);
+          expect((await verdict({ localFiles: 2 })).isSafe).to.be.true;
+          expect((await verdict({ localFiles: 3 })).isSafe).to.be.false;
+        });
+      });
+
       it('is judged on the status it is given', async () => {
         syncthingServiceMock.getDbStatus.resolves({ ...cluster, ...own, localBytes: 5000 });
         const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', {
           syncStatus: {
-            globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, isSynced: true, localBytes: 0, needBytes: 0, ...unchanged,
+            globalBytes: 5000, globalFiles: 1, inSyncBytes: 5000, isSynced: true, localBytes: 0, localFiles: 0, needBytes: 0, ...unchanged,
           },
         });
         expect(result.isSafe).to.be.true;
@@ -5103,7 +5149,10 @@ describe('syncthingFolderStateMachine tests', () => {
       fsMock.promises.stat.withArgs('/apps/test-app/server.json').resolves({ isDirectory: () => false, size: 0 });
       syncthingServiceMock.getDbStatus.resolves({
         globalBytes: 256, globalFiles: 1, globalDirectories: 2, inSyncBytes: 256, state: 'idle',
+        localBytes: 256, localFiles: 1, localDirectories: 2, needBytes: 0,
+        receiveOnlyChangedFiles: 0, receiveOnlyChangedDirectories: 0, receiveOnlyChangedSymlinks: 0, receiveOnlyChangedDeletes: 0,
       });
+      fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(1);
 
       const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app');
 
