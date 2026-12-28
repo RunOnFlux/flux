@@ -907,7 +907,9 @@ async function restartBenchmark(req, res) {
 }
 
 /**
- * To start Flux daemon (executes the command `fluxd` on the node machine). Only accessible by admins and Flux team members.
+ * To start Flux daemon: through zelcash.service where the node has it, so the daemon has what its
+ * service gives it, and by the command `fluxd` on a node with no such service. Only accessible by
+ * admins and Flux team members.
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {Promise<object>} Message.
@@ -922,12 +924,19 @@ async function startDaemon(req, res) {
 
   if (isArcane) return res.json(daemonControlRefusal());
 
-  const bin = await fs
-    .access('/usr/local/bin/fluxd', fs.constants.F_OK)
-    .then(() => 'fluxd')
-    .catch(() => 'zelcashd');
+  const { error: noService } = await serviceHelper.runCommand('systemctl', { runAsRoot: false, logError: false, params: ['cat', 'zelcash.service'] });
 
-  const { error } = await serviceHelper.runCommand(bin);
+  let error;
+  if (!noService) {
+    ({ error } = await serviceHelper.runCommand('systemctl', { runAsRoot: true, params: ['start', 'zelcash.service'] }));
+  } else {
+    const bin = await fs
+      .access('/usr/local/bin/fluxd', fs.constants.F_OK)
+      .then(() => 'fluxd')
+      .catch(() => 'zelcashd');
+
+    ({ error } = await serviceHelper.runCommand(bin));
+  }
 
   if (error) {
     const errMessage = messageHelper.createErrorMessage(`Error starting Daemon: ${error.message}`, error.name, error.code);
