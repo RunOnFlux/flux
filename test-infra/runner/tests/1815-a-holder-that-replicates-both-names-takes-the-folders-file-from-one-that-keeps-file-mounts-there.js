@@ -16,6 +16,9 @@
  * Real syncthing, because the claim is what crossed between two nodes and what
  * syncthing recorded of it.
  *
+ * While syncthing cannot be asked which copy it changed last, the holder takes
+ * neither: both stay as they are until syncthing answers again.
+ *
  * Not established here: the copy at the top taken when it changed last, which
  * needs a holder on an earlier release (1813).
  */
@@ -26,7 +29,9 @@ import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../fra
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { waitFor, waitForFolderTakenOn } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { isDaemonUp, getFolders } from '../framework/syncthing-real.js';
+import {
+  isDaemonUp, getFolders, scanFolder, stopDaemon, startDaemon,
+} from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -44,7 +49,7 @@ describe('a holder that replicates both names takes the folder\'s file', functio
 
   const appName = `e2efmpair${Date.now()}`;
   const {
-    identifier, folderId, container, inApp, read, topIsFixed, ignores, conflicts, arrives, oneFile, inSync, restartApp, appWrites,
+    identifier, folderId, container, volume, sh, inApp, read, topIsFixed, ignores, conflicts, arrives, oneFile, inSync, restartApp, appWrites,
   } = fileMountHolders(() => env, { appName, file: FILE, syncMs: SYNC_MS });
 
   before(async function () {
@@ -128,6 +133,39 @@ describe('a holder that replicates both names takes the folder\'s file', functio
       timeout: 60000, interval: 2000, label: 'the restarted container reads the file its holder took',
     });
     expect(await topIsFixed(BOTH_NAMES), 'open at rest while an earlier release may replace the name at the top').to.equal(false);
+  });
+
+  it('takes neither copy while syncthing cannot be asked which changed last, and the folder\'s once it can', async function () {
+    this.timeout(3 * SYNC_MS + 240000);
+    const holder = env.clients[BOTH_NAMES];
+    const placed = 'placed-and-not-yet-recorded';
+    let mark;
+    await stopDaemon(holder);
+    try {
+      // As syncthing leaves a change it has put in place and not recorded: a new file under the folder's name.
+      await sh(BOTH_NAMES, `cd ${volume} && printf ${placed} > file-mounts/.placing && mv -f file-mounts/.placing ${KEPT}`);
+      mark = holder.getLastEventId();
+      // The reconciler makes a file mount's two names one file on every pass it makes of the component.
+      await waitFor(() => holder.getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:swept'), {
+        timeout: 180000, interval: 1000, label: 'the reconciler has swept since the copies came apart',
+      });
+      expect(await read(BOTH_NAMES, KEPT), 'the folder\'s copy while syncthing cannot be asked').to.equal(placed);
+      expect(await read(BOTH_NAMES, FILE), 'the copy at the top while syncthing cannot be asked').to.equal('set-in-the-folder');
+      expect(holder.getEventBuffer().filter((e) => e.id > mark && e.event === 'volume:fileMountSettled' && e.data?.volume === container), 'copies taken meanwhile').to.deep.equal([]);
+    } finally {
+      if (!(await isDaemonUp(holder))) await startDaemon(holder);
+    }
+
+    const settled = await holder.waitForEvent(
+      'volume:fileMountSettled', (d) => d.volume === container && d.name === FILE, SYNC_MS, { afterId: mark },
+    );
+    expect(settled.data.file, 'the copy both names became once syncthing answered').to.equal('folder');
+    await oneFile(BOTH_NAMES);
+    expect(await read(BOTH_NAMES, FILE), 'under the name an earlier release reads').to.equal(placed);
+    await scanFolder(holder, folderId);
+    await arrives(IN_FOLDER, KEPT, placed, 'the settings, as the folder\'s file');
+    await inSync(BOTH_NAMES);
+    await inSync(IN_FOLDER);
   });
 
   it('carries the next change back, and leaves one copy of every file on both holders', async function () {
