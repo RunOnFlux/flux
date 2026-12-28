@@ -76,6 +76,11 @@ describe('a holder that replicates both names takes the folder\'s file', functio
       return types.every((type) => type === 'sendreceive');
     }, { timeout: 420000, interval: 5000, label: 'both holders send and receive the folder' });
 
+    // A start fixes the top folder for as long as it lasts: the folder is read at rest once each holder's start has ended.
+    await Promise.all(HOLDERS.map((i, k) => env.clients[i].waitForEvent(
+      'reconciler:actuated', (d) => d.identifier === identifier && d.action === 'started', 300000, { afterId: marks[k] },
+    )));
+
     // The two holders differ in what the property turns on, and in nothing else.
     expect(await ignores(IN_FOLDER), 'the holder that keeps file mounts in the folder').to.include('!/file-mounts').and.not.include(`!/${FILE}`);
     expect(await ignores(BOTH_NAMES), 'the holder an earlier release may sit beside').to.include.members(['!/file-mounts', `!/${FILE}`]);
