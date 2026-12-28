@@ -1469,8 +1469,10 @@ function appVolumeName(appId) {
  * it: an entry at the volume's top, or a file in its file-mounts folder, as a
  * subpath of the component's docker volume, not a bind of its path. Docker opens
  * a subpath without leaving the volume and mounts what it opened, so the
- * container gets that entry of that volume whatever its path has become. Any
- * other mount is returned as it is.
+ * container gets that entry of that volume whatever its path has become. As
+ * with a bind, docker puts nothing of the image there: without NoCopy it fills
+ * an empty entry from the image's path at the target when the container is
+ * created, files, owner and mode. Any other mount is returned as it is.
  * @param {object} mount A docker Mount object.
  * @returns {object}
  */
@@ -1485,7 +1487,7 @@ function asAppVolumeMount(mount) {
     Source: appVolumeName(appId),
     Target: mount.Target,
     ReadOnly: mount.ReadOnly === true,
-    VolumeOptions: { Subpath: path.join(entry, ...deeper) },
+    VolumeOptions: { Subpath: path.join(entry, ...deeper), NoCopy: true },
   };
 }
 

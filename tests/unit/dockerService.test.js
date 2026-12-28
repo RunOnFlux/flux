@@ -1219,9 +1219,9 @@ describe('dockerService tests', () => {
         ],
         HostConfig: {
           Mounts: [
-            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/data', VolumeOptions: { Subpath: 'appdata' } },
-            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/etc/app.yaml', VolumeOptions: { Subpath: 'file-mounts/config.yaml' } },
-            { Type: 'volume', Source: 'fluxvolume_fluxdb_shop', Target: '/database', VolumeOptions: { Subpath: 'appdata' } },
+            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/data', VolumeOptions: { Subpath: 'appdata', NoCopy: true } },
+            { Type: 'volume', Source: 'fluxvolume_fluxweb_shop', Target: '/etc/app.yaml', VolumeOptions: { Subpath: 'file-mounts/config.yaml', NoCopy: true } },
+            { Type: 'volume', Source: 'fluxvolume_fluxdb_shop', Target: '/database', VolumeOptions: { Subpath: 'appdata', NoCopy: true } },
           ],
         },
       });
@@ -1275,7 +1275,7 @@ describe('dockerService tests', () => {
         fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'appdata'));
         inspectStub.resolves({
           Mounts: [{ Type: 'volume', Name: name, Source: `/var/lib/docker/volumes/${name}/_data`, Destination: '/data' }],
-          HostConfig: { Mounts: [{ Type: 'volume', Source: name, Target: '/data', VolumeOptions: { Subpath: 'appdata' } }] },
+          HostConfig: { Mounts: [{ Type: 'volume', Source: name, Target: '/data', VolumeOptions: { Subpath: 'appdata', NoCopy: true } }] },
           Config: { Labels: {} },
         });
 
@@ -2214,8 +2214,8 @@ describe('dockerService tests', () => {
       const mounts = dockerStub.firstCall.args[0].HostConfig.Mounts;
       const asked = (target) => mounts.find((mount) => mount.Target === target);
       expect(asked('/etc/settings.json')).to.include({ Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite' });
-      expect(asked('/etc/settings.json').VolumeOptions).to.deep.equal({ Subpath: 'file-mounts/settings.json' });
-      expect(asked('/mods').VolumeOptions).to.deep.equal({ Subpath: 'mods' });
+      expect(asked('/etc/settings.json').VolumeOptions).to.deep.equal({ Subpath: 'file-mounts/settings.json', NoCopy: true });
+      expect(asked('/mods').VolumeOptions).to.deep.equal({ Subpath: 'mods', NoCopy: true });
     });
 
     it('should create an app given proper parameters for specs version > 1', async () => {
@@ -2247,7 +2247,7 @@ describe('dockerService tests', () => {
       expect(actualConfig.HostConfig.Memory).to.equal(1887436800);
       expect(actualConfig.HostConfig.Mounts).to.have.lengthOf(1);
       expect(actualConfig.HostConfig.Mounts[0]).to.deep.equal({
-        Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata' },
+        Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata', NoCopy: true },
       });
     });
 
@@ -2280,7 +2280,7 @@ describe('dockerService tests', () => {
       expect(actualConfig.HostConfig.Memory).to.equal(1887436800);
       expect(actualConfig.HostConfig.Mounts).to.have.lengthOf(1);
       expect(actualConfig.HostConfig.Mounts[0]).to.deep.equal({
-        Type: 'volume', Source: 'fluxvolume_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata' },
+        Type: 'volume', Source: 'fluxvolume_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata', NoCopy: true },
       });
     });
 
@@ -2359,7 +2359,7 @@ describe('dockerService tests', () => {
       expect(actualConfig.HostConfig.Memory).to.equal(1887436800);
       expect(actualConfig.HostConfig.Mounts).to.have.lengthOf(1);
       expect(actualConfig.HostConfig.Mounts[0]).to.deep.equal({
-        Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata' },
+        Type: 'volume', Source: 'fluxvolume_fluxwebsite_fluxwebsite', Target: '/chaindata', ReadOnly: false, VolumeOptions: { Subpath: 'appdata', NoCopy: true },
       });
     });
 
