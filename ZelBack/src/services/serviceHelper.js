@@ -510,6 +510,25 @@ function ipInSubnet(ip, subnet) {
 }
 
 /**
+ * Asks a command that runs as root to end. An unprivileged FluxOS cannot signal it, so root does:
+ * `pid` is the sudo that runs the command, and passes the signal on to it.
+ *
+ * Sent from a process group of its own. sudo 1.9.9, which Ubuntu 22.04 has, drops a signal that
+ * comes from its command's own group, which is FluxOS's for everything FluxOS starts.
+ * @param {number} pid
+ * @returns {void} Not waited for. A signal that could not be sent is logged.
+ */
+function terminateAsRoot(pid) {
+  const failed = (error) => log.error(`terminateAsRoot - process ${pid} was not asked to end: ${error.message}`);
+  // A spawn short of processes or files emits its error, and one short of memory throws it.
+  try {
+    spawn('sudo', ['kill', '-TERM', String(pid)], { detached: true, stdio: 'ignore' }).on('error', failed);
+  } catch (error) {
+    failed(error);
+  }
+}
+
+/**
  * Runs a command whose output is consumed as it arrives, rather than collected
  * and returned.
  *
@@ -580,13 +599,9 @@ async function runStreamingCommand(userCmd, options = {}) {
     // on every entry must not be able to grow this without limit.
     const STDERR_CAP = 8192;
 
-    // A root child needs a root signal; an unprivileged FluxOS cannot send one
-    // directly. runCommand prefixes sudo and catches its own spawn failures, so
-    // a kill that cannot fork under memory pressure resolves an error rather
-    // than throwing an unhandled 'error' event out of a bare spawn. Not awaited.
     const killChild = () => {
       if (runAsRoot) {
-        runCommand('kill', { runAsRoot: true, params: ['-TERM', String(child.pid)], logError: false });
+        terminateAsRoot(child.pid);
       } else {
         child.kill();
       }

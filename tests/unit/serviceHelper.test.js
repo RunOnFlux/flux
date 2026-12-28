@@ -611,13 +611,11 @@ describe('serviceHelper tests', () => {
       });
     }
 
-    // The kill for a root child goes through runCommand (which prefixes sudo
-    // and wraps execFile in a catch), so it reaches the shared execFile stub
-    // rather than spawn - a naked spawn here could emit an unhandled 'error'
-    // and take the process down under the very fork pressure that triggers it.
-    const killCalls = () => runCmdStub.getCalls().filter(
-      (c) => c.args[0] === 'sudo' && Array.isArray(c.args[1]) && c.args[1][0] === 'kill',
-    );
+    const isKill = (args) => args[0] === 'sudo' && args[1][0] === 'kill';
+    const killCalls = (spawnStub) => spawnStub.getCalls().filter((c) => isKill(c.args));
+    // Gives the command under test its child, and each kill what `kill` makes.
+    const spawning = (child, kill = () => new EventEmitter()) => sinon.stub()
+      .callsFake((...args) => (isKill(args) ? kill() : child));
 
     beforeEach(() => {
       clock = sinon.useFakeTimers();
@@ -630,24 +628,18 @@ describe('serviceHelper tests', () => {
       sinon.restore();
     });
 
-    it('kills a stalled root command through the wrapped command runner, not a naked spawn', async () => {
-      // The child IS root, and on a legacy node FluxOS is not - the kernel
-      // refuses the plain signal, the "was stopped" verdict becomes a lie and
-      // the root tar runs on as an orphan. The kill is delivered as root via
-      // runCommand, whose spawn failures cannot escape as an unhandled event.
+    it('ends a stalled root command as root, from a process group of its own', async () => {
       const child = fakeChild(4242);
-      const spawnStub = sinon.stub().returns(child);
+      const spawnStub = spawning(child);
       const helper = loadWithSpawn(spawnStub);
 
       const pending = helper.runStreamingCommand('tar', { runAsRoot: true, params: ['-tzf', '/x'], idleTimeout: 5000 });
       clock.tick(5001);
 
-      const calls = killCalls();
+      const calls = killCalls(spawnStub);
       expect(calls.length).to.equal(1);
-      expect(calls[0].args[1]).to.deep.equal(['kill', '-TERM', '4242']);
+      expect(calls[0].args).to.deep.equal(['sudo', ['kill', '-TERM', '4242'], { detached: true, stdio: 'ignore' }]);
       sinon.assert.notCalled(child.kill);
-      // spawn ran once, for the child itself; the kill is not a second spawn
-      sinon.assert.calledOnce(spawnStub);
 
       child.emit('close', 143);
       const res = await pending;
@@ -655,33 +647,38 @@ describe('serviceHelper tests', () => {
       expect(res.idleKilled).to.equal(true);
     });
 
-    it('a kill that cannot even spawn does not take the run down', async () => {
-      // EAGAIN/ENOMEM under fork pressure is exactly the state that made the
-      // command idle out. runCommand resolves an error rather than throwing an
-      // unhandled 'error' event, so the run still settles on the child's close.
-      const child = fakeChild(4246);
-      const spawnStub = sinon.stub().returns(child);
-      const helper = loadWithSpawn(spawnStub);
-      runCmdStub.rejects(new Error('spawn EAGAIN'));
+    // A spawn short of processes emits its error, unhandled unless something listens; one short of
+    // memory throws it.
+    [
+      ['emits its failure', () => { const kill = new EventEmitter(); process.nextTick(() => kill.emit('error', new Error('spawn EAGAIN'))); return kill; }],
+      ['throws', () => { throw new Error('spawn ENOMEM'); }],
+    ].forEach(([how, kill]) => {
+      it(`settles a stalled root command when the kill ${how}`, async () => {
+        const child = fakeChild(4246);
+        const helper = loadWithSpawn(spawning(child, kill));
+        const logged = sinon.spy(log, 'error');
 
-      const pending = helper.runStreamingCommand('tar', { runAsRoot: true, params: ['-tzf', '/x'], idleTimeout: 5000 });
-      clock.tick(5001);
+        const pending = helper.runStreamingCommand('tar', { runAsRoot: true, params: ['-tzf', '/x'], idleTimeout: 5000 });
+        clock.tick(5001);
+        await Promise.resolve();
 
-      child.emit('close', 143);
-      const res = await pending;
-      expect(res.error.message).to.include('no output');
+        child.emit('close', 143);
+        const res = await pending;
+        expect(res.error.message).to.include('no output');
+        sinon.assert.calledOnce(logged.withArgs(sinon.match('was not asked to end')));
+      });
     });
 
     it('kills a stalled unprivileged command directly', async () => {
       const child = fakeChild(4243);
-      const spawnStub = sinon.stub().returns(child);
+      const spawnStub = spawning(child);
       const helper = loadWithSpawn(spawnStub);
 
       const pending = helper.runStreamingCommand('du', { params: ['/x'], idleTimeout: 5000 });
       clock.tick(5001);
 
       sinon.assert.calledOnce(child.kill);
-      expect(killCalls().length).to.equal(0);
+      expect(killCalls(spawnStub).length).to.equal(0);
 
       child.emit('close', 143);
       await pending;
@@ -691,7 +688,7 @@ describe('serviceHelper tests', () => {
       // Unhandled, the throw erupts inside the stream machinery, finish()
       // never runs, and the operation awaiting this promise waits forever.
       const child = fakeChild(4245);
-      const spawnStub = sinon.stub().returns(child);
+      const spawnStub = spawning(child);
       const helper = loadWithSpawn(spawnStub);
 
       const pending = helper.runStreamingCommand('tar', {
@@ -706,7 +703,7 @@ describe('serviceHelper tests', () => {
       const res = await pending;
       expect(res.error.message).to.include('consumer exploded');
       expect(res.idleKilled).to.equal(false);
-      expect(killCalls().length).to.equal(1);
+      expect(killCalls(spawnStub).length).to.equal(1);
     });
 
     it('a real error arriving after the idle kill is reported, with the kill carried as a flag', async () => {
@@ -715,7 +712,7 @@ describe('serviceHelper tests', () => {
       // overwrite the real cause; the error field now carries the truth and
       // res.idleKilled carries the kill.
       const child = fakeChild(4247);
-      const spawnStub = sinon.stub().returns(child);
+      const spawnStub = spawning(child);
       const helper = loadWithSpawn(spawnStub);
 
       const pending = helper.runStreamingCommand('tar', {
@@ -737,7 +734,7 @@ describe('serviceHelper tests', () => {
       // An orphan that keeps producing output must not schedule a fresh kill
       // every idle window for as long as it survives.
       const child = fakeChild(4244);
-      const spawnStub = sinon.stub().returns(child);
+      const spawnStub = spawning(child);
       const helper = loadWithSpawn(spawnStub);
 
       const pending = helper.runStreamingCommand('tar', { runAsRoot: true, params: ['-tzf', '/x'], idleTimeout: 5000 });
@@ -745,7 +742,7 @@ describe('serviceHelper tests', () => {
       child.stdout.emit('data', 'still going\n');
       clock.tick(5001);
 
-      const calls = killCalls();
+      const calls = killCalls(spawnStub);
       expect(calls.length).to.equal(1);
       expect(calls[0].args[1]).to.deep.equal(['kill', '-TERM', '4244']);
 
@@ -780,14 +777,15 @@ describe('serviceHelper tests', () => {
       const removal = new AbortController();
       const reason = new Error('the app is being removed');
       const child = fakeChild(4251);
-      const pending = loadWithSpawn(sinon.stub().returns(child)).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal, logError: false });
+      const spawnStub = spawning(child);
+      const pending = loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal, logError: false });
 
       removal.abort(reason);
       const res = await pending; // the child has not closed
 
       expect(res.error).to.equal(reason);
       expect(res.code).to.equal(null);
-      expect(killCalls().map((call) => call.args[1])).to.deep.equal([['kill', '-TERM', '4251']]);
+      expect(killCalls(spawnStub).map((call) => call.args[1])).to.deep.equal([['kill', '-TERM', '4251']]);
       child.emit('close', 32);
       expect(res.code, 'an answer already given').to.equal(null);
     });
@@ -803,11 +801,12 @@ describe('serviceHelper tests', () => {
     it('sends nothing to a command that has ended when its signal goes later', async () => {
       const removal = new AbortController();
       const child = fakeChild(4252);
-      const pending = loadWithSpawn(sinon.stub().returns(child)).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal });
+      const spawnStub = spawning(child);
+      const pending = loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal });
       child.emit('close', 0);
       await pending;
       removal.abort(new Error('the app is being removed'));
-      expect(killCalls()).to.have.lengthOf(0);
+      expect(killCalls(spawnStub)).to.have.lengthOf(0);
     });
   });
 
