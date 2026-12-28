@@ -941,7 +941,7 @@ describe('appQueryService tests', () => {
       expect(answer).to.deep.equal({
         status: 'success',
         data: {
-          held: ['fluxwww_App'], decided: ['fluxwww_App'], startable: [], sealed: true,
+          held: ['fluxwww_App'], decided: ['fluxwww_App'], startable: {}, sealed: true,
         },
       });
       sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'held', req.body);
@@ -986,34 +986,78 @@ describe('appQueryService tests', () => {
       };
       const startable = async () => (await appQueryService.heldComponentsAnswer({}, res())).data.startable;
 
+      // Each copy as syncthing gives it, whole unless a case says otherwise.
+      let copies;
+
       beforeEach(() => {
         installedAppsAre([twoElected, oneElected]);
+        nowNs += 10n ** 10n;
+        copies = {};
+        stateMachineStub.getFolderSyncCompletion = sinon.stub().callsFake(async (folder) => ({
+          state: 'idle', needTotalItems: 0, globalBytes: 7, ownedEmptyFiles: 0, ...copies[folder],
+        }));
       });
 
       it('names each g: component whose container is here and down, and no other component', async () => {
         containers(['fluxcache_App', 'fluxdb_App', 'fluxweb_App', 'fluxweb_Solo']);
 
-        expect(await startable()).to.deep.equal(['fluxdb_App', 'fluxweb_App']);
+        expect(await startable()).to.deep.equal({ fluxdb_App: true, fluxweb_App: true });
       });
 
       it('leaves out one it holds', async () => {
         containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo'], ['fluxgame_Solo']);
 
-        expect(await startable()).to.deep.equal(['fluxdb_App', 'fluxweb_App']);
+        expect(await startable()).to.deep.equal({ fluxdb_App: true, fluxweb_App: true });
       });
 
       it('leaves out one its operator stopped', async () => {
         containers(['fluxdb_App', 'fluxweb_App']);
         appsRuntimeState.operatorStoppedIdentifiers.resolves(['web_App']);
 
-        expect(await startable()).to.deep.equal(['fluxdb_App']);
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+      });
+
+      it('says whether each whole copy holds data, and leaves out one that is not whole', async () => {
+        containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo']);
+        copies.fluxdb_App = { globalBytes: 0 };
+        copies.fluxweb_App = { needTotalItems: 1 };
+        copies.fluxgame_Solo = { state: 'syncing' };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: false });
+      });
+
+      it('takes the owner\'s empty files for data, and leaves out a copy whose empty files cannot be told apart', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        copies.fluxdb_App = { globalBytes: 0, ownedEmptyFiles: 2 };
+        copies.fluxweb_App = { globalBytes: 0, ownedEmptyFiles: null };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+      });
+
+      it('leaves out a copy syncthing cannot answer for', async () => {
+        containers(['fluxgame_Solo']);
+        stateMachineStub.getFolderSyncCompletion.resolves(null);
+
+        expect(await startable()).to.deep.equal({});
+      });
+
+      it('asks syncthing for a copy once in five seconds, however often it is asked', async () => {
+        containers(['fluxgame_Solo']);
+        await startable();
+        nowNs += 4n * 10n ** 9n;
+        await startable();
+        sinon.assert.calledOnce(stateMachineStub.getFolderSyncCompletion);
+
+        nowNs += 10n ** 9n;
+        await startable();
+        sinon.assert.calledTwice(stateMachineStub.getFolderSyncCompletion);
       });
 
       it('leaves out every g: component of an app a component of which cannot run here', async () => {
         containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo']);
         cannotRun = ['cache_App'];
 
-        expect(await startable()).to.deep.equal(['fluxgame_Solo']);
+        expect(await startable()).to.deep.equal({ fluxgame_Solo: true });
       });
 
       it('says nothing of it while what cannot run here cannot be read', async () => {

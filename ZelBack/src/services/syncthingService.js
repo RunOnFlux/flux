@@ -1046,6 +1046,15 @@ async function scanFolder(folderId, { timeoutMs } = {}) {
 }
 
 /**
+ * The devices this node's syncthing is connected to. Rejects when syncthing cannot say.
+ * @returns {Promise<Set<string>>}
+ */
+async function connectedDeviceIds() {
+  const { connections = {} } = await request('get', '/rest/system/connections');
+  return new Set(Object.keys(connections).filter((id) => connections[id]?.connected));
+}
+
+/**
  * Announces everything this node holds in its sendreceive folders and waits for
  * the connected peers to hold it too. The scan is what makes it a drain: the
  * watcher batches changes for ten seconds, and a file written inside that window
@@ -1064,8 +1073,7 @@ async function drainFoldersToPeers(timeoutMs) {
   const folders = (await getConfigFolders()).filter((folder) => folder.type === 'sendreceive');
   if (!folders.length) return [];
   const myId = await getDeviceId();
-  const { connections = {} } = await request('get', '/rest/system/connections');
-  const connectedPeers = new Set(Object.keys(connections).filter((id) => connections[id]?.connected));
+  const connectedPeers = await connectedDeviceIds();
   const scans = await Promise.allSettled(folders.map((folder) => scanFolder(folder.id, {
     timeoutMs: Math.max(1, deadline - monotonicMs()),
   })));
@@ -2974,6 +2982,7 @@ module.exports = {
   getDbRemoteNeed,
   eachDbLocalChanged,
   dbRevert,
+  connectedDeviceIds,
   drainFoldersToPeers,
   getDeviceStats,
   scanFolder,

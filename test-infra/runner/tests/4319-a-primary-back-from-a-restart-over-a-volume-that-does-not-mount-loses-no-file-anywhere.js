@@ -4,18 +4,20 @@
  * mount. The other one's container ran on meanwhile.
  *
  *   syncthing knows the volume's folder     the standby takes the whole app over, with every file
- *   syncthing has no such folder            nothing shows that another holder has all of its data:
- *                                           nothing moves. Once the volume mounts the folder is
- *                                           made again, and one holder runs the whole app
+ *   syncthing has no such folder            the same: the standby says itself that its copy is whole
+ *   no such folder, and the standby is      nothing moves, and the healthy component runs on. The
+ *   cut off                                 app goes once the two are joined again
  *
  * The other holder's copies are watched throughout: what is missing here is deleted nowhere.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
-import { crashFluxos, releaseFluxos } from '../framework/container.js';
-import { getFolderConfig, removeFolderConfig } from '../framework/syncthing-real.js';
+import {
+  blockTraffic, crashFluxos, releaseFluxos, unblockTraffic,
+} from '../framework/container.js';
+import { dropConnections, getFolderConfig, removeFolderConfig } from '../framework/syncthing-real.js';
 import { resetFdm } from '../framework/fdm-control.js';
-import { waitHolding } from '../framework/wait.js';
+import { waitFor } from '../framework/wait.js';
 import {
   bootHandoverFleet, createHandoverFleet, placeHandoverApp, FIRST, SECOND,
 } from '../framework/handover-fleet.js';
@@ -24,6 +26,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const COMPONENTS = ['db', 'web'];
 const LOCATION_TTL_S = 30 * 60;
+const SYNCTHING_PORT = 16129;
 
 describe('a primary back from a restart over a volume that does not mount', function () {
   let env;
@@ -37,7 +40,7 @@ describe('a primary back from a restart over a volume that does not mount', func
     // Locations outlive every wait here, so none ends a role in place of what is tested.
     env = await createHandoverFleet({ hookCtx: this, fluxapps: { locationTtlS: LOCATION_TTL_S } });
     await bootHandoverFleet(env);
-    await Promise.all(['known', 'unknown'].map(async (key) => {
+    await Promise.all(['known', 'unknown', 'cut'].map(async (key) => {
       apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, COMPONENTS);
     }));
   });
@@ -61,28 +64,52 @@ describe('a primary back from a restart over a volume that does not mount', func
     expect(copies.stop(), 'files missing from the other holder').to.deep.equal([]);
   });
 
-  it('nothing moves while its syncthing has no folder for the volume', async function () {
-    this.timeout(1500000);
-    const app = apps.unknown;
-    const copies = app.watchCopies(SECOND);
+  // The folder stays away: it is made again only once its volume mounts.
+  const loseFolderToo = async (app) => {
     await crashFluxos(client(FIRST).container, { hold: true });
     await app.loseVolume(FIRST, 'web');
     await removeFolderConfig(client(FIRST), app.folderOf('web'));
-    const mark = client(FIRST).getLastEventId();
+    expect(await getFolderConfig(client(FIRST), app.folderOf('web')), 'fixture: the folder is away').to.equal(null);
+  };
+
+  it('the standby takes it over when syncthing here has no folder for the volume', async function () {
+    this.timeout(1500000);
+    const app = apps.unknown;
+    const copies = app.watchCopies(SECOND);
+    await loseFolderToo(app);
     await releaseFluxos(client(FIRST).container);
 
-    const until = Date.now() + 60000;
-    await waitHolding(async () => {
-      const running = await app.oneHolderAtMost();
-      expect(running[FIRST], 'the healthy component runs on').to.include('db');
-      return Date.now() > until;
-    }, { timeout: 90000, interval: 3000, label: 'the app stays where it is' });
-    expect(app.handedOver(FIRST, mark), 'it was left to a holder nothing shows to have the data').to.deep.equal([]);
-    expect(await getFolderConfig(client(FIRST), app.folderOf('web')), 'fixture: the folder is still away').to.not.be.ok;
+    await app.waitForRunsAll(SECOND, 600000);
+    expect(await Promise.all(COMPONENTS.map((name) => app.read(SECOND, name, `${name}.txt`)))).to.deep.equal(COMPONENTS);
+    expect(await app.installedOn(FIRST), 'the old primary keeps the app').to.equal(true);
 
     await app.giveVolumeBack(FIRST, 'web');
-    const runner = await app.waitForOneRunsAll(600000);
-    expect(await Promise.all(COMPONENTS.map((name) => app.read(runner, name, `${name}.txt`)))).to.deep.equal(COMPONENTS);
+    await waitFor(async () => (await app.folderType(FIRST, 'web')) === 'receiveonly', {
+      timeout: 180000, interval: 3000, label: 'the folder is made again, receiving',
+    });
+    await app.holdsFor(30000, { [FIRST]: [], [SECOND]: COMPONENTS });
+    expect(await app.read(FIRST, 'web', 'web.txt'), 'the volume that was away').to.equal('web');
     expect(copies.stop(), 'files missing from the other holder').to.deep.equal([]);
+  });
+
+  it('nothing moves when the standby is cut off as well, and it goes once they are joined', async function () {
+    this.timeout(1500000);
+    const app = apps.cut;
+    const mark = client(FIRST).getLastEventId();
+    await blockTraffic(client(SECOND).container, [client(FIRST).ip], SYNCTHING_PORT);
+    await blockTraffic(client(FIRST).container, [client(SECOND).ip], SYNCTHING_PORT);
+    try {
+      await dropConnections(client(FIRST), [client(SECOND)]);
+      await loseFolderToo(app);
+      await releaseFluxos(client(FIRST).container);
+      await app.waitForStayed(FIRST, mark, async () => {
+        expect(await app.runningOn(FIRST), 'the healthy component runs on').to.include('db');
+      });
+    } finally {
+      await unblockTraffic(client(SECOND).container, [client(FIRST).ip], SYNCTHING_PORT);
+      await unblockTraffic(client(FIRST).container, [client(SECOND).ip], SYNCTHING_PORT);
+    }
+    await app.waitForRunsAll(SECOND, 600000);
+    expect(await Promise.all(COMPONENTS.map((name) => app.read(SECOND, name, `${name}.txt`)))).to.deep.equal(COMPONENTS);
   });
 });

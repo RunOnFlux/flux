@@ -465,15 +465,41 @@ async function holdingsAccount() {
   };
 }
 
+// Whether this node's whole copy of a folder holds data, by folder: syncthing is asked once in
+// this time however often peers ask.
+const WHOLE_COPY_TTL_MS = 5000;
+const wholeCopies = new Map();
+
+/**
+ * Whether this node's copy of a folder holds data of the owner's, when it is whole: it has
+ * everything its syncthing has heard of.
+ * @param {string} folderId
+ * @param {number} now Monotonic ms.
+ * @returns {Promise<boolean|null>} null for a copy that is not whole, or while syncthing cannot say.
+ */
+async function wholeCopyHoldsData(folderId, now) {
+  const known = wholeCopies.get(folderId);
+  if (known && now - known.at < WHOLE_COPY_TTL_MS) return known.holdsData;
+  // eslint-disable-next-line global-require
+  const { getFolderSyncCompletion } = require('../appMonitoring/syncthingFolderStateMachine');
+  const status = await getFolderSyncCompletion(folderId);
+  const whole = status?.state === 'idle' && status.needTotalItems === 0 && status.ownedEmptyFiles !== null;
+  const holdsData = whole ? status.globalBytes > 0 || status.ownedEmptyFiles > 0 : null;
+  wholeCopies.set(folderId, { holdsData, at: now });
+  return holdsData;
+}
+
 /**
  * The g: components this node could start and does not hold: each has a container
- * here and no operator stop, and nothing keeps any component of its app from running
- * here (runnableHere). What a node that cannot run an app asks before it leaves it to
- * this one.
+ * here, no operator stop and a whole copy of its data, and nothing keeps any component
+ * of its app from running here (runnableHere). What a node that cannot run an app asks
+ * before it leaves it to this one.
  * @param {{held: string[], apps: Array<{app: object, names: string[]}>}} account As holdingsAccount.
- * @returns {Promise<string[]|undefined>} undefined while docker or the records cannot say
+ * @param {number} now Monotonic ms.
+ * @returns {Promise<Object<string, boolean>|undefined>} Whether each one's copy holds data, by
+ *   container name; undefined while docker or the records cannot say
  */
-async function startableComponents({ held, apps }) {
+async function startableComponents({ held, apps }, now) {
   try {
     // eslint-disable-next-line global-require
     const runnableHere = require('../appLifecycle/runnableHere');
@@ -484,8 +510,10 @@ async function startableComponents({ held, apps }) {
     ]);
     const built = new Set(containers.flatMap((container) => (container.Names || []).map((name) => name.replace(/^\//, ''))));
     const unavailable = new Set([...held, ...stopped.map((identifier) => dockerService.getAppIdentifier(identifier))]);
-    return apps.filter(({ app }) => !cannotRunHere(app).length)
-      .flatMap(({ names }) => names).filter((name) => built.has(name) && !unavailable.has(name));
+    const names = apps.filter(({ app }) => !cannotRunHere(app).length)
+      .flatMap((elected) => elected.names).filter((name) => built.has(name) && !unavailable.has(name));
+    const holdsData = await Promise.all(names.map((name) => wholeCopyHoldsData(name, now)));
+    return Object.fromEntries(names.map((name, index) => [name, holdsData[index]]).filter(([, holds]) => holds !== null));
   } catch (error) {
     log.warn(`heldComponents - which components could start here cannot be read: ${error.message}`);
     return undefined;
@@ -580,7 +608,7 @@ async function heldComponentsAnswer(req, res) {
       const account = await holdingsAccount();
       if (!account) return res.json(notKnownYet());
       const { held, decided } = account;
-      heldForPeers = { answer: { held, decided, startable: await startableComponents(account) }, at: now };
+      heldForPeers = { answer: { held, decided, startable: await startableComponents(account, now) }, at: now };
     }
     return res.json(messageHelper.createDataMessage(await seal(heldForPeers.answer)));
   } catch (error) {

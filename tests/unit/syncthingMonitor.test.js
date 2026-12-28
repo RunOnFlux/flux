@@ -3967,11 +3967,26 @@ describe('syncthingMonitor tests', () => {
       sinon.assert.neverCalledWith(syncthingEventsConsumerMock.resolveMountVerify, 'fluxweb_entapp');
     });
 
-    it('holds the container and keeps the flag when an owned folder is unknown to syncthing', async () => {
-      // 4xx on the safety demotion of a folder an installed syncing component
-      // owns is a contradiction, not a "this app does not sync": the mount is
-      // still unsafe, so the container is held and the flag stays standing
+    it('holds the container and keeps the flag when syncthing refuses to demote a folder it has', async () => {
+      // A 4xx is any refusal, such as a wrong API key: the folder still sends.
       primaryMountSyncs();
+      syncthingServiceMock.getConfigFolders.resolves([{ id: 'testapp', type: 'sendreceive' }]);
+      mockInstalledAppsFn.resolves({ status: 'success', data: [syncingApp] });
+      syncthingEventsConsumerMock.mountVerifyPendingIds.returns(['testapp']);
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.resolves({ isSafe: false, isMounted: false, reason: 'unmounted_with_content' });
+      volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_file_missing' });
+      syncthingServiceMock.adjustConfigFolders.resolves({ status: 'error', data: { code: 'ERR_BAD_REQUEST', name: 'AxiosError', message: 'Request failed with status code 403' } });
+
+      await runOnePass();
+
+      sinon.assert.notCalled(syncthingEventsConsumerMock.resolveMountVerify);
+      sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
+    });
+
+    it('holds the container and ends the check when syncthing has no folder for a component that syncs', async () => {
+      // Nothing of it is sent. The folder is made again, receiving, once the volume mounts.
+      primaryMountSyncs();
+      syncthingServiceMock.getConfigFolders.resolves([]);
       mockInstalledAppsFn.resolves({ status: 'success', data: [syncingApp] });
       syncthingEventsConsumerMock.mountVerifyPendingIds.returns(['testapp']);
       syncthingFolderStateMachineMock.verifyFolderMountSafety.resolves({ isSafe: false, isMounted: false, reason: 'unmounted_with_content' });
@@ -3980,7 +3995,7 @@ describe('syncthingMonitor tests', () => {
 
       await runOnePass();
 
-      sinon.assert.notCalled(syncthingEventsConsumerMock.resolveMountVerify);
+      sinon.assert.calledWithExactly(syncthingEventsConsumerMock.resolveMountVerify, 'testapp');
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
     });
 

@@ -452,7 +452,7 @@ async function probeFolderSyncCompletion(folderId) {
     // so a folder of empty directories would read as holding data.
     const {
       globalFileBytes: globalBytes = 0, globalFiles = 0, inSyncFileBytes: inSyncBytes = 0, state,
-      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles, needFiles,
+      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles, needFiles, needTotalItems,
       receiveOnlyChangedFiles, receiveOnlyChangedDirectories, receiveOnlyChangedSymlinks,
       receiveOnlyChangedDeletes, receiveOnlyChangedBytes,
     } = await syncthingService.getDbStatusInFileBytes(folderId);
@@ -495,6 +495,9 @@ async function probeFolderSyncCompletion(folderId) {
       // What this node has yet to take of the cluster's files, by their number;
       // undefined when syncthing gave no such figure.
       needFiles,
+      // What it has yet to take of every kind, deletes included; undefined when
+      // syncthing gave no such figure.
+      needTotalItems,
       state,
       // local additions/modifications in a receiveonly folder; invisible to the
       // completion metrics above (they only count cluster data). Each of the five

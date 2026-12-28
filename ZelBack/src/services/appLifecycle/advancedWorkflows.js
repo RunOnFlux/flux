@@ -5150,7 +5150,13 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
 }
 
 /**
- * The holder an app may be left to: it can run all of it (holdersThatCanStart), is connected and staying up, and has each one's data in full.
+ * The holder an app may be left to: it can run all of it from whole copies, by its own word
+ * (holdersThatCanStart), and is connected and staying up. Its word does not cover what was written
+ * here and has not reached it, which this node's syncthing knows of each folder it has.
+ *
+ * A folder this node's syncthing does not have leaves the holder's word, for a copy with data in
+ * it. The syncthing monitor makes a missing folder again at each pass while its volume is mounted,
+ * so nothing written here goes unheard for longer than one pass.
  * @param {object} installedApp Installed app specification, decrypted.
  * @param {object[]} members The app's g: components.
  * @param {string} localSocketAddr
@@ -5162,19 +5168,25 @@ async function holderToTakeOver(installedApp, members, localSocketAddr) {
   const locations = await registryManagerModule.appLocation(installedApp.name);
   const able = await holdersThatCanStart(locations, localSocketAddr, members.map((member) => member.appId));
   if (!able.length) return null;
-  const [departing, devices] = await Promise.all([shuttingDownDevices(), syncthingServiceModule.getConfigDevices()]);
+  const [departing, devices, connected, configured] = await Promise.all([
+    shuttingDownDevices(),
+    syncthingServiceModule.getConfigDevices(),
+    syncthingServiceModule.connectedDeviceIds(),
+    syncthingServiceModule.getConfigFolders(),
+  ]);
+  const here = new Set(configured.map((folder) => folder.id));
   const folders = evacuationSafety.syncedComponents(installedApp).filter((component) => component.syncMode === 'g');
   // eslint-disable-next-line no-restricted-syntax
-  for (const holder of able) {
-    const exclude = new Set((devices || [])
-      .filter((device) => departing.has(device.deviceID) || !socketAddressesMatch(holder, device.name))
-      .map((device) => device.deviceID));
+  for (const { ip, holdsData } of able) {
+    const device = devices.find(({ deviceID, name }) => socketAddressesMatch(ip, name) && connected.has(deviceID) && !departing.has(deviceID));
+    const exclude = new Set(devices.filter((other) => other !== device).map(({ deviceID }) => deviceID));
     // eslint-disable-next-line no-await-in-loop
-    const whole = await Promise.all(folders.map(async ({ folderId, unsyncedSubdirs }) => (
-      Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
-      || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs)
-    )));
-    if (whole.every(Boolean)) return holder;
+    const whole = device ? await Promise.all(folders.map(async ({ folderId, unsyncedSubdirs }) => {
+      if (!here.has(folderId)) return holdsData[folderId];
+      return Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
+        || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs);
+    })) : [false];
+    if (whole.every(Boolean)) return ip;
   }
   return null;
 }
@@ -5221,7 +5233,8 @@ async function leaveToAHolderThatCan(installedApp, members, runHere, localSocket
       timeTostartNewMasterApp.delete(identifier);
       return true;
     }
-    const unmounted = held.filter((member) => volumeService.mountFault(member.appId));
+    const sends = new Set((await syncthingServiceModule.getConfigFolders()).map((folder) => folder.id));
+    const unmounted = held.filter((member) => volumeService.mountFault(member.appId) && sends.has(member.appId));
     const demoted = await Promise.all(unmounted.map((member) => primaryRole.demoteForSafety(member.appId)));
     if (!demoted.every((response) => response?.status === 'success')) {
       log.warn(`masterSlaveApps: app:${name} is not left to ${holder}: a folder over a volume that is not mounted here still sends`);

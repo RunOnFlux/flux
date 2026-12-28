@@ -261,12 +261,13 @@ async function peerUndecided(peerSocketAddr, {
 
 /**
  * The other holders of an app that say, signed, that they could start every one of
- * its g: components and run the whole app. A holder that does not answer, or whose release
- * does not say, is not one of them.
+ * its g: components from a whole copy, and run the whole app. A holder that does not answer,
+ * or whose release does not say, is not one of them.
  * @param {Array<{ip: string}>} locations The app's locations.
  * @param {string} localSocketAddr This node, never asked.
  * @param {string[]} appIds Container names of the app's g: components.
- * @returns {Promise<string[]>} Their socket addresses.
+ * @returns {Promise<Array<{ip: string, holdsData: Object<string, boolean>}>>} Their socket addresses,
+ *   and whether each one's copies hold data, by container name.
  */
 async function holdersThatCanStart(locations, localSocketAddr, appIds) {
   const { IdentityVerdict, AnswerPurpose } = peerIdentityService;
@@ -278,11 +279,9 @@ async function holdersThatCanStart(locations, localSocketAddr, appIds) {
     {},
     { timeout: PEER_PROBE_TIMEOUT_MS },
   )));
-  return holders.filter((_ip, index) => {
-    const { verdict, answer } = answers[index];
-    return verdict === IdentityVerdict.VERIFIED && Array.isArray(answer.startable)
-      && appIds.every((appId) => answer.startable.includes(appId));
-  });
+  return holders
+    .map((ip, index) => ({ ip, holdsData: answers[index].verdict === IdentityVerdict.VERIFIED ? answers[index].answer.startable : null }))
+    .filter(({ holdsData }) => appIds.every((appId) => typeof holdsData?.[appId] === 'boolean'));
 }
 
 /**

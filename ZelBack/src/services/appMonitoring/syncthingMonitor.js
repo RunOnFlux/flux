@@ -1207,18 +1207,20 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
           if (lostItsData) state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
           mountCheckDone(appId);
         } else if (patchResponse.data?.code === 'ERR_BAD_REQUEST') {
-          // 4xx: syncthing has no such folder. What that means turns entirely on
-          // ownership.
-          if (ownerIds.has(appId)) {
-            // An installed syncing component owns this id, so "no such folder"
-            // is a contradiction, not an answer: the demotion could not be
-            // applied, so the flag stays standing for the next pass. Nothing is
-            // recreated from here - the level loop rebuilds the folder once the
-            // mount is healthy, under the normal receiveonly machinery.
-            log.error(`syncthingAppsCore - SAFETY BLOCK: ${appId} folder over an unsafe mount (${reason}) is unknown to syncthing though an installed component syncs it; holding the container, flag stands`);
+          // 4xx: syncthing refused. For a component that syncs it is the folder list this
+          // pass read that says why.
+          if (ownerIds.has(appId) && allFolders.some((folder) => folder.id === appId)) {
+            // The folder is there and was not demoted: the flag stays standing, and the
+            // next pass tries again.
+            log.error(`syncthingAppsCore - SAFETY BLOCK: syncthing refused to demote ${appId} over an unsafe mount (${reason}); holding the container, flag stands`);
           } else {
-            // no installed component syncs this id - there is nothing to demote
-            // and nothing left to act on
+            // No such folder: nothing of it is sent, and the check has its outcome. For a
+            // component that syncs, the level loop makes the folder again once the volume
+            // is mounted, receiving, and it re-enters the promotion machinery from the start.
+            if (ownerIds.has(appId)) {
+              log.error(`syncthingAppsCore - SAFETY BLOCK: ${appId} is over an unsafe mount (${reason}) and syncthing has no folder for it; holding the container`);
+              state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
+            }
             mountCheckDone(appId);
           }
         } else {

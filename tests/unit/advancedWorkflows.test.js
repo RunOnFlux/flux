@@ -3811,6 +3811,9 @@ describe('advancedWorkflows tests', () => {
       // What each holder signs that it could start, and holds in full, by address.
       let startable;
       let whole;
+      // What this node's syncthing has, and is connected to.
+      let folders;
+      let connected;
 
       const namesNode = (ip) => ({ data: { status: 'success', data: { ips: [ip] } } });
       const runPass = () => advancedWorkflows.masterSlaveApps(globalState, sinon.stub().resolves({
@@ -3831,13 +3834,16 @@ describe('advancedWorkflows tests', () => {
         cannotRun = [{ identifier: WEB, reason: 'container_not_rebuilt' }];
         locks = {};
         missing = [WEB];
-        startable = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
+        startable = { [PEER]: { [`flux${DB}`]: true, [`flux${WEB}`]: false }, [OTHER]: {} };
+        folders = [`flux${DB}`, `flux${WEB}`];
+        connected = new Set(['P', 'O']);
         whole = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
         serviceHelperStub.resolves(fdmNoPrimary());
         fluxNetworkHelperStub.resolves(SELF);
         dockerServiceStub.callsFake((identifier) => `flux${identifier}`);
         registryManagerStub.resolves([SELF, PEER, OTHER].map((ip, n) => ({ name: APP, ip, runningSince: `2026-01-01T00:0${n}:00.000Z` })));
-        syncthingServiceStub.resolves([]);
+        syncthingServiceStub.callsFake(async () => folders.map((id) => ({ id, path: `/apps/${id}`, type: 'receiveonly' })));
+        sinon.stub(syncthingService, 'connectedDeviceIds').callsFake(async () => connected);
         syncthingDevicesStub.resolves([{ deviceID: 'P', name: PEER }, { deviceID: 'O', name: OTHER }]);
         dockerActualStub.callsFake(async (identifier) => ({
           reachable: true, exists: !missing.includes(identifier), running: !missing.includes(identifier),
@@ -3876,7 +3882,7 @@ describe('advancedWorkflows tests', () => {
       });
 
       it('takes a holder further down the list when the first cannot start the app', async () => {
-        startable = { [PEER]: [], [OTHER]: startable[PEER] };
+        startable = { [PEER]: {}, [OTHER]: startable[PEER] };
         whole = { [PEER]: [], [OTHER]: whole[PEER] };
 
         await runPass();
@@ -3898,10 +3904,11 @@ describe('advancedWorkflows tests', () => {
         ['the component can run again once the holders have answered', () => {
           runnableHere.readCannotRunHere.onSecondCall().resolves(() => []);
         }],
-        ['no holder can start every g: component', () => { startable[PEER] = [`flux${DB}`]; }],
+        ['no holder can start every g: component', () => { startable[PEER] = { [`flux${DB}`]: true }; }],
         ['no holder says what it could start', () => { startable[PEER] = undefined; }],
         ['the holder that can start it lacks part of one component\'s data', () => { whole[PEER] = [`flux${DB}`]; }],
         ['one holder has the data and another the containers', () => { whole = { [PEER]: [], [OTHER]: whole[PEER] }; }],
+        ['the holder that can take over is not connected', () => { connected = new Set(['O']); }],
         ['the holder that can take over is shutting down', () => { shuttingDownNodesStub.resolves([PEER]); }],
         ['its operator stopped a g: component here', () => { locks[DB] = LOCKED; }],
         ['a g: component is changing its role', () => { sinon.stub(primaryRole, 'inTransition').withArgs(DB).returns('promoting'); }],
@@ -3950,11 +3957,53 @@ describe('advancedWorkflows tests', () => {
         });
 
         it('leaves that folder as it is while no other holder can take the app over', async () => {
-          startable = { [PEER]: [], [OTHER]: [] };
+          startable = { [PEER]: {}, [OTHER]: {} };
 
           await runPass();
 
           sinon.assert.notCalled(primaryRole.demoteForSafety);
+        });
+      });
+
+      describe('with a folder this node\'s syncthing does not have', () => {
+        beforeEach(() => {
+          missing = [];
+          cannotRun = [{ identifier: WEB, reason: 'mount_host_refused' }];
+          volumeService.mountFault.withArgs(`flux${WEB}`).returns('mount_host_refused');
+          folders = [`flux${DB}`];
+          whole[PEER] = [`flux${DB}`];
+          startable[PEER][`flux${WEB}`] = true;
+        });
+
+        it('takes the word of a holder whose whole copy holds data, and has no folder to make receive', async () => {
+          await runPass();
+
+          stoodDown();
+          sinon.assert.notCalled(primaryRole.demoteForSafety);
+        });
+
+        it('stops nothing for a holder whose copy holds none', async () => {
+          startable[PEER][`flux${WEB}`] = false;
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('stops nothing for a holder this node is not connected to', async () => {
+          connected = new Set();
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('stops nothing while syncthing cannot say which folders it has', async () => {
+          syncthingServiceStub.rejects(new Error('connect ECONNREFUSED'));
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
         });
       });
 
@@ -4011,7 +4060,7 @@ describe('advancedWorkflows tests', () => {
         });
 
         it('takes it over while no holder can, with what it can run', async () => {
-          startable = { [PEER]: [], [OTHER]: [] };
+          startable = { [PEER]: {}, [OTHER]: {} };
 
           await runPass();
 
@@ -4038,7 +4087,8 @@ describe('advancedWorkflows tests', () => {
       it('leaves it to the ordinary stand-down when FDM names another node', async () => {
         const standDown = sinon.stub(primaryRole, 'standDown').returns(true);
         serviceHelperStub.resolves(namesNode('192.168.1.90'));
-        const answer = { held: startable[PEER], decided: startable[PEER], startable: startable[PEER] };
+        const names = Object.keys(startable[PEER]);
+        const answer = { held: names, decided: names, startable: startable[PEER] };
         peerIdentityService.askSigned.callsFake(async () => ({ verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer }));
 
         await runPass();

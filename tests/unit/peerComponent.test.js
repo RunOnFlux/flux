@@ -229,16 +229,16 @@ describe('peerComponent tests', () => {
       const able = () => holdersThatCanStart([{ ip: SELF }, { ip: PEER }, { ip: OTHER }], SELF, GS);
 
       it('names the holders that can start every g: component, and never asks this node', async () => {
-        peerIdentityService.askSigned.withArgs(PEER).resolves(says(['fluxdb_a']));
-        peerIdentityService.askSigned.withArgs(OTHER).resolves(says([...GS, 'fluxdb_b']));
+        peerIdentityService.askSigned.withArgs(PEER).resolves(says({ fluxdb_a: true }));
+        peerIdentityService.askSigned.withArgs(OTHER).resolves(says({ fluxdb_a: true, fluxweb_a: false, fluxdb_b: true }));
 
-        expect(await able()).to.deep.equal([OTHER]);
+        expect(await able()).to.deep.equal([{ ip: OTHER, holdsData: { fluxdb_a: true, fluxweb_a: false, fluxdb_b: true } }]);
         sinon.assert.neverCalledWith(peerIdentityService.askSigned, SELF);
       });
 
       it('names no holder whose release does not say, or whose answer is not proven its own', async () => {
         peerIdentityService.askSigned.withArgs(PEER).resolves(says(undefined));
-        peerIdentityService.askSigned.withArgs(OTHER).resolves({ ...says(GS), verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE });
+        peerIdentityService.askSigned.withArgs(OTHER).resolves({ ...says({ fluxdb_a: true, fluxweb_a: true }), verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE });
 
         expect(await able()).to.deep.equal([]);
       });
