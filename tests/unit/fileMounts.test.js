@@ -20,6 +20,7 @@ describe('fileMounts', () => {
   let sequences;
   let unrecorded;
   let recordedSizes;
+  let unanswered;
   let openTop;
 
   // A time as syncthing writes it: to the nanosecond, with no fraction on a whole second.
@@ -60,7 +61,8 @@ describe('fileMounts', () => {
       // record describes the file that is there, unless the test names the path as
       // one whose file syncthing has yet to record.
       getDbFile: async (folder, file) => {
-        if (sequences[file] === undefined) throw new Error('No such object in the index');
+        if (unanswered) throw Object.assign(new Error('socket hang up'), { httpStatus: null });
+        if (sequences[file] === undefined) throw Object.assign(new Error('No such object in the index'), { httpStatus: 404 });
         const onDisk = await fs.lstat(path.join(mount, file), { bigint: true });
         const recorded = unrecorded.includes(file) ? onDisk.mtimeNs - 1n : onDisk.mtimeNs;
         return {
@@ -91,6 +93,7 @@ describe('fileMounts', () => {
     sequences = {};
     unrecorded = [];
     recordedSizes = {};
+    unanswered = false;
     openTop = sinon.stub().resolves();
   });
 
@@ -285,6 +288,28 @@ describe('fileMounts', () => {
         expect(await sameFile()).to.equal(true);
         expect(await fs.readFile(inFolder(), 'utf8')).to.equal('at the top');
         sinon.assert.notCalled(openTop);
+      });
+
+      it('on a bridging node neither copy is taken while syncthing cannot be asked, and both stay as they are', async () => {
+        sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+        unanswered = true;
+
+        await expect(bridging().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('syncthing could not be asked which changed last');
+
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('at the top');
+        expect(await fs.readFile(inFolder(), 'utf8')).to.equal('in the folder');
+        expect(commands).to.deep.equal([]);
+
+        unanswered = false;
+        await bridging().settle(mount, ['settings.json'], openTop);
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      it('on a bridging node a download answers with the name at the top while syncthing cannot be asked', async () => {
+        sequences = { 'settings.json': 35, 'file-mounts/settings.json': 40 };
+        unanswered = true;
+
+        expect(await bridging().currentCopy(mount, 'settings.json')).to.equal('settings.json');
       });
 
       it('on a bridging node the order is syncthing\'s, not the files\' times', async () => {

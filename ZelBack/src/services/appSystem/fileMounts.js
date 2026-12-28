@@ -106,12 +106,16 @@ async function asRoot(command, params) {
  * whatever clock stamped the files.
  * @param {string} folderId The synced folder, named as the volume is.
  * @param {string} relative The path in it.
- * @returns {Promise<{sequence: number, size: number, modified: string, deleted: boolean}|null>} Null when syncthing does not say.
+ * @returns {Promise<{sequence: number, size: number, modified: string, deleted: boolean}|null>} Null when syncthing has no record of the path, or no such folder.
+ * @throws {Error} When syncthing could not be asked: that is not an answer about the path.
  */
 async function recordOf(folderId, relative) {
   // eslint-disable-next-line global-require
   const syncthingService = require('../syncthingService');
-  const record = await syncthingService.getDbFile(folderId, relative).catch(() => null);
+  const record = await syncthingService.getDbFile(folderId, relative).catch((error) => {
+    if (error?.httpStatus === 404) return null;
+    throw error;
+  });
   const local = record?.local;
   return local && Number.isInteger(local.sequence) && local.sequence > 0 ? local : null;
 }
@@ -183,6 +187,7 @@ async function isTheFileRecorded(entry, record) {
  * @param {string} mount Where the volume is mounted.
  * @param {string} name The mount's file name.
  * @returns {Promise<'folder'|'root'|null>} Null when both copies have changed since syncthing recorded either, and it has yet to say which came last.
+ * @throws {Error} When syncthing could not be asked.
  */
 async function copyThatIsTheMount(mount, name) {
   if (keptInFolder()) return 'folder';
@@ -208,7 +213,7 @@ async function copyThatIsTheMount(mount, name) {
  * @param {string} name The mount's file name.
  * @param {function(): Promise<void>} openTop Lets the entries of the volume's top folder change; called only when one has to.
  * @returns {Promise<void>}
- * @throws {Error} When either name is taken by something that is not a plain file, the folder's place by something that is not a folder, or both copies have changed since syncthing recorded either.
+ * @throws {Error} When either name is taken by something that is not a plain file, the folder's place by something that is not a folder, both copies have changed since syncthing recorded either, or the copies differ and syncthing could not be asked.
  */
 async function settleOne(mount, name, openTop) {
   const folder = path.join(mount, FILE_MOUNTS_FOLDER);
@@ -240,7 +245,9 @@ async function settleOne(mount, name, openTop) {
     await asRoot('ln', ['-P', '-T', atRoot, inFolder]);
     now = 'root';
   } else {
-    const theMount = root ? await copyThatIsTheMount(mount, name) : 'folder';
+    const theMount = root ? await copyThatIsTheMount(mount, name).catch((error) => {
+      throw new Error(`Refused: ${name} and ${folderRelative(name)} in the volume differ, and syncthing could not be asked which changed last (${error.message})`);
+    }) : 'folder';
     if (!theMount) throw new Error(`Refused: ${name} and ${folderRelative(name)} in the volume are both changing`);
     if (theMount === 'folder') {
       await openTop();
@@ -298,8 +305,8 @@ async function currentCopy(mount, relative) {
   if (!name || name.includes(path.sep) || !(await holds(mount, name))) return relative;
   const [root, kept] = await Promise.all([lookAt(path.join(mount, name)), lookAt(path.join(mount, FILE_MOUNTS_FOLDER, name))]);
   if (!root || (root.ino === kept.ino && root.dev === kept.dev)) return folderRelative(name);
-  // Both changing: the name at the top is the one every release writes.
-  return (await copyThatIsTheMount(mount, name)) === 'folder' ? folderRelative(name) : name;
+  // Both changing, or syncthing could not be asked: the name at the top is the one every release writes.
+  return (await copyThatIsTheMount(mount, name).catch(() => null)) === 'folder' ? folderRelative(name) : name;
 }
 
 /**
