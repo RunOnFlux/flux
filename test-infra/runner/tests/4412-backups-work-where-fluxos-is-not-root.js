@@ -7,8 +7,7 @@
  * by the file operation container, which is root; FluxOS itself removes an archive
  * and writes a download, so the folders they are in belong to its account.
  *
- * The daily removal of old local archives is not driven: it takes an archive made a
- * day ago, and removes it as FluxOS removes one here.
+ * The removal of local archives a day old runs on the suite's clock, moved a day on.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -20,6 +19,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { componentDir, localArchiveOf } from '../framework/restore-fixture.js';
 import { stageArtifact, artifactUrl } from '../framework/external-http-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
+import { advanceHarnessClock } from '../framework/harness-clock.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -59,6 +59,7 @@ describe('backups where FluxOS is not root', function () {
       hookCtx: this,
       nodes: 3,
       unprivilegedNodes: [HOLDER],
+      harnessClock: true,
       tickerAutostart: false,
       configOverrides: { fluxapps: { volumeOperations: { image: executorImageReference() } } },
     });
@@ -120,5 +121,19 @@ describe('backups where FluxOS is not root', function () {
     expect(await present(`${volume}/appdata/marker.txt`), 'the data the restore replaced').to.equal(false);
     expect(await present(remoteArchive), 'the downloaded archive after the restore').to.equal(false);
     expect(await ownerOf(`${volume}/backup/remote`), 'the folder after a restore').to.equal(ACCOUNT);
+  });
+
+  it('a local archive a day old is removed, and nothing else of the volume', async function () {
+    this.timeout(600000);
+    expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
+    expect(await present(archive), 'fixture: the archive before the day passes').to.equal(true);
+    const data = await sh(`cat ${volume}/appdata/restored.txt`);
+
+    await advanceHarnessClock(25 * 60 * 60, { nodes: env.clients });
+    await waitFor(async () => !(await present(archive)), { timeout: 180000, interval: 3000, label: 'the day-old archive is removed' });
+
+    expect(await ownerOf(`${volume}/backup/local`), 'the folder the archive was in').to.equal(ACCOUNT);
+    expect(await sh(`cat ${volume}/appdata/restored.txt`), 'the data').to.equal(data);
+    expect(await isAppContainerRunning(holder().container, appName), 'the app').to.equal(true);
   });
 });
