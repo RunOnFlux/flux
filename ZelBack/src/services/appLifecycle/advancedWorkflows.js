@@ -2209,25 +2209,22 @@ async function startApplication(identifiers) {
 }
 
 /**
- * Restarts an app once an update has rebuilt it, through the reconciler: each
- * component gets a restart request, and the reconciler bounces the ones it keeps
- * running on this node and starts none it keeps stopped. A g: component on a
- * standby stays down - the election decides where it runs - and so does one its
- * owner stopped. A stopped component the reconciler does start counts as
- * restarted, so it is not bounced again once it runs.
- * @param {string} appname App name, or `<component>_<app>` for one component.
+ * Restarts the components an update left running, once the others are back. A
+ * component looks its siblings up by name, and one that keeps what it found at
+ * its start goes on using the address of a container the update replaced. The
+ * containers the update made have started since, and are not restarted.
+ *
+ * Through the reconciler: each component gets a restart request, and the
+ * reconciler bounces the ones it keeps running on this node and starts none it
+ * keeps stopped. A g: component on a standby stays down - the election decides
+ * where it runs - and so does one its owner stopped. A stopped component the
+ * reconciler does start counts as restarted, so it is not bounced again once it
+ * runs. It acts once the update lets go of the app (keptComponentsPassed).
+ * @param {string[]} identifiers The components, as `<component>_<app>`.
  * @returns {Promise<void>}
  */
-async function appDockerRestart(appname) {
+async function restartKeptComponents(identifiers) {
   try {
-    const mainAppName = appname.split('_')[1] || appname;
-    const appSpecs = await registryManagerModule.getApplicationSpecifications(mainAppName);
-    if (!appSpecs) {
-      throw new Error('Application not found');
-    }
-    const identifiers = appname.includes('_') || appSpecs.version <= 3
-      ? [appname]
-      : appSpecs.compose.map((appComponent) => `${appComponent.name}_${appSpecs.name}`);
     // eslint-disable-next-line no-restricted-syntax
     for (const identifier of identifiers) {
       // eslint-disable-next-line no-await-in-loop
@@ -2236,6 +2233,18 @@ async function appDockerRestart(appname) {
   } catch (error) {
     log.error(error);
   }
+}
+
+/**
+ * Waits until the reconciler has passed each component restartKeptComponents asked
+ * for, all at once. Only for an app no operation holds: a pass on a held app is put
+ * off, not carried out. One pass each: a restart that docker refuses is the
+ * reconciler's to try again, and holds nothing up.
+ * @param {string[]} identifiers The components, as `<component>_<app>`.
+ * @returns {Promise<void>}
+ */
+async function keptComponentsPassed(identifiers) {
+  await Promise.all(identifiers.map((identifier) => appReconciler.applyIntent(identifier, () => {}, { awaitPass: true })));
 }
 
 /**
@@ -4654,11 +4663,15 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           || newVolume.has(appSpecifications.compose[componentIndex]?.name)
           || shrinking.has(appSpecifications.compose[componentIndex]?.name)));
     };
-    const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
-      && !mountsChanged(appComponent) && !shrinking.has(appComponent.name);
+    // Kept: its container stays up through the update. Every other component of the
+    // new specification gets a new one.
+    const kept = new Set(appSpecifications.compose
+      .filter((component) => JSON.stringify(installedComponentNamed(component.name)) === JSON.stringify(component)
+        && !mountsChanged(component) && !shrinking.has(component.name))
+      .map((component) => component.name));
 
     const changedImages = appSpecifications.compose
-      .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))
+      .filter((component) => !kept.has(component.name))
       .map((component) => ({ specs: component, isComponent: true }));
     const resizes = resized.map((component) => ({ appId: identifierOf(component), hdd: component.hdd }));
     if (!await mayReplace(appSpecifications, { images: changedImages, resizes }, op)) return { kind: 'declined' };
@@ -4678,6 +4691,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const releaseVolumes = reserveVolumes(appSpecifications.name, [...shrinking.values()]);
     if (!releaseVolumes) return { kind: 'busy' };
 
+    let restarting = [];
     try {
       // Announced at the version it held until its containers have started on the new one.
       await appsRuntimeState.setSwitchingFrom(appSpecifications.name, installedApp.hash);
@@ -4694,7 +4708,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           // eslint-disable-next-line no-await-in-loop
           await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${installedComponent.name}_${appSpecifications.name} removed: the update drops it.`);
-        } else if (unchanged(installedComponent, appComponent)) {
+        } else if (kept.has(appComponent.name)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
           // eslint-disable-next-line no-continue
           continue;
@@ -4777,7 +4791,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
             allComponentsBack = false;
             break;
           }
-        } else if (unchanged(installedComponent, appComponent)) {
+        } else if (kept.has(appComponent.name)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
         } else {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
@@ -4792,12 +4806,14 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         }
       }
       if (!allComponentsBack) await handToReconciler(appSpecifications);
-      // Announced and restarted only if it is actually back.
+      // Announced, and what it kept restarted, only if it is actually back. An update
+      // that made no container left every component at the address it had.
       if (allComponentsBack) {
         log.warn(`Composed application ${appSpecifications.name} updated.`);
-        log.warn(`Restarting application ${appSpecifications.name}`);
-        // eslint-disable-next-line no-use-before-define
-        await appDockerRestart(appSpecifications.name);
+        if (kept.size < appSpecifications.compose.length) {
+          restarting = [...kept].map((name) => `${name}_${appSpecifications.name}`);
+          await restartKeptComponents(restarting);
+        }
         announceComponentsRedeployed(appSpecifications.name, replaced);
         fluxEventBus.publish('app:updated', {
           name: appSpecifications.name,
@@ -4825,6 +4841,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     } finally {
       releaseVolumes();
     }
+    return { kind: 'switched', restarting };
   }
 }
 
@@ -4879,7 +4896,8 @@ async function updateApp(appName, rewrittenWithoutRedeploy, op, { prepareOnly = 
  * goes as far as it can without taking anything down: a change that restarts nothing (a
  * description, an owner, a term) is written, and for one that restarts components the node is
  * checked to fit it and its new images are pulled. Runs under the app's manager, and is refused
- * while another operation holds the app.
+ * while another operation holds the app. A switch is over once the components it kept have been
+ * restarted, which the reconciler does only after the operation has let go of the app.
  * @param {string} appName
  * @param {{prepareOnly?: boolean}} [options]
  * @returns {Promise<{kind: ('current'|'applied'|'ready'|'declined'|'deferred'|'busy'|'switched'),
@@ -4911,7 +4929,9 @@ async function applyAppUpdate(appName, { prepareOnly = false } = {}) {
     const imageManager = require('../appSecurity/imageManager');
     imageManager.requestComplianceSweep(rewrittenWithoutRedeploy);
   }
-  return outcome ?? { kind: 'switched' };
+  const { restarting = [], ...result } = outcome ?? { kind: 'switched' };
+  await keptComponentsPassed(restarting);
+  return result;
 }
 
 /**

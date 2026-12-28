@@ -8741,6 +8741,112 @@ describe('advancedWorkflows tests', () => {
         }]);
       });
 
+      // A component an update leaves running holds what it looked up at its start: the
+      // address of a sibling the update has replaced.
+      describe('the restart of what it keeps', () => {
+        const cache = { ...web, name: 'cache', ports: ['31002'], containerData: 'g:/data' };
+        const restarted = () => appsRuntimeState.requestRestart.args.map(([identifier]) => identifier);
+
+        beforeEach(() => {
+          sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
+        });
+
+        it('restarts each component it keeps once the replaced one is back, and not the replaced one', async () => {
+          update(v8([web, db, cache], 'oldhash'), v8([web, { ...db, description: 'again' }, cache], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(installApplicationSoft);
+          expect(restarted()).to.deep.equal(['web_myapp', 'cache_myapp']);
+          expect(appsRuntimeState.requestRestart.firstCall.calledAfter(installApplicationSoft.firstCall), 'restarted before its sibling was back').to.equal(true);
+        });
+
+        it('restarts what it keeps when it adds a component, and not the one it adds', async () => {
+          update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(registerAppLocally);
+          expect(restarted()).to.deep.equal(['web_myapp']);
+        });
+
+        it('restarts nothing when it replaced every component', async () => {
+          update(v8([web], 'oldhash'), v8([{ ...web, description: 'again' }], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(installApplicationSoft);
+          expect(restarted()).to.deep.equal([]);
+        });
+
+        it('restarts nothing when it made no container', async () => {
+          update(v8([web, db], 'oldhash'), v8([db, web], 'newhash'));
+
+          await updateInstalledApps();
+
+          expect(updated(), 'canary: the update was applied').to.have.lengthOf(1);
+          sinon.assert.notCalled(installApplicationSoft);
+          sinon.assert.notCalled(registerAppLocally);
+          expect(restarted()).to.deep.equal([]);
+        });
+
+        it('restarts nothing when a component did not come back', async () => {
+          installApplicationSoft.rejects(new Error('image pull failed'));
+          update(v8([web, db], 'oldhash'), v8([web, { ...db, description: 'again' }], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(installApplicationSoft);
+          expect(restarted()).to.deep.equal([]);
+        });
+
+        // The reconciler decides what runs on this node: it bounces a component it
+        // keeps running and starts none it keeps stopped, so a standby's g:
+        // component is not started beside its primary's.
+        it('asks the reconciler, inside its slot for the component, and never docker', async () => {
+          update(v8([cache, db], 'oldhash'), v8([cache, { ...db, description: 'again' }], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.alwaysCalledWith(appReconciler.applyIntent, 'cache_myapp', sinon.match.func);
+          sinon.assert.calledOnceWithExactly(appsRuntimeState.requestRestart, 'cache_myapp');
+          expect(appReconciler.applyIntent.firstCall.calledBefore(appsRuntimeState.requestRestart.firstCall)).to.equal(true);
+          sinon.assert.notCalled(dockerServiceModule.appDockerRestart);
+        });
+
+        // The reconciler puts off a pass on an app an operation holds, so the request is
+        // written while the update holds the app and waited for once it does not.
+        it('is over only once every one of them has been passed, all at once, with the app let go', async () => {
+          update(v8([web, db, cache], 'oldhash'), v8([web, { ...db, description: 'again' }, cache], 'newhash'));
+          const asked = [];
+          const passes = [];
+          appReconciler.applyIntent.callsFake(async (identifier, mutate, { awaitPass = false } = {}) => {
+            await mutate();
+            if (!awaitPass) {
+              asked.push([identifier, operationRegistry.isHeld('myapp')]);
+              return false;
+            }
+            return new Promise((resolve) => { passes.push({ identifier, held: operationRegistry.isHeld('myapp'), end: () => resolve(true) }); });
+          });
+
+          let over = false;
+          const updating = advancedWorkflows.applyAppUpdate('myapp').then((outcome) => { over = true; return outcome; });
+          while (passes.length < 2) {
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((resolve) => { setImmediate(resolve); });
+          }
+
+          expect(asked, 'asked for while the update holds the app').to.deep.equal([['web_myapp', true], ['cache_myapp', true]]);
+          expect(passes.map(({ identifier, held }) => [identifier, held])).to.deep.equal([['web_myapp', false], ['cache_myapp', false]]);
+          expect(restarted(), 'each asked for once').to.deep.equal(['web_myapp', 'cache_myapp']);
+          passes[0].end();
+          await new Promise((resolve) => { setImmediate(resolve); });
+          expect(over, 'over with a component still to be restarted').to.equal(false);
+          passes[1].end();
+          expect(await updating).to.deep.equal({ kind: 'switched' });
+        });
+      });
+
       // The pass reads the apps only to pick which to ask about; the app's manager
       // reads the app again once it holds it, and decides there.
       it('leaves an app its manager finds already at the listed specification', async () => {
@@ -9553,12 +9659,9 @@ describe('advancedWorkflows tests', () => {
 
     // The node records the new specification before it builds the replacement,
     // so the row cannot say the reinstall is done. The announcement does, once
-    // every replaced component is back and the app's restart requested.
+    // every replaced component is back.
     describe('announcing the replaced components', () => {
       let publish;
-      let dockerRestart;
-      let requestRestart;
-      let applyIntent;
       let installApplicationSoft;
 
       beforeEach(() => {
@@ -9570,9 +9673,9 @@ describe('advancedWorkflows tests', () => {
         sinon.stub(registryManager, 'getApplicationSpecifications').resolves(newSpec);
         sinon.stub(volumeService, 'ensureMountPathsExist').resolves();
         sinon.stub(appInspector, 'startAppMonitoring');
-        dockerRestart = sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
-        requestRestart = sinon.stub(appsRuntimeState, 'requestRestart').resolves();
-        applyIntent = sinon.stub(appReconciler, 'applyIntent').callsFake(async (identifier, mutate) => {
+        sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
+        sinon.stub(appsRuntimeState, 'requestRestart').resolves();
+        sinon.stub(appReconciler, 'applyIntent').callsFake(async (identifier, mutate) => {
           await mutate();
           return true;
         });
@@ -9581,7 +9684,7 @@ describe('advancedWorkflows tests', () => {
 
       const redeployedEvents = () => publish.getCalls().filter((c) => c.args[0] === 'app:componentRedeployed');
 
-      it('announces each replaced component after the app is back and its restart requested', async () => {
+      it('announces each replaced component once the app is back', async () => {
         await updateInstalledApps();
 
         const events = redeployedEvents();
@@ -9589,32 +9692,7 @@ describe('advancedWorkflows tests', () => {
         expect(events[0].args[1]).to.deep.equal({
           name: 'myapp', component: 'web', identifier: 'web_myapp', hard: false,
         });
-        sinon.assert.calledWith(requestRestart, 'web_myapp');
-        expect(requestRestart.lastCall.calledBefore(events[0]), 'announced after the restart is requested').to.equal(true);
-      });
-
-      // The reconciler decides what runs on this node: it bounces a component it
-      // keeps running and starts none it keeps stopped, so a standby's g:
-      // component is not started beside its primary's.
-      it('restarts the app through the reconciler, never by docker', async () => {
-        await updateInstalledApps();
-
-        expect(requestRestart.called, 'the fixture reached the restart').to.equal(true);
-        sinon.assert.calledWith(applyIntent, 'web_myapp', sinon.match.func);
-        expect(applyIntent.firstCall.calledBefore(requestRestart.firstCall), 'the request is written inside the reconciler\'s slot').to.equal(true);
-        expect(dockerRestart.called, 'docker restarted a container').to.equal(false);
-      });
-
-      it('requests a restart of every component of the app, its g: components included', async () => {
-        registryManager.getApplicationSpecifications.resolves({
-          ...newSpec,
-          compose: [...newSpec.compose, { ...newSpec.compose[0], name: 'db', containerData: 'g:/data' }],
-        });
-
-        await updateInstalledApps();
-
-        expect(requestRestart.args.map(([identifier]) => identifier)).to.deep.equal(['web_myapp', 'db_myapp']);
-        expect(applyIntent.args.map(([identifier]) => identifier)).to.deep.equal(['web_myapp', 'db_myapp']);
+        expect(events[0].calledAfter(installApplicationSoft.lastCall), 'announced once it is back').to.equal(true);
       });
 
       it('announces nothing when a component does not come back', async () => {
