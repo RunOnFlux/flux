@@ -1523,8 +1523,30 @@ async function runOnHeldVolume(identifier, mount, argv, { signal = null } = {}) 
 }
 
 /**
+ * Removes a container nothing of this process runs, and returns once docker holds
+ * none by that id. One docker is already removing, as it does a file operation's
+ * container when it exits, is waited on to the end of that removal.
+ * @param {string} id
+ * @returns {Promise<void>}
+ * @throws {Error} When docker could not remove it.
+ */
+async function removeLeftoverContainer(id) {
+  try {
+    await dockerService.appDockerForceRemove(id, false);
+  } catch (error) {
+    if (dockerService.isContainerNotFound(error)) return;
+    // docker answers a removal of a container it is already removing with a conflict
+    if (error?.statusCode !== 409) throw error;
+    await dockerService.getDockerContainer(id).wait({ condition: 'removed' }).catch((waitError) => {
+      if (!dockerService.isContainerNotFound(waitError)) throw waitError;
+    });
+  }
+}
+
+/**
  * Removes the file-operation containers on a component's volume that no operation
- * of this process runs: what a FluxOS that stopped part way left working there.
+ * of this process runs: what a FluxOS that stopped part way left working there,
+ * and the container of an operation that has ended and docker has not removed yet.
  * Asked by an operation about to take the volume for itself, which the boot sweep
  * (reapOrphanedContainers) may not have reached yet.
  * @param {string} identifier the component
@@ -1540,7 +1562,7 @@ async function removeLeftoverContainers(identifier) {
   // eslint-disable-next-line no-restricted-syntax
   for (const leftover of leftovers) {
     // eslint-disable-next-line no-await-in-loop
-    await dockerService.appDockerForceRemove(leftover.Id, false);
+    await removeLeftoverContainer(leftover.Id);
     log.info(`volumeExecutor - removed ${leftover.Id.slice(0, 12)}, left working on the volume of ${identifier}`);
   }
 }

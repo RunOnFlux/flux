@@ -3062,6 +3062,10 @@ describe('volumeExecutor tests', () => {
   });
 
   describe('removeLeftoverContainers', () => {
+    beforeEach(() => {
+      dockerServiceStub.isContainerNotFound = (error) => error?.statusCode === 404;
+    });
+
     it('removes the file-operation containers on that component\'s volume, and no other container', async () => {
       dockerServiceStub.dockerListContainers.resolves([
         { Id: 'left-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } },
@@ -3074,6 +3078,31 @@ describe('volumeExecutor tests', () => {
 
       expect(dockerServiceStub.appDockerForceRemove.args).to.deep.equal([['left-1', false]]);
       sinon.assert.calledWith(dockerServiceStub.dockerListContainers, true);
+    });
+
+    it('waits out a removal docker has already begun, as of an operation that has just ended', async () => {
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'left-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } }]);
+      dockerServiceStub.appDockerForceRemove.rejects(Object.assign(new Error('removal of container left-1 is already in progress'), { statusCode: 409 }));
+      let gone;
+      const removing = { wait: sinon.stub().returns(new Promise((resolve) => { gone = resolve; })) };
+      dockerServiceStub.getDockerContainer = sinon.stub().withArgs('left-1').returns(removing);
+
+      let settled = false;
+      const taking = volumeExecutor.removeLeftoverContainers('fluxcomp_myapp').then(() => { settled = true; });
+      await settleTick();
+      await settleTick();
+      expect(settled, 'before docker has removed it').to.equal(false);
+      sinon.assert.calledWith(removing.wait, { condition: 'removed' });
+
+      gone({ StatusCode: 0 });
+      await taking;
+    });
+
+    it('takes one that went between the listing and its removal as removed', async () => {
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'left-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } }]);
+      dockerServiceStub.appDockerForceRemove.rejects(Object.assign(new Error('no such container'), { statusCode: 404 }));
+
+      await volumeExecutor.removeLeftoverContainers('fluxcomp_myapp');
     });
 
     it('throws when one could not be removed: the volume is not free to take', async () => {
