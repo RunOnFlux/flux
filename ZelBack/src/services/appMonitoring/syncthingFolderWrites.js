@@ -10,6 +10,7 @@ const { appsFolder } = require('../utils/appConstants');
 const { OWNED_FOLDER_SETTINGS } = require('./syncthingMonitorHelpers');
 const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const sharedVolumes = require('../appLifecycle/sharedVolumes');
 
 // Every write FluxOS makes to an app folder's syncthing config goes through this
 // module, one at a time per folder.
@@ -71,6 +72,19 @@ async function exclusive(folderIds, write) {
 }
 
 /**
+ * A folder has turned writable: the event, and the reconciler's look at the
+ * containers that mount its volume. One that waits for the volume to catch up
+ * waits no longer once its folder sends (sharedVolumes.volumeIsCatchingUp), so it
+ * is looked at once the set of writable folders holds the folder.
+ * @param {string} folderId
+ */
+function turnedWritable(folderId) {
+  fluxEventBus.publish('syncthing:folderWritable', { folder: folderId });
+  // never rejects, and reads the set only after docker has answered
+  sharedVolumes.recheckContainersSharing(folderId);
+}
+
+/**
  * Records a type syncthing accepted for a folder: the set of writable folders
  * peers are told about, and the event a folder turning writable publishes.
  * @param {string} folderId
@@ -81,8 +95,9 @@ function recordType(folderId, type) {
   recordedTypes.set(folderId, { seq: recordSeq, type });
   const writable = globalState.promotedFolderIds;
   if (type === 'sendreceive') {
-    if (!writable?.has(folderId)) fluxEventBus.publish('syncthing:folderWritable', { folder: folderId });
+    const turns = !writable?.has(folderId);
     writable?.add(folderId);
+    if (turns) turnedWritable(folderId);
     // What a folder holds that the cluster's index does not is a receive-only
     // question, and promotion answers it: everything this node holds is now
     // published.
@@ -210,12 +225,12 @@ async function reconnect(back) {
  */
 function publishWritable(writable) {
   const previous = globalState.promotedFolderIds;
+  globalState.promotedFolderIds = writable;
   if (previous) {
     writable.forEach((folderId) => {
-      if (!previous.has(folderId)) fluxEventBus.publish('syncthing:folderWritable', { folder: folderId });
+      if (!previous.has(folderId)) turnedWritable(folderId);
     });
   }
-  globalState.promotedFolderIds = writable;
 }
 
 // RESTART COVER - why a write to a sending folder is followed by two full scans.

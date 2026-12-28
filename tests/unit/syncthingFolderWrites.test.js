@@ -14,6 +14,7 @@ const syncthingFolderWrites = require('../../ZelBack/src/services/appMonitoring/
 const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+const sharedVolumes = require('../../ZelBack/src/services/appLifecycle/sharedVolumes');
 
 // syncthing's folder config, one stub per test: a test sets what syncthing holds on it.
 const configFolders = () => (syncthingService.getConfigFolders.restore
@@ -671,6 +672,29 @@ describe('syncthing folder writes', () => {
 
       expect(publish.getCalls().filter((c) => c.args[0] === 'syncthing:folderWritable').map((c) => c.args[1]))
         .to.deep.equal([{ folder: 'fluxprobe_app' }]);
+    });
+
+    it('has the containers that mount a folder\'s volume looked at when the folder turns writable, by its writer or by a pass, once', async () => {
+      const recheck = sinon.stub(sharedVolumes, 'recheckContainersSharing').resolves();
+      sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+      globalState.promotedFolderIds = new Set(['fluxother_app']);
+
+      await syncthingFolderWrites.patchFolder('fluxprobe_app', { type: 'sendreceive' });
+      syncthingFolderWrites.publishWritable(new Set(['fluxother_app', 'fluxprobe_app', 'fluxthird_app']));
+      await syncthingFolderWrites.patchFolder('fluxthird_app', { type: 'sendreceive' });
+
+      expect(recheck.args).to.deep.equal([['fluxprobe_app'], ['fluxthird_app']]);
+      // the set holds the folder before anything is looked at
+      expect(globalState.promotedFolderIds.has('fluxthird_app')).to.equal(true);
+    });
+
+    it('has nothing looked at for the folders the first pass after a start finds writable', () => {
+      const recheck = sinon.stub(sharedVolumes, 'recheckContainersSharing').resolves();
+      globalState.promotedFolderIds = null;
+
+      syncthingFolderWrites.publishWritable(new Set(['fluxprobe_app']));
+
+      sinon.assert.notCalled(recheck);
     });
 
     it('publishes nothing for the folders the first pass after a start finds writable', () => {
