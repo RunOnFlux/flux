@@ -127,17 +127,36 @@ export async function unmountFolderVolume(container, folderId, image) {
   );
 }
 
+const BLOCK_SIZE = 'bs=$(dumpe2fs -h "$1" 2>/dev/null | sed -n "s/^Block size: *//p"); ';
+const WIPE_SUPERBLOCK = 'dd if=/dev/zero of="$1" bs=1024 seek=1 count=1 conv=notrunc status=none';
+
 /**
  * Damage to a volume's filesystem, by what repairs it. Each command is given the image as $1.
  * JOURNAL: e2fsck's repairs that lose nothing. SUPERBLOCK: its full repair alone, from the
- * superblock's copies. DESTROYED: nothing, as no filesystem is left.
+ * superblock's copies. DESTROYED: nothing, as no filesystem is left. CUT_SHORT: nothing, as half
+ * of the filesystem is gone with the end of its image. REFUSED: nothing here, as every copy of the
+ * superblock is there and e2fsck accepts none: it fails, as it does when it is short of memory.
+ * UNKNOWN_FEATURE: nothing here either, as e2fsck does not know a feature the filesystem carries.
+ * The kernel knows the filesystem and does not mount it, so the repairs that lose nothing are tried
+ * first, and fail. TALKATIVE: its full repair alone, which has something to say of each file seedManyFiles made, more
+ * than a megabyte in all, and works for some twenty seconds. The first files made on the volume keep.
  */
 export const FilesystemDamage = Object.freeze({
-  JOURNAL: 'bs=$(dumpe2fs -h "$1" 2>/dev/null | sed -n "s/^Block size: *//p"); '
+  JOURNAL: `${BLOCK_SIZE}`
     + 'j=$(debugfs -R "bmap <8> 0" "$1" 2>/dev/null | tail -1); [ "$j" -gt 0 ] && '
     + 'dd if=/dev/zero of="$1" bs="$bs" seek="$j" count=1 conv=notrunc status=none',
-  SUPERBLOCK: 'dd if=/dev/zero of="$1" bs=1024 seek=1 count=1 conv=notrunc status=none',
+  SUPERBLOCK: WIPE_SUPERBLOCK,
   DESTROYED: 'dd if=/dev/zero of="$1" bs=1M count="$(( $(stat -c %s "$1") / 1048576 ))" conv=notrunc status=none',
+  CUT_SHORT: 'truncate -s "$(( $(stat -c %s "$1") / 2 ))" "$1"',
+  REFUSED: `${BLOCK_SIZE}for b in $(dumpe2fs "$1" 2>/dev/null | sed -n "s/.*Backup superblock at \\([0-9]*\\),.*/\\1/p"); do `
+    + 'printf "\\100" | dd of="$1" bs=1 seek="$((b * bs + 99))" conv=notrunc status=none; done; '
+    + `${WIPE_SUPERBLOCK}; e2fsck -f -n "$1" >/dev/null 2>&1; [ $? -eq 8 ]`,
+  UNKNOWN_FEATURE: 'debugfs -w -R "set_super_value feature_incompat 0x40000000" "$1" >/dev/null 2>&1; '
+    + '[ "$(blkid -c /dev/null -o value -s TYPE "$1")" = ext4 ] || exit 1; e2fsck -f -p "$1" >/dev/null 2>&1; [ $? -eq 8 ]',
+  TALKATIVE: `${BLOCK_SIZE}table=$(dumpe2fs "$1" 2>/dev/null | sed -n "s/^ *Inode table at \\([0-9]*\\)-.*/\\1/p" | head -1); [ "$table" -gt 0 ] && `
+    + 'dd if=/dev/urandom of="$1" bs="$bs" seek="$((table + 20))" count=2000 conv=notrunc status=none; '
+    + `${WIPE_SUPERBLOCK}; cp --sparse=always "$1" "$1.trial"; said=$(e2fsck -f -y "$1.trial" 2>/dev/null | head -c 1048577 | wc -c); `
+    + 'rm -f "$1.trial"; [ "$said" -gt 1048576 ]',
 });
 
 /**
@@ -286,6 +305,50 @@ export async function seedFolderFile(container, folderId, relative, content) {
   const written = await run(container, `cat ${sq(target)}`, `read ${target}`);
   if (written !== content) throw new Error(`seedFolderFile: ${target} holds '${written}', not '${content}'`);
   return target;
+}
+
+/**
+ * Makes empty files under a component's appdata/many, for a repair that has a line to say of each.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {number} count
+ */
+export async function seedManyFiles(container, folderId, count) {
+  const dir = `${folderRoot(folderId)}/appdata/many`;
+  await run(container, `mkdir ${sq(dir)} && cd ${sq(dir)} && seq ${Number(count)} | xargs touch`, `make ${count} files in ${dir}`);
+  const made = Number(await run(container, `ls ${sq(dir)} | wc -l`, `count ${dir}`));
+  if (made !== count) throw new Error(`seedManyFiles: ${dir} holds ${made} files, not ${count}`);
+}
+
+// A pattern for the repair's command line that does not match a command line it stands in: FluxOS
+// repairs no image that a running e2fsck names, and would take the search for one.
+const repairOf = (folderId) => `[e]2fsck -f -y ${folderImage(folderId)}`;
+
+/**
+ * Freezes the full repair of a component's volume as soon as it runs, and leaves it frozen: like
+ * one waiting on a disk that does not answer, it does nothing and does not end when it is asked to.
+ * Started before the repair is; resolves once one is frozen. The repair has to last long enough to
+ * be caught: FilesystemDamage.TALKATIVE.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ */
+export async function freezeRepair(container, folderId) {
+  await run(
+    container,
+    `end=$(( $(date +%s) + 240 )); while [ $(date +%s) -lt $end ]; do pkill -STOP -x -f ${sq(repairOf(folderId))} && exit 0; sleep 0.05; done; exit 1`,
+    `freeze the repair of ${folderId}`,
+  );
+}
+
+/**
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @returns {Promise<boolean>} Whether a full repair of the component's volume is there, frozen or not.
+ */
+export async function repairIsThere(container, folderId) {
+  return (await execInContainer(container, `pgrep -x -f ${sq(repairOf(folderId))}`)).exitCode === 0;
+}
+
+/** Ends a repair freezeRepair froze. */
+export async function endFrozenRepair(container, folderId) {
+  await execInContainer(container, `pkill -KILL -x -f ${sq(repairOf(folderId))}`);
 }
 
 /**

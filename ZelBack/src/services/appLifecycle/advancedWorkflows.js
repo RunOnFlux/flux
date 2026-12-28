@@ -4521,8 +4521,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
       log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
       await appUninstaller.softUninstallApplication(appSpecifications.name, legacyId, appSpecifications, null, stopAppMonitoring);
-      if (shrinks) await volumeResizes.shrink(legacyId, appSpecifications.hdd);
-      else if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd);
+      if (shrinks) await volumeResizes.shrink(legacyId, appSpecifications.hdd, op.signal);
+      else if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd, op.signal);
     } finally {
       releaseVolumes();
     }
@@ -4692,9 +4692,9 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       // eslint-disable-next-line no-restricted-syntax
       for (const { appId, hdd } of resizes) {
         // eslint-disable-next-line no-await-in-loop
-        if (shrinkIds.has(appId)) await volumeResizes.shrink(appId, hdd);
+        if (shrinkIds.has(appId)) await volumeResizes.shrink(appId, hdd, op.signal);
         // eslint-disable-next-line no-await-in-loop
-        else await volumeResizes.settle(appId, hdd);
+        else await volumeResizes.settle(appId, hdd, op.signal);
       }
       releaseVolumes();
       await volumeResizes.settleWhileDown(appSpecifications, changedImages.map(({ specs }) => specs.name));

@@ -947,6 +947,7 @@ describe('appTamperingDetectionService tests', () => {
       ['mount_host_refused: no free loop device', 'volume_host_fault', 0],
       ['volume_incomplete_install: bad superblock', 'volume_host_fault', 0],
       ['volume_check_failed', 'volume_host_fault', 0],
+      ['volume_check_unfinished', 'volume_host_fault', 0],
       ['volume_damaged', 'volume_host_fault', 0],
       ['host_filesystem_absent', 'volume_host_fault', 0],
     ];
@@ -995,13 +996,13 @@ describe('appTamperingDetectionService tests', () => {
         m = re.exec(src);
       }
       // The blocked reasons are forwarded via variables.
-      ['record_unreadable', 'candidate_path_unreadable', 'mount_table_unreadable', 'volume_reshaping', 'volume_check_failed'].forEach((r) => reasons.add(r));
+      ['record_unreadable', 'candidate_path_unreadable', 'mount_table_unreadable', 'volume_reshaping', 'volume_check_failed', 'volume_check_unfinished'].forEach((r) => reasons.add(r));
       const classified = {
         volume_file_missing: 1, volume_image_unrecognised: 1, mount_failed: 1, mount_point_not_a_directory: 1,
         host_filesystem_readonly: 1, mount_point_unavailable: 1, mount_table_unreadable: 1,
         candidate_path_unreadable: 1, record_unreadable: 1, loop_unavailable: 1, mount_host_refused: 1,
         volume_incomplete_install: 1, volume_removed_by_fluxos: 1, volume_owed: 1,
-        volume_reshaping: 1, volume_check_failed: 1, volume_checking: 1, volume_damaged: 1, host_filesystem_absent: 1,
+        volume_reshaping: 1, volume_check_failed: 1, volume_check_unfinished: 1, volume_checking: 1, volume_damaged: 1, host_filesystem_absent: 1,
         top_folder_not_fixed: 1,
       };
       const unclassified = [...reasons].filter((r) => !(r in classified));

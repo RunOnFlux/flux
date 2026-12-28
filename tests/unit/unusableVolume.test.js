@@ -63,7 +63,7 @@ describe('unusableVolume tests', () => {
     });
   });
 
-  ['volume_damaged', 'mount_failed: wrong fs type', 'volume_check_failed'].forEach((reason) => {
+  ['volume_damaged', 'mount_failed: wrong fs type', 'volume_check_failed', 'volume_check_unfinished'].forEach((reason) => {
     it(`repairs damaged data no other node holds, and gives up a copy another node holds whole: ${reason}`, async () => {
       expect(await unusableVolume.decide(component({ reason, synced: false }))).to.equal('repair');
       expect(await unusableVolume.decide(component({ reason }))).to.equal('giveUp');

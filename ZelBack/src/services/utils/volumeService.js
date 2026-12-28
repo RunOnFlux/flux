@@ -716,11 +716,30 @@ const foundClean = new Set();
 /**
  * What a check of a volume's filesystem says.
  * CLEAN: nothing is wrong with it. REPAIRED: it was damaged, and is whole. DAMAGED: this check
- * does not make it whole. UNANSWERED: the check could not be made, or something holds the image.
+ * does not make it whole. FAILED: e2fsck ran and did not finish, which says nothing of the
+ * filesystem. UNANSWERED: it was not run, as something holds the image, or it was stopped.
  */
 const FilesystemCheck = Object.freeze({
-  CLEAN: 'clean', REPAIRED: 'repaired', DAMAGED: 'damaged', UNANSWERED: 'unanswered',
+  CLEAN: 'clean', REPAIRED: 'repaired', DAMAGED: 'damaged', FAILED: 'failed', UNANSWERED: 'unanswered',
 });
+
+// What e2fsck is asked to do. PREEN: the repairs that lose nothing. FULL: every repair, which can
+// lose files. READ: nothing but look.
+const FsckMode = Object.freeze({ PREEN: '-p', FULL: '-y', READ: '-n' });
+
+// e2fsck's exit status is a set of bits: 1 and 2 say errors were corrected, 4 that errors are
+// left. Every bit above those says the run itself did not finish: 8 it failed (short of memory,
+// a disk that answers with errors), 32 it was stopped, 128 it could not start.
+const E2FSCK_ERRORS_LEFT = 4;
+const E2FSCK_HIGHEST_FINISHED = 7;
+
+// The fields read of an ext4 superblock, by their offset in it.
+const SUPERBLOCK_BYTES = 1024;
+const SUPERBLOCK_MAGIC = 0xEF53;
+const SuperblockField = Object.freeze({
+  BLOCKS_LOW: 4, LOG_BLOCK_SIZE: 24, MAGIC: 56, INCOMPATIBLE_FEATURES: 96, BLOCKS_HIGH: 336,
+});
+const FEATURE_64BIT = 0x80;
 
 // Why a volume did not mount, by what becomes of its app (appLifecycle/unusableVolume). Every
 // other reason describes the node, or work of FluxOS's own, and may pass.
@@ -728,8 +747,11 @@ const FilesystemCheck = Object.freeze({
 const VOLUME_LOST_REASONS = new Set([
   'volume_file_missing', 'volume_incomplete_install', 'volume_image_unrecognised', 'host_filesystem_absent', 'host_filesystem_readonly',
 ]);
-// Here, and not made whole by the check that loses nothing.
-const VOLUME_DAMAGED_REASONS = new Set(['volume_damaged', 'mount_failed', 'volume_check_failed']);
+// Here, and not made whole by the check that loses nothing: it left errors, or did not finish. A
+// check that does not finish is not waited on. The app is down meanwhile, and what follows for a
+// damaged volume loses nothing by it: the app is given up only for a whole copy on another node,
+// and a full repair finds nothing to do on a filesystem that is whole.
+const VOLUME_DAMAGED_REASONS = new Set(['volume_damaged', 'mount_failed', 'volume_check_failed', 'volume_check_unfinished']);
 
 /**
  * @param {string} reason From ensureAppVolumeMounted, with or without a ': detail' suffix.
@@ -992,6 +1014,116 @@ async function asRoot(command, params, options = {}) {
 }
 
 /**
+ * Runs e2fsck over a volume's image. Every check and repair of a volume goes through here, so
+ * that one rule decides what a run says.
+ *
+ * Only a run that finished says anything of the filesystem. A repair stopped part way leaves one
+ * that reads as broken, and that the same repair makes whole when it is let finish. An app whose
+ * data is nowhere else is removed when its repair ends in DAMAGED, so a run that did not finish is
+ * FAILED.
+ *
+ * The run has no limit on its time, its output or its silence. All three follow the size of the
+ * data: a repair prints a line or more per damaged file, and nothing at all while it copies a
+ * large one. A limit would cut off the largest volumes first, and leave them broken. systemd and
+ * Kubernetes set none on their checks either.
+ *
+ * A disk that stops answering is not a reason for one. The kernel times out a request to a
+ * physical disk, and e2fsck then fails. It waits without end for a virtual disk, but where FluxOS
+ * shares that disk with its apps it waits too, and no limit kept here could act. `signal` is the
+ * way out in every case: a removal stops the run, having no use for the filesystem.
+ * @param {string} mode One of FsckMode.
+ * @param {string} image
+ * @param {AbortSignal|null} [signal] Stops the run.
+ * @returns {Promise<string>} One of FilesystemCheck.
+ */
+async function runE2fsck(mode, image, signal = null) {
+  // Streamed, as the output is not wanted and can be far larger than a buffer for it.
+  const { code, error } = await serviceHelper.runStreamingCommand('e2fsck', {
+    runAsRoot: true, params: ['-f', mode, image], signal, logError: false,
+  });
+  if (signal?.aborted) return FilesystemCheck.UNANSWERED;
+  if (!Number.isInteger(code) || code > E2FSCK_HIGHEST_FINISHED) {
+    log.warn(`runE2fsck - e2fsck ${mode} of ${image} did not finish: ${error?.message}`);
+    return FilesystemCheck.FAILED;
+  }
+  if (code >= E2FSCK_ERRORS_LEFT) return FilesystemCheck.DAMAGED;
+  return code === 0 ? FilesystemCheck.CLEAN : FilesystemCheck.REPAIRED;
+}
+
+/**
+ * Where an image can hold its filesystem's superblock: the first, and the copies ext4 keeps at the
+ * start of block groups 1 and the powers of 3, 5 and 7. The block size sets how large a group is,
+ * and an image that has lost its superblock does not say it, so every one is covered.
+ * @param {number} imageBytes
+ * @returns {number[]} Offsets in the image.
+ */
+function superblockOffsets(imageBytes) {
+  const offsets = [SUPERBLOCK_BYTES];
+  for (let blockSize = 1024; blockSize <= 65536; blockSize *= 2) {
+    const groupBytes = blockSize * 8 * blockSize;
+    const groups = [1];
+    [3, 5, 7].forEach((base) => {
+      for (let group = base; group * groupBytes < imageBytes; group *= base) groups.push(group);
+    });
+    // Block 0 is left free for a boot sector, so with blocks this small every group starts one later.
+    groups.forEach((group) => offsets.push(group * groupBytes + (blockSize === 1024 ? blockSize : 0)));
+  }
+  return offsets.filter((offset) => offset + SUPERBLOCK_BYTES <= imageBytes);
+}
+
+/**
+ * Whether an image holds nothing a repair can start from: no superblock is left in it, or every
+ * one left is of a filesystem larger than the image, whose end is gone. e2fsck fails on both, with
+ * the exit status it has for a run short of memory, so the image is asked instead of e2fsck.
+ * @param {string} image
+ * @returns {Promise<boolean>} Rejects when the image cannot be read, which says nothing of it.
+ */
+async function isBeyondRepair(image) {
+  const file = await fs.open(image, 'r');
+  try {
+    const { size } = await file.stat();
+    // eslint-disable-next-line no-restricted-syntax
+    for (const offset of superblockOffsets(size)) {
+      // eslint-disable-next-line no-await-in-loop
+      const { buffer } = await file.read(Buffer.alloc(SUPERBLOCK_BYTES), 0, SUPERBLOCK_BYTES, offset);
+      if (buffer.readUInt16LE(SuperblockField.MAGIC) === SUPERBLOCK_MAGIC) {
+        // eslint-disable-next-line no-bitwise
+        const high = buffer.readUInt32LE(SuperblockField.INCOMPATIBLE_FEATURES) & FEATURE_64BIT ? buffer.readUInt32LE(SuperblockField.BLOCKS_HIGH) : 0;
+        const blocks = high * 2 ** 32 + buffer.readUInt32LE(SuperblockField.BLOCKS_LOW);
+        if (blocks * 1024 * 2 ** buffer.readUInt32LE(SuperblockField.LOG_BLOCK_SIZE) <= size) return false;
+      }
+    }
+    return true;
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * Runs resize2fs over the image of an unmounted volume. It has no limit on its time, for the
+ * reason runE2fsck has none: a shrink moves every block beyond the new size, and one stopped part
+ * way leaves a filesystem that needs a full repair.
+ * @param {string} image
+ * @param {string[]} size The new size as resize2fs takes it, or nothing for the size of the image.
+ * @param {AbortSignal|null} signal Stops the run.
+ * @returns {Promise<Error|null>}
+ */
+async function runResize2fs(image, size, signal) {
+  const { error, stderr } = await serviceHelper.runStreamingCommand('resize2fs', {
+    runAsRoot: true, params: [image, ...size], signal, logError: false,
+  });
+  return error && new Error(`${error.message} ${stderr}`.trim());
+}
+
+/**
+ * @param {string} found One of FilesystemCheck.
+ * @returns {boolean} Whether the filesystem is known to be whole.
+ */
+function isWhole(found) {
+  return found === FilesystemCheck.CLEAN || found === FilesystemCheck.REPAIRED;
+}
+
+/**
  * Brings a component's volume to the size an update gives it, keeping what it holds. The component
  * is stopped. A volume grows mounted; one that shrinks is unmounted, checked and shrunk, and mounted
  * again whether or not it shrank. An unmount leaves the filesystem in use in every container that has
@@ -999,10 +1131,12 @@ async function asRoot(command, params, options = {}) {
  * holds it against file operations (volumeExecutor.reserveVolume).
  * @param {string} appId
  * @param {number} sizeGib
+ * @param {AbortSignal|null} [signal] Stops the resize, for a removal of the app. The volume is then
+ *   left unmounted, and rejected with the signal's reason.
  * @returns {Promise<('unchanged'|'grown'|'shrunk')>} Rejects when the volume cannot be brought to
  *   the size; it then holds what it held, at its old size.
  */
-async function resizeVolume(appId, sizeGib) {
+async function resizeVolume(appId, sizeGib, signal = null) {
   const { path: image } = await getVolumeFilePath(appId);
   if (!image) throw new Error(`the volume of ${appId} could not be found`);
   const target = sizeGib * BYTES_PER_GIB;
@@ -1016,11 +1150,12 @@ async function resizeVolume(appId, sizeGib) {
     const loop = await mountedLoopDevice(mountPoint);
     if (loop) {
       error = await asRoot('losetup', ['-c', `/dev/${loop}`]);
-      if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true });
+      // The kernel grows a mounted filesystem itself, in a request that nothing stops part way.
+      if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true, timeout: 0 });
     } else {
-      error = await asRoot('e2fsck', ['-f', '-p', image]);
-      if (error && error.code === 1) error = null;
-      if (!error) error = await asRoot('resize2fs', [image]);
+      const found = await runE2fsck(FsckMode.PREEN, image, signal);
+      error = isWhole(found) ? await runResize2fs(image, [], signal) : new Error(`its check says ${found}`);
+      signal?.throwIfAborted();
     }
     if (error) throw new Error(`the filesystem of ${appId} could not be grown: ${error.message}`);
     if (target === size) return 'unchanged';
@@ -1031,7 +1166,7 @@ async function resizeVolume(appId, sizeGib) {
   await appsRuntimeState.setShrinkingInPlace(appId, true);
   reshaping.add(appId);
   try {
-    await shrinkInPlace(appId, image, mountPoint, sizeGib);
+    await shrinkInPlace(appId, image, mountPoint, sizeGib, signal);
   } finally {
     reshaping.delete(appId);
   }
@@ -1044,14 +1179,15 @@ async function resizeVolume(appId, sizeGib) {
  * place (appsRuntimeState.setShrinkingInPlace). The record is cleared and the volume mounted again
  * once the filesystem is whole: shrunk, untouched, or checked clean after a resize2fs that failed.
  * One that does not check clean keeps the record and stays unmounted, for the check before its
- * next mount.
+ * next mount, and so does one whose shrink was stopped.
  * @param {string} appId
  * @param {string} image
  * @param {string} mountPoint
  * @param {number} sizeGib
+ * @param {AbortSignal|null} signal Stops the shrink.
  * @returns {Promise<void>}
  */
-async function shrinkInPlace(appId, image, mountPoint, sizeGib) {
+async function shrinkInPlace(appId, image, mountPoint, sizeGib, signal) {
   const wasMounted = await isPathMounted(mountPoint);
   if (wasMounted) {
     const error = await asRoot('umount', [mountPoint], { hostMountNamespace: true });
@@ -1066,23 +1202,20 @@ async function shrinkInPlace(appId, image, mountPoint, sizeGib) {
     // A filesystem something still holds (a container mounting it) is not shrunk under it.
     const holders = await loopDevicesOf(image).catch((failure) => [failure.message]);
     if (holders.length) throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
-    let error = await asRoot('e2fsck', ['-f', '-p', image]);
-    if (error && error.code === 1) error = null;
-    if (error) throw new Error(`the filesystem of ${appId} could not be checked: ${error.message}`);
+    const found = await runE2fsck(FsckMode.PREEN, image, signal);
+    signal?.throwIfAborted();
+    if (!isWhole(found)) throw new Error(`the filesystem of ${appId} does not check clean: ${found}`);
     whole = false;
-    error = await asRoot('resize2fs', [image, `${sizeGib}G`]);
+    let error = await runResize2fs(image, [`${sizeGib}G`], signal);
+    signal?.throwIfAborted();
     if (error) throw new Error(`the filesystem of ${appId} does not shrink to ${sizeGib} GB: ${error.message}`);
     whole = true;
     error = await asRoot('truncate', ['-s', `${sizeGib}G`, image]);
     if (error) throw new Error(`the volume of ${appId} could not be truncated to ${sizeGib} GB: ${error.message}`);
   } finally {
-    if (!whole) {
-      // resize2fs refuses most shrinks before it changes anything; one it stopped part way leaves a
-      // filesystem the check does not pass.
-      let error = await asRoot('e2fsck', ['-f', '-p', image]);
-      if (error && error.code === 1) error = null;
-      whole = !error;
-    }
+    // resize2fs refuses most shrinks before it changes anything; one it stopped part way leaves a
+    // filesystem the check does not pass. A check the signal stops passes nothing.
+    if (!whole || signal?.aborted) whole = isWhole(await runE2fsck(FsckMode.PREEN, image, signal));
     if (whole) {
       await appsRuntimeState.setShrinkingInPlace(appId, false).catch((failure) => {
         log.error(`resizeVolume - the end of the shrink of ${appId} could not be recorded, so it is checked before its next mount: ${failure.message}`);
@@ -1120,12 +1253,7 @@ async function isImageInUse(image) {
  */
 async function checkFilesystem(image) {
   if (await isImageInUse(image)) return FilesystemCheck.UNANSWERED;
-  const error = await asRoot('e2fsck', ['-f', '-p', image]);
-  if (!error) return FilesystemCheck.CLEAN;
-  // e2fsck's exit status is a set of bits: 1 and 2 errors corrected, 4 errors left, above
-  // that the check itself failed.
-  if (typeof error.code !== 'number' || error.code > 7) return FilesystemCheck.UNANSWERED;
-  return error.code >= 4 ? FilesystemCheck.DAMAGED : FilesystemCheck.REPAIRED;
+  return runE2fsck(FsckMode.PREEN, image);
 }
 
 /**
@@ -1134,10 +1262,12 @@ async function checkFilesystem(image) {
  * them, and does not say so: only for data there is no other copy of, which a synced folder
  * would otherwise have its peers delete too.
  * @param {string} identifier Component identifier or docker app id.
- * @returns {Promise<string>} REPAIRED when the filesystem is whole now, DAMAGED when it holds none
- *   or stays broken, UNANSWERED when neither could be told.
+ * @param {AbortSignal|null} [signal] Stops the repair, for a removal of the app.
+ * @returns {Promise<string>} REPAIRED when the filesystem is whole now, DAMAGED when a finished
+ *   repair left it broken or the image holds nothing to repair, FAILED when the repair did not
+ *   finish, UNANSWERED when it was not made.
  */
-async function repairVolume(identifier) {
+async function repairVolume(identifier, signal = null) {
   const appId = dockerService.getAppIdentifier(identifier);
   if (checking.has(appId) || reshaping.has(appId)) return FilesystemCheck.UNANSWERED;
   checking.add(appId);
@@ -1145,19 +1275,28 @@ async function repairVolume(identifier) {
     const { path: image } = await getVolumeFilePath(appId);
     if (!image || await isImageInUse(image)) return FilesystemCheck.UNANSWERED;
     log.warn(`repairVolume - repairing the filesystem of ${appId} in full`);
-    await asRoot('e2fsck', ['-f', '-y', image]);
+    const failed = async () => {
+      const beyondRepair = await isBeyondRepair(image).catch((error) => {
+        log.warn(`repairVolume - what is left of the filesystem of ${appId} could not be read: ${error.message}`);
+        return false;
+      });
+      return beyondRepair ? FilesystemCheck.DAMAGED : FilesystemCheck.FAILED;
+    };
+    const repair = await runE2fsck(FsckMode.FULL, image, signal);
+    // The filesystem is not checked after a repair that did not finish: it reads as broken then,
+    // whether or not it can be repaired.
+    if (repair === FilesystemCheck.FAILED) return await failed();
+    if (repair === FilesystemCheck.UNANSWERED) return repair;
     // Asked again of the filesystem as it is now: what the repair says of its own work also
-    // counts what it found and could not finish.
-    const left = await asRoot('e2fsck', ['-f', '-n', image]);
-    if (!left) {
+    // counts what it found and could not correct.
+    const left = await runE2fsck(FsckMode.READ, image, signal);
+    if (left === FilesystemCheck.CLEAN) {
       fluxEventBus.publish('volume:repaired', { identifier: appId, full: true });
       return FilesystemCheck.REPAIRED;
     }
-    if (typeof left.code !== 'number') return FilesystemCheck.UNANSWERED;
-    if (left.code >= 4 && left.code <= 7) return FilesystemCheck.DAMAGED;
-    const kind = await imageFsType(image).catch(() => 'unprobed');
-    if (!kind || (left.code & 4)) return FilesystemCheck.DAMAGED; // eslint-disable-line no-bitwise
-    return FilesystemCheck.UNANSWERED;
+    // A look corrects nothing, so an answer that says it did is none.
+    if (left === FilesystemCheck.FAILED || left === FilesystemCheck.REPAIRED) return await failed();
+    return left;
   } finally {
     checking.delete(appId);
   }
@@ -1198,11 +1337,10 @@ async function settleCutShrink(appId, image) {
   const running = await serviceHelper.runCommand('pgrep', { params: ['-f', `(resize2fs|e2fsck) .*${escaped}`], logError: false });
   if (!running.error) return 'volume_reshaping';
   if (running.error.code !== 1) return 'volume_reshaping';
-  let error = await asRoot('e2fsck', ['-f', '-p', image]);
-  if (error && error.code === 1) error = null;
-  if (error) {
-    log.error(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, does not check clean: ${error.message}`);
-    return 'volume_check_failed';
+  const found = await runE2fsck(FsckMode.PREEN, image);
+  if (!isWhole(found)) {
+    log.error(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, does not check clean: ${found}`);
+    return found === FilesystemCheck.DAMAGED ? 'volume_check_failed' : 'volume_check_unfinished';
   }
   await appsRuntimeState.setShrinkingInPlace(appId, false);
   log.info(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, checked clean`);
@@ -1663,7 +1801,7 @@ async function mountAppVolume(identifier) {
   });
   let mountRes = await mountImage();
   let kind = null;
-  let damaged = false;
+  let found = null;
   const loopMachinery = !mountRes.error || await fs.access('/dev/loop-control').then(() => true).catch(() => false);
   if (mountRes.error && loopMachinery && !await isPathMounted(mountPoint)) {
     kind = await imageFsType(volumeFile).catch((error) => {
@@ -1673,8 +1811,7 @@ async function mountAppVolume(identifier) {
     // The kernel knows the filesystem and does not mount it: damaged, as a power cut
     // leaves one, or refused for a reason of the host's. The check tells which.
     if (kind === 'ext4') {
-      const found = await checkUnmountedVolume(appId, volumeFile);
-      damaged = found === FilesystemCheck.DAMAGED;
+      found = await checkUnmountedVolume(appId, volumeFile);
       if (found === FilesystemCheck.REPAIRED) mountRes = await mountImage();
     }
   }
@@ -1706,7 +1843,8 @@ async function mountAppVolume(identifier) {
     // image is scored against the operator. The probe runs through the same
     // sudo and the same fork the mount just failed on, so the case where it
     // cannot answer is the case this is asked in.
-    if (damaged) return { mounted: false, reason: 'volume_damaged' };
+    if (found === FilesystemCheck.DAMAGED) return { mounted: false, reason: 'volume_damaged' };
+    if (found === FilesystemCheck.FAILED) return { mounted: false, reason: 'volume_check_unfinished' };
     if (kind) {
       return { mounted: false, reason: `mount_host_refused: ${mountRes.error.message}` };
     }

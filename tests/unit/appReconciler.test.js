@@ -740,7 +740,7 @@ describe('appReconciler tests', () => {
         });
         await appReconciler.reconcile('db_App');
         await mountedAgain.promise;
-        sinon.assert.calledOnceWithExactly(stubs.volumeService.repairVolume, 'db_App');
+        sinon.assert.calledOnceWithExactly(stubs.volumeService.repairVolume, 'db_App', sinon.match.instanceOf(AbortSignal));
         sinon.assert.notCalled(stubs.unusableVolume.giveUp);
       });
 
@@ -757,6 +757,74 @@ describe('appReconciler tests', () => {
         decided(VolumeDecision.REPAIR);
         stubs.volumeService.repairVolume.resolves(FilesystemCheck.UNANSWERED);
         await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+      });
+
+      describe('whose repair does not finish', () => {
+        const waits = config.fluxapps.volumeRepairRetryMs;
+        let clock;
+
+        beforeEach(() => {
+          clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+          unmounted('volume_damaged');
+          decided(VolumeDecision.REPAIR);
+          stubs.volumeService.repairVolume.resolves(FilesystemCheck.FAILED);
+        });
+
+        afterEach(() => clock.restore());
+
+        const triesAfter = async (ms) => {
+          await clock.tickAsync(ms);
+          await appReconciler.reconcile('db_App');
+          return stubs.volumeService.repairVolume.callCount;
+        };
+
+        it('is repaired again after each wait, by no pass before it, and has its app given up after the last', async () => {
+          expect(waits).to.have.lengthOf(2);
+          expect(waits[1], 'the waits grow').to.be.above(waits[0]);
+          expect(await triesAfter(0)).to.equal(1);
+          expect(await triesAfter(waits[0] - 1000), 'a pass inside the first wait').to.equal(1);
+          expect(await triesAfter(1000)).to.equal(2);
+          expect(await triesAfter(waits[1] - 1000), 'a pass inside the second wait').to.equal(2);
+          sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+          expect(await triesAfter(1000)).to.equal(3);
+          sinon.assert.called(stubs.unusableVolume.giveUp);
+          expect(await triesAfter(0), 'a pass before the app has gone').to.equal(3);
+          sinon.assert.alwaysCalledWithExactly(stubs.unusableVolume.giveUp, 'db_App', 'App', 'its repair did not finish in 3 tries');
+        });
+
+        it('keeps its app when a later try makes it whole, and counts from nothing if it is damaged again', async () => {
+          await triesAfter(0);
+          await triesAfter(waits[0]);
+          stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
+          await appReconciler.reconcile('db_App');
+          unmounted('volume_damaged');
+          expect(await triesAfter(0), 'repaired at once').to.equal(3);
+          expect(await triesAfter(waits[0])).to.equal(4);
+          sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        });
+
+        it('forgets the tries of a component that was removed', async () => {
+          await triesAfter(0);
+          appReconciler.forgetDesiredState('db_App');
+          expect(await triesAfter(0)).to.equal(2);
+        });
+      });
+
+      it('is no longer repaired once its app is to be removed, which does not wait for the repair', async () => {
+        const repairing = deferred();
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.callsFake((identifier, signal) => new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve(FilesystemCheck.UNANSWERED));
+          repairing.resolve();
+        }));
+        const pass = appReconciler.reconcile('db_App');
+        await repairing.promise;
+        const removed = sinon.stub().resolves();
+        await operationRegistry.submit('App', 'remove', removed, { owner: 'test' });
+        sinon.assert.calledOnce(removed);
+        await pass;
         sinon.assert.notCalled(stubs.unusableVolume.giveUp);
       });
 

@@ -284,7 +284,7 @@ export function nodeClient(nodeNum) {
         'update:retry',
         'update:settled',
         'app:componentRedeployed',
-        'app:volumeUnusable', 'volume:repaired',
+        'app:volumeUnusable', 'volume:repaired', 'volume:repairUnfinished',
         'app:specStored',
         'app:running',
         // what this node records of when it took each app it holds

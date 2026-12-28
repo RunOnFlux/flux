@@ -63,17 +63,21 @@ async function owe(resizes) {
 }
 
 /**
- * Brings a volume to the size owed to it. One that cannot be is left owed.
+ * Brings a volume to the size owed to it. One that cannot be is left owed, and so is one a
+ * removal of the app stops.
  * @param {string} appId
  * @param {number} hdd
+ * @param {AbortSignal|null} [signal] The signal of the operation holding the app.
  * @returns {Promise<void>}
  */
-async function settle(appId, hdd) {
+async function settle(appId, hdd, signal = null) {
+  if (signal?.aborted) return;
   const identifier = dockerService.getBaseAppName(appId);
   try {
-    await volumeService.resizeVolume(appId, hdd);
+    await volumeService.resizeVolume(appId, hdd, signal);
     await settled(identifier, hdd);
   } catch (error) {
+    if (signal?.aborted) return;
     retryLater(identifier, hdd, error);
   }
 }
@@ -110,12 +114,13 @@ async function pauseFolder(appId) {
  * swap; or in place. Otherwise it keeps its size, owed.
  * @param {string} appId
  * @param {number} hdd
+ * @param {AbortSignal|null} [signal] The signal of the operation holding the app.
  * @returns {Promise<void>}
  */
-async function shrink(appId, hdd) {
+async function shrink(appId, hdd, signal = null) {
   const method = shrinkCopies.methodFor(appId);
   if (method === 'inPlace') {
-    await settle(appId, hdd);
+    await settle(appId, hdd, signal);
     return;
   }
   if (method !== 'copy') return;
@@ -188,7 +193,7 @@ async function tryAgain(identifier, hdd) {
   const appName = identifier.split('_').pop();
   const appId = dockerService.getAppIdentifier(identifier);
   try {
-    await operationRegistry.submit(appName, 'control', async () => {
+    await operationRegistry.submit(appName, 'control', async (op) => {
       const installed = await installedHdd(appName, identifier);
       if (installed !== hdd) {
         // The update it was owed by is not the one installed; what is installed owes its own.
@@ -202,7 +207,7 @@ async function tryAgain(identifier, hdd) {
       }
       const { fits, refusal } = await volumeService.checkResize(appId, hdd);
       if (!fits) throw new Error(refusal);
-      await volumeService.resizeVolume(appId, hdd);
+      await volumeService.resizeVolume(appId, hdd, op.signal);
       await settled(identifier, hdd);
     }, { owner: 'volumeResizes' });
   } catch (error) {

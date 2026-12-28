@@ -5,9 +5,15 @@
  * syncthing would then delete them from that copy. While another node holds only a part, the
  * volume is left as it is.
  *
+ * A repair that does not finish says nothing of the volume. It is let run however much it prints,
+ * it is made again after each wait of volumeRepairRetryMs, and the app is given up when the last
+ * try does not finish either. When the check that loses nothing does not finish, the volume is
+ * treated as a damaged one at once. An image that holds nothing to repair is given up at the first try.
+ * A removal of the app does not wait for a repair that will not end.
+ *
  * The damage is real, made on the image while the node's FluxOS is down, and so is the
  * repair. What each kind of damage needs is FilesystemDamage's: a repair that loses nothing,
- * a full repair, or none that helps.
+ * a full repair, or none that helps. A repair that will not end is a real one, frozen.
  *
  * Real syncthing: how much of the data another node holds is what this node's syncthing knows of
  * a real folder, and the files that survive are the ones syncthing left. A holder with an empty
@@ -31,7 +37,8 @@ import {
   getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder,
 } from '../framework/syncthing-real.js';
 import {
-  appId, contentOf, damageFolderVolume, FilesystemDamage, folderVolumeRoot, seedFolderFile,
+  appId, contentOf, damageFolderVolume, endFrozenRepair, FilesystemDamage, folderVolumeRoot, freezeRepair, repairIsThere,
+  seedFolderFile, seedManyFiles,
 } from '../framework/volume-fixture.js';
 import {
   waitFor, waitForAppRemoved, waitForReconcileActuated, waitForUp,
@@ -54,12 +61,14 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
   const keptOn = (i, folder) => contentOf(client(i).container, `${folderVolumeRoot(folder)}/${KEPT}`);
 
   // Damages volumes while the node's FluxOS is down, as a node that lost power is found.
-  async function damageAcrossRestart(i, damages) {
+  // `beforeStart` is called just before FluxOS starts again.
+  async function damageAcrossRestart(i, damages, beforeStart = () => {}) {
     const { container } = client(i);
     const mark = client(i).getLastEventId();
     await crashFluxos(container, { hold: true });
     // eslint-disable-next-line no-restricted-syntax, no-await-in-loop
     for (const [folder, damage] of damages) await damageFolderVolume(container, folder, damage);
+    beforeStart();
     await releaseFluxos(container);
     return mark;
   }
@@ -87,22 +96,33 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
     const journal = `e2ejournal${stamp}`;
     const superblock = `e2esuperblock${stamp}`;
     const destroyed = `e2edestroyed${stamp}`;
+    const cutShort = `e2ecutshort${stamp}`;
+    const refused = `e2erefused${stamp}`;
+    const unknown = `e2eunknown${stamp}`;
+    const talkative = `e2etalkative${stamp}`;
+    const all = [journal, superblock, destroyed, cutShort, refused, unknown, talkative];
     let mark;
 
     before(async function () {
       this.timeout(900000);
-      await Promise.all([journal, superblock, destroyed].map((name) => installSimpleAppOn(env, name, [C])));
-      await Promise.all([journal, superblock, destroyed].map((name) => seedFolderFile(client(C).container, appId(name), KEPT, name)));
+      await Promise.all(all.map((name) => installSimpleAppOn(env, name, [C])));
+      await Promise.all(all.map((name) => seedFolderFile(client(C).container, appId(name), KEPT, name)));
+      await seedManyFiles(client(C).container, appId(talkative), 30000);
       mark = await damageAcrossRestart(C, [
         [appId(journal), FilesystemDamage.JOURNAL],
         [appId(superblock), FilesystemDamage.SUPERBLOCK],
         [appId(destroyed), FilesystemDamage.DESTROYED],
+        [appId(cutShort), FilesystemDamage.CUT_SHORT],
+        [appId(refused), FilesystemDamage.REFUSED],
+        [appId(unknown), FilesystemDamage.UNKNOWN_FEATURE],
+        [appId(talkative), FilesystemDamage.TALKATIVE],
       ]);
     });
 
     [
       ['a repair that loses nothing', journal, false],
       ['a full repair', superblock, true],
+      ['a full repair that prints more than a megabyte', talkative, true],
     ].forEach(([repair, appName, full]) => {
       it(`runs again with its file after ${repair}`, async function () {
         this.timeout(420000);
@@ -114,13 +134,58 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
       });
     });
 
-    it('is given up when no repair makes its volume whole', async function () {
-      this.timeout(420000);
-      const given = await client(C).waitForEvent('app:volumeUnusable', (d) => d.appName === destroyed, 240000, { afterId: mark });
-      expect(given.data.reason).to.equal('its filesystem could not be repaired');
-      await waitForAppRemoved(client(C), destroyed, 180000, { afterId: mark });
-      expect(repairsOf(C, appId(destroyed), mark), 'the repairs made').to.deep.equal([]);
+    const unfinishedOf = (name) => since(C, mark, 'volume:repairUnfinished', (d) => appId(name) === `flux${d.identifier}`);
+
+    [
+      ['no filesystem is left in its image', destroyed],
+      ['the end of its image is gone', cutShort],
+    ].forEach(([what, appName]) => {
+      it(`is given up at the first try when ${what}`, async function () {
+        this.timeout(420000);
+        const given = await client(C).waitForEvent('app:volumeUnusable', (d) => d.appName === appName, 240000, { afterId: mark });
+        expect(given.data.reason).to.equal('its filesystem could not be repaired');
+        await waitForAppRemoved(client(C), appName, 180000, { afterId: mark });
+        expect(unfinishedOf(appName), 'the tries put off').to.deep.equal([]);
+        expect(repairsOf(C, appId(appName), mark), 'the repairs made').to.deep.equal([]);
+      });
     });
+
+    [
+      ['its full repair', refused],
+      ['its check, and then its full repair,', unknown],
+    ].forEach(([what, appName]) => {
+      it(`is given up when ${what} has not finished in any try, each later than the one before`, async function () {
+        this.timeout(420000);
+        const given = await client(C).waitForEvent('app:volumeUnusable', (d) => d.appName === appName, 240000, { afterId: mark });
+        expect(given.data.reason).to.equal('its repair did not finish in 3 tries');
+        const unfinished = unfinishedOf(appName);
+        expect(unfinished.map((d) => d.count), 'the tries before the last').to.deep.equal([1, 2]);
+        expect(unfinished[1].retryMs, 'the second wait').to.be.above(unfinished[0].retryMs);
+        await waitForAppRemoved(client(C), appName, 180000, { afterId: mark });
+        expect(repairsOf(C, appId(appName), mark), 'the repairs made').to.deep.equal([]);
+      });
+    });
+  });
+
+  it('an app is removed at once while a repair of its volume will not end', async function () {
+    this.timeout(600000);
+    const name = `e2efrozen${stamp}`;
+    const { container } = client(C);
+    await installSimpleAppOn(env, name, [C]);
+    await seedManyFiles(container, appId(name), 30000);
+    const freezing = { done: null };
+    try {
+      const mark = await damageAcrossRestart(C, [[appId(name), FilesystemDamage.TALKATIVE]], () => { freezing.done = freezeRepair(container, appId(name)); });
+      await freezing.done;
+      expect(repairsOf(C, appId(name), mark), 'fixture: the repair ended').to.deep.equal([]);
+      const asked = client(C).getLastEventId();
+      const answered = client(C).removeAppLocally(name, client(C).zelidauth);
+      await waitForAppRemoved(client(C), name, 60000, { afterId: asked });
+      await answered;
+      expect(await repairIsThere(container, appId(name)), 'fixture: the repair is still there').to.equal(true);
+    } finally {
+      await endFrozenRepair(container, appId(name));
+    }
   });
 
   it('a synced copy is given up unrepaired when another node holds the data, which keeps every file', async function () {

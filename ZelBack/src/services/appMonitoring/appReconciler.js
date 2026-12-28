@@ -130,6 +130,16 @@ const VOLUME_MOUNT_RETRY_MS = 30 * 1000;
 // different events, and noting one must not swallow the other.
 const volumeFaultNoted = new Map();
 
+// id -> { count, retryAt } of the full repairs of its volume that did not finish, one after
+// another, and when the next may start (monotonicMs). In memory: after a FluxOS restart the count
+// starts again, which costs a few more tries and never an app.
+const unfinishedRepairs = new Map();
+// The waits between those tries. What is repaired may be the only copy of the data, and giving the
+// app up deletes it, so one repair that did not finish is not enough: a shortage of memory passes,
+// and the next try makes the volume whole. A failing disk does not pass, and the app is down
+// meanwhile, so the waits are minutes and the tries end.
+const VOLUME_REPAIR_RETRY_MS = config.fluxapps.volumeRepairRetryMs;
+
 // A running container attached to NO network (a stale libnetwork endpoint left
 // by an earlier failed start) is healed by recreating it (force-remove + fresh
 // create; a plain start reuses the broken endpoint, and `network connect` does
@@ -204,6 +214,11 @@ const networkPrunedNoted = new Set();
 // spec lookup and all in-memory state (controllerDesired/backoff/runtime) keyed
 // consistently no matter which decider triggered the reconcile.
 const canonical = (id) => dockerService.getBaseAppName(id);
+
+// A clock that a change of the system's time does not move.
+function monotonicMs() {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
 
 // --- restart policy ------------------------------------------------------
 // getRestartPolicy is the ONLY place the policy source lives. Today it returns
@@ -1033,7 +1048,9 @@ function sendingCopy(identifier) {
 /**
  * Repairs the volume of a component that did not mount, or gives its app up
  * (unusableVolume). A repair is an operation on the app, as it writes to the volume a
- * backup or restore reads and replaces. A node held out of service is giving its apps up.
+ * backup or restore reads and replaces, and a removal of the app stops it. One that does not
+ * finish is made again after each of VOLUME_REPAIR_RETRY_MS, and the app is given up when the
+ * last try does not finish either. A node held out of service is giving its apps up.
  * @param {string} identifier
  * @param {string} mainAppName
  * @param {object} spec As getLocalComponentSpec gives it.
@@ -1051,8 +1068,35 @@ async function settleUnusableVolume(identifier, mainAppName, spec, reason) {
     return true;
   }
   if (decision !== unusableVolume.VolumeDecision.REPAIR) return false;
+  const unfinished = unfinishedRepairs.get(identifier);
+  const triesSpent = (count) => count > VOLUME_REPAIR_RETRY_MS.length;
+  const giveUpUnfinished = (count) => unusableVolume.giveUp(identifier, mainAppName, `its repair did not finish in ${count} tries`);
+  // Its app is on its way out: a pass that comes before it has gone asks for that again, and repairs nothing.
+  if (unfinished && triesSpent(unfinished.count)) {
+    giveUpUnfinished(unfinished.count);
+    return true;
+  }
+  const waitMs = unfinished ? unfinished.retryAt - monotonicMs() : 0;
+  if (waitMs > 0) {
+    scheduleRetry(identifier, waitMs); // eslint-disable-line no-use-before-define
+    return true;
+  }
   let outcome = null;
-  await rebuildHolding(identifier, async () => { outcome = await volumeService.repairVolume(identifier); });
+  await rebuildHolding(identifier, async (op) => { outcome = await volumeService.repairVolume(identifier, op.signal); });
+  if (outcome === volumeService.FilesystemCheck.FAILED) {
+    const count = (unfinished?.count ?? 0) + 1;
+    if (triesSpent(count)) {
+      unfinishedRepairs.set(identifier, { count, retryAt: 0 });
+      giveUpUnfinished(count);
+      return true;
+    }
+    const nextMs = VOLUME_REPAIR_RETRY_MS[count - 1];
+    log.warn(`appReconciler - try ${count} at repairing the volume of ${identifier} did not finish; next in ${Math.round(nextMs / 1000)}s`);
+    unfinishedRepairs.set(identifier, { count, retryAt: monotonicMs() + nextMs });
+    fluxEventBus.publish('volume:repairUnfinished', { identifier, count, retryMs: nextMs });
+    scheduleRetry(identifier, nextMs); // eslint-disable-line no-use-before-define
+    return true;
+  }
   if (outcome === volumeService.FilesystemCheck.REPAIRED) {
     enqueue(identifier); // eslint-disable-line no-use-before-define
     return true;
@@ -1217,6 +1261,7 @@ async function reconcile(rawIdentifier) {
   await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
     .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   volumeFaultNoted.delete(identifier);
+  unfinishedRepairs.delete(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);
   }
@@ -2108,6 +2153,7 @@ function forgetDesiredState(rawIdentifier) {
   // noted maps, have a new fault swallowed as one already recorded.
   unhandledFailures.delete(identifier);
   volumeFaultNoted.delete(identifier);
+  unfinishedRepairs.delete(identifier);
   networkDetachedNoted.delete(identifier);
   networkPrunedNoted.delete(identifier);
   detachedSince.delete(identifier);

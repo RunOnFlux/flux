@@ -236,9 +236,25 @@ describe('volumeResizes', () => {
 
       await volumeResizes.shrink(APP_ID, 3);
 
-      sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, APP_ID, 3);
+      sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, APP_ID, 3, null);
       sinon.assert.notCalled(shrinkCopies.swap);
       expect(owed[ID]).to.equal(null);
+    });
+
+    it('is stopped by a removal of the app, which is no failure, and starts no other', async () => {
+      method = 'inPlace';
+      const removal = new AbortController();
+      volumeService.resizeVolume.callsFake(async (appId, hdd, signal) => {
+        removal.abort(new Error('the app is being removed'));
+        throw signal.reason;
+      });
+
+      await volumeResizes.shrink(APP_ID, 3, removal.signal);
+      await volumeResizes.settle(APP_ID, 3, removal.signal);
+
+      sinon.assert.calledOnce(volumeService.resizeVolume);
+      expect(failures()).to.deep.equal([]);
+      expect(owed[ID]).to.equal(3);
     });
 
     it('keeps its size, owed, when it can be neither', async () => {

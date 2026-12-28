@@ -8222,7 +8222,7 @@ describe('advancedWorkflows tests', () => {
         await updateInstalledApps();
 
         sinon.assert.calledOnceWithExactly(volumeService.checkResize, 'fluxmyapp', 10);
-        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxmyapp', 10);
+        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxmyapp', 10, sinon.match.instanceOf(AbortSignal));
         sinon.assert.callOrder(softUninstall, volumeService.resizeVolume, softInstall);
         sinon.assert.calledWithMatch(softInstall, sinon.match.any, 'myapp', false, null, sinon.match.any, { imagePulled: true });
         sinon.assert.notCalled(hardUninstall);
@@ -8451,7 +8451,7 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp');
         expect(hardUninstallComponent.firstCall.args[6], 'db, which the update drops, came down owed a volume').to.equal(undefined);
         sinon.assert.calledOnceWithMatch(softUninstallComponent, 'myapp', 'fluxweb_myapp');
-        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxweb_myapp', web.hdd + 5);
+        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxweb_myapp', web.hdd + 5, sinon.match.instanceOf(AbortSignal));
         sinon.assert.callOrder(softUninstallComponent, replaceRow, volumeService.resizeVolume);
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
         expect(updated()[0]).to.deep.include({ dropped: ['db'], replaced: ['web'] });
@@ -8553,7 +8553,7 @@ describe('advancedWorkflows tests', () => {
           await updateInstalledApps();
 
           expect(identifiers(softUninstallComponent)).to.deep.equal(['fluxweb_myapp', DB]);
-          sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, DB, shrunk.hdd);
+          sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, DB, shrunk.hdd, sinon.match.instanceOf(AbortSignal));
           expect(softUninstallComponent.lastCall.calledBefore(volumeService.resizeVolume.firstCall)).to.equal(true);
           expect(volumeService.resizeVolume.firstCall.calledBefore(installApplicationSoft.firstCall)).to.equal(true);
           expect(updated()[0].replaced).to.deep.equal(['db', 'web']);

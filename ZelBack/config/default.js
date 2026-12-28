@@ -270,6 +270,9 @@ module.exports = {
     crashBackoffStableRunMs: 600000,
     // how long a container must stay up to count as having run on this node
     firstRunProofMs: 60000,
+    // the waits before a full repair of an app volume that did not finish is made again;
+    // the app is given up when the try after the last wait does not finish either
+    volumeRepairRetryMs: [60 * 1000, 4 * 60 * 1000],
     // Backstop for images whose entrypoint discards the payload's exit status.
     // A clean exit proves nothing, so for those images restart RATE is the only
     // fault evidence left and this is the only thing that ever paces them.
