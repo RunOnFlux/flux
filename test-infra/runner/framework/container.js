@@ -254,6 +254,13 @@ function appContainerName(appName, componentName) {
   return `flux${componentName ?? appName}_${appName}`;
 }
 
+// Whether one component's container is running, by its own docker name: an app
+// name alone also matches every other component of the app.
+export async function isComponentRunning(container, appName, componentName) {
+  const r = await execInContainer(container, `docker inspect -f '{{.State.Running}}' ${appContainerName(appName, componentName)}`);
+  return r.exitCode === 0 && r.stdout.trim() === 'true';
+}
+
 // graceful stop -> the container exits 0 and stays present (not removed). Use to
 // exercise restart-on-clean-exit, as opposed to killAppContainer (docker rm -f,
 // which removes it -> the missing-container/recreate path).

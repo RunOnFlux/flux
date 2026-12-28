@@ -47,6 +47,18 @@ export async function getSyncthingState() {
 }
 
 /**
+ * The type the stub holds for a node's folder: what FluxOS last configured it as.
+ * @param {string} nodeIp The node's bare address.
+ * @param {string} folderId
+ * @returns {Promise<string|null>} null when the node has no such folder.
+ */
+export async function folderType(nodeIp, folderId) {
+  const state = await getSyncthingState();
+  const node = state.nodes.find((n) => n.ip === nodeIp);
+  return node?.folders?.find((f) => f.id === folderId)?.type ?? null;
+}
+
+/**
  * Tells the stub a node's container now holds `to` instead of `from`, so its
  * requests from `to` reach the same syncthing: a node keeps its device ID and
  * folders when its address changes.

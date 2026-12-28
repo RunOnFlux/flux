@@ -29,10 +29,10 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import {
-  ORIGINAL, writeAppdata, localArchiveOf, restoreLocal,
+  ORIGINAL, writeAppdata, localArchiveOf, restoreLocal, publishArchive,
 } from '../framework/restore-fixture.js';
 import {
-  stageArtifact, artifactUrl, artifactTransfers, releaseArtifact,
+  artifactUrl, artifactTransfers, releaseArtifact,
 } from '../framework/external-http-control.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey, fluxTeamKey } from '../framework/keys.js';
@@ -97,13 +97,8 @@ describe('a removal meets a restore mid-transfer, and admission', function () {
     this.timeout(900000);
     const appName = await placedApp('restoredownload');
     // small enough for the stub's control API, larger than what it sends before holding
-    const archive = await execInContainer(client().container,
-      'rm -rf /tmp/pub && mkdir -p /tmp/pub && head -c 48K /dev/urandom > /tmp/pub/big.bin '
-      + '&& tar -czf - -C /tmp/pub . | base64 -w0 && rm -rf /tmp/pub');
-    expect(archive.exitCode, `building the archive failed: ${archive.output}`).to.equal(0);
     const name = `${appName}-held`;
-    const staged = await stageArtifact(name, archive.stdout.trim(), { stallAfter: 16 * 1024 });
-    expect(staged.ok, `staging the artifact failed: ${JSON.stringify(staged)}`).to.equal(true);
+    await publishArchive(client(), name, { randomFiles: { 'big.bin': '48K' }, stallAfter: 16 * 1024 });
     stalled.push(name);
 
     const restoring = client().appendRestoreTask(appName, [{ component: appName, restore: true, url: artifactUrl(name) }], 'remote', await ownerAuth());

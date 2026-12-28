@@ -24,9 +24,10 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
   execInContainer, crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
+  isComponentRunning, getAppContainerId, killAppContainer,
 } from '../framework/container.js';
 import {
-  setSyncState, setSynced, setSyncing, getSyncthingState, resetSyncState,
+  setSyncState, setSynced, setSyncing, folderType, resetSyncState,
 } from '../framework/syncthing-control.js';
 import {
   waitFor, waitForFolderTakenOn, waitForReconcilerDesiredChanged, waitForReconcileActuated, assertNoEvent,
@@ -52,20 +53,15 @@ describe('a mount check owed since start waits for the operation holding its app
   const names = { stale: `e2estale${ts}`, sound: `e2esound${ts}`, free: `e2efree${ts}` };
   const folder = (name) => `flux${name}_${name}`;
   const identifier = (name) => `${name}_${name}`;
-  const sibling = (name) => `${name}sib_${name}`;
+  const siblingOf = (name) => `${name}sib`;
+  const sibling = (name) => `${siblingOf(name)}_${name}`;
   const ip = subnet.nodeIp(SUBJECT + 1);
   const subject = () => env.clients[SUBJECT];
   let restartedAt;
 
-  const folderType = async (name) => {
-    const state = await getSyncthingState();
-    return state.nodes.find((n) => n.ip === ip)?.folders?.find((f) => f.id === folder(name))?.type ?? null;
-  };
-  const running = async (container) => {
-    const r = await execInContainer(subject().container, `docker inspect -f '{{.State.Running}}' flux${container}`);
-    return r.exitCode === 0 && r.stdout.trim() === 'true';
-  };
-  const exists = async (container) => (await execInContainer(subject().container, `docker inspect -f ok flux${container}`)).exitCode === 0;
+  const typeOf = (name) => folderType(ip, folder(name));
+  const running = (name, component = name) => isComponentRunning(subject().container, name, component);
+  const siblingMade = async (name) => (await getAppContainerId(subject().container, name, siblingOf(name))) !== null;
   const count = (name, decision) => subject().getDecisionCount('syncthing:folderPass', folder(name), decision);
   const heldAt = (checkpoint, afterId) => subject().waitForEvent('checkpoint:held', (d) => d.name === checkpoint, WAIT_MS, { afterId });
 
@@ -91,9 +87,9 @@ describe('a mount check owed since start waits for the operation holding its app
       // eslint-disable-next-line no-await-in-loop
       await setSynced({ ip, folder: folder(name) });
       // eslint-disable-next-line no-await-in-loop
-      await waitFor(async () => (await folderType(name)) === 'sendreceive', { timeout: WAIT_MS, interval: 3000, label: `${name} sending` });
+      await waitFor(async () => (await typeOf(name)) === 'sendreceive', { timeout: WAIT_MS, interval: 3000, label: `${name} sending` });
       // eslint-disable-next-line no-await-in-loop
-      await waitFor(async () => (await running(identifier(name))) && (await running(sibling(name))), { timeout: WAIT_MS, interval: 2000, label: `both components of ${name} running` });
+      await waitFor(async () => (await running(name)) && (await running(name, siblingOf(name))), { timeout: WAIT_MS, interval: 2000, label: `both components of ${name} running` });
     }
 
     // FluxOS down: two apps lose their plain sibling's container, and one of them its data.
@@ -101,7 +97,7 @@ describe('a mount check owed since start waits for the operation holding its app
     // eslint-disable-next-line no-restricted-syntax
     for (const name of [names.stale, names.sound]) {
       // eslint-disable-next-line no-await-in-loop
-      const removed = await execInContainer(subject().container, `docker rm -f flux${sibling(name)}`);
+      const removed = await killAppContainer(subject().container, name, siblingOf(name));
       expect(removed.exitCode, `fixture: the sibling of ${name} was not removed: ${removed.output}`).to.equal(0);
     }
     const emptied = await execInContainer(subject().container,
@@ -134,7 +130,7 @@ describe('a mount check owed since start waits for the operation holding its app
     await waitFor(() => subject().getEventBuffer()
       .filter((e) => e.id > restartedAt && e.event === 'checkpoint:held' && e.data.name === INSTALL_BEFORE_PULL).length >= 2,
     { timeout: WAIT_MS, interval: 1000, label: 'the recreate of each missing sibling holds before its pull' });
-    expect(await exists(sibling(names.stale)), 'fixture: the sibling of stale was made before the hold').to.equal(false);
+    expect(await siblingMade(names.stale), 'fixture: the sibling of stale was made before the hold').to.equal(false);
 
     const released = subject().getLastEventId();
     await subject().releaseCheckpoint(MONITOR_BEFORE_FOLDERS);
@@ -145,7 +141,7 @@ describe('a mount check owed since start waits for the operation holding its app
     expect(await count(names.sound, 'mountVerified') + await count(names.sound, 'mountUnsafe'), 'verdicts given to sound while held').to.equal(0);
     expect(await count(names.stale, 'mountLeftToOperation'), 'the first pass did not reach stale').to.be.at.least(1);
     expect(await count(names.sound, 'mountLeftToOperation'), 'the first pass did not reach sound').to.be.at.least(1);
-    expect(await folderType(names.stale)).to.equal('sendreceive');
+    expect(await typeOf(names.stale)).to.equal('sendreceive');
   });
 
   it('turns the folder whose data is gone to receive-only and holds its container once the recreate ends', async function () {
@@ -155,19 +151,19 @@ describe('a mount check owed since start waits for the operation holding its app
     await subject().releaseCheckpoint(INSTALL_BEFORE_PULL);
     await waitForReconcileActuated(subject(), sibling(names.stale), 'recreated', WAIT_MS, { afterId: released });
 
-    await waitFor(async () => (await folderType(names.stale)) === 'receiveonly', { timeout: WAIT_MS, interval: 2000, label: 'stale turned to receive-only' });
+    await waitFor(async () => (await typeOf(names.stale)) === 'receiveonly', { timeout: WAIT_MS, interval: 2000, label: 'stale turned to receive-only' });
     await waitForReconcilerDesiredChanged(subject(), identifier(names.stale), 'stopped', WAIT_MS, { afterId: released });
     expect(await count(names.stale, 'mountUnsafe'), 'unsafe verdicts on stale').to.be.at.least(1);
     // The stub's index would read as synced and the folder be promoted again:
     // a real syncthing scans the folder when its type changes.
     await setSyncing({ ip, folder: folder(names.stale), percent: 40 });
-    await waitFor(async () => !(await running(identifier(names.stale))), { timeout: WAIT_MS, interval: 2000, label: 'the container of stale stopped' });
+    await waitFor(async () => !(await running(names.stale)), { timeout: WAIT_MS, interval: 2000, label: 'the container of stale stopped' });
   });
 
   it('checks the folder whose data is intact once, and leaves it sending and running', async function () {
     this.timeout(300000);
     await waitFor(async () => (await count(names.sound, 'mountVerified')) >= 1, { timeout: WAIT_MS, interval: 2000, label: 'sound checked' });
-    await waitFor(() => exists(sibling(names.sound)), { timeout: WAIT_MS, interval: 2000, label: 'the sibling of sound made again' });
+    await waitFor(() => siblingMade(names.sound), { timeout: WAIT_MS, interval: 2000, label: 'the sibling of sound made again' });
 
     const from = subject().getLastEventId();
     await assertNoEvent(subject(), 'reconciler:desiredChanged', (d) => d.identifier === identifier(names.sound) && d.state === 'stopped', 15000, { afterId: restartedAt });
@@ -175,7 +171,7 @@ describe('a mount check owed since start waits for the operation holding its app
     expect(await count(names.sound, 'mountVerified'), 'checks of sound since the start').to.equal(1);
     expect(await count(names.sound, 'mountUnsafe')).to.equal(0);
     expect(await count(names.free, 'mountVerified'), 'checks of free since the start').to.equal(1);
-    expect(await folderType(names.sound)).to.equal('sendreceive');
-    expect(await running(identifier(names.sound)), 'the container of sound').to.equal(true);
+    expect(await typeOf(names.sound)).to.equal('sendreceive');
+    expect(await running(names.sound), 'the container of sound').to.equal(true);
   });
 });

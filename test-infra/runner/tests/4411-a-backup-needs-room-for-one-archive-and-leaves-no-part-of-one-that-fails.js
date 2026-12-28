@@ -11,13 +11,15 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { execInContainer, isAppContainerRunning } from '../framework/container.js';
+import { execInContainer } from '../framework/container.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { componentDir, localArchiveOf, archiveDigest } from '../framework/restore-fixture.js';
+import {
+  componentDir, localArchiveOf, archiveDigest, takeBackup,
+} from '../framework/restore-fixture.js';
 import { seedLargeFile, volumeRoot } from '../framework/volume-fixture.js';
-import { waitFor, waitForUp } from '../framework/wait.js';
+import { waitForUp } from '../framework/wait.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -42,12 +44,7 @@ describe('a backup needs room for one archive and leaves no part of one that fai
   const freeMb = async () => Number(await sh(`df -B1M --output=avail ${componentDir(appName)} | tail -1`));
   const inBackupFolder = async () => (await sh(`ls -A ${componentDir(appName)}/backup/local | tr "\\n" " "`)).split(' ').filter(Boolean);
   const dataDigest = () => sh(`cd ${componentDir(appName)}/appdata && find . -type f | sort | xargs md5sum | md5sum`);
-  async function backUp() {
-    const { zelidauth } = await authenticate(holder().url, appOwnerKey());
-    const body = await holder().appendBackupTask(appName, [appName], zelidauth);
-    await waitFor(() => isAppContainerRunning(holder().container, appName), { timeout: 120000, interval: 2000, label: 'the app runs after the backup' });
-    return body;
-  }
+  const backUp = async () => takeBackup(holder(), appName, (await authenticate(holder().url, appOwnerKey())).zelidauth);
   const expectWholeArchive = async () => {
     expect(await inBackupFolder(), 'what the backup folder holds').to.deep.equal([archive.split('/').at(-1)]);
     const packed = await sh(`tar -xzOf ${archive} ./work/world.bin | md5sum`);

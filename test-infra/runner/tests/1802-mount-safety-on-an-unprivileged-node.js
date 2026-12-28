@@ -3,7 +3,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { execInContainer, getAppContainerStatus, fluxosPid } from '../framework/container.js';
 import {
-  setSyncState, setSynced, setSyncing, getSyncthingState, resetSyncState,
+  setSyncState, setSynced, setSyncing, folderType, resetSyncState,
   injectSyncthingEvent,
 } from '../framework/syncthing-control.js';
 import {
@@ -41,12 +41,6 @@ const appDir = (name) => `/mnt/appdata/flux-apps/${appId(name)}`;
 async function isUp(client, appName) {
   const status = await getAppContainerStatus(client.container, appName);
   return !!(status && status.status.startsWith('Up'));
-}
-
-async function folderType(nodeIp, folderId) {
-  const state = await getSyncthingState();
-  const node = state.nodes.find((n) => n.ip === nodeIp);
-  return node?.folders?.find((f) => f.id === folderId)?.type ?? null;
 }
 
 // The account the node's own FluxOS process holds, read off the process rather

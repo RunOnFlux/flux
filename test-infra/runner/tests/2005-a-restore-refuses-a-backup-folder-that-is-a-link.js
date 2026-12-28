@@ -18,7 +18,8 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { setSynced, resetSyncState } from '../framework/syncthing-control.js';
-import { stageArtifact, artifactUrl } from '../framework/external-http-control.js';
+import { artifactUrl } from '../framework/external-http-control.js';
+import { publishArchive } from '../framework/restore-fixture.js';
 import { waitForFolderTakenOn } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
@@ -48,15 +49,8 @@ describe('a restore refuses a backup folder that is a link', function () {
     expect(r.exitCode, `${what}: ${r.output}`).to.equal(0);
     return r.stdout;
   };
-  // A real tar.gz built on the node, served by the HTTP stub at artifactUrl(name).
-  const publishArchive = async (name, marker) => {
-    const base64 = (await run(
-      `rm -rf /tmp/pub && mkdir -p /tmp/pub && printf '${marker}\\n' > /tmp/pub/restored.txt && tar -czf - -C /tmp/pub . | base64 -w0`,
-      'building the archive',
-    )).trim();
-    const staged = await stageArtifact(name, base64);
-    expect(staged.ok, `staging ${name}: ${JSON.stringify(staged)}`).to.equal(true);
-  };
+  // The archive a restore is told to fetch: one file holding `marker`.
+  const publish = (name, marker) => publishArchive(client, name, { files: { 'restored.txt': `${marker}\n` } });
   // appdata holding one file of its own, backup and backup/remote plain folders, and the outside
   // directory holding one file of its own.
   const resetVolume = async () => {
@@ -130,7 +124,7 @@ describe('a restore refuses a backup folder that is a link', function () {
   it('restores through plain backup folders', async function () {
     this.timeout(300000);
     await resetVolume();
-    await publishArchive(`${appName}-plain`, 'from-the-wire');
+    await publish(`${appName}-plain`, 'from-the-wire');
 
     const body = await restore(`${appName}-plain`);
 
@@ -144,7 +138,7 @@ describe('a restore refuses a backup folder that is a link', function () {
     await run(`rmdir ${root}/backup/remote`, 'removing the remote folder');
     await run(`ln -sfn ${outside} ${root}/backup/remote`, 'putting a link at the remote folder');
     expect(await isSymlink(client.container, `${root}/backup/remote`), 'FIXTURE: the remote folder is not a link').to.equal(true);
-    await publishArchive(`${appName}-remote-link`, 'through-the-link');
+    await publish(`${appName}-remote-link`, 'through-the-link');
 
     const body = await restore(`${appName}-remote-link`);
 

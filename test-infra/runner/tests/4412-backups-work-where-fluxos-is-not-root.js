@@ -13,11 +13,14 @@ import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { execInContainer, isAppContainerRunning } from '../framework/container.js';
+import { ownerOf, exists, contentOf } from '../framework/volume-fixture.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { componentDir, localArchiveOf } from '../framework/restore-fixture.js';
-import { stageArtifact, artifactUrl } from '../framework/external-http-control.js';
+import {
+  componentDir, localArchiveOf, takeBackup, publishArchive,
+} from '../framework/restore-fixture.js';
+import { artifactUrl } from '../framework/external-http-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { advanceHarnessClock } from '../framework/harness-clock.js';
 import { authenticate } from '../auth.js';
@@ -44,14 +47,13 @@ describe('backups where FluxOS is not root', function () {
     expect(result.exitCode, `${command}: ${result.output}`).to.equal(0);
     return result.stdout.trim();
   };
-  const present = async (path) => (await sh(`test -e ${path} && echo yes || echo no`)) === 'yes';
-  const ownerOf = (path) => sh(`stat -c %U ${path}`);
+  const present = (path) => exists(holder().container, path);
+  const owner = (path) => ownerOf(holder().container, path);
+  const read = (path) => contentOf(holder().container, path);
   const running = () => waitFor(() => isAppContainerRunning(holder().container, appName), { timeout: 120000, interval: 2000, label: 'the app runs again' });
-  async function backUp() {
-    const body = await holder().appendBackupTask(appName, [appName], zelidauth);
-    await running();
-    return body;
-  }
+  const backUp = () => takeBackup(holder(), appName, zelidauth);
+  // The uid and gid of the account FluxOS runs under, as ownerOf gives an owner.
+  let account;
 
   before(async function () {
     this.timeout(600000);
@@ -66,6 +68,8 @@ describe('backups where FluxOS is not root', function () {
     await mirrorExecutorImage();
     await bootAndPeer(env);
     expect(await sh('ps -o user= -p $(systemctl show -p MainPID --value fluxos)'), 'fixture: the account FluxOS runs under').to.equal(ACCOUNT);
+    account = await sh(`echo $(id -u ${ACCOUNT}):$(id -g ${ACCOUNT})`);
+    expect(account, 'fixture: the account is not root').to.not.equal('0:0');
     await installOnNodes(env, await buildSeedableApp({ name: appName, env, instances: 1 }), [HOLDER]);
     await waitForUp(holder(), appName, `${appName} runs`, { timeout: 180000, interval: 2000 });
     await sh(`printf original > ${volume}/appdata/marker.txt`);
@@ -78,16 +82,16 @@ describe('backups where FluxOS is not root', function () {
 
   it('a new volume has its backup folders owned by the FluxOS account', async function () {
     this.timeout(60000);
-    expect(await ownerOf(`${volume}/backup`)).to.equal(ACCOUNT);
-    expect(await ownerOf(`${volume}/backup/local`)).to.equal(ACCOUNT);
-    expect(await ownerOf(`${volume}/backup/remote`)).to.equal(ACCOUNT);
+    expect(await owner(`${volume}/backup`)).to.equal(account);
+    expect(await owner(`${volume}/backup/local`)).to.equal(account);
+    expect(await owner(`${volume}/backup/remote`)).to.equal(account);
   });
 
   it('a backup writes its archive', async function () {
     this.timeout(300000);
     expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
     expect(await sh(`tar -xzOf ${archive} ./marker.txt`), 'the data in the archive').to.equal('original');
-    expect(await ownerOf(`${volume}/backup/local`), 'the folder after a backup').to.equal(ACCOUNT);
+    expect(await owner(`${volume}/backup/local`), 'the folder after a backup').to.equal(account);
   });
 
   it('the owner removes the archive', async function () {
@@ -107,33 +111,29 @@ describe('backups where FluxOS is not root', function () {
 
   it('a restore from a URL downloads its archive, replaces the data and removes the download', async function () {
     this.timeout(300000);
-    const built = await execInContainer(holder().container,
-      'rm -rf /tmp/pub && mkdir -p /tmp/pub && printf from-the-wire > /tmp/pub/restored.txt && tar -czf - -C /tmp/pub . | base64 -w0');
-    expect(built.exitCode, `building the archive: ${built.output}`).to.equal(0);
-    const staged = await stageArtifact(`${appName}-archive`, built.stdout.trim());
-    expect(staged.ok, `staging the archive: ${JSON.stringify(staged)}`).to.equal(true);
+    await publishArchive(holder(), `${appName}-archive`, { files: { 'restored.txt': 'from-the-wire' } });
 
     const body = await holder().appendRestoreTask(appName, [{ component: appName, restore: true, url: artifactUrl(`${appName}-archive`) }], 'remote', zelidauth);
     await running();
 
     expect(body, 'the restore').to.not.match(/Error|Refused/);
-    expect(await sh(`cat ${volume}/appdata/restored.txt`), 'the data after the restore').to.equal('from-the-wire');
+    expect(await read(`${volume}/appdata/restored.txt`), 'the data after the restore').to.equal('from-the-wire');
     expect(await present(`${volume}/appdata/marker.txt`), 'the data the restore replaced').to.equal(false);
     expect(await present(remoteArchive), 'the downloaded archive after the restore').to.equal(false);
-    expect(await ownerOf(`${volume}/backup/remote`), 'the folder after a restore').to.equal(ACCOUNT);
+    expect(await owner(`${volume}/backup/remote`), 'the folder after a restore').to.equal(account);
   });
 
   it('a local archive a day old is removed, and nothing else of the volume', async function () {
     this.timeout(600000);
     expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
     expect(await present(archive), 'fixture: the archive before the day passes').to.equal(true);
-    const data = await sh(`cat ${volume}/appdata/restored.txt`);
+    const data = await read(`${volume}/appdata/restored.txt`);
 
     await advanceHarnessClock(25 * 60 * 60, { nodes: env.clients });
     await waitFor(async () => !(await present(archive)), { timeout: 180000, interval: 3000, label: 'the day-old archive is removed' });
 
-    expect(await ownerOf(`${volume}/backup/local`), 'the folder the archive was in').to.equal(ACCOUNT);
-    expect(await sh(`cat ${volume}/appdata/restored.txt`), 'the data').to.equal(data);
+    expect(await owner(`${volume}/backup/local`), 'the folder the archive was in').to.equal(account);
+    expect(await read(`${volume}/appdata/restored.txt`), 'the data').to.equal(data);
     expect(await isAppContainerRunning(holder().container, appName), 'the app').to.equal(true);
   });
 });

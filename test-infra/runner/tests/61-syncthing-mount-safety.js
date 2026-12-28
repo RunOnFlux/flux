@@ -3,7 +3,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { execInContainer, getAppContainerStatus } from '../framework/container.js';
 import {
-  setSyncState, setSynced, setSyncing, getSyncthingState, resetSyncState,
+  setSyncState, setSynced, setSyncing, folderType, resetSyncState,
   injectSyncthingEvent, setStatusUnreadable,
 } from '../framework/syncthing-control.js';
 import {
@@ -51,13 +51,6 @@ const appDir = (name) => `/mnt/appdata/flux-apps/${appId(name)}`;
 async function isUp(client, appName) {
   const status = await getAppContainerStatus(client.container, appName);
   return !!(status && status.status.startsWith('Up'));
-}
-
-// the folder type as the (stub) syncthing daemon has it configured for a node
-async function folderType(nodeIp, folderId) {
-  const state = await getSyncthingState();
-  const node = state.nodes.find((n) => n.ip === nodeIp);
-  return node?.folders?.find((f) => f.id === folderId)?.type ?? null;
 }
 
 describe('syncthing mount-safety guard demotes unsafe sendreceive folders', function () {

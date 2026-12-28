@@ -12,8 +12,10 @@
 // another app's folder on the same node. readAppdata takes that line off again.
 
 import { expect } from 'chai';
-import { execInContainer } from './container.js';
+import { execInContainer, isAppContainerRunning } from './container.js';
 import { dbClient } from './db-client.js';
+import { stageArtifact } from './external-http-control.js';
+import { waitFor } from './wait.js';
 
 // A component's volume root, which is the root of its syncthing folder too.
 export const componentDir = (appName, component = appName) => `/mnt/appdata/flux-apps/flux${component}_${appName}`;
@@ -90,6 +92,53 @@ export async function stageLocalArchive(client, appName, component, files) {
     + `&& mkdir -p "$(dirname ${archive})" && tar -czf ${archive} -C ${stage} .`, `staging ${component}'s archive`);
   const listed = await run(client, `tar -tzf ${archive}`, `listing ${archive}`);
   Object.keys(files).forEach((path) => expect(listed, `${archive} holds ${path}`).to.contain(path));
+}
+
+/**
+ * Takes a backup of the app's components, and waits for the app to run again: a
+ * backup ends by starting the app.
+ * @param {object} client The node.
+ * @param {string} appName
+ * @param {string} zelidauth The owner's session.
+ * @param {{components?: string[]}} [options] The components to back up; the app's one component by default.
+ * @returns {Promise<string>} What the node answered.
+ */
+export async function takeBackup(client, appName, zelidauth, { components = [appName] } = {}) {
+  const body = await client.appendBackupTask(appName, components, zelidauth);
+  await waitFor(() => isAppContainerRunning(client.container, appName), { timeout: 120000, interval: 2000, label: `${appName} runs after the backup` });
+  return body;
+}
+
+/**
+ * Builds a tar.gz on the node, so it is of the tar the node itself writes, and
+ * hands its bytes to the HTTP stub: the node fetches it over a socket from
+ * artifactUrl(name).
+ * @param {object} client The node the archive is built on.
+ * @param {string} name The artifact's name at the stub.
+ * @param {object} [options]
+ * @param {object} [options.files] Relative path -> content.
+ * @param {object} [options.randomFiles] Relative path -> a size as `head -c` takes it ('48K'), of random bytes.
+ * @param {number} [options.inflateBy] Bytes the declared content-length is longer than the body by: a download that stops short.
+ * @param {number|null} [options.stallAfter] Bytes the stub sends before it holds the transfer.
+ * @returns {Promise<{bytes: number, declaredLength: number|null}>}
+ */
+export async function publishArchive(client, name, {
+  files = {}, randomFiles = {}, inflateBy = 0, stallAfter = null,
+} = {}) {
+  const stage = `/tmp/pub-${name}`;
+  const writes = [
+    ...Object.entries(files).map(([path, content]) => `mkdir -p "$(dirname ${stage}/${path})" && printf %s ${quoted(content)} > ${stage}/${path}`),
+    ...Object.entries(randomFiles).map(([path, size]) => `mkdir -p "$(dirname ${stage}/${path})" && head -c ${size} /dev/urandom > ${stage}/${path}`),
+  ];
+  expect(writes.length, `the archive ${name} holds no file`).to.be.above(0);
+  const base64 = (await run(client, `rm -rf ${stage} && mkdir -p ${stage} && ${writes.join(' && ')} `
+    + `&& tar -czf - -C ${stage} . | base64 -w0 && rm -rf ${stage}`, `building the archive ${name}`)).trim();
+  expect(base64.length, `the bytes of the archive ${name}`).to.be.above(0);
+  const bytes = Buffer.from(base64, 'base64').length;
+  const declaredLength = inflateBy ? bytes + inflateBy : null;
+  const staged = await stageArtifact(name, base64, { declaredLength, stallAfter });
+  expect(staged.ok, `staging the archive ${name}: ${JSON.stringify(staged)}`).to.equal(true);
+  return { bytes, declaredLength };
 }
 
 export async function archiveDigest(client, appName, component = appName) {
