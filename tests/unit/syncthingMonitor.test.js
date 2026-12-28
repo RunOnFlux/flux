@@ -11,6 +11,7 @@ const globalStateModule = require('../../ZelBack/src/services/utils/globalState'
 
 const { folderStates: folderStateMap } = globalStateModule;
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
+const mountCheckOwed = require('../../ZelBack/src/services/appMonitoring/mountCheckOwed');
 
 // Create mocks for all dependencies
 const dbHelperMock = {
@@ -296,6 +297,7 @@ describe('syncthingMonitor tests', () => {
     }
     clock.restore();
     operationRegistry.clear();
+    mountCheckOwed.keepOnly(() => false);
   });
 
   // Which folders this node holds writable is answered by the FOLDER
@@ -1736,6 +1738,165 @@ describe('syncthingMonitor tests', () => {
       await clock.tickAsync(100);
 
       expect(folderStateMap.get('fluxg')).to.deep.equal({ state: 'notLookedAt' });
+    });
+  });
+
+  describe('the mount check every component installed at start is owed', () => {
+    const held = { name: 'heldapp', version: 3, containerData: 'g:/appdata' };
+    const other = { name: 'otherapp', version: 3, containerData: 'g:/appdata' };
+    const verified = () => [
+      ...syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.getCalls(),
+      ...syncthingFolderStateMachineMock.verifyFolderMountSafety.getCalls(),
+    ].map((call) => call.args[0]);
+    const decided = () => syncthingFolderStateMachineMock.manageFolderSyncState.getCalls().map((call) => call.args[0].appId);
+    const forgetCalls = () => {
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.resetHistory();
+      syncthingFolderStateMachineMock.verifyFolderMountSafety.resetHistory();
+      syncthingFolderStateMachineMock.manageFolderSyncState.resetHistory();
+    };
+
+    beforeEach(() => {
+      mockState.syncthingAppsFirstRun = true;
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.callsFake(async () => []);
+      syncthingMonitorHelpersMock.getContainerDataFlags.returns('g');
+      syncthingMonitorHelpersMock.requiresSyncing.returns(true);
+      syncthingServiceMock.getDeviceId.resolves('DEVICE-ID');
+      fluxNetworkHelperMock.getLocalSocketAddress.resolves('10.0.0.1:16127');
+      mockInstalledAppsFn.resolves({ status: 'success', data: [held, other] });
+      syncthingServiceMock.getConfigFolders.resolves([
+        { id: 'heldapp', path: '/apps/heldapp', type: 'sendreceive' },
+        { id: 'otherapp', path: '/apps/otherapp', type: 'sendreceive' },
+      ]);
+      syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
+    });
+
+    it('verifies on a later pass an app an operation held on the first', async () => {
+      const rebuild = operationRegistry.acquire('heldapp', 'rebuild', 'test');
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(verified(), 'verified by the first pass').to.deep.equal(['otherapp']);
+      expect(mockState.syncthingAppsFirstRun, 'the first pass ended').to.equal(false);
+      expect(mountCheckOwed.owedIds()).to.deep.equal(['heldapp']);
+
+      operationRegistry.release('heldapp', rebuild);
+      forgetCalls();
+      await clock.tickAsync(30000);
+
+      expect(verified(), 'verified by the next pass').to.deep.equal(['heldapp']);
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
+    it('demotes on a later pass a sending folder found unsafe once its app is released', async () => {
+      const rebuild = operationRegistry.acquire('heldapp', 'rebuild', 'test');
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp')
+        .resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+      sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'heldapp');
+
+      operationRegistry.release('heldapp', rebuild);
+      await clock.tickAsync(30000);
+
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'heldapp');
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
+    it('leaves the folders of an app released during the pass that gave it no verdict', async () => {
+      const rebuild = operationRegistry.acquire('heldapp', 'rebuild', 'test');
+      // released after its turn in the mount check, before its turn in the folder loop
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').callsFake(async () => {
+        operationRegistry.release('heldapp', rebuild);
+        return { isSafe: true, isMounted: true, fileCount: 1 };
+      });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(verified()).to.deep.equal(['otherapp']);
+      expect(decided(), 'the folders the first pass decided').to.deep.equal(['otherapp']);
+
+      forgetCalls();
+      await clock.tickAsync(30000);
+
+      expect(verified()).to.deep.equal(['heldapp']);
+      expect(decided(), 'the folders the next pass decided').to.have.members(['heldapp', 'otherapp']);
+    });
+
+    it('asks again on the next pass when a volume being reshaped deferred the verdict', async () => {
+      mockInstalledAppsFn.resolves({ status: 'success', data: [held] });
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp')
+        .resolves({ isSafe: false, isMounted: false, reason: 'empty_unmounted_directory' });
+      volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_reshaping' });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(mountCheckOwed.owedIds()).to.deep.equal(['heldapp']);
+      expect(decided(), 'a folder with no verdict was decided').to.deep.equal([]);
+
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp').resolves({ isSafe: true, isMounted: true, fileCount: 1 });
+      forgetCalls();
+      await clock.tickAsync(30000);
+
+      expect(verified()).to.deep.equal(['heldapp']);
+      expect(decided()).to.deep.equal(['heldapp']);
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
+    it('asks again on the next pass when the demotion did not land', async () => {
+      mockInstalledAppsFn.resolves({ status: 'success', data: [held] });
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp')
+        .resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });
+      syncthingServiceMock.adjustConfigFolders.withArgs('patch', { type: 'receiveonly' }, 'heldapp')
+        .onFirstCall().resolves({ status: 'error', data: { message: 'socket hang up' } });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+      expect(mountCheckOwed.owedIds()).to.deep.equal(['heldapp']);
+
+      await clock.tickAsync(30000);
+
+      sinon.assert.calledTwice(syncthingServiceMock.adjustConfigFolders.withArgs('patch', { type: 'receiveonly' }, 'heldapp'));
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
+    it('verifies nothing on a later pass once every component has its verdict', async () => {
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+      expect(verified()).to.have.members(['heldapp', 'otherapp']);
+
+      forgetCalls();
+      await clock.tickAsync(30000);
+
+      expect(verified()).to.deep.equal([]);
+    });
+
+    it('owes nothing to an app installed after the first pass', async () => {
+      mockInstalledAppsFn.resolves({ status: 'success', data: [other] });
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      mockInstalledAppsFn.resolves({ status: 'success', data: [held, other] });
+      forgetCalls();
+      await clock.tickAsync(30000);
+
+      expect(verified()).to.deep.equal([]);
+      expect(decided()).to.have.members(['heldapp', 'otherapp']);
+    });
+
+    it('owes nothing to an app removed before its check', async () => {
+      operationRegistry.acquire('heldapp', 'remove', 'test');
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+      expect(mountCheckOwed.owedIds()).to.deep.equal(['heldapp']);
+
+      mockInstalledAppsFn.resolves({ status: 'success', data: [other] });
+      await clock.tickAsync(30000);
+
+      expect(mountCheckOwed.owedIds()).to.deep.equal([]);
     });
   });
 

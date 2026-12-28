@@ -3,6 +3,7 @@ process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 
 const { expect } = require('chai');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
+const mountCheckOwed = require('../../ZelBack/src/services/appMonitoring/mountCheckOwed');
 const sinon = require('sinon');
 const Dockerode = require('dockerode');
 const { performance } = require('perf_hooks');
@@ -1063,6 +1064,37 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'skippedDeparting');
         sinon.assert.neverCalledWith(count, 'masterSlave:decision', sinon.match.string, 'evaluated');
         expect(serviceHelperStub.called, 'FDM was asked about an app the election leaves alone').to.be.false;
+      });
+
+      it('leaves an app owed its mount check since start undecided, and decides another app in the same pass', async () => {
+        const count = sinon.stub(fluxEventBus, 'count');
+        const installedApps = sinon.stub().resolves({
+          status: 'success',
+          data: [
+            { name: appName, version: 8, compose: [{ name: 'web', containerData: '/web' }, { name: 'data', containerData: 'g:/data' }] },
+            { name: 'otherapp', version: 3, containerData: 'g:/data' },
+          ],
+        });
+        serviceHelperStub.resolves(fdmNoPrimary());
+        dockerServiceStub.callsFake((name) => `flux${name}`);
+        mountCheckOwed.owe([`fluxweb_${appName}`]);
+        try {
+          await advancedWorkflows.masterSlaveApps(globalState, installedApps, https);
+        } finally {
+          mountCheckOwed.settle(`fluxweb_${appName}`);
+        }
+        sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'skippedMountCheckOwed');
+        sinon.assert.neverCalledWith(count, 'masterSlave:decision', sinon.match(appName), 'evaluated');
+        sinon.assert.calledWith(count, 'masterSlave:decision', sinon.match('otherapp'), 'evaluated');
+      });
+
+      it('decides an app once its mount check has its outcome', async () => {
+        const count = sinon.stub(fluxEventBus, 'count');
+        dockerServiceStub.callsFake((name) => `flux${name}`);
+        mountCheckOwed.owe([`flux${appName}`]);
+        mountCheckOwed.settle(`flux${appName}`);
+        await runPass();
+        sinon.assert.calledWith(count, 'masterSlave:decision', sinon.match.string, 'evaluated');
       });
 
       it('leaves an app boot has not yet confirmed it holds undecided', async () => {

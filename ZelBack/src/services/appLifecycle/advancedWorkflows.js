@@ -78,6 +78,7 @@ const operationRegistry = require('../utils/operationRegistry');
 const installedSpecRecord = require('./installedSpecRecord');
 const fluxosTrial = require('../utils/fluxosTrial');
 const folderStates = require('../appMonitoring/folderStates');
+const mountCheckOwed = require('../appMonitoring/mountCheckOwed');
 const appNetworkLinker = require('./appNetworkLinker');
 const { Privilege, authOf } = require('../utils/privileges');
 const { AsyncLock } = require('../utils/asyncLock');
@@ -5699,12 +5700,14 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
       return;
     }
 
-    // Wait for the syncthing monitor's first run to complete before electing any g:
-    // primary. That first run performs the startup mount-safety check - switching any
-    // sendreceive folder whose volume is unsafe/unmounted (e.g. loop devices not ready
-    // after a reboot) to receiveonly. Electing before it runs could start a master on a
-    // sendreceive-but-unmounted folder and lose data. The monitor clears this flag only
-    // after a fully successful cycle, so it is the real readiness signal (not a timer).
+    // No g: primary is elected before the syncthing monitor's first pass has ended.
+    // That pass records every installed component as owed a mount check and gives
+    // the verdicts it can - switching any sendreceive folder whose volume is
+    // unsafe/unmounted (e.g. loop devices not ready after a reboot) to receiveonly.
+    // Electing before it could start a master on a sendreceive-but-unmounted folder
+    // and lose data. The monitor clears this flag only after a fully successful
+    // cycle, so it is the real readiness signal (not a timer). An app the pass gave
+    // no verdict is held back below, by itself.
     if (globalStateParam.syncthingAppsFirstRun) {
       log.info('masterSlaveApps: syncthing first-run mount-safety not complete yet, skipping this cycle');
       return;
@@ -5810,6 +5813,15 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
 
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled.data) {
+      // An app with a component still owed its mount check since start is not
+      // elected: nothing has yet said its volume is safe to start a primary on.
+      const components = installedApp.version <= 3 ? [installedApp.name] : (installedApp.compose || []).map((component) => `${component.name}_${installedApp.name}`);
+      if (components.some((identifier) => mountCheckOwed.isOwed(dockerService.getAppIdentifier(identifier)))) {
+        log.info(`masterSlaveApps: ${installedApp.name} is still owed its mount check since start; not elected this pass`);
+        fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedMountCheckOwed');
+        // eslint-disable-next-line no-continue
+        continue;
+      }
       // An app an operation holds, or has taken since this pass began, is passed
       // over: the operation builds, stops or tears down what the election would
       // start or stand down, and what the pass read of it no longer describes it.

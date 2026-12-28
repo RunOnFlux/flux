@@ -42,6 +42,7 @@ const appTamperingDetectionService = require('../appTamperingDetectionService');
 const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
 const folderStates = require('./folderStates');
+const mountCheckOwed = require('./mountCheckOwed');
 const primaryRole = require('../appLifecycle/primaryRole');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
@@ -161,6 +162,7 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
       return;
     }
     if (mountSafety.isSafe) {
+      fluxEventBus.count('syncthing:folderPass', appId, 'mountVerified');
       verifiedSafeIds.push(appId);
     } else {
       // Folder exists but mount is not safe (empty and not mounted - likely unmounted loop device)
@@ -180,7 +182,8 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
   // eslint-disable-next-line no-restricted-syntax
   for (const installedApp of appsInstalled) {
     // eslint-disable-next-line no-await-in-loop
-    await operationRegistry.pass(installedApp.name, readAt, () => verifyApp(installedApp));
+    const { acted } = await operationRegistry.pass(installedApp.name, readAt, () => verifyApp(installedApp));
+    if (!acted) appComponents(installedApp).forEach(({ appId }) => fluxEventBus.count('syncthing:folderPass', appId, 'mountLeftToOperation'));
   }
 
   // The verdict derives entirely from the folder id, so a folder whose owning
@@ -190,7 +193,8 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
   // eslint-disable-next-line no-restricted-syntax
   for (const { appId, appName } of extraFolders) {
     // eslint-disable-next-line no-await-in-loop
-    await operationRegistry.pass(appName, readAt, () => verifyOne(appId, appName));
+    const { acted } = await operationRegistry.pass(appName, readAt, () => verifyOne(appId, appName));
+    if (!acted) fluxEventBus.count('syncthing:folderPass', appId, 'mountLeftToOperation');
   }
 
   return { unmountedApps, verifiedSafeIds };
@@ -806,50 +810,61 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     syncthingInitializedSuccessfully = true;
 
     // Mount safety is verified at decision points and in reaction to
-    // syncthing's own storage signal - never as a steady-state sweep. The full
-    // sweep runs on the first pass after process start (the reboot case: loop
-    // mounts may not be up yet, and the sweep repairs them). After that, a
-    // vanished mount takes the folder's .stfolder marker with it, syncthing
-    // halts the folder and raises FolderErrors, and only the flagged folders
-    // are verified here (checkAppFolderMounts repairs an unmounted volume
+    // syncthing's own storage signal - never as a steady-state sweep. Every
+    // component installed when the process starts is owed one check (the reboot
+    // case: loop mounts may not be up yet, and the check repairs them), recorded
+    // by the first pass and kept until the check ends in an outcome, so a
+    // component this pass gives no verdict is checked by a later one. After
+    // that, a vanished mount takes the folder's .stfolder marker with it,
+    // syncthing halts the folder and raises FolderErrors, and only the flagged
+    // folders are verified here (checkAppFolderMounts repairs an unmounted volume
     // itself when the backing image still exists, so a non-empty unmountedApps
-    // means repair failed too). The flags are a durable level, resolved only
-    // by a completed outcome below - never consumed by being read - so a pass
-    // that fails mid-action leaves the flag standing and the next pass
-    // retries; the guard does not depend on FolderErrors ever re-firing.
+    // means repair failed too). Both are durable levels, resolved only by a
+    // completed outcome below - never consumed by being read - so a pass that
+    // fails mid-action leaves them standing and the next pass retries; the
+    // guard does not depend on FolderErrors ever re-firing.
+    const installedComponentIds = new Set(appOfFolder.keys());
+    if (state.syncthingAppsFirstRun) {
+      mountCheckOwed.owe(installedComponentIds);
+      mountCheckOwed.owe(allFolders
+        .filter((folder) => folder.type === 'sendreceive' && ownedByUnreadableApp(folder.id))
+        .map((folder) => folder.id));
+    }
+    // A component no longer installed is owed nothing, and neither is a folder of
+    // an unreadable app that no longer sends: only a sending one is verified by id.
+    mountCheckOwed.keepOnly((id) => installedComponentIds.has(id) || (ownedByUnreadableApp(id) && sendingFolderIds.has(id)));
     const pendingFolderIds = syncthingEventsConsumer.mountVerifyPendingIds();
-    const appsToVerify = state.syncthingAppsFirstRun
-      ? appsInstalled.data
-      : appsMatchingFolderIds(appsInstalled.data, pendingFolderIds);
+    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds()]);
+    const appsToVerify = appsMatchingFolderIds(appsInstalled.data, [...idsToVerify]);
+    // A mount check that ended in an outcome answers both the flag and the check
+    // owed since start.
+    const mountCheckDone = (id) => {
+      syncthingEventsConsumer.resolveMountVerify(id);
+      mountCheckOwed.settle(id);
+    };
     // A flagged folder no installed app carries can never be acted on -
     // resolve it rather than re-match it forever (the uninstall already
     // removed whatever the flag was protecting). An app whose spec could not
     // be read is not resolved here either: its folders still get their mount
     // verdicts below, id-derived, and the flag resolves through a completed
     // outcome like any other.
-    if (!state.syncthingAppsFirstRun && pendingFolderIds.length > 0) {
-      const matchable = new Set();
-      appsToVerify.forEach((installedApp) => {
-        appComponents(installedApp).forEach(({ appId }) => matchable.add(appId));
-      });
-      pendingFolderIds.filter((id) => !matchable.has(id) && !ownedByUnreadableApp(id))
-        .forEach((id) => syncthingEventsConsumer.resolveMountVerify(id));
-    }
+    pendingFolderIds.filter((id) => !installedComponentIds.has(id) && !ownedByUnreadableApp(id))
+      .forEach((id) => syncthingEventsConsumer.resolveMountVerify(id));
     // An unreadable app's folders are protected from the sweep, not from the
     // mount check: that verdict derives entirely from the folder id, and a
     // sendreceive folder over a bad mount broadcasts its disk state whatever
     // the spec says. The folders come from syncthing's own list - the spec is
-    // exactly what cannot be enumerated. The first pass verifies them all;
-    // after that, the flagged ones, the same trigger the readable apps get.
+    // exactly what cannot be enumerated. The ones owed a check since start and
+    // the flagged ones are verified, the same triggers the readable apps get.
     const unreadableFolderEntries = unreadableAppNames.size === 0 ? [] : allFolders
       .filter((folder) => folder.type === 'sendreceive' && ownedByUnreadableApp(folder.id))
-      .filter((folder) => state.syncthingAppsFirstRun || pendingFolderIds.includes(folder.id))
+      .filter((folder) => idsToVerify.has(folder.id))
       .map((folder) => ({ appId: folder.id, appName: folder.id.slice(folder.id.lastIndexOf('_') + 1) }));
     const { unmountedApps, verifiedSafeIds } = (appsToVerify.length > 0 || unreadableFolderEntries.length > 0)
       ? await checkAppFolderMounts(appsToVerify, sendingFolderIds, unreadableFolderEntries, readAt)
       : { unmountedApps: [], verifiedSafeIds: [] };
     // safe mount = the condition the flag exists for is gone
-    verifiedSafeIds.forEach((id) => syncthingEventsConsumer.resolveMountVerify(id));
+    verifiedSafeIds.forEach(mountCheckDone);
 
     // Folder ids held out of this pass. An unsafe mount is an app-level fault:
     // that app is demoted and left alone while every other app is processed
@@ -897,7 +912,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
           // moments from promotion resume there once the mount returns, on a
           // sync state established before the volume went away.
           state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
-          syncthingEventsConsumer.resolveMountVerify(appId);
+          mountCheckDone(appId);
         } else if (patchResponse.data?.code === 'ERR_BAD_REQUEST') {
           // 4xx: syncthing has no such folder. What that means turns entirely on
           // ownership.
@@ -911,7 +926,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
           } else {
             // no installed component syncs this id - there is nothing to demote
             // and nothing left to act on
-            syncthingEventsConsumer.resolveMountVerify(appId);
+            mountCheckDone(appId);
           }
         } else {
           // transient failure: the flag stays standing and the next pass
@@ -926,6 +941,10 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
         await operationRegistry.pass(unmounted.appName, readAt, () => demote(unmounted));
       }
     }
+    // A component still owed its check since start got no verdict this pass: an
+    // operation holds its app, or its volume is being reshaped. Its folder is left
+    // as it is until a pass has judged its mount.
+    mountCheckOwed.owedIds().forEach((id) => unsafeFolderIds.add(id));
 
 
     // Initialize tracking arrays

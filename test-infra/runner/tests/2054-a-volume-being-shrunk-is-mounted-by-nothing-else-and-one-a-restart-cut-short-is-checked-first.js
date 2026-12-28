@@ -93,14 +93,15 @@ describe('a volume being shrunk', function () {
   }
 
   // Raises a folder error and waits for the monitor to answer it: by mounting the volume, or by
-  // leaving it to the shrink.
+  // leaving it to the shrink, whose update holds the app.
   async function folderErrorAnswered() {
     const mark = client().getLastEventId();
-    const deferredBefore = await client().getDecisionCount('syncthing:folderPass', folder, 'mountDeferred');
+    const left = async () => await client().getDecisionCount('syncthing:folderPass', folder, 'mountDeferred')
+      + await client().getDecisionCount('syncthing:folderPass', folder, 'mountLeftToOperation');
+    const leftBefore = await left();
     await injectSyncthingEvent({ ip: ip(), type: 'FolderErrors', data: { folder, errors: [{ error: 'folder marker missing' }] } });
     await client().waitForEvent('syncthing:folderErrors', (d) => d.folder === folder, 60000, { afterId: mark });
-    await waitFor(async () => await mounted()
-      || await client().getDecisionCount('syncthing:folderPass', folder, 'mountDeferred') > deferredBefore, {
+    await waitFor(async () => await mounted() || await left() > leftBefore, {
       timeout: 180000, interval: 2000, label: 'a monitor pass answers the folder error',
     });
   }
