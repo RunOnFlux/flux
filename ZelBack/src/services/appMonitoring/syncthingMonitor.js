@@ -367,6 +367,13 @@ async function processContainerData(params) {
 
   const syncFolder = allFolders.find((x) => x.id === id);
 
+  // A folder syncthing holds and found without its marker is in error until it next
+  // scans, which it does on its rescan interval: the scan is asked for now that the
+  // marker is made, and not waited for.
+  if (markerReady === 'made' && syncFolder) {
+    syncthingService.scanFolder(id).catch((error) => log.warn(`processContainerData - ${appId}: syncthing was not asked to scan after its marker was made: ${error.message}`));
+  }
+
   // Converge the FluxOS ignore policy through syncthing's own API, which owns
   // and atomically writes .stignore. Only once syncthing knows the folder: a
   // brand-new folder had its .stignore seeded at volume creation, and an

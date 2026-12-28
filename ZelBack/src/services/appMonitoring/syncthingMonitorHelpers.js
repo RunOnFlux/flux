@@ -378,8 +378,9 @@ function createSyncthingFolderConfig(id, label, path, devices) {
  * it on the bare mountpoint re-arms syncthing onto the host filesystem and
  * defeats that guard (this exact leak re-armed a sync onto the rootfs in the
  * 2026-07-01 data-loss incident).
+ *
  * @param {string} folder - Folder path
- * @returns {Promise<boolean>} True if the marker exists in a mounted volume
+ * @returns {Promise<false|'there'|'made'>} Whether the marker is in a mounted volume, and whether this call made it
  */
 async function ensureStfolderExists(folder) {
   const mounted = await volumeService.isPathMounted(folder);
@@ -391,7 +392,7 @@ async function ensureStfolderExists(folder) {
   // the mounted volume there is nothing to do (and nothing to log)
   const marker = path.join(folder, '.stfolder');
   const exists = await fs.stat(marker).then((stats) => stats.isDirectory()).catch(() => false);
-  if (exists) return true;
+  if (exists) return 'there';
 
   const mkdir = await volumeTopLevel.withTopLevelOpen(folder, () => serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', marker] }));
   if (mkdir.error) {
@@ -399,7 +400,7 @@ async function ensureStfolderExists(folder) {
     return false;
   }
   log.info(`ensureStfolderExists - created .stfolder in ${folder}`);
-  return true;
+  return 'made';
 }
 
 /**

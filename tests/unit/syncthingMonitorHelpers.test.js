@@ -724,7 +724,7 @@ describe('syncthingMonitorHelpers tests', () => {
 
       const result = await helpers.ensureStfolderExists('/apps/fluxcomp_app');
 
-      expect(result).to.be.true;
+      expect(result).to.equal('made');
       sinon.assert.calledWith(runCommand, 'mkdir', sinon.match({ runAsRoot: true, params: ['-p', '/apps/fluxcomp_app/.stfolder'] }));
       sinon.assert.calledOnceWithExactly(volumeTopLevel.withTopLevelOpen, '/apps/fluxcomp_app', sinon.match.func);
     });
@@ -736,7 +736,7 @@ describe('syncthingMonitorHelpers tests', () => {
 
       const result = await helpers.ensureStfolderExists('/apps/fluxcomp_app');
 
-      expect(result).to.be.true;
+      expect(result).to.equal('there');
       sinon.assert.notCalled(runCommand);
     });
 

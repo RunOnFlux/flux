@@ -1910,6 +1910,21 @@ describe('syncthingMonitor tests', () => {
       expect(mountCheckOwed.owedIds()).to.deep.equal([]);
     });
 
+    it('asks syncthing to scan a folder it holds once the folder\'s marker is made, and no folder it does not hold', async () => {
+      syncthingServiceMock.scanFolder = sinon.stub().resolves({});
+      syncthingMonitorHelpersMock.ensureStfolderExists.callsFake(async (dir) => (dir.endsWith('otherapp') ? 'there' : 'made'));
+      syncthingServiceMock.getConfigFolders.resolves([{ id: 'otherapp', path: '/apps/otherapp', type: 'sendreceive' }]);
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+      // a scan asked for the marker's sake is asked with no time limit of its own
+      expect(syncthingServiceMock.scanFolder.getCalls().filter((call) => call.args.length === 1)).to.deep.equal([]);
+
+      syncthingMonitorHelpersMock.ensureStfolderExists.callsFake(async () => 'made');
+      await clock.tickAsync(30000);
+      expect(syncthingServiceMock.scanFolder.getCalls().filter((call) => call.args.length === 1).map((call) => call.args[0])).to.deep.equal(['otherapp']);
+    });
+
     it('verifies nothing on a later pass once every component has its verdict', async () => {
       monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
       await clock.tickAsync(100);
