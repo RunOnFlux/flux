@@ -7,6 +7,11 @@
  * by the file operation container, which is root; FluxOS itself removes an archive
  * and writes a download, so the folders they are in belong to its account.
  *
+ * The backup folders are the node's: an owner works inside them and cannot take
+ * one away or put anything at its name. A volume from an earlier release can hold
+ * a file at such a name; the owner removes it, and the node makes the folder, as
+ * its account, before the next backup or restore writes there.
+ *
  * The removal of local archives a day old runs on the suite's clock, moved a day on.
  */
 import { describe, it, before } from 'mocha';
@@ -20,6 +25,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
   componentDir, localArchiveOf, takeBackup, publishArchive,
 } from '../framework/restore-fixture.js';
+import { removeObject, renameObject, moveObject } from '../framework/file-api.js';
 import { artifactUrl } from '../framework/external-http-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { advanceHarnessClock } from '../framework/harness-clock.js';
@@ -52,6 +58,10 @@ describe('backups where FluxOS is not root', function () {
   const read = (path) => contentOf(holder().container, path);
   const running = () => waitFor(() => isAppContainerRunning(holder().container, appName), { timeout: 120000, interval: 2000, label: 'the app runs again' });
   const backUp = () => takeBackup(holder(), appName, zelidauth);
+  const removeAsOwner = (relative) => removeObject(holder(), appName, appName, relative, zelidauth);
+  const moveAsOwner = (source, destination) => moveObject(holder(), appName, appName, { source, destination }, zelidauth);
+  // A file where one of the node's backup folders was, as a volume from an earlier release can hold.
+  const leaveFileAt = (folder) => sh(`rmdir ${volume}/${folder} && printf stray > ${volume}/${folder}`);
   // The uid and gid of the account FluxOS runs under, as ownerOf gives an owner.
   let account;
 
@@ -87,6 +97,21 @@ describe('backups where FluxOS is not root', function () {
     expect(await owner(`${volume}/backup/remote`)).to.equal(account);
   });
 
+  it('the owner cannot remove, rename or move away a backup folder, and removes a file in one', async function () {
+    this.timeout(180000);
+    await sh(`printf left > ${volume}/backup/local/left.txt`);
+
+    expect((await removeAsOwner('backup/local')).refusal, 'removing backup/local').to.equal('NodeFolderFixed');
+    expect((await renameObject(holder(), appName, appName, 'backup/remote', 'gone', zelidauth)).refusal, 'renaming backup/remote').to.equal('NodeFolderFixed');
+    expect((await moveAsOwner('backup/local', 'appdata/taken')).refusal, 'moving backup/local away').to.equal('NodeFolderFixed');
+    expect(await owner(`${volume}/backup/local`), 'backup/local after the refusals').to.equal(account);
+    expect(await owner(`${volume}/backup/remote`), 'backup/remote after the refusals').to.equal(account);
+    expect(await read(`${volume}/backup/local/left.txt`), 'what backup/local holds after the refusals').to.equal('left');
+
+    expect(await removeAsOwner('backup/local/left.txt'), 'removing a file in backup/local').to.include({ done: true });
+    expect(await present(`${volume}/backup/local/left.txt`), 'the file after its removal').to.equal(false);
+  });
+
   it('a backup writes its archive', async function () {
     this.timeout(300000);
     expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
@@ -99,6 +124,24 @@ describe('backups where FluxOS is not root', function () {
     const answer = await holder().getAuthed(`/backup/removebackupfile?filepath=${encodeURIComponent(archive)}&appname=${appName}`, zelidauth);
     expect(answer.status, JSON.stringify(answer)).to.equal('success');
     expect(answer.data?.message, 'what the removal answered').to.equal(true);
+    expect(await present(archive), 'the archive after its removal').to.equal(false);
+  });
+
+  it('a file left at backup/local is removed by the owner, nothing else is put there, and the next backup has the folder as the account\'s', async function () {
+    this.timeout(420000);
+    await leaveFileAt('backup/local');
+    await sh(`mkdir ${volume}/appdata/folder`);
+
+    expect(await removeAsOwner('backup/local'), 'removing the file at backup/local').to.include({ done: true });
+    expect(await present(`${volume}/backup/local`), 'the file after its removal').to.equal(false);
+    expect((await moveAsOwner('appdata/folder', 'backup/local')).refusal, 'moving a folder onto the name').to.equal('NodeFolderFixed');
+    expect(await present(`${volume}/backup/local`), 'the name after the refusal').to.equal(false);
+
+    expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
+    expect(await owner(`${volume}/backup/local`), 'the folder the node made').to.equal(account);
+    expect(await sh(`tar -xzOf ${archive} ./marker.txt`), 'the data in the archive').to.equal('original');
+    const answer = await holder().getAuthed(`/backup/removebackupfile?filepath=${encodeURIComponent(archive)}&appname=${appName}`, zelidauth);
+    expect(answer.data?.message, 'what the removal of the archive answered').to.equal(true);
     expect(await present(archive), 'the archive after its removal').to.equal(false);
   });
 
@@ -121,6 +164,21 @@ describe('backups where FluxOS is not root', function () {
     expect(await present(`${volume}/appdata/marker.txt`), 'the data the restore replaced').to.equal(false);
     expect(await present(remoteArchive), 'the downloaded archive after the restore').to.equal(false);
     expect(await owner(`${volume}/backup/remote`), 'the folder after a restore').to.equal(account);
+  });
+
+  it('a file left at backup/remote is removed by the owner, and the next restore from a URL has the folder as the account\'s', async function () {
+    this.timeout(420000);
+    await leaveFileAt('backup/remote');
+    expect(await removeAsOwner('backup/remote'), 'removing the file at backup/remote').to.include({ done: true });
+    await publishArchive(holder(), `${appName}-second`, { files: { 'restored.txt': 'from-the-wire', 'second.txt': 'second' } });
+
+    const body = await holder().appendRestoreTask(appName, [{ component: appName, restore: true, url: artifactUrl(`${appName}-second`) }], 'remote', zelidauth);
+
+    expect(body, 'the restore').to.not.match(/Error|Refused/);
+    await running();
+    expect(await read(`${volume}/appdata/second.txt`), 'the data after the restore').to.equal('second');
+    expect(await present(remoteArchive), 'the downloaded archive after the restore').to.equal(false);
+    expect(await owner(`${volume}/backup/remote`), 'the folder the node made').to.equal(account);
   });
 
   it('a local archive a day old is removed, and nothing else of the volume', async function () {
