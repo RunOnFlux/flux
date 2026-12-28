@@ -150,6 +150,8 @@ const primaryRole = proxyquire('../../ZelBack/src/services/appLifecycle/primaryR
   '../appMonitoring/syncthingFolderWrites': syncthingFolderWrites,
 });
 
+const appUninstallerMock = { removeAppLocally: sinon.stub().resolves() };
+
 const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingMonitor', {
   './peerFolderLiveness': peerFolderLivenessMock,
   '../dbHelper': dbHelperMock,
@@ -169,6 +171,7 @@ const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/sy
   '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
   './syncthingHealthMonitor': syncthingHealthMonitorMock,
   './syncthingEventsConsumer': syncthingEventsConsumerMock,
+  '../appLifecycle/appUninstaller': appUninstallerMock,
 });
 
 describe('syncthingMonitor tests', () => {
@@ -243,6 +246,8 @@ describe('syncthingMonitor tests', () => {
       syncthingFolder: { type: 'sendreceive' },
       cache: null,
     });
+    appUninstallerMock.removeAppLocally.reset();
+    appUninstallerMock.removeAppLocally.resolves();
 
     // the sync-flag and mount-marker reads a test means to control: reset() wipes
     // behaviour as well as history, so each default is restored here
@@ -1808,6 +1813,69 @@ describe('syncthingMonitor tests', () => {
       // passed over in the loop, so there is nothing of it for the write to hold back
       const passComplete = publish.getCalls().find((c) => c.args[0] === 'syncthing:passComplete');
       expect(passComplete.args[1].heldForBusy).to.deep.equal([]);
+    });
+
+    // The pass decides from what it read when it began. An operation that took the
+    // app after that, and has ended, left the reading false.
+    describe('an app an operation took and released after the pass began', () => {
+      const redeployedMeanwhile = (apps) => async () => {
+        operationRegistry.release('testapp', operationRegistry.acquire('testapp', 'redeploy', 'test'));
+        return { status: 'success', data: apps };
+      };
+
+      it('is passed over, and the folders of the others are written', async () => {
+        writesAFolder();
+        mockInstalledAppsFn.callsFake(redeployedMeanwhile([syncingApp, { name: 'otherapp', version: 3, containerData: 'g:/appdata' }]));
+
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+
+        const asked = syncthingFolderStateMachineMock.manageFolderSyncState.getCalls().map((call) => call.args[0].appId);
+        expect(asked, 'the folders the pass decided').to.deep.equal(['otherapp']);
+        const put = syncthingServiceMock.adjustConfigFolders.getCalls().find((c) => c.args[0] === 'put' && Array.isArray(c.args[1]));
+        expect(put.args[1].map((f) => f.id)).to.deep.equal(['otherapp']);
+      });
+
+      it('has its folder told to peers as it was last told, whatever the pass read of it', async () => {
+        writesAFolder();
+        mockInstalledAppsFn.callsFake(redeployedMeanwhile([syncingApp, { name: 'otherapp', version: 3, containerData: 'g:/appdata' }]));
+        syncthingServiceMock.getConfigFolders.resolves([{ id: 'testapp', type: 'sendreceive' }, { id: 'otherapp', type: 'sendreceive' }]);
+        const savedWritable = globalState.promotedFolderIds;
+        globalState.promotedFolderIds = new Set();
+        let told;
+        syncthingMonitorHelpersMock.buildDeviceConfiguration.callsFake(async () => {
+          told = [...globalState.promotedFolderIds];
+          return [];
+        });
+
+        try {
+          monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+          await clock.tickAsync(100);
+        } finally {
+          globalState.promotedFolderIds = savedWritable;
+        }
+
+        expect(told, 'the folders told as sending once the pass had read syncthing').to.deep.equal(['otherapp']);
+      });
+    });
+
+    it('removes an app whose folder cannot take its data once its work on the app has ended', async () => {
+      writesAFolder();
+      syncthingFolderStateMachineMock.manageFolderSyncState.resolves({
+        syncthingFolder: { type: 'receiveonly' }, cache: { restarted: true }, cannotSync: true,
+      });
+      // A removal waits for a pass in flight on its app, so one sent from inside the pass would never run.
+      let removed;
+      appUninstallerMock.removeAppLocally.callsFake(async (appName) => {
+        removed = await operationRegistry.submit(appName, 'remove', async () => 'removed');
+      });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      sinon.assert.calledOnceWithExactly(appUninstallerMock.removeAppLocally, 'testapp', null, true, false, true);
+      expect(removed, 'the removal ran').to.equal('removed');
+      sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'put', sinon.match.array);
     });
 
     it('writes the folder normally when its app is not busy', async () => {

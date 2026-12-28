@@ -91,7 +91,6 @@ const actualFromInspect = async (appId) => {
     return { reachable: false, exists: false, running: false };
   }
 };
-const appUninstallerMock = { removeAppLocally: sinon.stub().resolves() };
 const appQueryServiceMock = { holdsComponent: sinon.stub() };
 // the pre-promotion peer probe (/apps/promotedfolders)
 const axiosMock = { get: sinon.stub(), post: sinon.stub() };
@@ -235,7 +234,6 @@ const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncth
   'node:fs': fsMock,
   // stub new collaborators so the unit test doesn't load the real module graph
   './appReconciler': appReconcilerMock,
-  '../appLifecycle/appUninstaller': appUninstallerMock,
   './peerFolderLiveness': peerFolderLivenessMock,
   '../appQuery/appQueryService': appQueryServiceMock,
   '../appLifecycle/primaryRole': primaryRoleMock,
@@ -317,7 +315,6 @@ describe('syncthingFolderStateMachine tests', () => {
     fsMock.promises.readdir.reset();
     appTamperingDetectionServiceMock.recordEvent.reset();
     appTamperingDetectionServiceMock.recordEvent.resolves();
-    appUninstallerMock.removeAppLocally.reset();
     axiosMock.get.reset();
     axiosMock.post.reset();
     axiosMock.post.callsFake((url, body, config) => axiosMock.get(url, config));
@@ -330,7 +327,6 @@ describe('syncthingFolderStateMachine tests', () => {
     // default: this node is evidently well connected, so an unreachable peer reads
     // as a dead peer rather than as this node's own isolation
     fluxCommunicationMock.peerResponsiveness.returns({ responding: 8, total: 8 });
-    appUninstallerMock.removeAppLocally.resolves();
     appReconcilerMock.setControllerDesired.reset();
     appReconcilerMock.enqueue.reset();
 
@@ -2791,7 +2787,7 @@ describe('syncthingFolderStateMachine tests', () => {
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
       expect(result.syncthingFolder.type).to.equal('sendreceive');
       expect(result.cache.restarted).to.be.true;
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
     });
 
     it('should wait for sync completion when not leader', async () => {
@@ -4241,7 +4237,7 @@ describe('syncthingFolderStateMachine tests', () => {
       // cannot verify the data is synced -> must not flip to sendreceive or start, and
       // must not remove yet (well under the removal threshold on the first unreadable cycle)
       sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, sinon.match.any, 'running');
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.syncthingFolder.type).to.equal('receiveonly');
       expect(result.cache.restarted).to.not.equal(true);
     });
@@ -4287,7 +4283,7 @@ describe('syncthingFolderStateMachine tests', () => {
       sinon.assert.calledOnce(syncthingServiceMock.systemResume);
       expect(syncthingServiceMock.systemResume.firstCall.args[0]).to.equal('DEVICE123');
       sinon.assert.notCalled(syncthingServiceMock.systemRestart);
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.cache.nudgeCount).to.equal(1);
       expect(result.syncthingFolder.type).to.equal('receiveonly');
     });
@@ -4305,7 +4301,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
       sinon.assert.notCalled(syncthingServiceMock.systemPause);
       sinon.assert.notCalled(syncthingServiceMock.systemRestart);
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.cache.nudgeCount).to.equal(0);
       expect(result.cache.evidenceSince).to.equal(null);
       expect(result.cache.lastProgressBytes).to.equal(500);
@@ -4322,17 +4318,17 @@ describe('syncthingFolderStateMachine tests', () => {
 
       sinon.assert.notCalled(syncthingServiceMock.systemPause);
       sinon.assert.notCalled(syncthingServiceMock.systemRestart);
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.syncthingFolder.type).to.equal('receiveonly');
     });
 
     it('should wait out the no-progress window before nudging', async () => {
       setupIdleNoProgress({ lastProgressBytes: 500, lastProgressAt: Date.now() - 1 * MIN });
 
-      await stateMachine.manageFolderSyncState(mockParams);
+      const outcome = await stateMachine.manageFolderSyncState(mockParams);
 
       sinon.assert.notCalled(syncthingServiceMock.systemPause);
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(outcome.cannotSync, 'the app is to be removed').to.equal(undefined);
     });
 
     it('should not nudge again before the nudge backoff elapses', async () => {
@@ -4347,11 +4343,11 @@ describe('syncthingFolderStateMachine tests', () => {
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
       sinon.assert.notCalled(syncthingServiceMock.systemPause);
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.cache.nudgeCount).to.equal(1);
     });
 
-    it('should remove only with sustained evidence: nudges exhausted over the window, zero progress, connected synced peer', async () => {
+    it('should say the app is to be removed only with sustained evidence: nudges exhausted over the window, zero progress, connected synced peer', async () => {
       setupIdleNoProgress({
         lastProgressBytes: 500,
         lastProgressAt: Date.now() - 30 * MIN,
@@ -4362,35 +4358,9 @@ describe('syncthingFolderStateMachine tests', () => {
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
-      sinon.assert.calledOnceWithExactly(appUninstallerMock.removeAppLocally, 'test-app', null, true, false, true);
+      expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
       sinon.assert.notCalled(syncthingServiceMock.systemRestart);
       expect(result.cache.restarted).to.be.true;
-    });
-
-    it('should remove by the BARE app name when the folder belongs to a component - a component-scoped removal leaves the installed-DB row behind (zombie app)', async () => {
-      const componentId = 'component1_testapp';
-      mockParams.appId = componentId;
-      mockParams.installedAppName = 'testapp';
-      mockParams.syncthingFolder = { id: componentId, type: 'receiveonly' };
-      mockParams.receiveOnlySyncthingAppsCache.set(componentId, {
-        restarted: false,
-        lastProgressBytes: 500,
-        lastProgressAt: Date.now() - 30 * MIN,
-        nudgeCount: 3,
-        lastNudgeAt: Date.now() - 16 * MIN,
-        evidenceSince: Date.now() - 25 * MIN,
-      });
-      mockParams.appLocation.resolves([
-        { ip: '10.0.0.0:16127', runningSince: null, broadcastedAt: 900 },
-        { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
-      ]);
-      syncthingServiceMock.getDbStatus.resolves({ globalBytes: 1000, inSyncBytes: 500, state: 'idle' });
-      syncthingServiceMock.getConfig = sinon.stub().resolves({ folders: [{ id: componentId, type: 'receiveonly', devices: [{ deviceID: 'DEVICE123' }] }] });
-      syncthingServiceMock.getDbCompletion = sinon.stub().resolves({ completion: 100, globalBytes: 1000, remoteState: 'valid' });
-
-      await stateMachine.manageFolderSyncState(mockParams);
-
-      sinon.assert.calledOnceWithExactly(appUninstallerMock.removeAppLocally, 'testapp', null, true, false, true);
     });
 
     it('should keep nudging instead of removing while the evidence window has not elapsed', async () => {
@@ -4404,7 +4374,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       sinon.assert.calledOnce(syncthingServiceMock.systemPause);
       expect(result.cache.nudgeCount).to.equal(4);
     });
@@ -4426,7 +4396,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       sinon.assert.notCalled(syncthingServiceMock.systemPause);
       expect(result.cache.restarted).to.be.false;
       expect(result.syncthingFolder.type).to.equal('receiveonly');
@@ -4443,7 +4413,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       sinon.assert.notCalled(syncthingServiceMock.systemPause);
       expect(result.cache.restarted).to.be.false;
       expect(result.syncthingFolder.type).to.equal('receiveonly');
@@ -4462,7 +4432,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.cache.restarted).to.be.false;
     });
 
@@ -4482,7 +4452,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
-      sinon.assert.notCalled(appUninstallerMock.removeAppLocally);
+      expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
       expect(result.cache.restarted).to.be.false;
       expect(result.syncthingFolder.type).to.equal('receiveonly');
     });

@@ -140,6 +140,104 @@ describe('operationRegistry tests', () => {
     });
   });
 
+  describe('a pass on an app, by something that is not an operation', () => {
+    let replaced;
+    beforeEach(() => { replaced = operationRegistry.setBeforeRun(null); });
+    afterEach(() => { operationRegistry.setBeforeRun(replaced); });
+
+    it('acts on a free app, and gives back what it did', async () => {
+      const since = operationRegistry.mark();
+      expect(await operationRegistry.pass('app1', since, async () => 'acted')).to.deep.equal({ acted: true, result: 'acted' });
+    });
+
+    it('does not act on an app an operation holds', async () => {
+      const since = operationRegistry.mark();
+      operationRegistry.acquire('app1', 'backup', 'test');
+      let acted = false;
+
+      expect(await operationRegistry.pass('app1', since, async () => { acted = true; })).to.deep.equal({ acted: false });
+      expect(acted).to.equal(false);
+    });
+
+    it('does not act on an app an operation has taken and released since the mark', async () => {
+      const since = operationRegistry.mark();
+      operationRegistry.release('app1', operationRegistry.acquire('app1', 'redeploy', 'test'));
+
+      expect(operationRegistry.freeSince('app1', since)).to.equal(false);
+      expect((await operationRegistry.pass('app1', since, async () => 'acted')).acted).to.equal(false);
+    });
+
+    it('acts on an app taken and released before the mark, and on another app whatever was taken since', async () => {
+      operationRegistry.release('app1', operationRegistry.acquire('app1', 'redeploy', 'test'));
+      const since = operationRegistry.mark();
+      operationRegistry.release('app2', operationRegistry.acquire('app2', 'redeploy', 'test'));
+
+      expect((await operationRegistry.pass('app1', since, async () => 'acted')).acted).to.equal(true);
+    });
+
+    it('still acts on an app a heal has taken since the mark: the heal is the pass\'s own', async () => {
+      const since = operationRegistry.mark();
+      operationRegistry.release('app1', operationRegistry.acquire('app1', 'heal', 'test'));
+
+      expect(operationRegistry.freeSince('app1', since)).to.equal(true);
+    });
+
+    ['install', 'redeploy', 'remove'].forEach((type) => {
+      it(`makes a ${type} that takes the app wait until it has ended, holding the app meanwhile`, async () => {
+        let endPass;
+        const order = [];
+        const passing = operationRegistry.pass('app1', operationRegistry.mark(), async () => {
+          await new Promise((resolve) => { endPass = resolve; });
+          order.push('pass ended');
+        });
+        await new Promise(setImmediate);
+
+        const running = operationRegistry.submit('app1', type, async () => { order.push(`${type} ran`); });
+        await new Promise(setImmediate);
+        expect(order, 'the operation ran while the pass was acting').to.deep.equal([]);
+        expect(operationRegistry.get('app1')?.type, 'the app is held while the operation waits').to.equal(type);
+        expect((await operationRegistry.pass('app1', operationRegistry.mark(), async () => 'acted')).acted, 'a pass began on a held app').to.equal(false);
+
+        endPass();
+        await Promise.all([passing, running]);
+        expect(order).to.deep.equal(['pass ended', `${type} ran`]);
+      });
+    });
+
+    ['backup', 'rebuild'].forEach((type) => {
+      it(`does not make a ${type} wait: it takes the app and runs`, async () => {
+        let endPass;
+        const passing = operationRegistry.pass('app1', operationRegistry.mark(), () => new Promise((resolve) => { endPass = resolve; }));
+        await new Promise(setImmediate);
+
+        expect(await operationRegistry.submit('app1', type, async () => 'ran')).to.equal('ran');
+        endPass();
+        await passing;
+      });
+    });
+
+    it('lets the operation run when the pass throws, and gives the caller what it threw', async () => {
+      let failPass;
+      const passing = operationRegistry.pass('app1', operationRegistry.mark(), () => new Promise((resolve, reject) => { failPass = reject; }));
+      await new Promise(setImmediate);
+      const running = operationRegistry.submit('app1', 'redeploy', async () => 'ran');
+
+      failPass(new Error('pass failed'));
+      expect((await passing.catch((error) => error)).message).to.equal('pass failed');
+      expect(await running).to.equal('ran');
+    });
+
+    it('makes an operation on one app wait for no pass on another', async () => {
+      let endPass;
+      const passing = operationRegistry.pass('app1', operationRegistry.mark(), () => new Promise((resolve) => { endPass = resolve; }));
+      await new Promise(setImmediate);
+
+      expect(await operationRegistry.submit('app2', 'redeploy', async () => 'ran')).to.equal('ran');
+      endPass();
+      await passing;
+    });
+  });
+
   describe('submit', () => {
     const { submit, OperationRefusedError, OperationPreemptedError } = operationRegistry;
 

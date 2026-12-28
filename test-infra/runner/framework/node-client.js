@@ -440,6 +440,7 @@ export function nodeClient(nodeNum) {
         'app:operationPreempted',
         'app:operationEnded',
         'app:operationWaiting',
+        'app:operationStarted',
         'network:appmessage',
         'network:appmessageRefused',
         // whether a node took an unpaid app message, and why not

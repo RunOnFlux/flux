@@ -424,7 +424,9 @@ async function rebuildHolding(identifier, rebuild) {
 // it holds the app it waits for the passes already acting on them: a restart
 // still under way starts the container it is taking down. A pass that starts
 // after the app is held defers to the operation (heldByConstruction). A rebuild
-// is a pass's own, and acts on that pass's component only.
+// is a pass's own. It stops the containers that share its component's volume
+// before a new one is made, and waits for no pass on them: a volume is rebuilt
+// only once it is missing, and no pass starts a component over a missing volume.
 const WAITS_FOR_PASSES = new Set(['install', 'remove', 'redeploy']);
 
 /**

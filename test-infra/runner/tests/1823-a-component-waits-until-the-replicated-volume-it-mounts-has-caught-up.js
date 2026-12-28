@@ -10,11 +10,14 @@
  *   - `r:`: the second holder is given the app while the first has its data, and
  *     its data is then replaced by a forced redeploy. Each time its syncthing
  *     monitor is held first, so the volume is there and has not caught up.
+ *     A forced redeploy that comes while the monitor is already acting on the app
+ *     waits for it: nothing the monitor then does lands on the new volume.
  *   - `g:`: the standby's data is replaced, and the primary's node goes down once
  *     the standby has the index and before its local changes are judged. The
  *     standby takes over, and the first node comes back: the files both containers' file
  *     mounts are must be the ones the first primary had, on both.
- *     Then the new primary's data is replaced in turn.
+ *     Then the new primary's data is replaced in turn, and once more with the
+ *     election held as it is about to decide the app: the redeploy waits for it.
  *
  * Real syncthing, because every claim is about what crossed between two nodes.
  */
@@ -43,6 +46,8 @@ const HOLDERS = [FIRST, SECOND];
 const OWN_FILE = 'own.ini';
 const SYNC_MS = 300000;
 const BEFORE_CHANGES_ARE_JUDGED = 'syncthing:beforeLocalChangeCheck';
+const MONITOR_ON_THE_FOLDER = 'syncthing:beforeFolderStep';
+const ELECTION_BEFORE_DECISION = 'masterSlave:beforeDecision';
 // Every place a file mount's file is, and the directory and folder web mounts.
 const PLACES = [`file-mounts/${FILE}`, FILE, `file-mounts/${OWN_FILE}`, OWN_FILE, 'conf/kept', 'appdata/kept'];
 
@@ -169,6 +174,41 @@ describe('a component waits until the replicated volume it mounts has caught up'
     expect(await both.heldBy(FIRST), 'what the first holder has').to.deep.equal(both.all('first'));
   });
 
+  // Holds a pass of the second node at `checkpoint`, already acting on the app, and
+  // sends a forced redeploy of `data`: the redeploy must wait for the pass, with the
+  // old container still there, and run once the pass has ended.
+  async function redeployWaitsForThePass(app, checkpoint, key) {
+    const node = client(SECOND);
+    const data = await app.on[SECOND].id('data');
+    const from = node.getLastEventId();
+    await node.holdCheckpoint(checkpoint, key);
+    await node.waitForEvent('checkpoint:held', (d) => d.name === checkpoint, SYNC_MS, { afterId: from });
+    const redeploy = { ended: false };
+    redeploy.running = app.redeployData(SECOND).finally(() => { redeploy.ended = true; });
+    redeploy.running.catch(() => {});
+    const sinceSent = (event, more = () => true) => node.getEventBuffer().some((e) => e.id > from && e.event === event
+      && e.data?.appName === app.name && e.data.operation === 'redeploy' && more(e.data));
+    const waited = () => sinceSent('app:operationWaiting', (d) => d.for === 'pass');
+    const started = () => sinceSent('app:operationStarted');
+    await waitFor(() => waited() || started() || redeploy.ended, {
+      timeout: SYNC_MS, interval: 500, label: `${app.name}: the redeploy waits for the pass, or has begun`,
+    });
+    expect({ waited: waited(), started: started() }, 'the redeploy, with a pass acting on its app').to.deep.equal({ waited: true, started: false });
+    expect(await app.on[SECOND].id('data'), 'the container the waiting redeploy replaces').to.equal(data);
+    await node.releaseCheckpoint(checkpoint, key);
+    await redeploy.running;
+    expect(started(), 'canary: the redeploy began once the pass had ended').to.equal(true);
+    expect(await app.on[SECOND].id('data'), 'canary: data was made again').to.not.equal(data);
+  }
+
+  it('a forced redeploy waits for the monitor already acting on the app, and web starts on the file the first holder has', async function () {
+    this.timeout(3 * SYNC_MS + 600000);
+    await redeployWaitsForThePass(both, MONITOR_ON_THE_FOLDER, both.folderId);
+    await both.on[SECOND].run(['data', 'web', 'side'], 'every component runs on the second holder', 600000);
+    expect(await both.webReads(SECOND), 'what web reads of the file it was started on').to.equal('first');
+    expect(await both.heldBy(FIRST), 'what the first holder has').to.deep.equal(both.all('first'));
+  });
+
   it('a standby redeployed as its primary goes down takes over with the files the primary had', async function () {
     this.timeout(5 * SYNC_MS + 900000);
     const spec = await elected.build();
@@ -216,6 +256,18 @@ describe('a component waits until the replicated volume it mounts has caught up'
     await elected.on[SECOND].run(['data', 'web'], 'the primary runs again', 900000);
 
     expect(await elected.on[SECOND].id('data'), 'canary: data was made again').to.not.equal(data);
+    expect({
+      own: await elected.on[SECOND].inApp('data', `cat /etc/${OWN_FILE}`), shared: await elected.webReads(SECOND),
+    }, 'the files the containers were started on').to.deep.equal({ own: 'first', shared: 'first' });
+    expect(await elected.heldBy(SECOND), 'what the primary holds').to.deep.equal(elected.all('first'));
+    expect(await elected.heldBy(FIRST), 'what the standby holds').to.deep.equal(elected.all('first'));
+  });
+
+  it('a forced redeploy waits for the election already deciding the app, and the primary runs again on the data its standby kept', async function () {
+    this.timeout(3 * SYNC_MS + 900000);
+    await redeployWaitsForThePass(elected, ELECTION_BEFORE_DECISION, `data_${elected.name}`);
+    await elected.on[SECOND].run(['data', 'web'], 'the primary runs again', 900000);
+
     expect({
       own: await elected.on[SECOND].inApp('data', `cat /etc/${OWN_FILE}`), shared: await elected.webReads(SECOND),
     }, 'the files the containers were started on').to.deep.equal({ own: 'first', shared: 'first' });

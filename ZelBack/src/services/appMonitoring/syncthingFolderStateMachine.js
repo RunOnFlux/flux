@@ -4,7 +4,6 @@ const path = require('node:path');
 const log = require('../../lib/log');
 const dockerService = require('../dockerService');
 const appReconciler = require('./appReconciler');
-const appUninstaller = require('../appLifecycle/appUninstaller');
 const syncthingService = require('../syncthingService');
 const appQueryService = require('../appQuery/appQueryService');
 const serviceHelper = require('../serviceHelper');
@@ -2072,18 +2071,10 @@ async function handleReceiveOnlyTransition(params) {
     }
 
     if (nudgeCount >= STALL_REMOVE_MIN_NUDGES && now - cache.evidenceSince >= STALL_REMOVE_MIN_WINDOW_MS) {
-      log.error(`handleReceiveOnlyTransition - ${appId}: ${nudgeCount} nudges over ${Math.round((now - cache.evidenceSince) / 60000)}m with zero progress and a connected synced peer; this node cannot ingest the data - removing locally (data preserved on peers)`);
-      // the whole app, by its bare main name: a component identifier here routes
-      // removeAppLocally into a component-scoped removal that leaves the app's
-      // installed-DB row behind (still broadcast as running, never re-evaluated)
-      const mainAppName = appId.split('_')[1] || appId;
-      try {
-        await appUninstaller.removeAppLocally(mainAppName, null, true, false, true);
-      } catch (error) {
-        log.error(`handleReceiveOnlyTransition - Failed to remove ${mainAppName}: ${error.message}`);
-      }
+      log.error(`handleReceiveOnlyTransition - ${appId}: ${nudgeCount} nudges over ${Math.round((now - cache.evidenceSince) / 60000)}m with zero progress and a connected synced peer; this node cannot ingest the data - its app is to be removed locally (data preserved on peers)`);
+      // The pass removes the whole app once its work on it has ended.
       cache.restarted = true;
-      return { syncthingFolder, cache };
+      return { syncthingFolder, cache, cannotSync: true };
     }
 
     log.warn(`handleReceiveOnlyTransition - ${appId} idle with no sync progress for ${Math.round((now - cache.lastProgressAt) / 60000)}m and a connected synced peer; nudging the folder devices (pause/resume #${nudgeCount + 1})`);

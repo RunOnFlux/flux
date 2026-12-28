@@ -218,6 +218,9 @@ const Checkpoint = Object.freeze({
   // The syncthing monitor has read the folder list its pass opens with, and has
   // not yet published which folders this node holds writable.
   SYNCTHING_AFTER_FOLDER_READ: 'syncthing:afterFolderRead',
+  // The syncthing monitor's pass on an app has begun on one of its syncing
+  // components and has decided nothing of it yet. Keyed by the folder id.
+  SYNCTHING_BEFORE_FOLDER_STEP: 'syncthing:beforeFolderStep',
   // The syncthing monitor has computed a folder's config from the folder list
   // its pass opened with, and has not written it. Keyed by folder id.
   SYNCTHING_BEFORE_FOLDER_WRITE: 'syncthing:beforeFolderWrite',
