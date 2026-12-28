@@ -18,6 +18,9 @@
  *     mounts are must be the ones the first primary had, on both.
  *     Then the new primary's data is replaced in turn, and once more with the
  *     election held as it is about to decide the app: the redeploy waits for it.
+ *     Last, a monitor pass begins while a redeploy holds the app, waiting for the
+ *     election, and comes to the app once the redeploy has ended: it leaves the
+ *     app to the next pass.
  *
  * Real syncthing, because every claim is about what crossed between two nodes.
  */
@@ -87,7 +90,7 @@ describe('a component waits until the replicated volume it mounts has caught up'
       expect(body, body.slice(-500)).to.match(/successfully installed/);
     }
     return {
-      name, on, folderId, typed, heldBy, all, holds, webReads, fileMountsMade, build, fill, redeployData,
+      name, on, folderId, type, typed, heldBy, all, holds, webReads, fileMountsMade, build, fill, redeployData,
     };
   };
   const both = describeApp(`e2ewaitr${stamp}`, 'r:');
@@ -268,6 +271,49 @@ describe('a component waits until the replicated volume it mounts has caught up'
     await redeployWaitsForThePass(elected, ELECTION_BEFORE_DECISION, `data_${elected.name}`);
     await elected.on[SECOND].run(['data', 'web'], 'the primary runs again', 900000);
 
+    expect({
+      own: await elected.on[SECOND].inApp('data', `cat /etc/${OWN_FILE}`), shared: await elected.webReads(SECOND),
+    }, 'the files the containers were started on').to.deep.equal({ own: 'first', shared: 'first' });
+    expect(await elected.heldBy(SECOND), 'what the primary holds').to.deep.equal(elected.all('first'));
+    expect(await elected.heldBy(FIRST), 'what the standby holds').to.deep.equal(elected.all('first'));
+  });
+
+  it('a monitor pass that began while a forced redeploy held the app leaves it once the redeploy has ended, and the primary runs again on the data its standby kept', async function () {
+    this.timeout(4 * SYNC_MS + 900000);
+    const node = client(SECOND);
+    const electionKey = `data_${elected.name}`;
+    const leftByThePass = () => node.getDecisionCount('syncthing:folderPass', elected.folderId, 'leftToOperation');
+    const since = (from, event, more = () => true) => node.getEventBuffer().some((e) => e.id > from && e.event === event
+      && e.data?.appName === elected.name && e.data.operation === 'redeploy' && more(e.data));
+    await elected.typed(SECOND, 'sendreceive', 'fixture: the primary sends');
+
+    // The redeploy takes the app and waits for the election's pass on it: nothing is torn down.
+    const from = node.getLastEventId();
+    await node.holdCheckpoint(ELECTION_BEFORE_DECISION, electionKey);
+    await node.waitForEvent('checkpoint:held', (d) => d.name === ELECTION_BEFORE_DECISION, SYNC_MS, { afterId: from });
+    const redeploy = { running: elected.redeployData(SECOND) };
+    redeploy.running.catch(() => {});
+    await waitFor(() => since(from, 'app:operationWaiting', (d) => d.for === 'pass'), {
+      timeout: SYNC_MS, interval: 500, label: 'the redeploy holds the app and waits for the election',
+    });
+
+    // A monitor pass that ends now may have begun before the redeploy took the app:
+    // the one held next began under it, and has read the folder as sending.
+    const taken = node.getLastEventId();
+    await node.waitForEvent('syncthing:passComplete', () => true, SYNC_MS, { afterId: taken });
+    await monitorHeld();
+    expect(since(from, 'app:operationStarted'), 'fixture: the redeploy began before the monitor pass was held').to.equal(false);
+    expect(await elected.type(SECOND), 'fixture: the folder the held pass read').to.equal('sendreceive');
+
+    await node.releaseCheckpoint(ELECTION_BEFORE_DECISION, electionKey);
+    await redeploy.running;
+    const left = await leftByThePass();
+    const released = node.getLastEventId();
+    await node.releaseCheckpoint(MONITOR_BEFORE_FOLDERS);
+    await node.waitForEvent('syncthing:passComplete', () => true, SYNC_MS, { afterId: released });
+    expect(await leftByThePass(), 'the passes that left the app since the redeploy ended').to.equal(left + 1);
+
+    await elected.on[SECOND].run(['data', 'web'], 'the primary runs again', 900000);
     expect({
       own: await elected.on[SECOND].inApp('data', `cat /etc/${OWN_FILE}`), shared: await elected.webReads(SECOND),
     }, 'the files the containers were started on').to.deep.equal({ own: 'first', shared: 'first' });

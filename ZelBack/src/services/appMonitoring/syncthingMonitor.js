@@ -1005,6 +1005,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
       const { acted, result: cannotSync } = await operationRegistry.pass(installedApp.name, readAt, () => processApp(installedApp, sharedParams));
       if (!acted) {
         log.info(`syncthingAppsCore - an operation holds ${installedApp.name}, or has since this pass began; its folders are left this pass`);
+        appComponents(installedApp).forEach(({ appId }) => fluxEventBus.count('syncthing:folderPass', appId, 'leftToOperation'));
       } else if (cannotSync) {
         // Removed once the pass on the app has ended: a removal waits for it.
         try {
