@@ -46,6 +46,7 @@ const { compareInstanceSeniority } = require('../utils/instanceOrdering');
 const { checkAndDecryptAppSpecs, withoutEnterpriseSecrets } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const volumeService = require('../utils/volumeService');
+const volumeTurn = require('../utils/volumeTurn');
 const { requirePlainDirectories, requireRegularFile } = require('../utils/plainPaths');
 const volumeTopLevel = require('../appSystem/volumeTopLevel');
 const fileMounts = require('../appSystem/fileMounts');
@@ -777,10 +778,12 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     // An owed volume holds no data: an image under its name - one moved into
     // place and not yet recorded - is FluxOS's own, and is made again.
     if (await appsRuntimeState.isVolumeOwed(appId)) {
-      const leftover = await volumeService.getVolumeFilePath(appId);
-      if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
-        await execAsRoot('rm', ['-f', leftover.path]);
-      }
+      await volumeTurn.hold(appId, 'volume_reshaping', async () => {
+        const leftover = await volumeService.getVolumeFilePath(appId);
+        if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
+          await execAsRoot('rm', ['-f', leftover.path]);
+        }
+      });
     }
     await appsRuntimeState.setVolumeOwed(appId);
     await volumeService.removeUnfinishedVolume(appId);
@@ -824,59 +827,62 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     }
 
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_COMMIT, appName);
-    await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
-    unfinishedFile = null;
-    await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
-    // a hold on its data describes the volume this one replaces
-    await appsRuntimeState.releaseDataHold(appId);
+    // From the moment the volume has its own name something else could mount it.
+    await volumeTurn.hold(appId, 'volume_reshaping', async () => {
+      await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
+      unfinishedFile = null;
+      await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
+      // a hold on its data describes the volume this one replaces
+      await appsRuntimeState.releaseDataHold(appId);
 
-    const makeDirectory = {
-      status: 'Making directory...',
-    };
-    log.info(makeDirectory);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectory));
-      if (res.flush) res.flush();
-    }
-    const appDir = path.join(appsFolder, appId);
-    await execAsRoot('mkdir', ['-p', appDir]);
+      const makeDirectory = {
+        status: 'Making directory...',
+      };
+      log.info(makeDirectory);
+      if (res) {
+        res.write(serviceHelper.ensureString(makeDirectory));
+        if (res.flush) res.flush();
+      }
+      const appDir = path.join(appsFolder, appId);
+      await execAsRoot('mkdir', ['-p', appDir]);
 
-    // The empty bare mountpoint is locked immutable before mounting so writes
-    // through it while the volume is unmounted (a syncthing pull, the
-    // container bind, a stray marker creation) fail with EPERM instead of
-    // silently landing on the host filesystem. The mounted volume shadows the
-    // flag. Both fleet filesystems (ext4, XFS) support it, so a failure is an
-    // anomaly - but the flag is defense-in-depth on top of the mount itself,
-    // so it must never fail the install.
-    const chattr = await serviceHelper.runCommand('chattr', { runAsRoot: true, params: ['+i', appDir], logError: false });
-    if (chattr.error) {
-      log.error(`createAppVolume - could not set ${appDir} immutable (unexpected on ext4/XFS): ${chattr.error.message}`);
-    }
+      // The empty bare mountpoint is locked immutable before mounting so writes
+      // through it while the volume is unmounted (a syncthing pull, the
+      // container bind, a stray marker creation) fail with EPERM instead of
+      // silently landing on the host filesystem. The mounted volume shadows the
+      // flag. Both fleet filesystems (ext4, XFS) support it, so a failure is an
+      // anomaly - but the flag is defense-in-depth on top of the mount itself,
+      // so it must never fail the install.
+      const chattr = await serviceHelper.runCommand('chattr', { runAsRoot: true, params: ['+i', appDir], logError: false });
+      if (chattr.error) {
+        log.error(`createAppVolume - could not set ${appDir} immutable (unexpected on ext4/XFS): ${chattr.error.message}`);
+      }
 
-    const makeDirectory2 = {
-      status: 'Directory made',
-    };
-    log.info(makeDirectory2);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectory2));
-      if (res.flush) res.flush();
-    }
+      const makeDirectory2 = {
+        status: 'Directory made',
+      };
+      log.info(makeDirectory2);
+      if (res) {
+        res.write(serviceHelper.ensureString(makeDirectory2));
+        if (res.flush) res.flush();
+      }
 
-    const mountingStatus = {
-      status: 'Mounting volume...',
-    };
-    log.info(mountingStatus);
-    if (res) {
-      res.write(serviceHelper.ensureString(mountingStatus));
-      if (res.flush) res.flush();
-    }
-    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_MOUNT, appName);
-    const mounted = await serviceHelper.runCommand('mount', {
-      runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, appDir],
+      const mountingStatus = {
+        status: 'Mounting volume...',
+      };
+      log.info(mountingStatus);
+      if (res) {
+        res.write(serviceHelper.ensureString(mountingStatus));
+        if (res.flush) res.flush();
+      }
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_MOUNT, appName);
+      const mounted = await serviceHelper.runCommand('mount', {
+        runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, appDir],
+      });
+      if (mounted.error) throw mounted.error;
+      await volumeService.useDirectIo(appDir);
+      await volumeService.settleMountedVolume(appDir);
     });
-    if (mounted.error) throw mounted.error;
-    await volumeService.useDirectIo(appDir);
-    await volumeService.settleMountedVolume(appDir);
     const mountingStatus2 = {
       status: 'Volume mounted',
     };

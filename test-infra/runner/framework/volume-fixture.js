@@ -319,9 +319,9 @@ export async function seedManyFiles(container, folderId, count) {
   if (made !== count) throw new Error(`seedManyFiles: ${dir} holds ${made} files, not ${count}`);
 }
 
-// A pattern for the repair's command line that does not match a command line it stands in: FluxOS
-// repairs no image that a running e2fsck names, and would take the search for one.
-const repairOf = (folderId) => `[e]2fsck -f -y ${folderImage(folderId)}`;
+// A pattern for the command line of the full repair of a file or device, which does not match a command
+// line it stands in: FluxOS repairs no image that a running e2fsck names, and would take the search for one.
+const repairOn = (target) => `[e]2fsck -f -y ${target}`;
 
 /**
  * Freezes the full repair of a component's volume as soon as it runs, and leaves it frozen: like
@@ -329,26 +329,44 @@ const repairOf = (folderId) => `[e]2fsck -f -y ${folderImage(folderId)}`;
  * Started before the repair is; resolves once one is frozen. The repair has to last long enough to
  * be caught: FilesystemDamage.TALKATIVE.
  * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @returns {Promise<string>} What the repair runs on: a loop device of the image, or the image itself.
  */
 export async function freezeRepair(container, folderId) {
-  await run(
+  const image = sq(folderImage(folderId));
+  const target = await run(
     container,
-    `end=$(( $(date +%s) + 240 )); while [ $(date +%s) -lt $end ]; do pkill -STOP -x -f ${sq(repairOf(folderId))} && exit 0; sleep 0.05; done; exit 1`,
+    `end=$(( $(date +%s) + 240 )); while [ $(date +%s) -lt $end ]; do for t in ${image} $(losetup -j ${image} | cut -d: -f1); do `
+    + `pkill -STOP -x -f "${repairOn('$t')}" && echo "$t" && exit 0; done; sleep 0.05; done; exit 1`,
     `freeze the repair of ${folderId}`,
   );
+  return target.trim();
 }
 
 /**
- * @param {string} folderId The component's identifier, flux<component>_<app>.
- * @returns {Promise<boolean>} Whether a full repair of the component's volume is there, frozen or not.
+ * @param {string} target As freezeRepair gave it.
+ * @returns {Promise<boolean>} Whether the repair is there, frozen or not.
  */
-export async function repairIsThere(container, folderId) {
-  return (await execInContainer(container, `pgrep -x -f ${sq(repairOf(folderId))}`)).exitCode === 0;
+export async function repairIsThere(container, target) {
+  return (await execInContainer(container, `pgrep -x -f ${sq(repairOn(target))}`)).exitCode === 0;
 }
 
 /** Ends a repair freezeRepair froze. */
-export async function endFrozenRepair(container, folderId) {
-  await execInContainer(container, `pkill -KILL -x -f ${sq(repairOf(folderId))}`);
+export async function endFrozenRepair(container, target) {
+  await execInContainer(container, `pkill -KILL -x -f ${sq(repairOn(target))}`);
+}
+
+/**
+ * Tries to mount a component's volume beside whatever has it, from the first copy of its
+ * superblock, as its own is not written before a repair ends, and unmounts it again.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @returns {Promise<{mounted: boolean, output: string}>}
+ */
+export async function tryMountFromCopy(container, folderId) {
+  const tried = await execInContainer(
+    container,
+    `d=$(mktemp -d); mount -o loop,ro,noload,sb=131072 ${sq(folderImage(folderId))} "$d"; r=$?; [ $r -eq 0 ] && umount "$d"; rmdir "$d"; exit $r`,
+  );
+  return { mounted: tried.exitCode === 0, output: tried.output };
 }
 
 /**

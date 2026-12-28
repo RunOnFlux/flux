@@ -117,7 +117,7 @@ const VOLUME_FAULT_EVENTS = {
   // the component a volume it has not finished making: no fault.
   volume_removed_by_fluxos: null,
   volume_owed: null,
-  // FluxOS is shrinking the volume, and mounts it again itself.
+  // FluxOS is making or resizing the volume, and mounts it itself.
   volume_reshaping: null,
   // FluxOS is checking the volume's filesystem.
   volume_checking: null,

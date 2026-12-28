@@ -9,7 +9,8 @@
  * it is made again after each wait of volumeRepairRetryMs, and the app is given up when the last
  * try does not finish either. When the check that loses nothing does not finish, the volume is
  * treated as a damaged one at once. An image that holds nothing to repair is given up at the first try.
- * A removal of the app does not wait for a repair that will not end.
+ * A removal of the app does not wait for a repair that will not end. While a repair has the volume
+ * nothing mounts it, a mount made outside FluxOS included.
  *
  * The damage is real, made on the image while the node's FluxOS is down, and so is the
  * repair. What each kind of damage needs is FilesystemDamage's: a repair that loses nothing,
@@ -38,7 +39,7 @@ import {
 } from '../framework/syncthing-real.js';
 import {
   appId, contentOf, damageFolderVolume, endFrozenRepair, FilesystemDamage, folderVolumeRoot, freezeRepair, repairIsThere,
-  seedFolderFile, seedManyFiles,
+  seedFolderFile, seedManyFiles, tryMountFromCopy,
 } from '../framework/volume-fixture.js';
 import {
   waitFor, waitForAppRemoved, waitForReconcileActuated, waitForUp,
@@ -167,24 +168,28 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
     });
   });
 
-  it('an app is removed at once while a repair of its volume will not end', async function () {
+  it('a repair that will not end keeps the volume to itself, and its app is removed at once', async function () {
     this.timeout(600000);
     const name = `e2efrozen${stamp}`;
     const { container } = client(C);
     await installSimpleAppOn(env, name, [C]);
     await seedManyFiles(container, appId(name), 30000);
     const freezing = { done: null };
+    let target;
     try {
       const mark = await damageAcrossRestart(C, [[appId(name), FilesystemDamage.TALKATIVE]], () => { freezing.done = freezeRepair(container, appId(name)); });
-      await freezing.done;
+      target = await freezing.done;
+      const beside = await tryMountFromCopy(container, appId(name));
+      expect(beside, 'a mount beside the repair').to.deep.include({ mounted: false });
+      expect(beside.output).to.match(/already mounted|busy/i);
       expect(repairsOf(C, appId(name), mark), 'fixture: the repair ended').to.deep.equal([]);
       const asked = client(C).getLastEventId();
       const answered = client(C).removeAppLocally(name, client(C).zelidauth);
       await waitForAppRemoved(client(C), name, 60000, { afterId: asked });
       await answered;
-      expect(await repairIsThere(container, appId(name)), 'fixture: the repair is still there').to.equal(true);
+      expect(await repairIsThere(container, target), 'fixture: the repair is still there').to.equal(true);
     } finally {
-      await endFrozenRepair(container, appId(name));
+      if (target) await endFrozenRepair(container, target);
     }
   });
 

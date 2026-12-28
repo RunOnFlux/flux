@@ -28,9 +28,23 @@ describe('volumeService tests', () => {
   let tamperStub;
   let logStub;
   let volumeService;
+  // The device a filesystem tool is given, and the images attached and devices detached for it.
+  // Answered here, so that no test's own behaviours have to know of them.
+  const LOOP = '/dev/loop9';
+  let toolLoops;
 
   beforeEach(() => {
     dockerServiceStub = { getAppIdentifier: sinon.stub() };
+    toolLoops = { attached: [], detached: [], refused: false };
+    const loopAnswer = ({ params }) => {
+      if (params[0] === '--nooverlap') {
+        toolLoops.attached.push(params.at(-1));
+        return toolLoops.refused ? { error: new Error('no free loop device'), stdout: '', stderr: '' } : { error: null, stdout: `${LOOP}\n`, stderr: '' };
+      }
+      if (params[0] !== '-d') return null;
+      toolLoops.detached.push(...params.slice(1));
+      return { error: null, stdout: '', stderr: '' };
+    };
     // runCommand defaults to success ({ error: null }); tests override as needed
     serviceHelperStub = {
       runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }),
@@ -101,7 +115,10 @@ describe('volumeService tests', () => {
 
     volumeService = proxyquire('../../ZelBack/src/services/utils/volumeService', {
       '../dockerService': dockerServiceStub,
-      '../serviceHelper': serviceHelperStub,
+      '../serviceHelper': {
+        runCommand: async (command, options) => (command === 'losetup' && loopAnswer(options)) || serviceHelperStub.runCommand(command, options),
+        runStreamingCommand: (...args) => serviceHelperStub.runStreamingCommand(...args),
+      },
       './mountParser': mountParserStub,
       // The real APP_VOLUME_MOUNT_OPTIONS, not a placeholder: the assertion
       // below is what stops nosuid/nodev being dropped, so a stubbed value
@@ -953,8 +970,8 @@ describe('volumeService tests', () => {
         expect(commands()).to.deep.equal([
           ['umount', MOUNT],
           ['losetup', '-j', IMAGE],
-          ['e2fsck', '-f', '-p', IMAGE],
-          ['resize2fs', IMAGE, '3G'],
+          ['e2fsck', '-f', '-p', LOOP],
+          ['resize2fs', LOOP, '3G'],
           ['truncate', '-s', '3G', IMAGE],
           ['mount', '-o', 'loop,nosuid,nodev', IMAGE, MOUNT],
         ]);
@@ -1043,6 +1060,49 @@ describe('volumeService tests', () => {
         sinon.assert.neverCalledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxweb_app', false);
       });
 
+      [['grown', 10], ['shrunk', 3]].forEach(([how, size]) => {
+        ['before', 'during'].forEach((came) => {
+          it(`is mounted by nothing else while it is ${how}, for a caller that came ${came} it`, async () => {
+            const until = async (ready) => {
+              for (let i = 0; i < 500 && !ready(); i += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+              expect(Boolean(ready()), 'the case got as far as it needs').to.equal(true);
+            };
+            let finish;
+            let release;
+            let mountsDuring = 0;
+            dockerServiceStub.getAppIdentifier.returns('fluxweb_app');
+            fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves('');
+            fsStub.promises.readdir.resolves([]);
+            if (came === 'before') fsStub.promises.readdir.onFirstCall().callsFake(() => new Promise((resolve) => { release = () => resolve([]); }));
+            const refused = { error: new Error('refused'), stdout: '', stderr: '' };
+            serviceHelperStub.runCommand.callsFake(async (command) => {
+              if (command === 'mountpoint') return refused;
+              if (command === 'mount' && finish) mountsDuring += 1;
+              if (command === 'pgrep') return { error: Object.assign(new Error('none'), { code: 1 }), stdout: '', stderr: '' };
+              if (command === 'resize2fs') {
+                await new Promise((resolve) => { finish = resolve; });
+                finish = null;
+              }
+              return { error: null, stdout: '', stderr: '' };
+            });
+            let caller;
+            if (came === 'before') {
+              caller = volumeService.ensureAppVolumeMounted('web_app');
+              await until(() => release);
+            }
+            const resize = volumeService.resizeVolume('fluxweb_app', size);
+            if (came === 'before') release();
+            await until(() => finish);
+            const during = await volumeService.ensureAppVolumeMounted('web_app');
+            await caller;
+            finish();
+            await resize;
+            expect(during).to.deep.equal({ mounted: false, reason: 'volume_reshaping' });
+            expect(mountsDuring).to.equal(0);
+          });
+        });
+      });
+
       it('is given all the time it takes', async () => {
         const streamed = sinon.spy(serviceHelperStub, 'runStreamingCommand');
         await volumeService.resizeVolume('fluxweb_app', 3);
@@ -1058,8 +1118,8 @@ describe('volumeService tests', () => {
           const removal = new AbortController();
           const reason = new Error('the app is being removed');
           serviceHelperStub.runCommand.callsFake(async (command, options) => {
-            if (['e2fsck', 'resize2fs'].includes(command)) expect(options.signal, `what stops ${command}`).to.equal(removal.signal);
             if (command === during) removal.abort(reason);
+            if (['e2fsck', 'resize2fs'].includes(command)) expect(options.signal.aborted, `whether ${command} is stopped`).to.equal(command === during);
             return { error: command === during ? reason : null, stdout: '', stderr: '' };
           });
 
@@ -1076,8 +1136,8 @@ describe('volumeService tests', () => {
           const reason = new Error('the app is being removed');
           fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves('');
           serviceHelperStub.runCommand.callsFake(async (command, options) => {
-            if (['e2fsck', 'resize2fs'].includes(command)) expect(options.signal, `what stops ${command}`).to.equal(removal.signal);
             if (command === during) removal.abort(reason);
+            if (['e2fsck', 'resize2fs'].includes(command)) expect(options.signal.aborted, `whether ${command} is stopped`).to.equal(command === during);
             return { error: command === during ? reason : null, stdout: '', stderr: '' };
           });
 
@@ -1225,6 +1285,19 @@ describe('volumeService tests', () => {
         mounted.add(COPY_MOUNT);
         topLevelStub.settleTopLevel.rejects(new Error('The top folder of fluxweb_app could not be fixed'));
         await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
+      });
+
+      it('lets nothing else mount the volume from its unmount until the copy is in place', async () => {
+        dockerServiceStub.getAppIdentifier.returns('fluxweb_app');
+        const meanwhile = [];
+        serviceHelperStub.runCommand.callsFake(async (command) => {
+          if (command === 'mv') meanwhile.push(await volumeService.ensureAppVolumeMounted('web_app'));
+          return { error: null, stdout: '', stderr: '' };
+        });
+
+        await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy).catch(() => {});
+
+        expect(meanwhile).to.deep.equal([{ mounted: false, reason: 'volume_reshaping' }]);
       });
 
       it('puts nothing in place over a filesystem something still holds, and mounts the volume again', async () => {
@@ -1793,7 +1866,7 @@ describe('volumeService tests', () => {
 
         expect(result).to.deep.include({ mounted: true });
         const [check] = callsFor('e2fsck');
-        expect(check.args[1].params).to.deep.equal(['-f', '-p', IMAGE]);
+        expect(check.args[1].params).to.deep.equal(['-f', '-p', LOOP]);
         expect(check.calledBefore(callsFor('mount')[0])).to.equal(true);
         sinon.assert.calledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxapp1', false);
       });
@@ -2233,7 +2306,7 @@ describe('volumeService tests', () => {
           mounts = [exits(32), exits(0)];
           checks = [exits(code)];
           expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
-          expect(ran('e2fsck'), 'only the repairs that lose nothing').to.deep.equal([['-f', '-p', IMAGE]]);
+          expect(ran('e2fsck'), 'only the repairs that lose nothing').to.deep.equal([['-f', '-p', LOOP]]);
         });
       });
 
@@ -2279,6 +2352,113 @@ describe('volumeService tests', () => {
         expect(ran('e2fsck')).to.have.length(0);
       });
 
+      const until = async (ready) => {
+        for (let i = 0; i < 500 && !ready(); i += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+        expect(Boolean(ready()), 'the case got as far as it needs').to.equal(true);
+      };
+      // The first caller stops just short of its mount until it is let go.
+      const holdFirstCaller = () => {
+        const held = {};
+        fsStub.promises.readdir.onFirstCall().callsFake(() => new Promise((resolve) => { held.release = () => resolve([]); }));
+        return held;
+      };
+
+      it('is mounted by no caller while it is repaired, one that came before the repair included', async () => {
+        const early = holdFirstCaller();
+        let finishRepair;
+        const mountsDuringRepair = [];
+        dispatchRunCommand({
+          ...behaviours,
+          mount: async () => { mountsDuringRepair.push(Boolean(finishRepair)); return exits(32); },
+          e2fsck: ({ params }) => (params.includes('-y') ? new Promise((resolve) => { finishRepair = () => resolve(exits(0)); }) : exits(0)),
+        });
+        const first = volumeService.ensureAppVolumeMounted('app1');
+        await until(() => early.release);
+        const repair = volumeService.repairVolume('app1');
+        for (let i = 0; i < 50; i += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+        expect(Boolean(finishRepair), 'the repair waits for the caller that has the volume').to.equal(false);
+        early.release();
+        await first;
+        await until(() => finishRepair);
+        const later = await volumeService.ensureAppVolumeMounted('app1');
+        const after = await volumeService.ensureAppVolumeMounted('app1');
+        finishRepair();
+        expect(await repair).to.equal('repaired');
+        expect([later, after]).to.deep.equal(Array(2).fill({ mounted: false, reason: 'volume_checking' }));
+        expect(mountsDuringRepair).to.deep.equal([false]);
+      });
+
+      it('is mounted once for callers that come together, and only the one that mounted says it was moved', async () => {
+        mounts = [exits(0)];
+        appsRuntimeStateStub.getVolumeImage.resolves({ path: '/elsewhere/fluxapp1FLUXFSVOL', fsUuid: 'a' });
+        const early = holdFirstCaller();
+        const callers = [1, 2, 3].map(() => volumeService.ensureAppVolumeMounted('app1'));
+        await until(() => early.release);
+        early.release();
+        const [first, ...others] = await Promise.all(callers);
+        expect(first).to.include({ mounted: true, imageMoved: true });
+        expect(others).to.deep.equal(Array(2).fill({ mounted: true, alreadyMounted: true }));
+        expect(ran('mount')).to.have.length(1);
+      });
+
+      it('is checked once for callers that come together after a shrink cut short', async () => {
+        appsRuntimeStateStub.getShrinkingInPlace.resolves(true);
+        let running = 0;
+        let most = 0;
+        dispatchRunCommand({
+          ...behaviours,
+          mount: async () => exits(0),
+          e2fsck: async () => {
+            running += 1;
+            most = Math.max(most, running);
+            await new Promise((resolve) => { setImmediate(resolve); });
+            running -= 1;
+            return exits(0);
+          },
+        });
+        const answers = await Promise.all([volumeService.ensureAppVolumeMounted('app1'), volumeService.ensureAppVolumeMounted('app1')]);
+        expect(most).to.equal(1);
+        expect(ran('e2fsck')).to.have.length(1);
+        expect(answers.map(({ mounted, reason }) => ({ mounted, reason }))).to.deep.equal([{ mounted: true, reason: undefined }, { mounted: false, reason: 'volume_checking' }]);
+      });
+
+      it('is checked and repaired through a loop device of the image, detached whatever comes of it', async () => {
+        checks = [exits(4)];
+        await volumeService.ensureAppVolumeMounted('app1');
+        await volumeService.repairVolume('app1');
+        expect(toolLoops.attached).to.deep.equal([IMAGE, IMAGE, IMAGE]);
+        expect(toolLoops.detached).to.deep.equal([LOOP, LOOP, LOOP]);
+        serviceHelperStub.runCommand.resetHistory();
+        const removal = new AbortController();
+        dispatchRunCommand({ ...behaviours, e2fsck: async () => { removal.abort(new Error('removed')); return { error: removal.signal.reason, stdout: '' }; } });
+        await volumeService.repairVolume('app1', removal.signal);
+        expect(toolLoops.detached, 'after one that was stopped').to.have.length(4);
+      });
+
+      it('is not checked nor repaired when no loop device can be had, which says nothing of it', async () => {
+        toolLoops.refused = true;
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        expect(ran('e2fsck')).to.have.length(0);
+        expect(toolLoops.detached).to.have.length(0);
+      });
+
+      it('is not called damaged when something outside FluxOS mounted it before the check had it', async () => {
+        checks = [exits(8)];
+        fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves(`31 29 7:9 / /elsewhere rw shared:1 - ext4 ${LOOP} rw\n`);
+        expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves(`31 29 7:9 / ${LOOP} rw shared:1 - ext4 /dev/loop1 rw\n`);
+        expect(await volumeService.repairVolume('app1'), 'another device').to.equal('failed');
+      });
+
+      it('is freed of a device nothing uses, and repaired', async () => {
+        const listed = [`/dev/loop3: []: (${IMAGE})\n/dev/loop4: []: (${IMAGE})\n`, ''];
+        dispatchRunCommand({ ...behaviours, losetup: async () => ({ error: null, stdout: listed.shift() ?? '' }) });
+        checks = [exits(1), exits(0)];
+        expect(await volumeService.repairVolume('app1')).to.equal('repaired');
+        expect(toolLoops.detached.slice(0, 2)).to.deep.equal(['/dev/loop3', '/dev/loop4']);
+      });
+
       it('is checked by one caller at a time, and mounted by none meanwhile', async () => {
         let finish;
         dispatchRunCommand({ ...behaviours, e2fsck: () => new Promise((resolve) => { finish = () => resolve(exits(4)); }) });
@@ -2294,7 +2474,7 @@ describe('volumeService tests', () => {
         it('repairs in full, and believes the filesystem rather than the repair', async () => {
           checks = [exits(1), exits(0)];
           expect(await volumeService.repairVolume('app1')).to.equal('repaired');
-          expect(ran('e2fsck')).to.deep.equal([['-f', '-y', IMAGE], ['-f', '-n', IMAGE]]);
+          expect(ran('e2fsck')).to.deep.equal([['-f', '-y', LOOP], ['-f', '-n', LOOP]]);
         });
 
         it('says so when the filesystem is still broken, whatever the repair said', async () => {
@@ -2309,7 +2489,7 @@ describe('volumeService tests', () => {
           it(`says nothing of a filesystem whose repair did not finish (exit ${code}), however broken it looks`, async () => {
             checks = [{ error: Object.assign(new Error('did not finish'), { code }), stdout: '' }, exits(4)];
             expect(await volumeService.repairVolume('app1')).to.equal('failed');
-            expect(ran('e2fsck')).to.deep.equal([['-f', '-y', IMAGE]]);
+            expect(ran('e2fsck')).to.deep.equal([['-f', '-y', LOOP]]);
           });
         });
 
@@ -2419,9 +2599,10 @@ describe('volumeService tests', () => {
             dispatchRunCommand({
               ...behaviours,
               e2fsck: async ({ params, signal }) => {
-                expect(signal).to.equal(removal.signal);
+                expect(signal.aborted).to.equal(false);
                 if (params[1] !== during) return exits(1);
                 removal.abort(new Error('removed'));
+                expect(signal.aborted).to.equal(true);
                 return { error: signal.reason, stdout: '' };
               },
             });

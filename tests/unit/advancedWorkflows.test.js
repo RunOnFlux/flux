@@ -47,6 +47,7 @@ const registryManager = require('../../ZelBack/src/services/appDatabase/registry
 const appControllerModule = require('../../ZelBack/src/services/appManagement/appController');
 const appInspector = require('../../ZelBack/src/services/appManagement/appInspector');
 const volumeService = require('../../ZelBack/src/services/utils/volumeService');
+const volumeTurn = require('../../ZelBack/src/services/utils/volumeTurn');
 const dockerServiceModule = require('../../ZelBack/src/services/dockerService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
@@ -5472,6 +5473,22 @@ describe('advancedWorkflows tests', () => {
         volGlobalState.receiveOnlySyncthingAppsCache.has(identifier),
         'an aborted pre-flight stripped the synced-mark of an app whose data is intact',
       ).to.equal(true);
+    });
+
+    it('lets nothing else mount the volume from the moment it has its own name', async () => {
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/utils/volumeService'), 'recordNewVolumeImage').resolves();
+      const busy = {};
+      sinon.stub(serviceHelper, 'runCommand').callsFake(async (cmd, opts) => {
+        if (!(cmd in busy)) busy[cmd] = volumeTurn.heldOn(identifier)?.busy;
+        return cmd === 'mount' ? { error: new Error('stopped at the mount') } : commandsSucceed(cmd, opts);
+      });
+
+      const failure = await advancedWorkflows.createAppVolume(component, 'TestApp', true, null).catch((error) => error);
+
+      expect(failure.message).to.equal('stopped at the mount');
+      expect(busy).to.include({ mke2fs: undefined, mv: 'volume_reshaping', mount: 'volume_reshaping' });
+      expect(volumeTurn.heldOn(identifier), 'given back by an install that failed').to.equal(undefined);
     });
 
     // The node decides the UUID rather than reading one back, so the pair it
