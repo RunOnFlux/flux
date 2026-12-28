@@ -1069,9 +1069,61 @@ describe('fluxService tests', () => {
       sinon.assert.calledWithExactly(res.json, expectedResponse);
     });
 
-    it('should return success message if cmd exec does not return error', async () => {
+    it('should start the daemon through zelcash.service where the node has it', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
+
+      const expectedResponse = {
+        data: {
+          code: undefined,
+          message: 'Daemon successfully started',
+          name: undefined,
+        },
+        status: 'success',
+      };
+      const res = generateResponse();
+
+      await fluxService.startDaemon(undefined, res);
+      await serviceHelper.delay(200);
+
+      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
+      sinon.assert.calledTwice(runCmdStub);
+      sinon.assert.calledWithExactly(runCmdStub.firstCall, 'systemctl', { runAsRoot: false, logError: false, params: ['cat', 'zelcash.service'] });
+      sinon.assert.calledWithExactly(runCmdStub.secondCall, 'systemctl', { runAsRoot: true, params: ['start', 'zelcash.service'] });
+    });
+
+    it('should return error if zelcash.service does not start', async () => {
+      verifyPrivilegeStub.returns(true);
+      runCmdStub.onFirstCall().resolves({ error: null });
+      runCmdStub.onSecondCall().resolves({
+        error: {
+          message: 'This is an error',
+          code: 403,
+          name: 'testing error',
+        },
+      });
+
+      const expectedResponse = {
+        data: {
+          code: 403,
+          message: 'Error starting Daemon: This is an error',
+          name: 'testing error',
+        },
+        status: 'error',
+      };
+      const res = generateResponse();
+
+      await fluxService.startDaemon(undefined, res);
+      await serviceHelper.delay(200);
+
+      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
+      sinon.assert.neverCalledWith(runCmdStub, 'fluxd');
+    });
+
+    it('should run fluxd itself on a node with no zelcash.service', async () => {
+      verifyPrivilegeStub.returns(true);
+      runCmdStub.resolves({ error: null });
+      runCmdStub.withArgs('systemctl').resolves({ error: new Error('No files found for zelcash.service.') });
 
       const expectedResponse = {
         data: {
@@ -1092,7 +1144,8 @@ describe('fluxService tests', () => {
 
     it('should return error if cmd exec throws error ', async () => {
       verifyPrivilegeStub.returns(true);
-      runCmdStub.resolves({
+      runCmdStub.withArgs('systemctl').resolves({ error: new Error('No files found for zelcash.service.') });
+      runCmdStub.withArgs('fluxd').resolves({
         error: {
           message: 'This is an error',
           code: 403,
@@ -4240,7 +4293,7 @@ describe('fluxService tests', () => {
       it(`${endpoint} still runs off ArcaneOS`, async () => {
         const res = generateResponse();
         await fluxService[endpoint]({}, res);
-        sinon.assert.calledOnce(runCommandStub);
+        sinon.assert.called(runCommandStub);
       });
     });
   });
