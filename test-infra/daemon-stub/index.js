@@ -138,7 +138,7 @@ try {
 // while the suite says its fluxd does: a fluxd before the identity release has no
 // such command, and a node beside it signs with its configured key.
 //
-// Real fluxd answers certifyruntimekey on fluxos.sock alone; here it is answered
+// Real fluxd answers certifyruntimekey on node.sock alone; here it is answered
 // over the RPC port, the one a harness node reaches fluxd on.
 const RUNTIME_KEY_LABEL = Buffer.from('FLUXRTK1', 'ascii');
 // The chain every identity signature names, as an identity-release fluxd reports it

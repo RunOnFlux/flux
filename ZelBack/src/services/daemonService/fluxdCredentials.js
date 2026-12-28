@@ -20,7 +20,7 @@ const FLUXD_FILE = '/run/fluxd/fluxd.json';
 const FLUXD_DIRS_FILE = '/var/lib/fluxd/dirs.json';
 // The socket fluxd serves to FluxOS, in dirs.rpcsockets. Opening it is the
 // login: nothing is sent on it to log in.
-const FLUXOS_SOCKET = 'fluxos.sock';
+const FLUXOS_SOCKET = 'node.sock';
 
 /**
  * Splits a cookie, `user:password`, at its first colon.

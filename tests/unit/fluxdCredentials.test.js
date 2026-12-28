@@ -209,8 +209,8 @@ describe('fluxdCredentials tests', () => {
 
   describe('fluxosSocket', () => {
     it('is the socket fluxd serves to FluxOS, in the directory fluxd publishes', async () => {
-      await fs.writeFile(path.join(dir, 'fluxos.sock'), '');
-      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(path.join(dir, 'fluxos.sock'));
+      await fs.writeFile(path.join(dir, 'node.sock'), '');
+      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(path.join(dir, 'node.sock'));
     });
 
     it('is nothing beside a fluxd that publishes no sockets', async () => {
@@ -224,7 +224,7 @@ describe('fluxdCredentials tests', () => {
 
     it('is nothing where the socket is not this process\'s to open', async function () {
       if (process.getuid() === 0) this.skip();
-      const socket = path.join(dir, 'fluxos.sock');
+      const socket = path.join(dir, 'node.sock');
       await fs.writeFile(socket, '');
       await fs.chmod(socket, 0o000);
       expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(null);
