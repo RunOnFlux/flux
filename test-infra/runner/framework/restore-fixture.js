@@ -94,6 +94,9 @@ export async function stageLocalArchive(client, appName, component, files) {
   Object.keys(files).forEach((path) => expect(listed, `${archive} holds ${path}`).to.contain(path));
 }
 
+// The last line a backup or a restore sends when it has run to its end. One that failed sends its error instead.
+export const TASK_COMPLETED_LINE = 'Finalizing...';
+
 /**
  * Takes a backup of the app's components, and waits for the app to run again: a
  * backup ends by starting the app.

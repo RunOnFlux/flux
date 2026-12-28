@@ -16,7 +16,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  componentDir, localArchiveOf, archiveDigest, takeBackup,
+  componentDir, localArchiveOf, archiveDigest, takeBackup, TASK_COMPLETED_LINE,
 } from '../framework/restore-fixture.js';
 import { seedLargeFile, volumeRoot } from '../framework/volume-fixture.js';
 import { waitForUp } from '../framework/wait.js';
@@ -65,7 +65,7 @@ describe('a backup needs room for one archive and leaves no part of one that fai
     await waitForUp(holder(), appName, `${appName} runs`, { timeout: 180000, interval: 2000 });
     await seedLargeFile(holder().container, appName, 'world.bin', DATA_MB);
     expect(await freeMb(), 'fixture: one archive fits').to.be.above(DATA_MB + 20);
-    expect(await backUp(), 'the first backup').to.not.match(/Error|Refused/);
+    expect(await backUp(), 'the first backup').to.include(TASK_COMPLETED_LINE);
     await expectWholeArchive();
     expect(await freeMb(), 'fixture: a second archive does not fit beside the first').to.be.below(DATA_MB);
   });
@@ -79,7 +79,7 @@ describe('a backup needs room for one archive and leaves no part of one that fai
     const first = await archiveDigest(holder(), appName);
     await seedLargeFile(holder().container, appName, 'world.bin', DATA_MB);
 
-    expect(await backUp(), 'the second backup').to.not.match(/Error|Refused/);
+    expect(await backUp(), 'the second backup').to.include(TASK_COMPLETED_LINE);
 
     await expectWholeArchive();
     expect(await archiveDigest(holder(), appName), 'canary: the archive is the second one').to.not.equal(first);

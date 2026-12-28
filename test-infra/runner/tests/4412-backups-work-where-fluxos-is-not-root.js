@@ -23,7 +23,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  componentDir, localArchiveOf, takeBackup, publishArchive,
+  componentDir, localArchiveOf, takeBackup, publishArchive, TASK_COMPLETED_LINE,
 } from '../framework/restore-fixture.js';
 import { removeObject, renameObject, moveObject } from '../framework/file-api.js';
 import { artifactUrl } from '../framework/external-http-control.js';
@@ -114,7 +114,7 @@ describe('backups where FluxOS is not root', function () {
 
   it('a backup writes its archive', async function () {
     this.timeout(300000);
-    expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
+    expect(await backUp(), 'the backup').to.include(TASK_COMPLETED_LINE);
     expect(await sh(`tar -xzOf ${archive} ./marker.txt`), 'the data in the archive').to.equal('original');
     expect(await owner(`${volume}/backup/local`), 'the folder after a backup').to.equal(account);
   });
@@ -137,7 +137,7 @@ describe('backups where FluxOS is not root', function () {
     expect((await moveAsOwner('appdata/folder', 'backup/local')).refusal, 'moving a folder onto the name').to.equal('NodeFolderFixed');
     expect(await present(`${volume}/backup/local`), 'the name after the refusal').to.equal(false);
 
-    expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
+    expect(await backUp(), 'the backup').to.include(TASK_COMPLETED_LINE);
     expect(await owner(`${volume}/backup/local`), 'the folder the node made').to.equal(account);
     expect(await sh(`tar -xzOf ${archive} ./marker.txt`), 'the data in the archive').to.equal('original');
     const answer = await holder().getAuthed(`/backup/removebackupfile?filepath=${encodeURIComponent(archive)}&appname=${appName}`, zelidauth);
@@ -148,7 +148,7 @@ describe('backups where FluxOS is not root', function () {
   it('a second backup writes a new archive', async function () {
     this.timeout(300000);
     await sh(`printf changed > ${volume}/appdata/marker.txt`);
-    expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
+    expect(await backUp(), 'the backup').to.include(TASK_COMPLETED_LINE);
     expect(await sh(`tar -xzOf ${archive} ./marker.txt`), 'the data in the archive').to.equal('changed');
   });
 
@@ -159,7 +159,7 @@ describe('backups where FluxOS is not root', function () {
     const body = await holder().appendRestoreTask(appName, [{ component: appName, restore: true, url: artifactUrl(`${appName}-archive`) }], 'remote', zelidauth);
     await running();
 
-    expect(body, 'the restore').to.not.match(/Error|Refused/);
+    expect(body, 'the restore').to.include(TASK_COMPLETED_LINE);
     expect(await read(`${volume}/appdata/restored.txt`), 'the data after the restore').to.equal('from-the-wire');
     expect(await present(`${volume}/appdata/marker.txt`), 'the data the restore replaced').to.equal(false);
     expect(await present(remoteArchive), 'the downloaded archive after the restore').to.equal(false);
@@ -174,7 +174,7 @@ describe('backups where FluxOS is not root', function () {
 
     const body = await holder().appendRestoreTask(appName, [{ component: appName, restore: true, url: artifactUrl(`${appName}-second`) }], 'remote', zelidauth);
 
-    expect(body, 'the restore').to.not.match(/Error|Refused/);
+    expect(body, 'the restore').to.include(TASK_COMPLETED_LINE);
     await running();
     expect(await read(`${volume}/appdata/second.txt`), 'the data after the restore').to.equal('second');
     expect(await present(remoteArchive), 'the downloaded archive after the restore').to.equal(false);
@@ -183,7 +183,7 @@ describe('backups where FluxOS is not root', function () {
 
   it('a local archive a day old is removed, and nothing else of the volume', async function () {
     this.timeout(600000);
-    expect(await backUp(), 'the backup').to.not.match(/Error|Refused/);
+    expect(await backUp(), 'the backup').to.include(TASK_COMPLETED_LINE);
     expect(await present(archive), 'fixture: the archive before the day passes').to.equal(true);
     const data = await read(`${volume}/appdata/restored.txt`);
 
