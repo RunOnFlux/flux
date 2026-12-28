@@ -12,8 +12,8 @@ import { closeRegistryApart } from '../framework/registry-helper.js';
 import { resetFdm } from '../framework/fdm-control.js';
 import { upgradeBase } from '../framework/upgrade-base.js';
 import {
-  bootUnbuiltPrimaryFleet, createUnbuiltPrimaryFleet, placeUnbuiltPrimaryApp, FIRST, SECOND,
-} from '../framework/unbuilt-primary.js';
+  bootHandoverFleet, createHandoverFleet, placeHandoverApp, FIRST, SECOND,
+} from '../framework/handover-fleet.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -27,9 +27,9 @@ describe('a g: primary that cannot rebuild its container, beside a standby on th
 
   before(async function () {
     this.timeout(1200000);
-    env = await createUnbuiltPrimaryFleet({ hookCtx: this, env: { nodeImageTags: { [SECOND]: BASE_TAG } } });
-    await bootUnbuiltPrimaryFleet(env);
-    app = await placeUnbuiltPrimaryApp(env, `e2emixed${Date.now()}`, ['game']);
+    env = await createHandoverFleet({ hookCtx: this, env: { nodeImageTags: { [SECOND]: BASE_TAG } } });
+    await bootHandoverFleet(env);
+    app = await placeHandoverApp(env, `e2emixed${Date.now()}`, ['game']);
     mark = env.clients[FIRST].getLastEventId();
   });
 
@@ -49,7 +49,7 @@ describe('a g: primary that cannot rebuild its container, beside a standby on th
     this.timeout(900000);
     await env.upgradeNode(SECOND, { tag: env.nodeImageTag(FIRST) });
     await app.waitForRunsAll(SECOND, 420000);
-    expect(app.stoodDown(FIRST, mark)).to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
     expect(await app.read(SECOND, 'game', 'game.txt')).to.equal('game');
   });
 });

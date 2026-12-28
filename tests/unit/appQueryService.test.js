@@ -3,6 +3,7 @@ const operationRegistry = require('../../ZelBack/src/services/utils/operationReg
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+const runnableHere = require('../../ZelBack/src/services/appLifecycle/runnableHere');
 const appReconciler = require('../../ZelBack/src/services/appMonitoring/appReconciler');
 const primaryRoleChanges = require('../../ZelBack/src/services/appLifecycle/primaryRoleChanges');
 
@@ -915,6 +916,7 @@ describe('appQueryService tests', () => {
     let nowNs = 10n ** 15n;
     const res = () => ({ json: sinon.stub().returnsArg(0) });
     const sealWith = (seal) => peerIdentityServiceStub.answerSealer.returns(seal);
+    let cannotRun;
 
     beforeEach(() => {
       installedAppsAre([]);
@@ -924,6 +926,8 @@ describe('appQueryService tests', () => {
       sinon.stub(appReconciler, 'committedIdentifiers').returns([]);
       sinon.stub(appsRuntimeState, 'operatorHeldIdentifiers').resolves([]);
       sinon.stub(appsRuntimeState, 'operatorStoppedIdentifiers').resolves([]);
+      cannotRun = [];
+      sinon.stub(runnableHere, 'readCannotRunHere').callsFake(async () => (app) => cannotRun.filter((identifier) => identifier.endsWith(`_${app.name}`)));
       messageHelperStub.createDataMessage.callsFake((data) => ({ status: 'success', data }));
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
       sealWith((fields) => Promise.resolve({ ...fields, sealed: true }));
@@ -1003,6 +1007,20 @@ describe('appQueryService tests', () => {
         appsRuntimeState.operatorStoppedIdentifiers.resolves(['web_App']);
 
         expect(await startable()).to.deep.equal(['fluxdb_App']);
+      });
+
+      it('leaves out every g: component of an app a component of which cannot run here', async () => {
+        containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo']);
+        cannotRun = ['cache_App'];
+
+        expect(await startable()).to.deep.equal(['fluxgame_Solo']);
+      });
+
+      it('says nothing of it while what cannot run here cannot be read', async () => {
+        containers(['fluxgame_Solo']);
+        runnableHere.readCannotRunHere.rejects(new Error('no primary available'));
+
+        expect(await startable()).to.equal(undefined);
       });
 
       it('says nothing of it, and still what it holds, while the stops cannot be read', async () => {

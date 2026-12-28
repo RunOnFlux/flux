@@ -202,7 +202,7 @@ export function nodeClient(nodeNum) {
         'appSwapPool:chunkRemoved',
         'appSwapPool:chunkKept',
         'masterSlave:started',
-        'masterSlave:stoodDownUnbuilt',
+        'masterSlave:handedOver',
         'masterSlave:operatorStartSettled',
         'stream:gap',
         'boot:settled',

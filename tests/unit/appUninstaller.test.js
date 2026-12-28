@@ -154,7 +154,7 @@ describe('appUninstaller tests', () => {
     };
 
     volumeServiceStub = {
-      forgetLastFound: sinon.stub(),
+      forgetVolume: sinon.stub(),
       getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }),
       removeUnfinishedVolume: sinon.stub().resolves(),
       isPathMounted: sinon.stub().resolves(false),
@@ -449,7 +449,7 @@ describe('appUninstaller tests', () => {
       expect(stopped).to.equal(true);
       expect(busy, 'unmounted, its mount point removed, its image removed').to.deep.equal(['umount', 'rm', 'rm'].map((command) => [command, 'volume_removed_by_fluxos']));
       expect(volumeTurn.heldOn('fluxtestapp')).to.equal(undefined);
-      sinon.assert.calledOnceWithExactly(volumeServiceStub.forgetLastFound, 'fluxtestapp');
+      sinon.assert.calledOnceWithExactly(volumeServiceStub.forgetVolume, 'fluxtestapp');
     });
 
     it('does not report a volume unmounted when the unmount failed', async () => {
@@ -868,7 +868,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetLastFound: sinon.stub() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -946,7 +946,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetLastFound: sinon.stub() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -1033,7 +1033,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetLastFound: sinon.stub() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -1188,7 +1188,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetLastFound: sinon.stub() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }),

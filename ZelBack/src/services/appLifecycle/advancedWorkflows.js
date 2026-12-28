@@ -61,6 +61,7 @@ const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
+const runnableHere = require('./runnableHere');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
@@ -5149,8 +5150,7 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
 }
 
 /**
- * The holder a primary may stand down for: it can start every g: component of the app
- * (holdersThatCanStart), is connected and staying up, and has each one's data in full.
+ * The holder an app may be left to: it can run all of it (holdersThatCanStart), is connected and staying up, and has each one's data in full.
  * @param {object} installedApp Installed app specification, decrypted.
  * @param {object[]} members The app's g: components.
  * @param {string} localSocketAddr
@@ -5180,45 +5180,59 @@ async function holderToTakeOver(installedApp, members, localSocketAddr) {
 }
 
 /**
- * Stands this node down as the primary of an app when a g: component of it has no
- * container here and the rebuild failed, and another holder can take the app over. Every
- * g: component goes, as one node runs them all. While one is held by its operator's stop
- * no other holder may start the app, so it stays.
+ * Leaves an app a component of which cannot run here (runnableHere) to a holder that can run all
+ * of it. Its primary stands down, every g: component at once, as one node runs them all; a standby
+ * does not take the app over. While no holder can take it, this node goes on with what it can run.
+ * A g: component its operator stopped here keeps the app here: no other holder may start it.
  *
- * This node keeps the app and goes on rebuilding the container; built, it is a standby.
- * Each folder goes on sending until the syncthing monitor finds its component not held here
- * and makes it receive, scanned first (primaryRole.holdAsStandby): what was written here
- * goes out, and until then the other holders read this node as holding the app.
+ * This node keeps the app and its repair, and is a standby like any other once every component can
+ * run. A folder that sent goes on sending until the syncthing monitor finds its component not held
+ * here and makes it receive, scanned first (primaryRole.holdAsStandby), so what was written here
+ * goes out; until then the other holders read this node as holding the app. One whose volume is not
+ * mounted is made to receive here, unscanned: the monitor passes over it, and a scan would read its
+ * files as deleted. Nothing is stopped unless syncthing confirms it.
  * @param {object} installedApp Installed app specification, decrypted.
  * @param {object[]} members The app's g: components.
+ * @param {string[]} runHere The components this node runs (runningHere).
  * @param {string} localSocketAddr
- * @returns {Promise<boolean>} Whether this node stood down.
+ * @returns {Promise<boolean>} Whether the app is left to another holder.
  */
-async function standDownUnbuilt(installedApp, members, localSocketAddr) {
+async function leaveToAHolderThatCan(installedApp, members, runHere, localSocketAddr) {
+  if (members.some((member) => member.stop.stopped || primaryRole.inTransition(member.identifier))) return false;
   const { name } = installedApp;
-  const committed = appReconciler.committedIdentifiers();
-  const held = members.filter((member) => committed.includes(member.identifier));
-  if (!held.length || members.some((member) => member.stop.stopped || primaryRole.inTransition(member.identifier))) return false;
+  const { identifier } = members[0];
+  const held = members.filter((member) => holdsMemberHere(member, runHere));
+  const cannotRunHere = async () => (await runnableHere.readCannotRunHere())(installedApp);
   try {
-    const failures = await Promise.all(members.map((member) => appsRuntimeState.hasFailedRebuild(member.identifier)));
-    const unbuilt = members.filter((_member, index) => failures[index]);
-    if (!unbuilt.length) return false;
-    const { identifier } = members[0];
+    if (!(await cannotRunHere()).length) return false;
     const holder = await holderToTakeOver(installedApp, members, localSocketAddr);
+    // Read again: a component can have been put right while the holders were asked.
+    const cannot = await cannotRunHere();
+    if (!cannot.length) return false;
+    const what = cannot.map((component) => `${component.identifier} (${component.reason})`).join(', ');
     if (!holder) {
-      fluxEventBus.count('masterSlave:decision', identifier, 'unbuiltKept');
-      log.info(`masterSlaveApps: app:${name} has no container for ${unbuilt.map((member) => member.identifier).join(', ')} here, and no other holder is shown able to take it over; staying its primary`);
+      fluxEventBus.count('masterSlave:decision', identifier, 'noHolderCanTakeOver');
+      log.info(`masterSlaveApps: app:${name} cannot run in full here - ${what} - and no other holder is shown able to take it over`);
       return false;
     }
-    // Rebuilt while the holders were asked, it runs here.
-    const missing = await membersWithoutContainer(unbuilt);
-    if (!missing.length) return false;
-    log.warn(`masterSlaveApps: standing down as primary of app:${name} - ${missing.join(', ')} could not be rebuilt here, and ${holder} can run it`);
-    held.forEach((member) => appReconciler.setControllerDesired(member.identifier, 'stopped', 'a container of the app could not be rebuilt here'));
-    fluxEventBus.publish('masterSlave:stoodDownUnbuilt', { appName: name, missing, holder });
+    if (!held.length) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'leftToAnotherHolder');
+      log.info(`masterSlaveApps: leaving app:${name} to ${holder}, as it cannot run in full here - ${what}`);
+      timeTostartNewMasterApp.delete(identifier);
+      return true;
+    }
+    const unmounted = held.filter((member) => volumeService.mountFault(member.appId));
+    const demoted = await Promise.all(unmounted.map((member) => primaryRole.demoteForSafety(member.appId)));
+    if (!demoted.every((response) => response?.status === 'success')) {
+      log.warn(`masterSlaveApps: app:${name} is not left to ${holder}: a folder over a volume that is not mounted here still sends`);
+      return false;
+    }
+    log.warn(`masterSlaveApps: standing down as primary of app:${name} for ${holder}, as it cannot run in full here - ${what}`);
+    held.forEach((member) => appReconciler.setControllerDesired(member.identifier, 'stopped', 'the app cannot run in full here'));
+    fluxEventBus.publish('masterSlave:handedOver', { appName: name, cannotRun: cannot, holder });
     return true;
   } catch (error) {
-    log.warn(`masterSlaveApps: whether app:${name} can be handed over could not be read: ${error.message}`);
+    log.warn(`masterSlaveApps: whether app:${name} can be left to another holder could not be read: ${error.message}`);
     return false;
   }
 }
@@ -5454,7 +5468,7 @@ async function electApp(installedApp, { globalStateParam, axiosOptions, liveness
         // nothing to mastersRunningGSyncthingApps, so without this line the
         // two ways of having no entry stay indistinguishable.
         primaryElectionCheckedAt.set(identifier, Date.now());
-        if ((!ip || ipsMatch(localSocketAddr, ip)) && await standDownUnbuilt(installedApp, members, localSocketAddr)) return;
+        if ((!ip || ipsMatch(localSocketAddr, ip)) && await leaveToAHolderThatCan(installedApp, members, runHere, localSocketAddr)) return;
         if ((!ip)) {
           log.info(`masterSlaveApps: app:${installedApp.name} has currently no primary set`);
           if (!runsHere) {

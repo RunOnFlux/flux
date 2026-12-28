@@ -31,6 +31,7 @@ const primaryRole = require('../../ZelBack/src/services/appLifecycle/primaryRole
 const primaryRoleChanges = require('../../ZelBack/src/services/appLifecycle/primaryRoleChanges');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 const syncthingFolderStateMachine = require('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine');
+const runnableHere = require('../../ZelBack/src/services/appLifecycle/runnableHere');
 const { RECONNECT_GRACE_MS } = require('../../ZelBack/src/services/appMonitoring/peerFolderLiveness');
 const { PeerComponent } = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
@@ -3792,18 +3793,19 @@ describe('advancedWorkflows tests', () => {
       });
     });
 
-    describe('a primary with a g: component it could not rebuild', () => {
+    describe('an app a component of which cannot run here', () => {
       const APP = 'unbuiltapp';
       const DB = `db_${APP}`;
       const WEB = `web_${APP}`;
       const SELF = '192.168.1.5:16127';
       const PEER = '192.168.1.90:16127';
       const OTHER = '192.168.1.91:16137';
-      const REASON = 'a container of the app could not be rebuilt here';
+      const CACHE = `cache_${APP}`;
+      const REASON = 'the app cannot run in full here';
       let setDesired;
       let publish;
       let committed;
-      let failedRebuild;
+      let cannotRun;
       let locks;
       let missing;
       // What each holder signs that it could start, and holds in full, by address.
@@ -3819,14 +3821,14 @@ describe('advancedWorkflows tests', () => {
           compose: [{ name: 'cache', containerData: '/c' }, { name: 'db', containerData: 'g:/d' }, { name: 'web', containerData: 'g:/w' }],
         }],
       }), https);
-      const stoodDown = (holder = PEER) => {
+      const stoodDown = (holder = PEER, cannot = cannotRun) => {
         expect(setDesired.args).to.deep.equal([[DB, 'stopped', REASON], [WEB, 'stopped', REASON]]);
-        sinon.assert.calledWith(publish, 'masterSlave:stoodDownUnbuilt', { appName: APP, missing: [WEB], holder });
+        sinon.assert.calledWith(publish, 'masterSlave:handedOver', { appName: APP, cannotRun: cannot, holder });
       };
 
       beforeEach(() => {
         committed = [DB, WEB];
-        failedRebuild = [WEB];
+        cannotRun = [{ identifier: WEB, reason: 'container_not_rebuilt' }];
         locks = {};
         missing = [WEB];
         startable = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
@@ -3847,13 +3849,15 @@ describe('advancedWorkflows tests', () => {
           [[PEER, 'P'], [OTHER, 'O']].some(([ip, device]) => whole[ip].includes(folder) && !exclude.has(device)) ? { deviceID: 'x' } : null));
         sinon.stub(syncthingFolderStateMachine, 'folderHoldsNothing').resolves(false);
         sinon.stub(appsRuntimeState, 'operatorStopState').callsFake(async (identifier) => locks[identifier] ?? UNLOCKED);
-        sinon.stub(appsRuntimeState, 'hasFailedRebuild').callsFake(async (identifier) => failedRebuild.includes(identifier));
+        sinon.stub(runnableHere, 'readCannotRunHere').callsFake(async () => () => cannotRun);
         sinon.stub(appReconciler, 'committedIdentifiers').callsFake(() => committed);
         sinon.stub(appReconciler, 'hasControllerOpinion').returns(true);
         setDesired = sinon.stub(appReconciler, 'setControllerDesired');
         publish = sinon.stub(fluxEventBus, 'publish');
         sinon.stub(primaryRole, 'promote').returns(true);
         sinon.stub(primaryRole, 'holdAsPrimary').resolves();
+        sinon.stub(primaryRole, 'demoteForSafety').resolves({ status: 'success' });
+        sinon.stub(volumeService, 'mountFault').returns(null);
       });
 
       it('stops every g: component of the app while FDM names no primary', async () => {
@@ -3890,8 +3894,10 @@ describe('advancedWorkflows tests', () => {
       });
 
       [
-        ['no rebuild has failed', () => { failedRebuild = []; }],
-        ['the container came back while the holders were asked', () => { missing = []; }],
+        ['every component can run', () => { cannotRun = []; }],
+        ['the component can run again once the holders have answered', () => {
+          runnableHere.readCannotRunHere.onSecondCall().resolves(() => []);
+        }],
         ['no holder can start every g: component', () => { startable[PEER] = [`flux${DB}`]; }],
         ['no holder says what it could start', () => { startable[PEER] = undefined; }],
         ['the holder that can start it lacks part of one component\'s data', () => { whole[PEER] = [`flux${DB}`]; }],
@@ -3899,8 +3905,7 @@ describe('advancedWorkflows tests', () => {
         ['the holder that can take over is shutting down', () => { shuttingDownNodesStub.resolves([PEER]); }],
         ['its operator stopped a g: component here', () => { locks[DB] = LOCKED; }],
         ['a g: component is changing its role', () => { sinon.stub(primaryRole, 'inTransition').withArgs(DB).returns('promoting'); }],
-        ['whether a rebuild failed cannot be read', () => { appsRuntimeState.hasFailedRebuild.rejects(new Error('database unavailable')); }],
-        ['it is not the primary', () => { committed = []; }],
+        ['what can run here cannot be read', () => { runnableHere.readCannotRunHere.rejects(new Error('database unavailable')); }],
       ].forEach(([when, arrange]) => {
         it(`stops nothing when ${when}`, async () => {
           arrange();
@@ -3908,20 +3913,125 @@ describe('advancedWorkflows tests', () => {
           await runPass();
 
           sinon.assert.notCalled(setDesired);
-          sinon.assert.neverCalledWith(publish, 'masterSlave:stoodDownUnbuilt');
+          sinon.assert.neverCalledWith(publish, 'masterSlave:handedOver');
         });
       });
 
-      [
-        ['its containers are there', () => { failedRebuild = []; }],
-        ['it is not the primary', () => { committed = []; }],
-      ].forEach(([when, arrange]) => {
-        it(`asks nobody whether it could take the app over while ${when}`, async () => {
-          arrange();
+      it('asks nobody whether it could take the app over while every component can run', async () => {
+        cannotRun = [];
+
+        await runPass();
+
+        sinon.assert.notCalled(syncthingFolderStateMachine.findSyncedPeer);
+      });
+
+      describe('over a volume that is not mounted', () => {
+        beforeEach(() => {
+          missing = [];
+          cannotRun = [{ identifier: WEB, reason: 'loop_unavailable' }];
+          volumeService.mountFault.withArgs(`flux${WEB}`).returns('loop_unavailable');
+        });
+
+        // The monitor passes over it, and while it sends every other holder stands aside.
+        it('makes that folder receive unscanned, and no other, before it stops anything', async () => {
+          await runPass();
+
+          sinon.assert.calledOnceWithExactly(primaryRole.demoteForSafety, `flux${WEB}`);
+          expect(primaryRole.demoteForSafety.calledBefore(setDesired)).to.equal(true);
+          stoodDown();
+        });
+
+        it('stops nothing while syncthing does not confirm it', async () => {
+          primaryRole.demoteForSafety.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
 
           await runPass();
 
-          sinon.assert.notCalled(syncthingFolderStateMachine.findSyncedPeer);
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('leaves that folder as it is while no other holder can take the app over', async () => {
+          startable = { [PEER]: [], [OTHER]: [] };
+
+          await runPass();
+
+          sinon.assert.notCalled(primaryRole.demoteForSafety);
+        });
+      });
+
+      it('stops the g: components for one that does not sync', async () => {
+        missing = [];
+        cannotRun = [{ identifier: CACHE, reason: 'volume_damaged' }];
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      // The syncthing monitor has stopped the one over the volume: the other still runs here.
+      it('stops the g: component that is left when another was stopped over its volume', async () => {
+        missing = [];
+        committed = [DB];
+        cannotRun = [{ identifier: WEB, reason: 'mount_host_refused' }];
+
+        await runPass();
+
+        expect(setDesired.args).to.deep.equal([[DB, 'stopped', REASON]]);
+      });
+
+      // After a FluxOS restart no decision is recorded for a container that runs.
+      it('stops one that runs here with no decision recorded', async () => {
+        missing = [];
+        committed = [];
+        appReconciler.hasControllerOpinion.returns(false);
+        cannotRun = [{ identifier: CACHE, reason: 'loop_unavailable' }];
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      describe('on a standby', () => {
+        let count;
+
+        beforeEach(() => {
+          committed = [];
+          missing = [];
+          cannotRun = [{ identifier: CACHE, reason: 'loop_unavailable' }];
+          dockerActualStub.callsFake(async () => ({ reachable: true, exists: true, running: false }));
+          [DB, WEB].forEach((identifier) => globalState.receiveOnlySyncthingAppsCache.set(`flux${identifier}`, { restarted: true }));
+          count = sinon.stub(fluxEventBus, 'count');
+        });
+
+        it('does not take the app over while another holder can', async () => {
+          await runPass();
+
+          sinon.assert.notCalled(primaryRole.promote);
+          sinon.assert.notCalled(setDesired);
+          sinon.assert.calledWith(count, 'masterSlave:decision', DB, 'leftToAnotherHolder');
+        });
+
+        it('takes it over while no holder can, with what it can run', async () => {
+          startable = { [PEER]: [], [OTHER]: [] };
+
+          await runPass();
+
+          expect(primaryRole.promote.args.map(([identifier]) => identifier)).to.deep.equal([DB, WEB]);
+        });
+
+        it('takes it over while what can run here cannot be read', async () => {
+          runnableHere.readCannotRunHere.rejects(new Error('database unavailable'));
+
+          await runPass();
+
+          expect(primaryRole.promote.args.map(([identifier]) => identifier)).to.deep.equal([DB, WEB]);
+        });
+
+        it('takes it over once every component can run', async () => {
+          cannotRun = [];
+
+          await runPass();
+
+          expect(primaryRole.promote.args.map(([identifier]) => identifier)).to.deep.equal([DB, WEB]);
         });
       });
 

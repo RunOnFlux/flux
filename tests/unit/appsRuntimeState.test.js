@@ -31,10 +31,11 @@ describe('appsRuntimeState tests', () => {
       // wrong projection answers [] to an election in production while every
       // test stays green.
       findInDatabase: async (_db, _coll, query = {}, options = {}) => {
-        // $or, $ne and $exists as mongo reads them: $ne matches a field that is absent.
+        // $or, $ne, $gt and $exists as mongo reads them: $ne matches a field that is absent.
         const matches = (doc, clause) => Object.entries(clause).every(([field, value]) => {
           if (field === '$or') return value.some((alternative) => matches(doc, alternative));
           if (value && typeof value === 'object' && '$ne' in value) return doc[field] !== value.$ne;
+          if (value && typeof value === 'object' && '$gt' in value) return doc[field] > value.$gt;
           if (value && typeof value === 'object' && '$exists' in value) return (field in doc) === value.$exists;
           return doc[field] === value;
         });
@@ -1521,12 +1522,13 @@ describe('appsRuntimeState tests', () => {
       expect(await failures()).to.equal(2);
     });
 
-    it('a rebuild has failed from the first failure until the container exists', async () => {
-      expect(await appsRuntimeState.hasFailedRebuild('www_App')).to.equal(false);
-      await appsRuntimeState.recordRebuildFailure('www_App');
-      expect(await appsRuntimeState.hasFailedRebuild('fluxwww_App')).to.equal(true);
+    it('lists a component from its first failed rebuild until its container exists', async () => {
+      await appsRuntimeState.recordContainerCreated('db_App');
+      expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal([]);
+      await appsRuntimeState.recordRebuildFailure('fluxwww_App');
+      expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal(['www_App']);
       await appsRuntimeState.recordContainerCreated('www_App');
-      expect(await appsRuntimeState.hasFailedRebuild('www_App')).to.equal(false);
+      expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal([]);
     });
 
     it('a component with no record is buildable', async () => {

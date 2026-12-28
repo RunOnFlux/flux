@@ -29,8 +29,8 @@ import { resetFdm } from '../framework/fdm-control.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  bootUnbuiltPrimaryFleet, createUnbuiltPrimaryFleet, placeUnbuiltPrimaryApp, FIRST, SECOND, HOLDERS,
-} from '../framework/unbuilt-primary.js';
+  bootHandoverFleet, createHandoverFleet, placeHandoverApp, FIRST, SECOND, HOLDERS,
+} from '../framework/handover-fleet.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -45,10 +45,10 @@ describe('a g: primary that cannot rebuild its container', function () {
 
   before(async function () {
     this.timeout(1500000);
-    env = await createUnbuiltPrimaryFleet({ hookCtx: this });
-    await bootUnbuiltPrimaryFleet(env);
+    env = await createHandoverFleet({ hookCtx: this });
+    await bootHandoverFleet(env);
     await Promise.all(['takes', 'cut', 'stopped', 'nobody', 'empty', 'blip'].map(async (key) => {
-      apps[key] = await placeUnbuiltPrimaryApp(env, `e2e${key}${stamp}`, ['game'], { writes: key !== 'empty' });
+      apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, ['game'], { writes: key !== 'empty' });
     }));
   });
 
@@ -73,9 +73,9 @@ describe('a g: primary that cannot rebuild its container', function () {
     await app.loseContainer(FIRST, 'game');
 
     await app.waitForRunsAll(SECOND);
-    const [stoodDown] = app.stoodDown(FIRST, mark);
-    expect(stoodDown?.missing, 'what it could not rebuild').to.deep.equal([app.identifier]);
-    expect(stoodDown.holder.split(':')[0], 'the holder it stood down for').to.equal(client(SECOND).ip);
+    const [handedOver] = app.handedOver(FIRST, mark);
+    expect(handedOver?.cannotRun, 'what could not run').to.deep.equal([{ identifier: app.identifier, reason: 'container_not_rebuilt' }]);
+    expect(handedOver.holder.split(':')[0], 'the holder it was left to').to.equal(client(SECOND).ip);
     expect(await app.read(SECOND, 'game', 'game.txt'), 'what the app wrote').to.equal('game');
     await waitFor(async () => (await app.read(SECOND, 'game', 'last.txt')) === 'last', {
       timeout: 60000, interval: 2000, label: 'the last write is on the new primary',
@@ -88,7 +88,7 @@ describe('a g: primary that cannot rebuild its container', function () {
     await openRegistryApart(client(FIRST).container);
     await app.waitForRebuilt(FIRST, 'game', beforeOpen);
     await app.holdsFor(30000, { [FIRST]: [], [SECOND]: ['game'] });
-    expect(app.stoodDown(FIRST, mark), 'it stood down once').to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark), 'it stood down once').to.have.lengthOf(1);
   });
 
   it('it stays the primary while the standby is cut off, and stands down once it is joined again', async function () {
@@ -111,7 +111,7 @@ describe('a g: primary that cannot rebuild its container', function () {
     }
 
     await app.waitForRunsAll(SECOND, 420000);
-    expect(app.stoodDown(FIRST, mark)).to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
     await waitFor(async () => (await app.read(SECOND, 'game', 'cut.txt')) === 'cut', {
       timeout: 60000, interval: 2000, label: 'what was written while the standby was cut off is on the new primary',
     });
@@ -134,7 +134,7 @@ describe('a g: primary that cannot rebuild its container', function () {
 
     await owner('appstart');
     await app.waitForRunsAll(SECOND, 420000);
-    expect(app.stoodDown(FIRST, mark)).to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
   });
 
   it('it stays the primary while no holder has a container, and one holder runs the app once the registry answers', async function () {
@@ -161,7 +161,7 @@ describe('a g: primary that cannot rebuild its container', function () {
     await closeRegistryApart(client(FIRST).container, 'REJECT');
     await app.loseContainer(FIRST, 'game');
     await app.waitForRunsAll(SECOND);
-    expect(app.stoodDown(FIRST, mark)).to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
   });
 
   it('one holder runs the app when the rebuild works while it is being handed over', async function () {
@@ -171,7 +171,7 @@ describe('a g: primary that cannot rebuild its container', function () {
     await closeRegistryApart(client(FIRST).container, 'REJECT');
     await app.write(FIRST, 'game', 'blip.txt', 'blip');
     await app.loseContainer(FIRST, 'game');
-    await app.waitForStoodDown(FIRST, mark);
+    await app.waitForHandedOver(FIRST, mark);
     await openRegistryApart(client(FIRST).container);
 
     const runner = await app.waitForOneRunsAll();

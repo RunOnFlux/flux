@@ -21,8 +21,8 @@ import { isDaemonUp, startDaemon } from '../framework/syncthing-real.js';
 import { waitFor } from '../framework/wait.js';
 import { resetFdm } from '../framework/fdm-control.js';
 import {
-  bootUnbuiltPrimaryFleet, createUnbuiltPrimaryFleet, placeUnbuiltPrimaryApp, FIRST, SECOND, HOLDERS,
-} from '../framework/unbuilt-primary.js';
+  bootHandoverFleet, createHandoverFleet, placeHandoverApp, FIRST, SECOND, HOLDERS,
+} from '../framework/handover-fleet.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -53,10 +53,10 @@ describe('a g: primary with no container, across a restart of FluxOS', function 
   before(async function () {
     this.timeout(1500000);
     // Locations outlive every wait here, so none ends a role in place of what is tested.
-    env = await createUnbuiltPrimaryFleet({ hookCtx: this, fluxapps: { locationTtlS: LOCATION_TTL_S } });
-    await bootUnbuiltPrimaryFleet(env);
+    env = await createHandoverFleet({ hookCtx: this, fluxapps: { locationTtlS: LOCATION_TTL_S } });
+    await bootHandoverFleet(env);
     await Promise.all(['away', 'crash', 'shut'].map(async (key) => {
-      apps[key] = await placeUnbuiltPrimaryApp(env, `e2e${key}${stamp}`, ['game']);
+      apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, ['game']);
     }));
   });
 
@@ -84,7 +84,7 @@ describe('a g: primary with no container, across a restart of FluxOS', function 
       await releaseFluxos(client(SECOND).container);
     }
     await app.waitForRunsAll(SECOND, 420000);
-    expect(app.stoodDown(FIRST, mark)).to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
   });
 
   it('the standby runs the app when the primary\'s FluxOS comes back without its container', async function () {

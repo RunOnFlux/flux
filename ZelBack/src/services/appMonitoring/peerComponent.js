@@ -261,8 +261,8 @@ async function peerUndecided(peerSocketAddr, {
 
 /**
  * The other holders of an app that say, signed, that they could start every one of
- * its g: components: each has its container there and no operator stop. A holder that
- * does not answer, or whose release does not say, is not one of them.
+ * its g: components and run the whole app. A holder that does not answer, or whose release
+ * does not say, is not one of them.
  * @param {Array<{ip: string}>} locations The app's locations.
  * @param {string} localSocketAddr This node, never asked.
  * @param {string[]} appIds Container names of the app's g: components.

@@ -22,8 +22,8 @@ import { resetFdm } from '../framework/fdm-control.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  bootUnbuiltPrimaryFleet, createUnbuiltPrimaryFleet, placeUnbuiltPrimaryApp, FIRST, SECOND, HOLDERS,
-} from '../framework/unbuilt-primary.js';
+  bootHandoverFleet, createHandoverFleet, placeHandoverApp, FIRST, SECOND, HOLDERS,
+} from '../framework/handover-fleet.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -38,10 +38,10 @@ describe('a primary that cannot rebuild one of several g: components', function 
 
   before(async function () {
     this.timeout(1500000);
-    env = await createUnbuiltPrimaryFleet({ hookCtx: this });
-    await bootUnbuiltPrimaryFleet(env);
+    env = await createHandoverFleet({ hookCtx: this });
+    await bootHandoverFleet(env);
     await Promise.all(['both', 'neither', 'locked'].map(async (key) => {
-      apps[key] = await placeUnbuiltPrimaryApp(env, `e2e${key}${stamp}`, COMPONENTS);
+      apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, COMPONENTS);
     }));
   });
 
@@ -67,7 +67,7 @@ describe('a primary that cannot rebuild one of several g: components', function 
     await app.loseContainer(FIRST, 'web');
 
     await app.waitForRunsAll(SECOND);
-    expect(app.stoodDown(FIRST, mark).map((d) => d.missing)).to.deep.equal([[`web_${app.appName}`]]);
+    expect(app.handedOver(FIRST, mark).map((d) => d.cannotRun)).to.deep.equal([[{ identifier: `web_${app.appName}`, reason: 'container_not_rebuilt' }]]);
     await app.holdsFor(20000, { [FIRST]: [], [SECOND]: COMPONENTS });
     expect(await Promise.all(COMPONENTS.map((name) => app.read(SECOND, name, 'last.txt'))), 'the last writes of both')
       .to.deep.equal(['db-last', 'web-last']);
@@ -104,11 +104,11 @@ describe('a primary that cannot rebuild one of several g: components', function 
     await closeRegistryApart(client(FIRST).container, 'REJECT');
     await app.loseContainer(FIRST, 'web');
 
-    await assertNoEvent(client(FIRST), 'masterSlave:stoodDownUnbuilt', (d) => d.appName === app.appName, 20000, { afterId: mark });
+    await assertNoEvent(client(FIRST), 'masterSlave:handedOver', (d) => d.appName === app.appName, 20000, { afterId: mark });
     expect(await app.oneHolderAtMost(), 'its owner\'s stop keeps the app on the primary').to.deep.equal({ [FIRST]: [], [SECOND]: [] });
 
     await owner('appstart');
     await app.waitForRunsAll(SECOND, 420000);
-    expect(app.stoodDown(FIRST, mark)).to.have.lengthOf(1);
+    expect(app.handedOver(FIRST, mark)).to.have.lengthOf(1);
   });
 });

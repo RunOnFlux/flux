@@ -868,15 +868,19 @@ async function recordRebuildFailure(identifier, { paced = false } = {}) {
 }
 
 /**
- * Whether the component's container is gone and the last rebuild of it failed. Rejects when
- * the record cannot be read.
+ * The components on this node whose container is gone and could not be rebuilt. Rejects when the
+ * records cannot be read.
  *
- * @param {string} identifier
- * @returns {Promise<boolean>}
+ * @returns {Promise<string[]>} bare component identifiers, unprefixed
  */
-async function hasFailedRebuild(identifier) {
-  const state = await getState(identifier);
-  return (state?.failedRebuilds ?? 0) > 0;
+async function failedRebuildIdentifiers() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { failedRebuilds: { $gt: 0 } },
+    { projection: { _id: 0, identifier: 1 } },
+  );
+  return docs.map((doc) => doc.identifier).filter(Boolean);
 }
 
 /**
@@ -1492,7 +1496,7 @@ module.exports = {
   setRemovedByFluxOs,
   isRemovedByFluxOs,
   recordRebuildFailure,
-  hasFailedRebuild,
+  failedRebuildIdentifiers,
   isUnbuildable,
   recordContainerCreated,
   recordExit,

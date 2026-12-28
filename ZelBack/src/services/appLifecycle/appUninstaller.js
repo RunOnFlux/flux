@@ -594,7 +594,7 @@ async function volumeToRemove(appId, res, owesVolume) {
  */
 async function deleteVolume(appId, entityName, res, owesVolume) {
   await volumeTurn.hold(appId, 'volume_removed_by_fluxos', async () => {
-    volumeService.forgetLastFound(appId);
+    volumeService.forgetVolume(appId);
     const volume = await volumeToRemove(appId, res, owesVolume);
     await unmountVolume(appId, entityName, res);
     await cleanupAppData(appId, entityName, res);

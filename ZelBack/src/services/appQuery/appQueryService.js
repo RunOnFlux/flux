@@ -407,19 +407,19 @@ async function sendingFolderIds() {
 }
 
 /**
- * The container names of the g: components of each installed app that has any,
- * anchor first (mountParser.anchorComponentIdentifier).
+ * Each installed app that has a g: component, with the container names of those it
+ * has, anchor first (mountParser.anchorComponentIdentifier).
  *
  * Throws when the installed apps cannot be read.
- * @returns {Promise<string[][]>}
+ * @returns {Promise<Array<{app: object, names: string[]}>>}
  */
 async function electedApps() {
   const installed = await installedApps();
   if (installed.status !== 'success') throw new Error('the installed apps cannot be read');
   const { inPlace } = await decryptEnterpriseApps(installed.data);
   return inPlace
-    .map((app) => mountParser.gComponentIdentifiers(app).map((identifier) => dockerService.getAppIdentifier(identifier)))
-    .filter((names) => names.length > 0);
+    .map((app) => ({ app, names: mountParser.gComponentIdentifiers(app).map((identifier) => dockerService.getAppIdentifier(identifier)) }))
+    .filter(({ names }) => names.length > 0);
 }
 
 /**
@@ -430,13 +430,13 @@ async function electedApps() {
  * anchor has not started yet, has stopped on its own, or failed to start -
  * holds nothing, and it starts the app beside it.
  * @param {string[]} holding Container names.
- * @param {string[][]} apps As electedApps.
+ * @param {Array<{names: string[]}>} apps As electedApps.
  * @returns {string[]}
  */
 function withAnchors(holding, apps) {
   const names = new Set(holding);
-  apps.forEach((members) => {
-    if (members.some((name) => names.has(name))) names.add(members[0]);
+  apps.forEach((elected) => {
+    if (elected.names.some((name) => names.has(name))) names.add(elected.names[0]);
   });
   return [...names];
 }
@@ -450,7 +450,7 @@ function withAnchors(holding, apps) {
  * component of (withAnchors).
  *
  * Throws when the lock store or the installed apps cannot be read.
- * @returns {Promise<{decided: string[], held: string[], apps: string[][]}|null>}
+ * @returns {Promise<{decided: string[], held: string[], apps: object[]}|null>}
  *   `apps` as electedApps; null while syncthing cannot say which folders send here
  */
 async function holdingsAccount() {
@@ -467,20 +467,25 @@ async function holdingsAccount() {
 
 /**
  * The g: components this node could start and does not hold: each has a container
- * here, and no operator stop. What a primary that cannot run its app asks before
- * it stands down for this node.
- * @param {{held: string[], apps: string[][]}} account As holdingsAccount.
- * @returns {Promise<string[]|undefined>} undefined while docker or the locks cannot say
+ * here and no operator stop, and nothing keeps any component of its app from running
+ * here (runnableHere). What a node that cannot run an app asks before it leaves it to
+ * this one.
+ * @param {{held: string[], apps: Array<{app: object, names: string[]}>}} account As holdingsAccount.
+ * @returns {Promise<string[]|undefined>} undefined while docker or the records cannot say
  */
 async function startableComponents({ held, apps }) {
   try {
-    const [containers, stopped] = await Promise.all([
+    // eslint-disable-next-line global-require
+    const runnableHere = require('../appLifecycle/runnableHere');
+    const [containers, stopped, cannotRunHere] = await Promise.all([
       dockerService.dockerListContainers(true),
       appsRuntimeState.operatorStoppedIdentifiers(),
+      runnableHere.readCannotRunHere(),
     ]);
     const built = new Set(containers.flatMap((container) => (container.Names || []).map((name) => name.replace(/^\//, ''))));
     const unavailable = new Set([...held, ...stopped.map((identifier) => dockerService.getAppIdentifier(identifier))]);
-    return apps.flat().filter((name) => built.has(name) && !unavailable.has(name));
+    return apps.filter(({ app }) => !cannotRunHere(app).length)
+      .flatMap(({ names }) => names).filter((name) => built.has(name) && !unavailable.has(name));
   } catch (error) {
     log.warn(`heldComponents - which components could start here cannot be read: ${error.message}`);
     return undefined;

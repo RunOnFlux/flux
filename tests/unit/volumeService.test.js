@@ -2406,7 +2406,7 @@ describe('volumeService tests', () => {
         });
 
         it('is checked again when it is another volume, the last one deleted', async () => {
-          volumeService.forgetLastFound('fluxapp1');
+          volumeService.forgetVolume('fluxapp1');
           checks = [exits(0)];
           expect((await pass()).reason).to.include('mount_host_refused');
           expect(ran('e2fsck')).to.have.length(2);
@@ -2959,6 +2959,32 @@ describe('volumeService tests', () => {
 
       expect(results.map(({ mounted, alreadyMounted }) => [mounted, alreadyMounted])).to.deep.equal([[true, false], [true, true]]);
       expect(topLevelStub.settleTopLevel.callCount).to.equal(2);
+    });
+
+    it('a volume that is not mounted has its reason kept until it is mounted', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      const failing = async () => {
+        topLevelStub.settleTopLevel.rejects(new Error('Operation not supported'));
+        await volumeService.ensureAppVolumeMounted('app1');
+      };
+      expect(volumeService.mountFault('fluxapp1')).to.equal(null);
+
+      await failing();
+      expect(volumeService.mountFault('fluxapp1')).to.equal('top_folder_not_fixed: Operation not supported');
+
+      topLevelStub.settleTopLevel.resolves();
+      await volumeService.ensureAppVolumeMounted('app1');
+      expect(volumeService.mountFault('fluxapp1')).to.equal(null);
+    });
+
+    it('a volume that is deleted leaves no reason behind', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      topLevelStub.settleTopLevel.rejects(new Error('Operation not supported'));
+      await volumeService.ensureAppVolumeMounted('app1');
+
+      volumeService.forgetVolume('fluxapp1');
+
+      expect(volumeService.mountFault('fluxapp1')).to.equal(null);
     });
 
     it('a volume whose top folder cannot be fixed is not reported mounted', async () => {

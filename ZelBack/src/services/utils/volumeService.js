@@ -710,13 +710,26 @@ const SHRINK_IMAGE_SUFFIX = '.shrink';
 // check that did not finish found nothing, and is made again.
 const lastFound = new Map();
 
+// Why a volume is not mounted, by docker app id, as the last attempt to mount it answered.
+const mountFaults = new Map();
+
 /**
- * Forgets what the last check of a volume found, for a volume that is being deleted: the component's
- * next one is another.
+ * @param {string} appId Docker app identifier.
+ * @returns {string|null} Why the component's volume is not mounted, null when it is or nothing has
+ *   tried to mount it.
+ */
+function mountFault(appId) {
+  return mountFaults.get(appId) ?? null;
+}
+
+/**
+ * Forgets what the last check of a volume found and why it was not mounted, for a volume that is
+ * being deleted: the component's next one is another.
  * @param {string} appId Docker app identifier.
  */
-function forgetLastFound(appId) {
+function forgetVolume(appId) {
   lastFound.delete(appId);
+  mountFaults.delete(appId);
 }
 
 /**
@@ -1698,15 +1711,14 @@ const topLevelsFixed = new Set();
  * ext4 journal automatically). Idempotent: a mounted volume is a no-op. Never
  * deletes anything: content found on the bare mountpoint is shadowed by the
  * mount, loudly, so it stays recoverable underneath.
- * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
  * While other work has the volume, the answer is that it does (volume_checking, volume_reshaping,
  * volume_removed_by_fluxos). While another caller mounts it, the answer is what comes of that.
+ * @param {string} appId Docker app identifier.
  * @param {object} options
  * @param {boolean} options.awaitCheck As ensureAppVolumeMounted takes it.
  * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
  */
-async function mountAppVolume(identifier, { awaitCheck }) {
-  const appId = dockerService.getAppIdentifier(identifier);
+async function mountAppVolume(appId, { awaitCheck }) {
   const held = volumeTurn.heldOn(appId);
   if (held) return held.answer;
   const mounting = volumeTurn.hold(appId, null, async (turn) => {
@@ -2033,10 +2045,24 @@ async function settleMountedVolume(mountPoint) {
   topLevelsFixed.add(mountPoint);
 }
 
+async function mountWithTopFolder(appId, options) {
+  const result = await mountAppVolume(appId, options);
+  if (!result.mounted) return result;
+  const mountPoint = path.join(appsFolder, appId);
+  if (result.alreadyMounted && topLevelsFixed.has(mountPoint)) return result;
+  try {
+    await settleMountedVolume(mountPoint);
+  } catch (error) {
+    log.error(`ensureAppVolumeMounted - ${error.message}`);
+    return { mounted: false, reason: `top_folder_not_fixed: ${error.message}` };
+  }
+  return result;
+}
+
 /**
  * mountAppVolume, and the mounted volume's top folder as it is kept between
  * starts (volumeTopLevel): a volume whose top folder cannot be fixed is not one a
- * container may be given.
+ * container may be given. Why it is not mounted is kept for mountFault.
  * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
  * @param {object} [options]
  * @param {boolean} [options.awaitCheck] False for a caller with other volumes or apps to see to: a
@@ -2045,16 +2071,10 @@ async function settleMountedVolume(mountPoint) {
  * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
  */
 async function ensureAppVolumeMounted(identifier, { awaitCheck = true } = {}) {
-  const result = await mountAppVolume(identifier, { awaitCheck });
-  if (!result.mounted) return result;
-  const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
-  if (result.alreadyMounted && topLevelsFixed.has(mountPoint)) return result;
-  try {
-    await settleMountedVolume(mountPoint);
-  } catch (error) {
-    log.error(`ensureAppVolumeMounted - ${error.message}`);
-    return { mounted: false, reason: `top_folder_not_fixed: ${error.message}` };
-  }
+  const appId = dockerService.getAppIdentifier(identifier);
+  const result = await mountWithTopFolder(appId, { awaitCheck });
+  if (result.mounted) mountFaults.delete(appId);
+  else mountFaults.set(appId, result.reason);
   return result;
 }
 
@@ -2335,7 +2355,8 @@ module.exports = {
   removeShrinkCopy,
   removeShrinkLeftovers,
   setOnUnawaitedCheckEnded,
-  forgetLastFound,
+  forgetVolume,
+  mountFault,
   resolveShrinkIntent,
   shrinkMountPoint,
   imageFsType,

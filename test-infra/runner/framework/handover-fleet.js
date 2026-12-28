@@ -9,18 +9,22 @@ import {
 } from './wait.js';
 import { bootAndPeer, installOnNodes } from './reconciler-suite.js';
 import { gComponent, watchGComponents } from './g-components.js';
+import { hideFolderVolume, showFolderVolume } from './volume-fixture.js';
 import {
   getFolderConfig, getFolderStatus, isDaemonUp, isFolderSynced, readPath,
 } from './syncthing-real.js';
 import { REGISTRY_FAULTS_HOST, REGISTRY_REPO_HOST } from './subnet-config.js';
 
 // A g: app on two holders of a three-node fleet on real syncthing, for the suites in which
-// its primary loses a container and cannot rebuild it. The app's images are pulled under the
+// a component of it cannot run on its primary, or on the standby. Its volume does not mount
+// (loseVolume), or its container is gone and cannot be rebuilt (loseContainer). The app's
+// images are pulled under the
 // registry's second name, which a suite closes to one node (closeRegistryApart) or has refuse
 // one app everywhere (setRegistryFault). FDM follows the app as the real one does. Node 2
 // holds nothing and keeps the discovery ring whole.
 //
-// FIRST is installed first and is the primary; SECOND has its data and containers.
+// FIRST is installed first and is the primary; SECOND has its data and containers. A suite of
+// more holders names them, in the order they are installed.
 
 export const FIRST = 0;
 export const SECOND = 1;
@@ -34,7 +38,7 @@ const LADDER_MS = [0, 5000, ...Array(58).fill(20000)];
 const STAYED_PASSES = 5;
 
 /**
- * Creates the fleet; bootUnbuiltPrimaryFleet boots it. Two steps, so a suite holds the env,
+ * Creates the fleet; bootHandoverFleet boots it. Two steps, so a suite holds the env,
  * and its teardown covers the fleet, before anything of the boot can fail.
  * @param {object} opts
  * @param {object} opts.hookCtx The suite's `before` context
@@ -42,7 +46,7 @@ const STAYED_PASSES = 5;
  * @param {object} [opts.env] More of the fleet, as createTestEnv takes it
  * @returns {Promise<object>} The env.
  */
-export function createUnbuiltPrimaryFleet({ hookCtx, fluxapps = {}, env: moreFleet = {} }) {
+export function createHandoverFleet({ hookCtx, fluxapps = {}, env: moreFleet = {} }) {
   return createTestEnv({
     hookCtx,
     nodes: 3,
@@ -62,7 +66,7 @@ export function createUnbuiltPrimaryFleet({ hookCtx, fluxapps = {}, env: moreFle
  * @param {object} env
  * @returns {Promise<void>}
  */
-export async function bootUnbuiltPrimaryFleet(env) {
+export async function bootHandoverFleet(env) {
   await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
   await Promise.all(env.clients.map((c, i) => waitFor(() => isDaemonUp(c), {
     timeout: 180000, interval: 3000, label: `syncthing daemon up on node ${i}`,
@@ -76,12 +80,14 @@ export async function bootUnbuiltPrimaryFleet(env) {
  * @param {string} appName
  * @param {string[]} components Names of its g: components, in compose order.
  * @param {object} [opts]
+ * @param {number[]} [opts.holders] The nodes that hold it, the primary first.
+ * @param {string[]} [opts.unsynced] Names of components after those, whose data does not sync.
  * @param {boolean} [opts.writes] Whether each component writes `<name>.txt` into its data.
  * @returns {Promise<object>}
  */
-export async function placeUnbuiltPrimaryApp(env, appName, components, { writes = true } = {}) {
+export async function placeHandoverApp(env, appName, components, { writes = true, unsynced = [], holders = HOLDERS } = {}) {
   const client = (i) => env.clients[i];
-  const watch = watchGComponents(() => env, { appName, components, holders: HOLDERS });
+  const watch = watchGComponents(() => env, { appName, components, holders });
   const { folderOf, oneHolderAtMost } = watch;
   const idOf = (name) => `${name}_${appName}`;
   const anchor = idOf(components[0]);
@@ -98,27 +104,38 @@ export async function placeUnbuiltPrimaryApp(env, appName, components, { writes 
   const app = await buildSeedableApp({
     env,
     name: appName,
-    instances: HOLDERS.length,
-    compose: components.map((name) => {
+    instances: holders.length,
+    compose: [...components, ...unsynced].map((name) => {
       const component = gComponent(appName, name);
       return {
         ...component,
         repotag: component.repotag.replace(REGISTRY_REPO_HOST, REGISTRY_FAULTS_HOST),
         ...(writes ? {} : { environmentParameters: [] }),
+        ...(unsynced.includes(name) ? { containerData: '/appdata' } : {}),
       };
     }),
   });
-  await installOnNodes(env, app, [FIRST]);
-  await waitHolding(async () => (await oneHolderAtMost())[FIRST].length === components.length, {
+  const [primary, ...standbys] = holders;
+  await installOnNodes(env, app, [primary]);
+  await waitHolding(async () => (await oneHolderAtMost())[primary].length === components.length, {
     timeout: 300000, interval: 3000, label: `the first holder runs ${appName}`,
   });
-  await installOnNodes(env, app, [SECOND]);
   await Promise.all(components.map(async (name) => {
-    roots[name] = (await getFolderConfig(client(FIRST), folderOf(name))).path;
-    await waitFor(async () => await hasData(SECOND, name) && built(SECOND, name), {
-      timeout: 300000, interval: 3000, label: `the second holder has ${name}'s data and container`,
-    });
+    roots[name] = (await getFolderConfig(client(primary), folderOf(name))).path;
   }));
+  // One at a time: the election ranks the holders in the order they were installed.
+  // eslint-disable-next-line no-restricted-syntax
+  for (const standby of standbys) {
+    // eslint-disable-next-line no-await-in-loop
+    await installOnNodes(env, app, [standby]);
+    // eslint-disable-next-line no-await-in-loop
+    await waitFor(async () => (await Promise.all([
+      ...components.map((name) => hasData(standby, name)),
+      ...[...components, ...unsynced].map((name) => built(standby, name)),
+    ])).every(Boolean), {
+      timeout: 300000, interval: 3000, label: `node ${standby} has the data and the containers of ${appName}`,
+    });
+  }
 
   const placed = {
     ...watch,
@@ -139,43 +156,64 @@ export async function placeUnbuiltPrimaryApp(env, appName, components, { writes 
       if (removed.exitCode !== 0) throw new Error(`loseContainer ${name} on node ${i}: ${removed.output}`);
       await waitForReconcileActuated(client(i), idOf(name), 'recreateFailedKept', 120000, { afterId });
     },
-    /** This node's stand-downs since `afterId`: `{ appName, missing, holder }`. */
-    stoodDown: (i, afterId) => client(i).getEventBuffer()
-      .filter((e) => e.event === 'masterSlave:stoodDownUnbuilt' && e.id > afterId && e.data.appName === appName)
+    /** This node's hand-overs since `afterId`: `{ appName, cannotRun, holder }`. */
+    handedOver: (i, afterId) => client(i).getEventBuffer()
+      .filter((e) => e.event === 'masterSlave:handedOver' && e.id > afterId && e.data.appName === appName)
       .map((e) => e.data),
-    waitForStoodDown: (i, afterId, timeout = 120000) => client(i)
-      .waitForEvent('masterSlave:stoodDownUnbuilt', (d) => d.appName === appName, timeout, { afterId }),
+    waitForHandedOver: (i, afterId, timeout = 120000) => client(i)
+      .waitForEvent('masterSlave:handedOver', (d) => d.appName === appName, timeout, { afterId }),
+    /**
+     * Unmounts a component's volume on a node so that it does not mount again, and the node cannot
+     * tell why: it keeps the app and tries again, until giveVolumeBack.
+     */
+    loseVolume: (i, name) => hideFolderVolume(client(i).container, folderOf(name)),
+    giveVolumeBack: (i, name) => showFolderVolume(client(i).container, folderOf(name)),
+    /**
+     * Samples a node's copy of what each g: component wrote every 2 s. `stop()` tells the names of
+     * the components it was ever missing from.
+     */
+    watchCopies: (i) => {
+      const missing = new Set();
+      const sampler = setInterval(() => components.forEach((name) => {
+        readPath(client(i), file(name, `${name}.txt`)).then((content) => { if (content !== name) missing.add(name); }).catch(() => {});
+      }), 2000);
+      return { stop: () => { clearInterval(sampler); return [...missing]; } };
+    },
     waitForRebuilt: (i, name, afterId, timeout = 120000) => waitForReconcileActuated(client(i), idOf(name), 'recreated', timeout, { afterId }),
     /** Holds, asserted on every poll, until node i runs every g: component and no other node any. */
     waitForRunsAll: (i, timeout = 300000) => waitHolding(async () => (await oneHolderAtMost())[i].length === components.length, {
       timeout, interval: 2000, label: `node ${i} runs ${appName}`,
     }),
     /**
-     * Holds, asserted on every poll, until one holder runs every g: component, the other none,
-     * and both have every container. Which one runs is whichever could first.
+     * Holds, asserted on every poll, until one holder has run every g: component for 20 s, the
+     * other none, and both have every container. Which one runs is whichever could first; one that
+     * is still stopping what it ran is not it.
      * @returns {Promise<number>} The holder that runs the app.
      */
     waitForOneRunsAll: async (timeout = 300000) => {
       let runner;
+      let since;
       await waitHolding(async () => {
         const running = await oneHolderAtMost();
-        runner = HOLDERS.find((i) => running[i].length === components.length);
-        if (runner === undefined) return false;
-        return (await Promise.all(HOLDERS.flatMap((i) => components.map((name) => built(i, name))))).every(Boolean);
+        const now = holders.find((i) => running[i].length === components.length);
+        if (now === undefined || now !== runner) since = Date.now();
+        runner = now;
+        if (runner === undefined || Date.now() - since < 20000) return false;
+        return (await Promise.all(holders.flatMap((i) => components.map((name) => built(i, name))))).every(Boolean);
       }, { timeout, interval: 2000, label: `one holder runs ${appName} and both have its containers` });
       return runner;
     },
     /**
      * Returns once node i has decided STAYED_PASSES more times that no holder can take over,
-     * and has not stood down since `afterId`, asserted on every poll.
+     * and has not handed the app over since `afterId`, asserted on every poll.
      */
     waitForStayed: async (i, afterId, whilePolling = async () => {}) => {
-      const from = await electionDecisionCount(client(i), anchor, 'unbuiltKept');
+      const from = await electionDecisionCount(client(i), anchor, 'noHolderCanTakeOver');
       await waitHolding(async () => {
-        expect(placed.stoodDown(i, afterId), `node ${i} stood down`).to.deep.equal([]);
+        expect(placed.handedOver(i, afterId), `node ${i} handed the app over`).to.deep.equal([]);
         await oneHolderAtMost();
         await whilePolling();
-        return await electionDecisionCount(client(i), anchor, 'unbuiltKept') >= from + STAYED_PASSES;
+        return await electionDecisionCount(client(i), anchor, 'noHolderCanTakeOver') >= from + STAYED_PASSES;
       }, { timeout: 180000, interval: 2000, label: `node ${i} finds no holder able to take ${appName} over` });
     },
     installedOn: async (i) => ((await client(i).getInstalledApps()).data ?? []).some((a) => a.name === appName),
