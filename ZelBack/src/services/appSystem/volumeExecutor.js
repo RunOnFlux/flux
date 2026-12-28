@@ -1525,10 +1525,11 @@ async function runOnHeldVolume(identifier, mount, argv, { signal = null } = {}) 
 /**
  * Removes a container nothing of this process runs, and returns once docker holds
  * none by that id. One docker is already removing, as it does a file operation's
- * container when it exits, is waited on to the end of that removal.
+ * container when it exits, is waited on to the end of that removal, for as long
+ * as any docker request is given (fluxapps.dockerRequestTimeoutMs).
  * @param {string} id
  * @returns {Promise<void>}
- * @throws {Error} When docker could not remove it.
+ * @throws {Error} When docker could not remove it, or has not ended a removal it began by then.
  */
 async function removeLeftoverContainer(id) {
   try {
@@ -1537,7 +1538,8 @@ async function removeLeftoverContainer(id) {
     if (dockerService.isContainerNotFound(error)) return;
     // docker answers a removal of a container it is already removing with a conflict
     if (error?.statusCode !== 409) throw error;
-    await dockerService.getDockerContainer(id).wait({ condition: 'removed' }).catch((waitError) => {
+    const removed = { condition: 'removed', abortSignal: AbortSignal.timeout(config.fluxapps.dockerRequestTimeoutMs) };
+    await dockerService.getDockerContainer(id).wait(removed).catch((waitError) => {
       if (!dockerService.isContainerNotFound(waitError)) throw waitError;
     });
   }

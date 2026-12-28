@@ -54,6 +54,7 @@ describe('volumeExecutor tests', () => {
   // leave it raised for the concurrency tests, which assert a refusal.
   const freshConfig = () => ({
     fluxapps: {
+      dockerRequestTimeoutMs: 120000,
       volumeOperations: {
         image: IMAGE,
         imageIds: { amd64: IMAGE_ID, arm64: IMAGE_ID },
@@ -3092,10 +3093,20 @@ describe('volumeExecutor tests', () => {
       await settleTick();
       await settleTick();
       expect(settled, 'before docker has removed it').to.equal(false);
-      sinon.assert.calledWith(removing.wait, { condition: 'removed' });
+      sinon.assert.calledWith(removing.wait, sinon.match({ condition: 'removed', abortSignal: sinon.match.instanceOf(AbortSignal) }));
 
       gone({ StatusCode: 0 });
       await taking;
+    });
+
+    it('refuses the volume when docker has not ended a removal it began by the deadline of a docker request', async () => {
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'left-1', Labels: { 'runonflux.role': 'fileop', 'runonflux.app': 'fluxcomp_myapp' } }]);
+      dockerServiceStub.appDockerForceRemove.rejects(Object.assign(new Error('removal of container left-1 is already in progress'), { statusCode: 409 }));
+      // as docker-modem ends a request whose signal has fired
+      const removing = { wait: sinon.stub().rejects(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })) };
+      dockerServiceStub.getDockerContainer = sinon.stub().withArgs('left-1').returns(removing);
+
+      await expect(volumeExecutor.removeLeftoverContainers('fluxcomp_myapp')).to.be.rejectedWith('aborted due to timeout');
     });
 
     it('takes one that went between the listing and its removal as removed', async () => {
