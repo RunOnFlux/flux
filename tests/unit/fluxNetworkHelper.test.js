@@ -1616,7 +1616,7 @@ describe('fluxNetworkHelper tests', () => {
   });
 
   describe('checkDockerVersionAllowed tests', () => {
-    // minimumDockerAllowedVersion = '28.1.1'
+    // minimumDockerAllowedVersion = '29.3.1'
     const { DOCKER_FLOOR, RESIDENTIAL_DOS } = nodeDosState.StickyDosOwner;
 
     function helperWithFloor(floor) {
@@ -1638,42 +1638,42 @@ describe('fluxNetworkHelper tests', () => {
     });
 
     it('allows the floor itself', () => {
-      expect(fluxNetworkHelper.checkDockerVersionAllowed('28.1.1')).to.equal(true);
+      expect(fluxNetworkHelper.checkDockerVersionAllowed('29.3.1')).to.equal(true);
       expect(nodeDosState.getStickyDosMessage()).to.equal(null);
     });
 
     it('takes a node below the floor out of service, and says which version it found and what to do', () => {
       expect(fluxNetworkHelper.checkDockerVersionAllowed('27.5.1')).to.equal(false);
       const reported = fluxNetworkHelper.getDOSState().data;
-      expect(reported.dosMessage).to.include('28.1.1');
+      expect(reported.dosMessage).to.include('29.3.1');
       expect(reported.dosMessage).to.include('27.5.1');
       expect(reported.dosMessage).to.include('restart FluxOS');
       expect(reported.dosState).to.equal(100);
     });
 
-    it('refuses every release below the floor the fleet still runs', () => {
-      ['26.1.3', '26.1.4', '27.3.1', '27.5.1', '28.0.0', '28.0.4', '28.1.0'].forEach((version) => {
+    it('refuses every release below the floor', () => {
+      ['26.1.3', '27.5.1', '28.0.0', '28.1.1', '28.5.2', '29.0.4', '29.3.0'].forEach((version) => {
         nodeDosState.clearStickyDos(DOCKER_FLOOR);
         expect(fluxNetworkHelper.checkDockerVersionAllowed(version), version).to.equal(false);
       });
     });
 
     it('refuses a pre-release of the floor, and a packaged build of the release before it', () => {
-      ['28.1.1-rc.1', '28.1.1-beta.2', '28.1.0-1', '28.1.0+dfsg1'].forEach((version) => {
+      ['29.3.1-rc.1', '29.3.1-beta.2', '29.3.0-1', '29.3.0+dfsg1'].forEach((version) => {
         nodeDosState.clearStickyDos(DOCKER_FLOOR);
         expect(fluxNetworkHelper.checkDockerVersionAllowed(version), version).to.equal(false);
       });
     });
 
     it('allows a build of the floor or later, and a pre-release of a later release', () => {
-      ['28.1.1+dfsg1', 'v28.1.1', '28.1.2', '28.2.0', '29.0.0-rc.1', '100.0.0'].forEach((version) => {
+      ['29.3.1+dfsg1', 'v29.3.1', '29.3.2', '29.10.2', '30.0.0-rc.1', '100.0.0'].forEach((version) => {
         expect(fluxNetworkHelper.checkDockerVersionAllowed(version), version).to.equal(true);
       });
       expect(nodeDosState.getStickyDosMessage()).to.equal(null);
     });
 
     it('gives no verdict when Docker reports a version that is not SemVer', () => {
-      ['28.1', 'dev', '28.1.1.1', '5:28.1.1-1~ubuntu.22.04~jammy', 'master-dockerproject-2026-10-01'].forEach((version) => {
+      ['29.3', 'dev', '29.3.1.1', '5:29.3.1-1~ubuntu.22.04~jammy', 'master-dockerproject-2026-10-01'].forEach((version) => {
         expect(fluxNetworkHelper.checkDockerVersionAllowed(version), version).to.equal(true);
       });
       expect(nodeDosState.getStickyDosMessage()).to.equal(null);
