@@ -45,12 +45,7 @@ function read(own, buffered) {
 }
 
 function watch({ restarted }) {
-  const own = spawn('findmnt', ['--poll=umount', '--pairs', '--output', 'ACTION,TARGET'], { stdio: ['ignore', 'pipe', 'ignore'] });
-  child = own;
-  let buffered = '';
-  own.stdout.setEncoding('utf8');
-  own.stdout.on('data', (data) => { buffered = read(own, buffered + data); });
-  if (restarted) own.once('spawn', () => { if (child === own) listener.onRestarted(); });
+  let own = null;
   const ended = (reason) => {
     if (child !== own) return;
     child = null;
@@ -59,8 +54,23 @@ function watch({ restarted }) {
     log.warn(`volumeUnmountWatch - findmnt ${reason}; started again in ${delayMs / 1000}s`);
     restartTimer = setTimeout(() => watch({ restarted: true }), delayMs);
   };
-  own.once('error', (error) => ended(`could not be started: ${error.message}`));
+  const unstarted = (error) => ended(`could not be started: ${error.message}`);
+  // A spawn short of memory throws its error. One short of processes or files emits it, and one
+  // short of files gives no output to read either.
+  try {
+    own = spawn('findmnt', ['--poll=umount', '--pairs', '--output', 'ACTION,TARGET'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch (error) {
+    unstarted(error);
+    return;
+  }
+  child = own;
+  own.once('error', unstarted);
   own.once('exit', (code, signal) => ended(`ended (${signal ?? `exit ${code}`})`));
+  if (!own.stdout) return;
+  let buffered = '';
+  own.stdout.setEncoding('utf8');
+  own.stdout.on('data', (data) => { buffered = read(own, buffered + data); });
+  if (restarted) own.once('spawn', () => { if (child === own) listener.onRestarted(); });
 }
 
 /**

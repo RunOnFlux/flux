@@ -45,6 +45,27 @@ describe('volumeUnmountWatch tests', () => {
     expect(spawn.firstCall.args.slice(0, 2)).to.deep.equal(['findmnt', ['--poll=umount', '--pairs', '--output', 'ACTION,TARGET']]);
   });
 
+  // One short of memory throws its error; one short of files emits it, with no output to read.
+  [
+    ['throws', () => { throw new Error('spawn ENOMEM'); }],
+    ['has no output', () => { const child = Object.assign(new EventEmitter(), { kill: sinon.stub() }); Promise.resolve().then(() => child.emit('error', new Error('spawn EMFILE'))); return child; }],
+  ].forEach(([how, unstartable]) => {
+    it(`watches once it can when the process that watches ${how} as it starts`, async () => {
+      unmountWatch.stop();
+      const watches = spawn.callCount;
+      spawn.onCall(watches).callsFake(unstartable);
+
+      unmountWatch.start(callbacks);
+      await Promise.resolve();
+      sinon.assert.callCount(spawn, watches + 1);
+      clock.tick(1000);
+
+      sinon.assert.callCount(spawn, watches + 2);
+      says(unmount('/apps/fluxdb_App'));
+      sinon.assert.calledOnceWithExactly(callbacks.onUnmount, 'fluxdb_App');
+    });
+  });
+
   it('tells of each volume unmounted, with or without a newline after each', () => {
     says(unmount('/apps/fluxdb_App'));
     says(`${unmount('/apps/fluxweb_App')}\n${unmount('/apps/fluxApp2')}\n`);

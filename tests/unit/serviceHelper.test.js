@@ -669,6 +669,18 @@ describe('serviceHelper tests', () => {
       });
     });
 
+    [
+      ['throws', () => { throw new Error('spawn ENOMEM'); }],
+      ['is given no output', () => { const child = new EventEmitter(); Promise.resolve().then(() => child.emit('error', new Error('spawn EMFILE'))); return child; }],
+    ].forEach(([how, unstartable]) => {
+      it(`settles with the error of a command that ${how} as it starts`, async () => {
+        const res = await loadWithSpawn(sinon.stub().callsFake(unstartable)).runStreamingCommand('du', { params: ['/x'], idleTimeout: 5000, logError: false });
+
+        expect(res.error.message).to.match(/^spawn E/);
+        expect(res.code).to.equal(null);
+      });
+    });
+
     it('kills a stalled unprivileged command directly', async () => {
       const child = fakeChild(4243);
       const spawnStub = spawning(child);

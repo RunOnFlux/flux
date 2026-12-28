@@ -589,7 +589,16 @@ async function runStreamingCommand(userCmd, options = {}) {
   log.debug(`Run Cmd (streaming): ${cmd} ${args.join(' ')}`);
 
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // A spawn short of memory throws its error; any other emits it, below.
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      res.error = error;
+      if (logError !== false) log.error(error);
+      resolve(res);
+      return;
+    }
 
     let idleTimer = null;
     let idleKilled = false;
@@ -643,6 +652,10 @@ async function runStreamingCommand(userCmd, options = {}) {
       resolve(res);
     };
 
+    child.on('error', (err) => finish(err));
+    // One short of files is given no output to read.
+    if (!child.stdout || !child.stderr) return;
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       if (settled) return;
@@ -668,8 +681,6 @@ async function runStreamingCommand(userCmd, options = {}) {
       bump();
       if (res.stderr.length < STDERR_CAP) res.stderr += chunk;
     });
-
-    child.on('error', (err) => finish(err));
 
     signal?.addEventListener('abort', stop, { once: true });
 
