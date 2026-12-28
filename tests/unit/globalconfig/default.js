@@ -182,6 +182,7 @@ module.exports = {
     crashBackoffStableRunMs: 600000,
     firstRunProofMs: 60000,
     volumeRepairRetryMs: [60000, 240000],
+    lastCopyRepairRetryMs: 1800000,
     restartBurstCount: 5,
     restartBurstWindowMs: 300000,
     // in flux main chain per month (blocksLasting)

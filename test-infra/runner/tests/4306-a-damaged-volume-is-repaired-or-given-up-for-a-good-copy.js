@@ -7,7 +7,8 @@
  *
  * A repair that does not finish says nothing of the volume. It is let run however much it prints,
  * it is made again after each wait of volumeRepairRetryMs, and the app is given up when the last
- * try does not finish either. When the check that loses nothing does not finish, the volume is
+ * try does not finish either. The last copy of synced data is not: it is tried until a repair
+ * finishes. When the check that loses nothing does not finish, the volume is
  * treated as a damaged one at once. An image that holds nothing to repair is given up at the first try.
  * A removal of the app does not wait for a repair that will not end. While a repair has the volume
  * nothing mounts it, a mount made outside FluxOS included.
@@ -38,7 +39,8 @@ import {
   getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder,
 } from '../framework/syncthing-real.js';
 import {
-  appId, contentOf, damageFolderVolume, endFrozenRepair, FilesystemDamage, folderVolumeRoot, freezeRepair, repairIsThere,
+  allowFullRepairs, appId, contentOf, damageFolderVolume, endFrozenRepair, FilesystemDamage, folderVolumeRoot, freezeRepair,
+  refuseFullRepairs, repairIsThere,
   seedFolderFile, seedManyFiles, tryMountFromCopy,
 } from '../framework/volume-fixture.js';
 import {
@@ -69,7 +71,7 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
     await crashFluxos(container, { hold: true });
     // eslint-disable-next-line no-restricted-syntax, no-await-in-loop
     for (const [folder, damage] of damages) await damageFolderVolume(container, folder, damage);
-    beforeStart();
+    await beforeStart();
     await releaseFluxos(container);
     return mark;
   }
@@ -212,9 +214,9 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
     }
   });
 
-  it('a synced copy is repaired in full once the only other holder says it holds none, and its file reaches that holder', async function () {
-    this.timeout(1200000);
-    const name = `e2eonlycopy${stamp}`;
+  // A g: app on A and B whose file is on A alone, on a volume that needs a full repair. B has not
+  // looked at its folder yet, and is let go by its checkpoint. `beforeStart` as damageAcrossRestart's.
+  async function damageTheOnlyCopy(name, beforeStart) {
     const folder = appId(name);
     await pushImage(name, 'v1');
     const app = await buildSeedableSyncthingApp({ name, mode: 'g', instances: 2 });
@@ -225,18 +227,54 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
       'checkpoint:held', (d) => d.name === BEFORE_HOLDINGS && d.key === folder, 300000, { afterId: from[i] },
     )));
     await seedFolderFile(client(A).container, folder, KEPT, name);
-    const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
+    return damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]], beforeStart);
+  }
 
-    await leftAsItIs(A, name, mark, 'before the other holder said what it holds');
-
-    await client(B).releaseCheckpoint(BEFORE_HOLDINGS, folder);
-    const repaired = await client(A).waitForEvent('volume:repaired', (d) => d.identifier === folder, 300000, { afterId: mark });
+  async function repairedForBoth(name, folder, mark, timeout) {
+    const repaired = await client(A).waitForEvent('volume:repaired', (d) => d.identifier === folder, timeout, { afterId: mark });
     expect(repaired.data.full).to.equal(true);
     await waitFor(async () => (await listFolderFiles(client(B), `${folderVolumeRoot(folder)}/appdata`)).split(' ').includes('kept'), {
       timeout: 600000, interval: 3000, label: 'the repaired copy\'s file reaches the other holder',
     });
     expect(await keptOn(A, folder), 'the file on the repaired volume').to.equal(name);
     expect(removalsOf(A, name, mark), 'the app was removed').to.deep.equal([]);
+  }
+
+  it('a synced copy is repaired in full once the only other holder says it holds none, and its file reaches that holder', async function () {
+    this.timeout(1200000);
+    const name = `e2eonlycopy${stamp}`;
+    const folder = appId(name);
+    const mark = await damageTheOnlyCopy(name);
+
+    await leftAsItIs(A, name, mark, 'before the other holder said what it holds');
+
+    await client(B).releaseCheckpoint(BEFORE_HOLDINGS, folder);
+    await repairedForBoth(name, folder, mark, 300000);
+  });
+
+  it('the last copy of synced data is kept through repairs that do not finish, and repaired once one can', async function () {
+    this.timeout(1500000);
+    const name = `e2elastcopy${stamp}`;
+    const folder = appId(name);
+    const { container } = client(A);
+    const unfinished = (mark) => since(A, mark, 'volume:repairUnfinished', (d) => d.identifier === `${name}_${name}`);
+    const givenUp = (mark) => since(A, mark, 'app:volumeUnusable', (d) => d.appName === name);
+    try {
+      const mark = await damageTheOnlyCopy(name, () => refuseFullRepairs(container));
+      await client(B).releaseCheckpoint(BEFORE_HOLDINGS, folder);
+
+      // One more than the tries an app whose data does not sync has.
+      await waitFor(async () => givenUp(mark).length > 0 || unfinished(mark).length >= 4, {
+        timeout: 420000, interval: 2000, label: 'a fourth repair that did not finish',
+      });
+      expect(givenUp(mark), 'given up').to.deep.equal([]);
+      expect((await client(A).installedApps()).data.map((app) => app.name)).to.include(name);
+
+      await allowFullRepairs(container);
+      await repairedForBoth(name, folder, mark, 180000);
+    } finally {
+      await allowFullRepairs(container);
+    }
   });
 
   // Every copy of an s: component runs and sends, whatever it holds.

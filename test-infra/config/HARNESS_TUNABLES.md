@@ -115,6 +115,7 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.syncTimeoutMs` | 120000 | 30000 | 4.0x |
 | `fluxapps.tempMsgTtlS` | 3600 | 300 | 12.0x |
 | `fluxapps.volumeRepairRetryMs` | 60000,240000 | 10000,40000 | 6.0x |
+| `fluxapps.lastCopyRepairRetryMs` | 1800000 | 60000 | 30.0x |
 | `fluxapps.wsHandshakeTimeoutMs` | 10000 | 5000 | 2.0x |
 | `networkState.minFetchIntervalMs` | 25000 | 4000 | 6.3x |
 | `peers.wsMaxMissedPongs` | 3 | 2 | 1.5x |

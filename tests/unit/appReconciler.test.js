@@ -780,6 +780,7 @@ describe('appReconciler tests', () => {
           unmounted('volume_damaged');
           decided(VolumeDecision.REPAIR);
           stubs.volumeService.repairVolume.resolves(FilesystemCheck.FAILED);
+          localSpec = { name: 'App', version: 8, compose: [{ name: 'db', containerData: '/data' }] };
         });
 
         afterEach(() => clock.restore());
@@ -802,6 +803,31 @@ describe('appReconciler tests', () => {
           sinon.assert.called(stubs.unusableVolume.giveUp);
           expect(await triesAfter(0), 'a pass before the app has gone').to.equal(3);
           sinon.assert.alwaysCalledWithExactly(stubs.unusableVolume.giveUp, 'db_App', 'App', 'its repair did not finish in 3 tries');
+        });
+
+        // Synced data is repaired only when no other holder has any of it.
+        it('is repaired for as long as it takes when it holds the last copy of synced data', async () => {
+          const lastCopyWait = config.fluxapps.lastCopyRepairRetryMs;
+          localSpec.compose[0].containerData = 'g:/data';
+          await triesAfter(0);
+          await triesAfter(waits[0]);
+          expect(await triesAfter(waits[1])).to.equal(3);
+          expect(lastCopyWait, 'the waits grow').to.be.above(waits[1]);
+          for (let tries = 4; tries < 8; tries += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            expect(await triesAfter(lastCopyWait - 1000), 'a pass inside the wait').to.equal(tries - 1);
+            // eslint-disable-next-line no-await-in-loop
+            expect(await triesAfter(1000)).to.equal(tries);
+          }
+          sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        });
+
+        it('gives a synced copy up once another holder has the data, whatever tries it had', async () => {
+          localSpec.compose[0].containerData = 'g:/data';
+          await triesAfter(0);
+          decided(VolumeDecision.GIVE_UP);
+          expect(await triesAfter(waits[0])).to.equal(1);
+          sinon.assert.called(stubs.unusableVolume.giveUp);
         });
 
         it('keeps its app when a later try makes it whole, and counts from nothing if it is damaged again', async () => {

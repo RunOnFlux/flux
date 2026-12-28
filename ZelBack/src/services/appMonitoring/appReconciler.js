@@ -133,11 +133,23 @@ const volumeFaultNoted = new Map();
 // another, and when the next may start (monotonicMs). In memory: after a FluxOS restart the count
 // starts again, which costs a few more tries and never an app.
 const unfinishedRepairs = new Map();
-// The waits between those tries. What is repaired may be the only copy of the data, and giving the
-// app up deletes it, so one repair that did not finish is not enough: a shortage of memory passes,
-// and the next try makes the volume whole. A failing disk does not pass, and the app is down
-// meanwhile, so the waits are minutes and the tries end.
+// The waits between those tries. One repair that did not finish is not enough to give an app up: a
+// shortage of memory passes, and the next try makes the volume whole. A failing disk does not pass,
+// and the app is down meanwhile, so the waits are minutes and the tries end.
 const VOLUME_REPAIR_RETRY_MS = config.fluxapps.volumeRepairRetryMs;
+// Not for the last copy of synced data, which giving the app up would delete for every holder. It is
+// tried again at this wait for as long as it takes, and no other holder starts the app without it.
+const LAST_COPY_REPAIR_RETRY_MS = config.fluxapps.lastCopyRepairRetryMs;
+
+/**
+ * How long a volume whose repair did not finish waits for its next try.
+ * @param {number} count The tries that did not finish.
+ * @param {boolean} lastCopy Whether the volume holds the last copy of synced data.
+ * @returns {number|null} null when it is not tried again.
+ */
+function repairWaitMs(count, lastCopy) {
+  return VOLUME_REPAIR_RETRY_MS[count - 1] ?? (lastCopy ? LAST_COPY_REPAIR_RETRY_MS : null);
+}
 
 // A running container attached to NO network (a stale libnetwork endpoint left
 // by an earlier failed start) is healed by recreating it (force-remove + fresh
@@ -1083,8 +1095,7 @@ function sendingCopy(identifier) {
  * Repairs the volume of a component that did not mount, or gives its app up
  * (unusableVolume). A repair is an operation on the app, as it writes to the volume a
  * backup or restore reads and replaces, and a removal of the app stops it. One that does not
- * finish is made again after each of VOLUME_REPAIR_RETRY_MS, and the app is given up when the
- * last try does not finish either. A node held out of service is giving its apps up.
+ * finish is made again after repairWaitMs, and the app is given up when no try is left. A node held out of service is giving its apps up.
  * @param {string} identifier
  * @param {string} mainAppName
  * @param {object} spec As getLocalComponentSpec gives it.
@@ -1103,7 +1114,8 @@ async function settleUnusableVolume(identifier, mainAppName, spec, reason) {
   }
   if (decision !== unusableVolume.VolumeDecision.REPAIR) return false;
   const unfinished = unfinishedRepairs.get(identifier);
-  const triesSpent = (count) => count > VOLUME_REPAIR_RETRY_MS.length;
+  // A synced volume is repaired only when every other holder says it holds none of the data.
+  const triesSpent = (count) => repairWaitMs(count, spec.isSynced) === null;
   const giveUpUnfinished = (count) => unusableVolume.giveUp(identifier, mainAppName, `its repair did not finish in ${count} tries`);
   // Its app is on its way out: a pass that comes before it has gone asks for that again, and repairs nothing.
   if (unfinished && triesSpent(unfinished.count)) {
@@ -1124,7 +1136,7 @@ async function settleUnusableVolume(identifier, mainAppName, spec, reason) {
       giveUpUnfinished(count);
       return true;
     }
-    const nextMs = VOLUME_REPAIR_RETRY_MS[count - 1];
+    const nextMs = repairWaitMs(count, spec.isSynced);
     log.warn(`appReconciler - try ${count} at repairing the volume of ${identifier} did not finish; next in ${Math.round(nextMs / 1000)}s`);
     unfinishedRepairs.set(identifier, { count, retryAt: monotonicMs() + nextMs });
     fluxEventBus.publish('volume:repairUnfinished', { identifier, count, retryMs: nextMs });

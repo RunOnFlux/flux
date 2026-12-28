@@ -359,20 +359,41 @@ export async function endFrozenRepair(container, target) {
 }
 
 const CHECKS_HELD = '/run/flux-e2e-checks-held';
+const REPAIRS_REFUSED = '/run/flux-e2e-repairs-refused';
+
+// Puts a script before a node's e2fsck that waits while CHECKS_HELD is there, and ends a full repair
+// at once while REPAIRS_REFUSED is. Otherwise it is the node's own e2fsck, with the arguments given.
+async function steerE2fsck(container, flag, what) {
+  const script = `#!/bin/bash\nwhile [ -e ${CHECKS_HELD} ]; do sleep 0.2; done\n`
+    + `case " $* " in *" -y "*) [ -e ${REPAIRS_REFUSED} ] && exit 8;; esac\nexec -a e2fsck "$0.real" "$@"\n`;
+  await run(
+    container,
+    `touch ${flag}; tool=$(readlink -f "$(command -v e2fsck)"); [ -e "$tool.real" ] || { mv "$tool" "$tool.real" && printf ${sq(script)} > "$tool" && chmod 755 "$tool"; }`,
+    what,
+  );
+}
 
 /**
  * Has every e2fsck started on a node from now on wait, before it reads anything, until
- * releaseFilesystemChecks: a check of a volume that takes longer than the case can. It is then the
- * node's own e2fsck, with the arguments it was given.
+ * releaseFilesystemChecks: a check of a volume that takes longer than the case can.
  * @param {object} container node container
  */
 export async function holdFilesystemChecks(container) {
-  const wrapper = `#!/bin/bash\nwhile [ -e ${CHECKS_HELD} ]; do sleep 0.2; done\nexec -a e2fsck "$0.real" "$@"\n`;
-  await run(
-    container,
-    `touch ${CHECKS_HELD}; tool=$(readlink -f "$(command -v e2fsck)"); [ -e "$tool.real" ] || { mv "$tool" "$tool.real" && printf ${sq(wrapper)} > "$tool" && chmod 755 "$tool"; }`,
-    'hold the node\'s filesystem checks',
-  );
+  await steerE2fsck(container, CHECKS_HELD, 'hold the node\'s filesystem checks');
+}
+
+/**
+ * Has every full repair started on a node from now on end with the exit status of one short of
+ * memory, before it reads anything, until allowFullRepairs. Other checks run.
+ * @param {object} container node container
+ */
+export async function refuseFullRepairs(container) {
+  await steerE2fsck(container, REPAIRS_REFUSED, 'refuse the node\'s full repairs');
+}
+
+/** Lets the full repairs refuseFullRepairs refuses be made. */
+export async function allowFullRepairs(container) {
+  await run(container, `rm -f ${REPAIRS_REFUSED}`, 'allow the node\'s full repairs');
 }
 
 /** @returns {Promise<boolean>} Whether a check holdFilesystemChecks holds is waiting on the node. */
