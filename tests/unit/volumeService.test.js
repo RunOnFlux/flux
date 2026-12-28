@@ -2942,6 +2942,25 @@ describe('volumeService tests', () => {
       sinon.assert.calledThrice(topLevelStub.settleTopLevel);
     });
 
+    // The one that did not mount it is told it is mounted already, of a volume whose top folder
+    // was fixed when another mount was there.
+    it('is fixed for each caller of a mount made again', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      await volumeService.ensureAppVolumeMounted('app1');
+      topLevelStub.settleTopLevel.resetHistory();
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1' });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'ours-1\n', stderr: '' }),
+      });
+      fsStub.promises.access.resolves();
+
+      const results = await Promise.all([volumeService.ensureAppVolumeMounted('app1'), volumeService.ensureAppVolumeMounted('app1')]);
+
+      expect(results.map(({ mounted, alreadyMounted }) => [mounted, alreadyMounted])).to.deep.equal([[true, false], [true, true]]);
+      expect(topLevelStub.settleTopLevel.callCount).to.equal(2);
+    });
+
     it('a volume whose top folder cannot be fixed is not reported mounted', async () => {
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
       topLevelStub.settleTopLevel.rejects(new Error('The top folder of fluxapp1 could not be fixed: Operation not supported'));
