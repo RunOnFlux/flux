@@ -331,7 +331,7 @@ export function nodeClient(nodeNum) {
         // Every gate's edges (utils/asyncGate): opened, closed, closed for its
         // grace (`network`: the network lost), and that grace forgotten.
         ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
-          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase',
+          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase', 'dockerChecked',
           'appDatabaseSynced', 'appMessagesWritten']
           .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         // App messages the local database did not write, dropped unwritten.

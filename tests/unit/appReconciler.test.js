@@ -2224,6 +2224,71 @@ describe('appReconciler tests', () => {
       expect(started, 'both enterprise components must be swept and reconciled to a start').to.have.members(['c1_EntApp', 'c2_EntApp']);
     });
 
+    // The sweep stands in for the passes and events missed before it.
+    describe('one that cannot read the installed apps', () => {
+      const RETRY_MS = 5000;
+      let clock;
+      let started;
+      const readable = () => stubs.appQueryService.installedApps.resolves({ status: 'success', data: [localSpec] });
+      const sweepErrors = () => stubs.log.error.getCalls().filter((call) => /sweep could not read/.test(call.args[0]));
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        started = [];
+        stubs.dockerService.appDockerStart.callsFake(async (id) => { started.push(id); });
+        stubs.appQueryService.installedApps.resolves({ status: 'error', data: { message: 'database unavailable' } });
+      });
+
+      it('is made again until it can', async () => {
+        await appReconciler.enqueueAll('reconnect');
+        await clock.tickAsync(RETRY_MS);
+        await flush();
+        expect(started).to.deep.equal([]);
+
+        readable();
+        await clock.tickAsync(RETRY_MS);
+        await flush();
+
+        expect(started).to.deep.equal(['www_App']);
+        expect(sweepErrors(), 'said once').to.have.lengthOf(1);
+        const reads = stubs.appQueryService.installedApps.callCount;
+        await clock.tickAsync(10 * RETRY_MS);
+        expect(stubs.appQueryService.installedApps.callCount, 'made, and not again').to.equal(reads);
+      });
+
+      it('is made again when the components could not be told', async () => {
+        readable();
+        stubs.appQueryService.decryptEnterpriseApps.onFirstCall().rejects(new Error('benchmark not answering'));
+
+        await appReconciler.enqueueAll('reconnect');
+        await clock.tickAsync(RETRY_MS);
+        await flush();
+
+        expect(started).to.deep.equal(['www_App']);
+      });
+
+      it('has one retry waiting, however many ask', async () => {
+        await appReconciler.enqueueAll('reconnect');
+        await appReconciler.enqueueAll('hourly');
+        await clock.tickAsync(RETRY_MS);
+        sinon.assert.calledThrice(stubs.appQueryService.installedApps);
+      });
+
+      it('is not made again once another was made, nor after the reconciler stops', async () => {
+        await appReconciler.enqueueAll('reconnect');
+        readable();
+        await appReconciler.enqueueAll('hourly');
+        await clock.tickAsync(10 * RETRY_MS);
+        sinon.assert.calledTwice(stubs.appQueryService.installedApps);
+
+        stubs.appQueryService.installedApps.resolves({ status: 'error', data: { message: 'database unavailable' } });
+        await appReconciler.enqueueAll('reconnect');
+        appReconciler.stop();
+        await clock.tickAsync(10 * RETRY_MS);
+        sinon.assert.calledThrice(stubs.appQueryService.installedApps);
+      });
+    });
+
     it('falls back to the app\'s docker containers when decryption fails - reconciles queue and defer', async () => {
       const stored = {
         name: 'EntApp', version: 8, enterprise: 'CIPHERTEXT', hash: 'h1', compose: [],

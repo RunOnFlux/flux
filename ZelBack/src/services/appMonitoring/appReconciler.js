@@ -1824,13 +1824,40 @@ async function componentIdsOf(installed) {
   return ids;
 }
 
+let sweepRetry = null; // the one pending retry of a sweep that could not read the installed apps
+let sweepFailed = false; // said once, until a sweep is made
+
+function retrySweep(reason, error) {
+  if (stopped || sweepRetry) return;
+  if (!sweepFailed) log.error(`appReconciler - the ${reason} sweep could not read the installed apps (${error.message}); trying until it can`);
+  sweepFailed = true;
+  sweepRetry = setTimeout(() => {
+    sweepRetry = null;
+    enqueueAll(reason); // eslint-disable-line no-use-before-define
+  }, MANAGED_RETRY_MS);
+  if (sweepRetry.unref) sweepRetry.unref();
+}
+
 /**
- * Enqueue every installed component (hourly tick / reconnect / boot drift).
+ * Enqueue every installed component (hourly tick / reconnect / boot drift). A sweep stands in for
+ * the passes and events that were missed before it, so one that cannot read the installed apps is
+ * made again until it can.
+ * @param {string} [reason]
+ * @returns {Promise<void>} Once the sweep is made, or is to be made again.
  */
 async function enqueueAll(reason = 'resync') {
-  const res = await appQueryService.installedApps();
-  if (!res || res.status !== 'success') return;
-  const ids = await componentIdsOf(res.data);
+  let ids;
+  try {
+    const res = await appQueryService.installedApps();
+    if (res?.status !== 'success') throw new Error(res?.data?.message ?? 'no answer');
+    ids = await componentIdsOf(res.data);
+  } catch (error) {
+    retrySweep(reason, error);
+    return;
+  }
+  clearTimeout(sweepRetry);
+  sweepRetry = null;
+  sweepFailed = false;
   // canonicalised to the bare component identifier by enqueue
   ids.forEach((id) => enqueue(id));
   fluxEventBus.publish('reconciler:swept', { reason, count: ids.length });
@@ -2269,6 +2296,8 @@ function stop() {
   stopServiceWatch = null;
   awaitingRelease.clear();
   awaitingPolicy.clear();
+  clearTimeout(sweepRetry);
+  sweepRetry = null;
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();
