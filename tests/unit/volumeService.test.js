@@ -2405,6 +2405,13 @@ describe('volumeService tests', () => {
           expect(ran('mount')).to.have.length(3);
         });
 
+        it('is checked again when it is another volume, the last one deleted', async () => {
+          volumeService.forgetLastFound('fluxapp1');
+          checks = [exits(0)];
+          expect((await pass()).reason).to.include('mount_host_refused');
+          expect(ran('e2fsck')).to.have.length(2);
+        });
+
         it('mounts once it was put right by hand, and is checked when it is damaged again', async () => {
           mounts = [exits(0)];
           expect(await pass()).to.include({ mounted: true });

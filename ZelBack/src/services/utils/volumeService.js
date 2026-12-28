@@ -706,9 +706,18 @@ const SHRINK_IMAGE_SUFFIX = '.shrink';
 // What the check of a volume that did not mount found, by docker app id: CLEAN, so the host refuses the
 // mount, or DAMAGED. Each attempt that follows tries the mount and not the check, which reads through
 // the whole filesystem and says the same until something changes it. A volume put right by hand
-// mounts at the next attempt. Forgotten once the volume is mounted, or repaired in full. A check that
-// did not finish found nothing, and is made again.
+// mounts at the next attempt. Forgotten once the volume is mounted, repaired in full, or deleted. A
+// check that did not finish found nothing, and is made again.
 const lastFound = new Map();
+
+/**
+ * Forgets what the last check of a volume found, for a volume that is being deleted: the component's
+ * next one is another.
+ * @param {string} appId Docker app identifier.
+ */
+function forgetLastFound(appId) {
+  lastFound.delete(appId);
+}
 
 /**
  * What a check of a volume's filesystem says.
@@ -2326,6 +2335,7 @@ module.exports = {
   removeShrinkCopy,
   removeShrinkLeftovers,
   setOnUnawaitedCheckEnded,
+  forgetLastFound,
   resolveShrinkIntent,
   shrinkMountPoint,
   imageFsType,
