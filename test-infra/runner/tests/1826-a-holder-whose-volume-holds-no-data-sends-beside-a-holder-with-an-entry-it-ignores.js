@@ -219,8 +219,9 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     this.timeout(3 * SYNC_MS + 300000);
     const emptied = client(GIVEN);
     await crashFluxos(emptied.container, { hold: true });
-    // As a volume made again under the folder: neither the save nor syncthing's marker.
-    await saved.sh(GIVEN, `rm -rf ${saved.volume}/.stfolder ${saved.volume}/${SAVE}`);
+    // The save goes; syncthing's marker stays, as it does in a volume FluxOS makes again.
+    await saved.sh(GIVEN, `rm -f ${saved.volume}/${SAVE}`);
+    expect(await dataFiles(GIVEN, saved), 'fixture: files with bytes left on the emptied holder').to.equal(0);
     const mark = emptied.getLastEventId();
     await releaseFluxos(emptied.container);
     const keeps = async () => expect(await saved.read(UPGRADED, SAVE), 'the save on the other holder').to.equal('world-1');
@@ -243,7 +244,8 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     this.timeout(3 * SYNC_MS + 300000);
     const emptied = client(GIVEN);
     await crashFluxos(emptied.container, { hold: true });
-    await marked.sh(GIVEN, `cd ${marked.volume} && rm -rf .stfolder ${EMPTY_FILES.join(' ')}`);
+    await marked.sh(GIVEN, `cd ${marked.volume} && rm -f ${EMPTY_FILES.join(' ')}`);
+    expect(await holdsEmptyFiles(GIVEN, marked), 'fixture: the empty files on the emptied holder').to.equal(false);
     const mark = emptied.getLastEventId();
     await releaseFluxos(emptied.container);
     const keeps = async () => expect(await holdsEmptyFiles(UPGRADED, marked), 'the empty files on the other holder').to.equal(true);
