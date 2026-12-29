@@ -3,7 +3,7 @@ const path = require('node:path');
 const config = require('config');
 const serviceHelper = require('../serviceHelper');
 const fluxEventBus = require('../utils/fluxEventBus');
-const { FILE_MOUNTS_FOLDER } = require('./volumeReservedNames');
+const { FILE_MOUNTS_FOLDER, SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE } = require('./volumeReservedNames');
 
 /**
  * Where an app's file mounts are kept in its volume.
@@ -16,9 +16,11 @@ const { FILE_MOUNTS_FOLDER } = require('./volumeReservedNames');
  * either by a rename (syncthing, a file operation) leaves them apart until the
  * node settles them again, which it does before every start.
  *
- * Which of two copies that have come apart is the mount follows the network's
- * floor and not this node's own release, since every node holding the app has to
- * replicate the same path:
+ * Which of two copies that have come apart is the mount is, on a volume that has never
+ * replicated, the folder's: this node alone writes there, and what replaces a file mount
+ * replaces the folder's file, which the root name then follows. On any other it follows
+ * the network's floor and not this node's own release, since every node holding the app
+ * has to replicate the same path:
  *
  * - below fileMountsInFolderFrom a node on an earlier release may hold the app.
  *   It replicates the root name only, so both names are replicated here and the
@@ -185,14 +187,26 @@ async function isTheFileRecorded(entry, record) {
 }
 
 /**
+ * Whether a volume is, or has been, one syncthing replicates: it holds syncthing's
+ * marker or its ignore lines, which it is given when it is made for a replicated
+ * component or when its folder is first configured, and keeps.
+ * @param {string} mount Where the volume is mounted.
+ * @returns {Promise<boolean>}
+ */
+async function hasReplicated(mount) {
+  const own = await Promise.all([SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE].map((name) => lookAt(path.join(mount, name))));
+  return own.some(Boolean);
+}
+
+/**
  * Which of a file mount's two copies, come apart, is the mount.
  * @param {string} mount Where the volume is mounted.
  * @param {string} name The mount's file name.
  * @returns {Promise<'folder'|'root'|null>} Null when both copies have changed since syncthing recorded either, and it has yet to say which came last.
- * @throws {Error} When syncthing could not be asked.
+ * @throws {Error} When syncthing had to be asked and could not be.
  */
 async function copyThatIsTheMount(mount, name) {
-  if (keptInFolder()) return 'folder';
+  if (keptInFolder() || !(await hasReplicated(mount))) return 'folder';
   const folderId = path.basename(mount);
   const [atRoot, inFolder] = await Promise.all([recordOf(folderId, name), recordOf(folderId, folderRelative(name))]);
   // A node on an earlier release reads the root name, so without syncthing's word

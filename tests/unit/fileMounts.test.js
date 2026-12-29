@@ -253,8 +253,43 @@ describe('fileMounts', () => {
       });
     });
 
+    describe('two copies that have come apart on a volume that has never replicated', () => {
+      beforeEach(async () => {
+        await withFolder();
+        await fs.writeFile(atRoot(), 'at the top');
+        await fs.writeFile(inFolder(), 'in the folder');
+        unanswered = true;
+      });
+
+      it('the folder\'s copy is the mount on a bridging node, and syncthing is not asked', async () => {
+        expect(await bridging().currentCopy(mount, 'settings.json')).to.equal('file-mounts/settings.json');
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await sameFile()).to.equal(true);
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+        sinon.assert.called(openTop);
+      });
+
+      it('the folder\'s copy is the mount though a container has since written the one at the top', async () => {
+        await fs.writeFile(atRoot(), 'written later');
+
+        await bridging().settle(mount, ['settings.json'], openTop);
+
+        expect(await fs.readFile(atRoot(), 'utf8')).to.equal('in the folder');
+      });
+
+      ['.stfolder', '.stignore'].forEach((own) => {
+        it(`syncthing is asked once the volume holds ${own}`, async () => {
+          await fs.writeFile(path.join(mount, own), '');
+
+          await expect(bridging().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('syncthing could not be asked which changed last');
+        });
+      });
+    });
+
     describe('two copies that have come apart', () => {
       beforeEach(async () => {
+        await fs.mkdir(path.join(mount, '.stfolder'));
         await withFolder();
         await fs.writeFile(atRoot(), 'at the top');
         await fs.writeFile(inFolder(), 'in the folder');
@@ -395,6 +430,7 @@ describe('fileMounts', () => {
     const NAMES = ['settings.json', 'file-mounts/settings.json'];
     const read = (module) => Promise.all(NAMES.map((name) => module.currentCopy(mount, name)));
     const apart = async () => {
+      await fs.mkdir(path.join(mount, '.stfolder'));
       await withFolder();
       await fs.writeFile(atRoot(), 'at the top');
       await fs.writeFile(inFolder(), 'in the folder');
