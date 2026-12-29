@@ -409,6 +409,10 @@ export function nodeClient(nodeNum) {
         'restore:record',
         // a scan asked for since that record was set has finished
         'restore:scanned',
+        // a volume found without its data: the hold on its component's data, set or released
+        'volume:lostItsData',
+        // a scan asked for since that hold was set has finished
+        'volume:scanned',
         'shutdown:paused',
         'system:packages-checked',
         'system:apt-command',
