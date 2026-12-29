@@ -645,6 +645,21 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
 }
 
 /**
+ * Whether a folder held from sending can send what it holds with no peer's help: its
+ * data is found on its volume, syncthing has recorded nothing of it as deleted there,
+ * and it needs nothing from the cluster. False while any of it cannot be established.
+ * @param {string} appId - App ID (also the syncthing folder id)
+ * @param {string} folderPath - Syncthing folder path
+ * @returns {Promise<boolean>}
+ */
+async function ownCopyIsWhole(appId, folderPath) {
+  const syncStatus = await getFolderSyncCompletion(appId);
+  if (syncStatus?.state !== 'idle' || syncStatus.receiveOnlyChangedDeletes || syncStatus.needBytes || syncStatus.needFiles) return false;
+  const safety = await verifySendReceiveFolderSafety(appId, folderPath, { syncStatus });
+  return safety.isSafe && !safety.undecided;
+}
+
+/**
  * Reads a folder's sync completion, and says which of the two ways it failed.
  *
  * "Syncthing says there is no such folder" is a finding about the data. "Syncthing
@@ -708,6 +723,9 @@ async function probeFolderSyncCompletion(folderId) {
       // What this node has yet to take of the cluster's files, in bytes; null when
       // syncthing gave no need figure.
       needBytes,
+      // What this node has yet to take of the cluster's files, by their number;
+      // undefined when syncthing gave no such figure.
+      needFiles,
       state,
       // local additions/modifications in a receiveonly folder; invisible to the
       // completion metrics above (they only count cluster data). Each of the five
@@ -2449,6 +2467,7 @@ module.exports = {
   localHoldings,
   verifyFolderMountSafety,
   verifySendReceiveFolderSafety,
+  ownCopyIsWhole,
   findSyncedPeer,
   folderHoldsNothing,
   isPathMounted,

@@ -5116,6 +5116,47 @@ describe('syncthingFolderStateMachine tests', () => {
         expect(await verdict({ localBytes: 5000 })).to.include({ isSafe: true }).and.not.have.property('undecided');
       });
 
+      describe('ownCopyIsWhole', () => {
+        const whole = async (figures) => {
+          syncthingServiceMock.getDbStatus.resolves({
+            ...cluster, ...own, localBytes: 5000, localFiles: 1, needFiles: 0, ...figures,
+          });
+          return stateMachine.ownCopyIsWhole('test-app', '/apps/test-app');
+        };
+        const dataOnDisk = () => fsMock.promises.readdir.withArgs('/apps/test-app/appdata').resolves([dirent('world.sav')]);
+
+        it('is true with the data on the disk, and with an index that lists nothing', async () => {
+          dataOnDisk();
+          expect(await whole({})).to.equal(true);
+          fsMock.promises.readdir.withArgs('/apps/test-app/appdata').resolves([]);
+          expect(await whole({ globalBytes: 0, globalFiles: 0, inSyncBytes: 0, localBytes: 0, localFiles: 0 })).to.equal(true);
+        });
+
+        it('is false with the data gone', async () => {
+          expect(await whole({})).to.equal(false);
+        });
+
+        [
+          ['a deletion is recorded', { receiveOnlyChangedDeletes: 1 }],
+          ['it still needs a file, though the rest is there', { needFiles: 1 }],
+          ['it still needs bytes', { needBytes: 10 }],
+          ['syncthing is not done with the folder', { state: 'scanning' }],
+        ].forEach(([when, figures]) => {
+          it(`is false while ${when}`, async () => {
+            dataOnDisk();
+            expect(await whole(figures)).to.equal(false);
+          });
+        });
+
+        it('is false when it cannot be established', async () => {
+          dataOnDisk();
+          syncthingIgnorePolicyMock.heldLines.resolves(null);
+          expect(await whole({}), 'the lines').to.equal(false);
+          syncthingServiceMock.getDbStatus.rejects(new Error('syncthing did not answer'));
+          expect(await stateMachine.ownCopyIsWhole('test-app', '/apps/test-app'), 'the status').to.equal(false);
+        });
+      });
+
       it('is judged on the status it is given', async () => {
         syncthingServiceMock.getDbStatus.resolves({ ...cluster, ...own, localBytes: 5000 });
         const result = await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app', {

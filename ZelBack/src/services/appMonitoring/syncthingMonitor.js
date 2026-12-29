@@ -52,6 +52,7 @@ const {
   manageFolderSyncState,
   verifyFolderMountSafety,
   verifySendReceiveFolderSafety,
+  ownCopyIsWhole,
 } = require('./syncthingFolderStateMachine');
 const {
   monitorFolderHealth,
@@ -448,10 +449,12 @@ async function processContainerData(params) {
   let cannotSync = false;
 
   // An s: folder sends from every holder, so one found receiving was held from sending
-  // over a volume that lost its data or was not mounted. It comes back to sending as an
-  // r: folder does: with its data back from a peer or found on its volume, its component
-  // started then and not before. A folder an unfinished restore holds is healed below.
-  const comesBackAsReceiving = primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !restoreHeld;
+  // over a volume that was not mounted or lost its data. With its copy whole on its volume
+  // it sends again at once. Without, it comes back as an r: folder does, from a peer that
+  // has the data, its component started then and not before. A folder an unfinished restore
+  // holds is healed below.
+  const comesBackAsReceiving = primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !restoreHeld
+    && !(await ownCopyIsWhole(appId, folder));
   const syncFlags = comesBackAsReceiving ? 'r' : primaryContainerDataFlags;
 
   // Handle receive-only or global sync flags

@@ -61,6 +61,7 @@ const syncthingFolderStateMachineMock = {
   verifyFolderMountSafety: sinon.stub().resolves({ isSafe: true, isMounted: true, fileCount: 1 }),
   verifySendReceiveFolderSafety: sinon.stub().resolves({ isSafe: true, isMounted: true, fileCount: 1 }),
   healHeldSharedFolder: sinon.stub().resolves(false),
+  ownCopyIsWhole: sinon.stub().resolves(false),
 };
 
 const volumeServiceMock = {
@@ -185,6 +186,8 @@ describe('syncthingMonitor tests', () => {
     globalStateModule.localDatabase.open('test');
     appsRuntimeStateMock.isRestoreUnfinished.reset();
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
+    syncthingFolderStateMachineMock.ownCopyIsWhole.reset();
+    syncthingFolderStateMachineMock.ownCopyIsWhole.resolves(false);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();
     syncthingFolderStateMachineMock.healHeldSharedFolder.resolves(false);
   });
@@ -1943,7 +1946,17 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.notCalled(appReconcilerMock.clearControllerDesired);
       });
 
-      it('found receiving stays so until it is decided as an r: folder is', async () => {
+      it('found receiving sends again at once when its own copy is whole, with no peer asked, and its component is let go', async () => {
+        syncthingFolderStateMachineMock.ownCopyIsWhole.withArgs('otherapp').resolves(true);
+        appReconcilerMock.hasControllerOpinion.withArgs('otherapp').returns(true);
+        await pass('receiveonly');
+
+        expect(asked()).to.deep.equal([]);
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'sendreceive' });
+        sinon.assert.calledWithExactly(appReconcilerMock.clearControllerDesired, 'otherapp');
+      });
+
+      it('found receiving without its data stays so until it is decided as an r: folder is', async () => {
         syncthingFolderStateMachineMock.manageFolderSyncState.callsFake(async ({ syncthingFolder }) => ({
           syncthingFolder: { ...syncthingFolder, type: 'receiveonly' }, cache: { restarted: false }, restoreHeld: false,
         }));
