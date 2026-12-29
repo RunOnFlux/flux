@@ -1103,6 +1103,36 @@ describe('a folder found paused', () => {
     expect(verdicts()).to.deep.equal([]);
   });
 
+  describe('whose data is held by the hold that hands the copy over', () => {
+    beforeEach(() => {
+      appsRuntimeState.dataHold.withArgs(folder).resolves({ reason: 'handingOver', at: 1, scanned: false });
+      foundPaused('sendreceive');
+      stopped();
+    });
+
+    it('is looked at as one that is not held, and unpaused as a sender when its volume holds data', async () => {
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+      sinon.assert.calledOnceWithExactly(holdsData, path);
+      sinon.assert.notCalled(record);
+      sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
+      expect(verdicts()).to.deep.equal(['asWritten']);
+    });
+
+    it('has its data held for a lost volume, and is not unpaused as a sender, when its volume holds none', async () => {
+      holdsData.resolves(false);
+      storesTheHold();
+
+      const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+      sinon.assert.calledOnceWithExactly(record, folder);
+      expect(response.status).to.equal('error');
+      expect(response.data.message).to.include('its volume holds none of its data');
+      sinon.assert.notCalled(adjust);
+      expect(verdicts()).to.deep.equal(['asReceiver']);
+    });
+  });
+
   describe('that this process paused', () => {
     // syncthing holds the folder unpaused until the pause written here lands
     beforeEach(async () => {
@@ -1278,6 +1308,39 @@ describe('a folder found paused', () => {
       sinon.assert.notCalled(record);
       sinon.assert.calledTwice(adjust);
     });
+  });
+});
+
+describe('a folder whose component is being handed over', () => {
+  beforeEach(mountEveryVolume);
+
+  const folder = 'fluxapp_app';
+  const path = `${appsFolder}${folder}`;
+  let adjust;
+
+  beforeEach(() => {
+    appsRuntimeState.dataHold.withArgs(folder).resolves({ reason: 'handingOver', at: 1, scanned: false });
+    configFolders().resolves([{ id: folder, path, type: 'receiveonly' }]);
+    adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('is made to send by a type change, a patch and a whole-folder write', async () => {
+    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(true);
+    expect((await syncthingFolderWrites.patchFolder(folder, { type: 'sendreceive' })).status).to.equal('success');
+    expect((await syncthingFolderWrites.putFolders([{ id: folder, path, type: 'sendreceive' }])).status).to.equal('success');
+
+    sinon.assert.calledThrice(adjust);
+  });
+
+  it('is still not made to send while its volume is not mounted', async () => {
+    volumeService.isPathMounted.withArgs(path).resolves(false);
+
+    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
+    sinon.assert.notCalled(adjust);
   });
 });
 

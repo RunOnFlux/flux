@@ -23,4 +23,21 @@ describe('dataHolds', () => {
     expect(outranks(DataHold.VOLUME_LOST_ITS_DATA, DataHold.RESTORE_UNFINISHED)).to.equal(false);
     expect(outranks(DataHold.VOLUME_LOST_ITS_DATA, DataHold.VOLUME_LOST_ITS_DATA)).to.equal(false);
   });
+
+  it('has a folder send under the hold that hands a copy over, and under no other', () => {
+    expect(Object.fromEntries(Object.values(DataHold).map((reason) => [reason, HOLDS[reason].sends]))).to.deep.equal({
+      [DataHold.RESTORE_UNFINISHED]: false,
+      [DataHold.VOLUME_LOST_ITS_DATA]: false,
+      [DataHold.HANDING_OVER]: true,
+    });
+  });
+
+  it('lets every other hold take over a copy that is being handed over, and a hand-over take over none', () => {
+    expect(outranks(DataHold.HANDING_OVER, null)).to.equal(true);
+    [DataHold.RESTORE_UNFINISHED, DataHold.VOLUME_LOST_ITS_DATA].forEach((reason) => {
+      expect(outranks(reason, DataHold.HANDING_OVER), `${reason} over a hand-over`).to.equal(true);
+      expect(outranks(DataHold.HANDING_OVER, reason), `a hand-over over ${reason}`).to.equal(false);
+    });
+    expect(outranks(DataHold.HANDING_OVER, DataHold.HANDING_OVER)).to.equal(false);
+  });
 });

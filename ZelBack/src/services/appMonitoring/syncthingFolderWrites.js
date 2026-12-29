@@ -390,7 +390,8 @@ function volumeMounted(folderId) {
 
 // A component whose data is held (appsRuntimeState.dataHold) has a directory that is
 // not the app's data: a restore stopped part way through replacing it, or its volume
-// lost it. Until the hold is released, no write makes its folder send.
+// lost it. Until the hold is released, no write makes its folder send. The one hold
+// under which the folder sends (HOLDS `sends`) refuses nothing.
 const dataHeldRefusal = (reason) => ({ status: 'error', data: { message: `${HOLDS[reason].told}: the folder does not send` } });
 const DATA_HOLD_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'whether its data is held could not be read: the folder does not send' } });
 
@@ -453,7 +454,8 @@ async function containerRuns(folderId) {
  * a look at the disk after that finds a file and takes the volume for whole. So the
  * volume is looked at first, and a hold is stored before the unpause:
  *
- *   its data is already held                  | as a receiver
+ *   its data is already held, by a hold       | as a receiver
+ *   under which the folder does not send      |
  *   this process paused it                    | as the write says: its index was read
  *                                             | until the pause, and what its volume holds
  *                                             | since is the doing of the operation that
@@ -485,7 +487,7 @@ async function judgePausedVolume(folderId, { at } = {}) {
   const verdict = await (async () => {
     const held = await dataHoldReason(folderId);
     if (held === null) return Unpause.WAIT;
-    if (held) return Unpause.AS_RECEIVER;
+    if (held && !HOLDS[held].sends) return Unpause.AS_RECEIVER;
     if (at === undefined && pausedHere.has(folderId)) return Unpause.AS_WRITTEN;
     const runs = await containerRuns(folderId);
     if (runs === null) return Unpause.WAIT;
@@ -517,7 +519,7 @@ async function sendRefusal(folderId) {
   if (!(await volumeMounted(folderId))) return UNMOUNTED_REFUSAL;
   const held = await dataHoldReason(folderId);
   if (held === null) return DATA_HOLD_UNREAD_REFUSAL;
-  return held ? dataHeldRefusal(held) : null;
+  return held && !HOLDS[held].sends ? dataHeldRefusal(held) : null;
 }
 
 async function patchNow(folderId, fields) {

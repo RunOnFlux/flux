@@ -214,6 +214,7 @@ const appsRuntimeStateMock = {
   setHoldScanned: sinon.stub().resolves(),
   releaseDataHold: sinon.stub().resolves(),
   recordVolumeLostItsData: sinon.stub().resolves(true),
+  holdData: sinon.stub().resolves(true),
   getVolumeImage: sinon.stub().resolves(null),
   isVolumeOwed: sinon.stub().resolves(false),
 };
@@ -264,6 +265,8 @@ describe('syncthingFolderStateMachine tests', () => {
     appsRuntimeStateMock.setHoldScanned.resolves();
     appsRuntimeStateMock.releaseDataHold.reset();
     appsRuntimeStateMock.releaseDataHold.resolves();
+    appsRuntimeStateMock.holdData.reset();
+    appsRuntimeStateMock.holdData.resolves(true);
     appsRuntimeStateMock.recordVolumeLostItsData.reset();
     appsRuntimeStateMock.recordVolumeLostItsData.resolves(true);
     appsRuntimeStateMock.getVolumeImage.reset();
@@ -4804,6 +4807,156 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(result.cache.restarted).to.be.true;
     });
 
+    describe('a copy that is being handed over', () => {
+      const HELD_AT = 1000;
+      // what syncthing says of a copy that still needs a file it has no room for
+      const behind = (changes = {}) => ({
+        globalBytes: 4096, inSyncBytes: 1024, needBytes: 3072, needFiles: 1, state: 'idle', ...changes,
+      });
+      const hold = (scanned) => appsRuntimeStateMock.dataHold.withArgs('test-app').resolves({ reason: 'handingOver', at: HELD_AT, scanned });
+      const folderIs = (type, paused = false) => syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({
+        id: 'test-app', type, paused, devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }],
+      });
+      // this node's syncthing's account of the other holder
+      const otherHolder = (account) => {
+        syncthingServiceMock.getConfig.resolves({
+          folders: [{ id: 'test-app', type: 'sendreceive', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
+        });
+        syncthingServiceMock.getDbCompletion.withArgs({ folder: 'test-app', device: 'PEER-DEVICE' }).resolves(account);
+      };
+      const NEEDS_NOTHING = {
+        completion: 100, needBytes: 0, needItems: 0, needDeletes: 0, remoteState: 'valid',
+      };
+      const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+      beforeEach(() => {
+        mockParams.containerDataFlags = 'r';
+        mockParams.heldFor = 'handingOver';
+        mockParams.everyHolderWrites = true;
+        mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: false, numberOfExecutions: 1 });
+        mockParams.appLocation.resolves([{ ip: '10.0.0.2:16127', runningSince: 1000, broadcastedAt: 1000 }]);
+        fsMock.promises.readdir.resolves([]);
+        syncthingServiceMock.getDbStatus.resolves(behind());
+        syncthingServiceMock.getDbCompletion.resolves({ completion: 0, needItems: 9, needDeletes: 9, remoteState: 'unknown' });
+        dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: false } });
+        folderIs('sendreceive');
+        hold(true);
+        otherHolder(NEEDS_NOTHING);
+      });
+
+      it('has its folder decided sending while it still receives, and nothing is asked of it yet', async () => {
+        folderIs('receiveonly');
+        hold(false);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.syncthingFolder.type).to.equal('sendreceive');
+        expect(result.heldFor).to.equal('handingOver');
+        expect(result.cannotSync).to.equal(undefined);
+        sinon.assert.notCalled(syncthingServiceMock.scanFolder);
+        sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+      });
+
+      it('is asked for one scan once its folder sends, and nothing is decided before syncthing has answered it', async () => {
+        hold(false);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+        await settle();
+
+        sinon.assert.calledOnceWithMatch(syncthingServiceMock.scanFolder, 'test-app');
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setHoldScanned, 'test-app', { reason: 'handingOver', at: HELD_AT, scanned: false });
+        expect(result.cannotSync, 'removed on an account read before the scan').to.equal(undefined);
+        expect(result.syncthingFolder.type).to.equal('sendreceive');
+      });
+
+      it('is not scanned while its container still runs, or its folder is paused', async () => {
+        hold(false);
+        dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: true } });
+        await stateMachine.manageFolderSyncState(mockParams);
+        dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: false } });
+        folderIs('sendreceive', true);
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.notCalled(syncthingServiceMock.scanFolder);
+        expect(result.cannotSync).to.equal(undefined);
+      });
+
+      it('is to be removed from this node once a connected holder needs nothing more of it, its hold left for the removal', async () => {
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
+        expect(result.syncthingFolder.type).to.equal('sendreceive');
+        expect(result.heldFor).to.equal('handingOver');
+        sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+        sinon.assert.notCalled(syncthingServiceMock.systemPause);
+      });
+
+      [
+        ['the holder still needs an item, whatever its bytes say', { ...NEEDS_NOTHING, needItems: 1 }],
+        ['the holder still needs a deletion', { ...NEEDS_NOTHING, completion: 95, needDeletes: 1 }],
+        ['the holder is not connected', { ...NEEDS_NOTHING, remoteState: 'unknown' }],
+        ['syncthing gives no count for the holder', { completion: 100, remoteState: 'valid' }],
+      ].forEach(([why, account]) => {
+        it(`waits, neither removed nor nudged, while ${why}`, async () => {
+          otherHolder(account);
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(result.cannotSync).to.equal(undefined);
+          expect(result.heldFor).to.equal('handingOver');
+          expect(result.syncthingFolder.type).to.equal('sendreceive');
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+          sinon.assert.notCalled(syncthingServiceMock.systemPause);
+        });
+      });
+
+      it('waits while what syncthing says of the holder cannot be read', async () => {
+        syncthingServiceMock.getDbCompletion.withArgs({ folder: 'test-app', device: 'PEER-DEVICE' }).rejects(new Error('syncthing unavailable'));
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync).to.equal(undefined);
+      });
+
+      it('never takes this node itself for the holder', async () => {
+        syncthingServiceMock.getConfig.resolves({ folders: [{ id: 'test-app', type: 'sendreceive', devices: [{ deviceID: 'LOCAL-DEVICE' }] }] });
+        syncthingServiceMock.getDbCompletion.resolves(NEEDS_NOTHING);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync).to.equal(undefined);
+        sinon.assert.neverCalledWith(syncthingServiceMock.getDbCompletion, { folder: 'test-app', device: 'LOCAL-DEVICE' });
+      });
+
+      it('waits while its folder is busy', async () => {
+        syncthingServiceMock.getDbStatus.resolves(behind({ state: 'syncing' }));
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync).to.equal(undefined);
+      });
+
+      it('is released, an ordinary holder again, once it has caught up after all', async () => {
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 4096, inSyncBytes: 4096, needBytes: 0, needFiles: 0, state: 'idle',
+        });
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+        sinon.assert.calledWithExactly(appReconcilerMock.enqueue, 'test-app');
+        expect(result.heldFor).to.equal(false);
+        expect(result.cannotSync).to.equal(undefined);
+        expect(result.syncthingFolder.type).to.equal('sendreceive');
+        expect(result.cache.restarted).to.equal(true);
+      });
+
+      it('answers a caller that only asks whether the hold was released with no', async () => {
+        expect(await stateMachine.healHeldSharedFolder('test-app')).to.equal(false);
+      });
+    });
+
     describe('an s: copy coming back, with sustained evidence it cannot take the data', () => {
       const stalled = (changed) => {
         setupIdleNoProgress({
@@ -4819,14 +4972,39 @@ describe('syncthingFolderStateMachine tests', () => {
         });
       };
 
-      it('is not to be removed while it holds changes of its own and its volume holds its data, and is nudged on', async () => {
+      it('is handed over while it holds changes of its own and its volume holds its data: held, neither removed nor nudged', async () => {
         stalled({ receiveOnlyChangedFiles: 1 });
 
         const result = await stateMachine.manageFolderSyncState(mockParams);
 
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.holdData, 'test-app', 'handingOver');
+        sinon.assert.calledWithExactly(appReconcilerMock.enqueue, 'test-app');
+        sinon.assert.callOrder(appsRuntimeStateMock.holdData, appReconcilerMock.enqueue);
         expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
+        expect(result, 'what the pass is given').to.not.have.property('handOver');
+        sinon.assert.notCalled(syncthingServiceMock.systemPause);
+        expect(result.cache.nudgeCount).to.equal(3);
+      });
+
+      it('is nudged, and not yet handed over, while its removal is not due', async () => {
+        stalled({ receiveOnlyChangedFiles: 1 });
+        mockParams.receiveOnlySyncthingAppsCache.get('test-app').nudgeCount = 2;
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.notCalled(appsRuntimeStateMock.holdData);
         sinon.assert.calledOnce(syncthingServiceMock.systemPause);
-        expect(result.cache.nudgeCount).to.equal(4);
+        expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
+      });
+
+      it('is not handed over where its changes are not the app\'s: a copy only one holder writes to', async () => {
+        stalled({ receiveOnlyChangedFiles: 1 });
+        mockParams.everyHolderWrites = false;
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.notCalled(appsRuntimeStateMock.holdData);
+        expect(result.cannotSync, 'the app is to be removed').to.equal(true);
       });
 
       it('is to be removed when its volume has lost its data', async () => {

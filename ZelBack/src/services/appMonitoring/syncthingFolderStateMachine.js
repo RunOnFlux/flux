@@ -1158,7 +1158,9 @@ const heldScans = new Map();
  * it, else null. Syncthing counts local changes only in a receiving folder and only
  * once it has scanned it, and it scans no paused folder; and a component still
  * running can write after a scan has read its files. So the counts hold once a scan
- * asked for with the folder receiving and unpaused, and the component's container not
+ * asked for with the folder receiving (sending, under a hold that hands the copy over:
+ * a folder set to send tells the others of its own changes only once it has scanned as
+ * a sender) and unpaused, and the component's container not
  * running, has finished: the first pass that finds it so asks syncthing for one and
  * returns, syncthing's answer marks the hold scanned, and the status is read after the
  * hold says so. A read that fails, or a hold that carries no time, says null.
@@ -1174,7 +1176,8 @@ async function statusScannedSinceHold(appId, hold) {
     log.warn(`healHeldFolder - ${appId}: whether syncthing has scanned it since it was held could not be read: ${error.message}`);
     return null;
   }
-  if (folder?.type !== 'receiveonly' || folder.paused === true || hold.at == null) return null;
+  const type = HOLDS[hold.reason].sends ? 'sendreceive' : 'receiveonly';
+  if (folder?.type !== type || folder.paused === true || hold.at == null) return null;
   if (!hold.scanned) {
     if (!heldScans.has(appId)) {
       const actual = await appReconciler.dockerActual(appId);
@@ -1288,16 +1291,78 @@ async function healLostVolume(appId, syncStatus, counter) {
   return releaseHeld(appId, counter, 'nothingListed', 'holds none of the data it had and no holder lists any');
 }
 
+// A heal's answer for a copy that is to be removed from this node: every other answer
+// is whether the hold was released.
+const HANDED_OVER = 'handedOver';
+
+/**
+ * A connected holder that needs nothing more of this folder, as this node's syncthing
+ * accounts for it: no item and no deletion. Counted in items, since an empty file, a
+ * directory or a deletion is no bytes. Asked of a folder that sends and has scanned as a
+ * sender: until then its own changes are not among what the others are counted to need.
+ * @param {string} folderId
+ * @returns {Promise<string|null>} The holder's device id, or null when none can be shown.
+ */
+async function findHolderNeedingNothing(folderId) {
+  try {
+    const folder = (await syncthingService.getConfig())?.folders?.find((f) => f.id === folderId);
+    const localDeviceId = await syncthingService.getDeviceId();
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { deviceID } of folder?.devices ?? []) {
+      if (deviceID === localDeviceId) {
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      const answer = await syncthingService.getDbCompletion({ folder: folderId, device: deviceID }).catch(() => null);
+      // 'valid' only while the holder is connected: an offline one keeps its last figures
+      if (answer?.remoteState === 'valid' && answer.needItems === 0 && answer.needDeletes === 0) return deviceID;
+    }
+    return null;
+  } catch (error) {
+    log.warn(`findHolderNeedingNothing - ${folderId}: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * The heal of a copy that is being handed over: it sends, its component stopped. One
+ * that has caught up after all is released, an ordinary holder again. Otherwise, once a
+ * connected holder needs nothing more of the folder, what only this copy held is on
+ * that holder, and the app is to be removed from this node. Until either, it waits:
+ * with its only other holder away, for as long as that holder is.
+ * @param {string} appId Folder id.
+ * @param {object} syncStatus statusScannedSinceHold's answer.
+ * @param {string} counter The hold's counter.
+ * @returns {Promise<boolean|string>} true once the hold is released; HANDED_OVER once
+ *   the app is to be removed from this node
+ */
+async function healHandingOver(appId, syncStatus, counter) {
+  if (syncStatus.isSynced && syncStatus.needFiles === 0) {
+    return releaseHeld(appId, counter, 'caughtUp', 'has taken the data it could not take');
+  }
+  const holder = await findHolderNeedingNothing(appId);
+  if (!holder) {
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
+  fluxEventBus.count(counter, appId, HANDED_OVER);
+  log.error(`healHeldFolder - ${appId} cannot take its data here, and device ${holder.substring(0, 7)} holds everything it held; its app is to be removed from this node`);
+  return HANDED_OVER;
+}
+
 // How each hold heals, given a status that describes the disk as the hold found it.
 const HEALS = Object.freeze({
   [DataHold.RESTORE_UNFINISHED]: healFromAPeer,
   [DataHold.VOLUME_LOST_ITS_DATA]: healLostVolume,
+  [DataHold.HANDING_OVER]: healHandingOver,
 });
 
 /**
  * healHeldFolder's pass, run holding the app.
  * @param {string} appId Folder id.
- * @returns {Promise<boolean>} true once the hold is released
+ * @returns {Promise<boolean|string>} true once the hold is released; HANDED_OVER once
+ *   the app is to be removed from this node
  */
 async function healHolding(appId) {
   let hold;
@@ -1335,7 +1400,8 @@ async function healHolding(appId) {
  * app's name, as a backup or restore does: a v1-3 app's folder id is the app's
  * docker name.
  * @param {string} appId Folder id.
- * @returns {Promise<boolean>} true once the hold is released
+ * @returns {Promise<boolean|string>} true once the hold is released; HANDED_OVER once
+ *   a copy being handed over is to be removed from this node
  */
 async function healHeldFolder(appId) {
   const appName = appId.includes('_') ? appId.split('_')[1] : dockerService.getBaseAppName(appId);
@@ -1554,10 +1620,13 @@ async function electedAppWriter(siblings, electionList, localSocketAddr, livenes
  * @param {object} params.syncthingFolder The folder config the pass decided.
  * @param {() => Promise<boolean>} params.keepsItsOwnChanges Whether the copy holds changes
  *   that are the app's data, asked only when a removal is due.
- * @returns {Promise<{syncthingFolder: object, cache: object, cannotSync?: boolean}>}
+ * @param {boolean} [params.handsOver] Whether a copy kept for its own changes is handed
+ *   over when its removal is due, where without it it is nudged on.
+ * @returns {Promise<{syncthingFolder: object, cache: object, cannotSync?: boolean, handOver?: boolean}>}
+ *   handOver when the copy is to be handed over
  */
 async function nudgeOrRemoveStalled({
-  appId, cache: folderCache, syncStatus, aPeerHasData, syncthingFolder, keepsItsOwnChanges,
+  appId, cache: folderCache, syncStatus, aPeerHasData, syncthingFolder, keepsItsOwnChanges, handsOver = false,
 }) {
   const cache = folderCache;
   const now = Date.now();
@@ -1598,14 +1667,19 @@ async function nudgeOrRemoveStalled({
     return { syncthingFolder, cache };
   }
 
-  // A removal keeps nothing of this copy: one whose changes are the app's data
-  // stays, and is nudged on.
+  // A removal keeps nothing of this copy: one whose changes are the app's data is
+  // handed over first, or stays and is nudged on.
   const removalDue = nudgeCount >= STALL_REMOVE_MIN_NUDGES && now - cache.evidenceSince >= STALL_REMOVE_MIN_WINDOW_MS;
-  if (removalDue && !(await keepsItsOwnChanges())) {
+  const keptForItsOwnChanges = removalDue && await keepsItsOwnChanges();
+  if (removalDue && !keptForItsOwnChanges) {
     log.error(`handleReceiveOnlyTransition - ${appId}: ${nudgeCount} nudges over ${Math.round((now - cache.evidenceSince) / 60000)}m with zero progress and a connected synced peer; this node cannot ingest the data - its app is to be removed locally (data preserved on peers)`);
     // The pass removes the whole app once its work on it has ended.
     cache.restarted = true;
     return { syncthingFolder, cache, cannotSync: true };
+  }
+  if (keptForItsOwnChanges && handsOver) {
+    log.error(`handleReceiveOnlyTransition - ${appId}: ${nudgeCount} nudges over ${Math.round((now - cache.evidenceSince) / 60000)}m with zero progress and a connected synced peer, and it holds changes of its app's that no other holder has; it is handed over`);
+    return { syncthingFolder, cache, handOver: true };
   }
 
   log.warn(`handleReceiveOnlyTransition - ${appId} idle with no sync progress for ${Math.round((now - cache.lastProgressAt) / 60000)}m and a connected synced peer; nudging the folder devices (pause/resume #${nudgeCount + 1})`);
@@ -1688,8 +1762,15 @@ async function handleReceiveOnlyTransition(params) {
   // data is nudged, and in the end removed, as any copy that receives is; none of
   // its changes is the app's.
   if (heldFor) {
-    if (!(await healHeldFolder(appId))) {
-      decideType(syncthingFolder, containerDataFlags, 'receiveonly');
+    const healed = await healHeldFolder(appId);
+    if (healed === HANDED_OVER) {
+      // The pass removes the whole app once its work on it has ended.
+      decideType(syncthingFolder, containerDataFlags, 'sendreceive');
+      cache.restarted = true;
+      return { syncthingFolder, cache, cannotSync: true };
+    }
+    if (healed !== true) {
+      decideType(syncthingFolder, containerDataFlags, HOLDS[heldFor].sends ? 'sendreceive' : 'receiveonly');
       if (heldFor === DataHold.VOLUME_LOST_ITS_DATA && syncStatus && !syncStatus.isSynced) {
         return nudgeOrRemoveStalled({
           appId, cache, syncStatus, aPeerHasData, syncthingFolder, keepsItsOwnChanges: async () => false,
@@ -1698,6 +1779,13 @@ async function handleReceiveOnlyTransition(params) {
       return { syncthingFolder, cache };
     }
     onHealed();
+    // A copy that was being handed over sends already: it is an ordinary holder from
+    // the next pass on.
+    if (HOLDS[heldFor].sends) {
+      decideType(syncthingFolder, containerDataFlags, 'sendreceive');
+      cache.restarted = true;
+      return { syncthingFolder, cache };
+    }
   }
   // Designated-leader election, debounced: require leadership to hold for
   // LEADER_CONFIRM_COUNT consecutive cycles, so a single transient peer-visibility blip
@@ -2087,7 +2175,7 @@ async function handleReceiveOnlyTransition(params) {
       return { syncthingFolder, cache };
     }
 
-    return nudgeOrRemoveStalled({
+    const { handOver, ...stalled } = await nudgeOrRemoveStalled({
       appId,
       cache,
       syncStatus,
@@ -2096,7 +2184,16 @@ async function handleReceiveOnlyTransition(params) {
       // An s: folder's own changes are the app's data while its volume holds what the index lists.
       keepsItsOwnChanges: async () => everyHolderWrites && receiveOnlyChanges(syncStatus) > 0
         && (await volumeHoldsItsData(appId, folderPath, syncStatus)) !== false,
+      handsOver: true,
     });
+    // It cannot take the data, and what it holds of its app's is nowhere else: from
+    // here its folder sends with its component stopped (DataHold.HANDING_OVER), and
+    // the passes that follow end the hand-over (healHandingOver).
+    if (handOver) {
+      await appsRuntimeState.holdData(appId, DataHold.HANDING_OVER);
+      appReconciler.enqueue(appId);
+    }
+    return stalled;
   } else {
     // Could not read the folder's sync status, so we can verify NOTHING - neither
     // that the local data is synced nor that any peer holds it. Never start on
@@ -2392,7 +2489,7 @@ async function decideFolderSyncState(params) {
  * @returns {Promise<boolean>} true once the record is cleared
  */
 async function healHeldSharedFolder(appId) {
-  return healHeldFolder(appId);
+  return (await healHeldFolder(appId)) === true;
 }
 
 module.exports = {

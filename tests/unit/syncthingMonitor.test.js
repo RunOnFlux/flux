@@ -2066,6 +2066,39 @@ describe('syncthingMonitor tests', () => {
         expect(putTypes().otherapp).to.equal('receiveonly');
       });
 
+      describe('that is being handed over', () => {
+        const HANDING_OVER = { reason: 'handingOver', at: 1, scanned: true };
+        beforeEach(() => appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves(HANDING_OVER));
+
+        it('is decided as an r: folder, told of the hold, and written sending whichever way it stands', async () => {
+          stillHeld();
+          await pass('receiveonly');
+
+          expect(asked()).to.deep.equal([['otherapp', 'r', false]]);
+          expect(askedHeldFor()).to.deep.equal(['handingOver']);
+          expect(putTypes().otherapp).to.equal('sendreceive');
+          sinon.assert.notCalled(syncthingFolderStateMachineMock.volumeHoldsItsData);
+          sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
+        });
+
+        it('has its app removed from this node once the decider says it is handed over', async () => {
+          syncthingFolderStateMachineMock.manageFolderSyncState.callsFake(async ({ syncthingFolder, heldFor }) => ({
+            syncthingFolder: { ...syncthingFolder, type: 'sendreceive' }, cache: { restarted: true }, heldFor, cannotSync: true,
+          }));
+          await pass('sendreceive');
+
+          sinon.assert.calledOnce(appUninstallerMock.removeAppLocally);
+          expect(appUninstallerMock.removeAppLocally.firstCall.args[0]).to.equal('otherapp');
+        });
+
+        it('is not healed by the pass itself, which would read a hand-over as a release', async () => {
+          stillHeld();
+          await pass('sendreceive');
+
+          sinon.assert.notCalled(syncthingFolderStateMachineMock.healHeldSharedFolder);
+        });
+      });
+
       it('found receiving is left as it stands while whether its volume holds its data cannot be said', async () => {
         syncthingFolderStateMachineMock.volumeHoldsItsData.withArgs('otherapp').resolves(null);
         await pass('receiveonly');
@@ -2223,6 +2256,41 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
         sinon.assert.neverCalledWith(appReconcilerMock.enqueue, 'otherapp');
         expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
+      });
+
+      describe('whose copy is being handed over', () => {
+        const HANDING_OVER = { reason: 'handingOver', at: 1, scanned: true };
+        beforeEach(() => appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves(HANDING_OVER));
+
+        it('is judged as one that is not held, and written sending and unpaused when its volume holds data', async () => {
+          await pass('sendreceive');
+
+          sinon.assert.calledWithExactly(volumeContentsMock.volumeHoldsData, `${appsFolder}otherapp`);
+          sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
+          expect(puts().otherapp).to.include({ type: 'sendreceive', paused: false });
+          expect(heldFor().otherapp).to.equal('handingOver');
+        });
+
+        it('has its data held for a lost volume, and is written receiving, when its volume holds none', async () => {
+          volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
+          heldOnceFound();
+          await pass('sendreceive');
+
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
+          expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
+          expect(heldFor().otherapp).to.equal('volumeLostItsData');
+        });
+
+        it('without syncthing\'s marker stays paused, and is given none, while its volume cannot be read', async () => {
+          syncthingMonitorHelpersMock.hasStfolder.callsFake(async (dir) => !dir.endsWith('otherapp'));
+          syncthingMonitorHelpersMock.ensureStfolderExists.callsFake(async (dir) => (dir.endsWith('otherapp') ? 'made' : 'there'));
+          volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(null);
+          await pass('sendreceive');
+
+          expect(markersAsked().some((dir) => dir.endsWith('otherapp')), 'its marker made').to.equal(false);
+          expect(Object.keys(puts())).to.deep.equal(['heldapp']);
+          expect(unpausedAlone()).to.deep.equal([]);
+        });
       });
 
       describe('of an s: app, found receiving', () => {

@@ -40,7 +40,7 @@ const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
 const fileMounts = require('../appSystem/fileMounts');
 const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const { DataHold } = require('../appManagement/dataHolds');
+const { DataHold, HOLDS } = require('../appManagement/dataHolds');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
@@ -133,9 +133,9 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
  * whose files were deleted: with it back, a folder that sends publishes the loss, and
  * one that receives pulls into the volume, after which nothing tells it from a copy
  * that never lost anything. A folder that sends is such a folder wherever its marker
- * went, but for one that is paused with its component's data held: paused it sends
- * nothing, no write unpauses it as a folder that sends while the hold stands, and the
- * pass that makes its marker writes it receiving. One that receives is while its volume
+ * went, but for one that is paused with its component's data held by a hold under which
+ * the folder does not send: paused it sends nothing, no write unpauses it as a folder
+ * that sends while the hold stands, and the pass that makes its marker writes it receiving. One that receives is while its volume
  * is mounted (an unmounted one is the mount check's) and its component's data is not
  * held: a held folder's loss is on record, and it needs its marker to take the data back.
  * @param {{id: string, type: string, paused?: boolean}} folder As syncthing holds it.
@@ -145,7 +145,11 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
  */
 async function markerWaitsForData(folder, heldFor) {
   const held = async () => (heldFor === undefined ? syncthingFolderWrites.dataHoldReason(folder.id) : heldFor);
-  if (folder.type === 'sendreceive') return !(folder.paused === true && await held());
+  const receivesWhileHeld = async () => {
+    const reason = await held();
+    return Boolean(reason) && !HOLDS[reason].sends;
+  };
+  if (folder.type === 'sendreceive') return !(folder.paused === true && await receivesWhileHeld());
   if (!(await volumeService.isPathMounted(`${appsFolder}${folder.id}`))) return false;
   return (await held()) === false;
 }
@@ -429,8 +433,10 @@ async function processContainerData(params) {
   // volume before any write of this pass unpauses the folder
   // (syncthingFolderWrites.judgePausedVolume). A volume found without data has the
   // component's data held from here, and the folder is written receiving and unpaused
-  // by this pass; one not judged stays paused, held out of the pass.
-  if (syncFolder?.paused && !heldFor) {
+  // by this pass; one not judged stays paused, held out of the pass. A folder that sends
+  // while its data is held is judged as one that is not held: its volume may have lost
+  // its data since.
+  if (syncFolder?.paused && (!heldFor || HOLDS[heldFor].sends)) {
     const verdict = await syncthingFolderWrites.judgePausedVolume(appId);
     if (verdict === syncthingFolderWrites.Unpause.AS_RECEIVER) {
       heldFor = await syncthingFolderWrites.dataHoldReason(appId);
@@ -557,8 +563,9 @@ async function processContainerData(params) {
   }
   // An s: folder that comes back, or whose volume lost its data, takes its data as an
   // r: folder does: from a peer that has it, its component started then and not before,
-  // and it is nudged, and in the end removed, when it cannot take it.
-  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA;
+  // and it is nudged, and in the end removed, when it cannot take it. One that is being
+  // handed over is decided there too, where its hand-over ends.
+  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA || heldFor === DataHold.HANDING_OVER;
   const syncFlags = receivesFirst && primaryContainerDataFlags.includes('s') ? 'r' : primaryContainerDataFlags;
 
   // Handle receive-only or global sync flags
@@ -632,13 +639,14 @@ async function processContainerData(params) {
   }
 
   // A folder whose component's data is held receives, in every mode, until the hold
-  // is released. Its type is written even for a g: folder, so one left sending is
-  // turned; one already receiving is left as it is. The state machine heals every
-  // folder it ran for above; an s: folder an unfinished restore holds, which it does
-  // not run for, is healed here.
+  // is released; under the one hold that hands the copy over it sends (HOLDS `sends`).
+  // Its type is written even for a g: folder, so one left sending is turned; one
+  // already receiving is left as it is. The state machine heals every folder it ran
+  // for above; an s: folder an unfinished restore holds, which it does not run for,
+  // is healed here.
   if (heldFor) {
     const healedHere = !(syncFlags.includes('r') || syncFlags.includes('g'));
-    if (!(healedHere && await healHeldSharedFolder(appId))) syncthingFolder.type = 'receiveonly';
+    if (!(healedHere && await healHeldSharedFolder(appId))) syncthingFolder.type = HOLDS[heldFor].sends ? 'sendreceive' : 'receiveonly';
   }
 
   // Add to tracking arrays
