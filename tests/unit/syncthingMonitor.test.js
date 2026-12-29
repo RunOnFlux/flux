@@ -71,6 +71,9 @@ const volumeServiceMock = {
 
 const appReconcilerMock = {
   setControllerDesired: sinon.stub(),
+  hasControllerOpinion: sinon.stub().returns(false),
+  clearControllerDesired: sinon.stub(),
+  enqueue: sinon.stub(),
 };
 
 const syncthingMonitorHelpersMock = {
@@ -239,6 +242,10 @@ describe('syncthingMonitor tests', () => {
     syncthingServiceMock.getDbStatus.reset();
     syncthingServiceMock.getDbStatus.resolves({ globalBytes: 0, inSyncBytes: 0, state: 'idle' });
     appReconcilerMock.setControllerDesired.reset();
+    appReconcilerMock.hasControllerOpinion.reset();
+    appReconcilerMock.hasControllerOpinion.returns(false);
+    appReconcilerMock.clearControllerDesired.reset();
+    appReconcilerMock.enqueue.reset();
     syncthingFolderStateMachineMock.verifyFolderMountSafety.reset();
     syncthingFolderStateMachineMock.verifyFolderMountSafety.resolves({ isSafe: true, isMounted: true, fileCount: 1 });
     syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.reset();
@@ -1911,6 +1918,55 @@ describe('syncthingMonitor tests', () => {
       await clock.tickAsync(30000);
       expect(verified(), 'verified once its specification reads').to.deep.equal(['heldapp']);
       expect(mountCheckOwed.owedIds()).to.deep.equal([]);
+    });
+
+    describe('an s: folder', () => {
+      const putTypes = () => Object.fromEntries(syncthingServiceMock.adjustConfigFolders.getCalls()
+        .filter((call) => call.args[0] === 'put').flatMap((call) => call.args[1]).map((folder) => [folder.id, folder.type]));
+      const pass = async (type) => {
+        syncthingMonitorHelpersMock.getContainerDataFlags.returns('s');
+        syncthingMonitorHelpersMock.folderNeedsUpdate.returns(true);
+        syncthingServiceMock.getConfigFolders.resolves([
+          { id: 'heldapp', path: '/apps/heldapp', type: 'sendreceive' }, { id: 'otherapp', path: '/apps/otherapp', type },
+        ]);
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+      };
+      const asked = () => syncthingFolderStateMachineMock.manageFolderSyncState.getCalls().map((call) => [call.args[0].appId, call.args[0].containerDataFlags]);
+      beforeEach(() => syncthingFolderStateMachineMock.manageFolderSyncState.resetHistory());
+
+      it('that sends goes on sending, with no decider asked', async () => {
+        await pass('sendreceive');
+
+        expect(asked()).to.deep.equal([]);
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'sendreceive' });
+        sinon.assert.notCalled(appReconcilerMock.clearControllerDesired);
+      });
+
+      it('found receiving stays so until it is decided as an r: folder is', async () => {
+        syncthingFolderStateMachineMock.manageFolderSyncState.callsFake(async ({ syncthingFolder }) => ({
+          syncthingFolder: { ...syncthingFolder, type: 'receiveonly' }, cache: { restarted: false }, restoreHeld: false,
+        }));
+        try {
+          await pass('receiveonly');
+
+          expect(asked()).to.deep.equal([['otherapp', 'r']]);
+          expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
+        } finally {
+          syncthingFolderStateMachineMock.manageFolderSyncState.resetBehavior();
+          syncthingFolderStateMachineMock.manageFolderSyncState.resolves({ syncthingFolder: { type: 'sendreceive' }, cache: null });
+        }
+      });
+
+      it('that sends again has its component let go, once', async () => {
+        appReconcilerMock.hasControllerOpinion.withArgs('otherapp').returns(true);
+        appReconcilerMock.clearControllerDesired.withArgs('otherapp').callsFake(() => appReconcilerMock.hasControllerOpinion.withArgs('otherapp').returns(false));
+        await pass('sendreceive');
+        await clock.tickAsync(30000);
+
+        sinon.assert.calledOnceWithExactly(appReconcilerMock.clearControllerDesired, 'otherapp');
+        sinon.assert.calledOnceWithExactly(appReconcilerMock.enqueue, 'otherapp');
+      });
     });
 
     describe('a folder that has lost syncthing\'s marker', () => {

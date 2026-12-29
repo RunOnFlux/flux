@@ -278,7 +278,7 @@ async function getLocalComponentSpec(identifier) {
     }
   }
   return {
-    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', invalidSpec, invalidReason,
+    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', isS: syncMode === 's', invalidSpec, invalidReason,
   };
 }
 
@@ -512,6 +512,9 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
     if (cd === null) return { desired: null, reason: 'awaitingController', force: false };
     if (cd !== 'running') return { desired: false, reason: 'controllerDesired', force: false };
   }
+  // An s: component runs on policy. The one opinion that stops it is the monitor's, for
+  // as long as its folder is held from sending over a volume that lost its data.
+  if (spec.isS && controllerDesired.get(identifier) === 'stopped') return { desired: false, reason: 'controllerDesired', force: false };
   const desired = policyAllowsRun(getRestartPolicy(spec), actual.exitCode);
   // A start alone waits: one that runs keeps the volume it was started on, and one
   // with no container is created. The syncthing monitor has the component looked at
@@ -1410,7 +1413,7 @@ async function reconcile(rawIdentifier) {
   // (a folder a decider has just stopped). The writer's own enqueue
   // drives the next pass, so not starting here needs no retry. Nothing awaits
   // between this check and the start.
-  if ((spec.isG || spec.isR) && controllerDesired.writes(identifier) !== opinionWrites) {
+  if ((spec.isG || spec.isR || spec.isS) && controllerDesired.writes(identifier) !== opinionWrites) {
     log.info(`appReconciler - ${identifier}: a controller opinion was written during this pass, not starting it`);
     return;
   }

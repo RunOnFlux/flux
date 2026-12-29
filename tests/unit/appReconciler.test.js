@@ -2538,13 +2538,37 @@ describe('appReconciler tests', () => {
       appReconciler.forgetDesiredState('db_App');
     });
 
-    it('starts once its mount is safe, whatever stop the mount check wrote', async () => {
+    it('stays stopped while the mount check holds it, and runs once that lets it go', async () => {
       shared('stopped');
       stubs.dockerService.dockerContainerInspect.resolves(exited);
 
       await appReconciler.reconcile('db_App');
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
 
+      appReconciler.clearControllerDesired('db_App');
+      await appReconciler.reconcile('db_App');
       sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+    });
+
+    it('is stopped when the mount check holds it while it runs', async () => {
+      shared('stopped');
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+      await appReconciler.reconcile('db_App');
+
+      sinon.assert.calledWith(stubs.dockerService.appDockerStop, 'db_App');
+    });
+
+    it('is not started on a hold written during the pass', async () => {
+      shared(null);
+      stubs.dockerService.dockerContainerInspect.resolves(exited);
+      stubs.volumeService.ensureMountPathsExist.callsFake(async () => {
+        appReconciler.setControllerDesired('db_App', 'stopped', 'mount safety block');
+      });
+
+      await appReconciler.reconcile('db_App');
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
     });
 
     it('runs with no opinion at all: it has no decider to wait for', async () => {

@@ -447,8 +447,15 @@ async function processContainerData(params) {
   let restoreHeld = recordRead;
   let cannotSync = false;
 
+  // An s: folder sends from every holder, so one found receiving was held from sending
+  // over a volume that lost its data or was not mounted. It comes back to sending as an
+  // r: folder does: with its data back from a peer or found on its volume, its component
+  // started then and not before. A folder an unfinished restore holds is healed below.
+  const comesBackAsReceiving = primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !restoreHeld;
+  const syncFlags = comesBackAsReceiving ? 'r' : primaryContainerDataFlags;
+
   // Handle receive-only or global sync flags
-  if (primaryContainerDataFlags.includes('r') || primaryContainerDataFlags.includes('g')) {
+  if (syncFlags.includes('r') || syncFlags.includes('g')) {
     // Read before the pass: the state machine updates the entry in place.
     const wasReady = !!state.receiveOnlySyncthingAppsCache.get(appId)?.restarted;
     // Use state machine to manage folder sync transitions
@@ -458,7 +465,7 @@ async function processContainerData(params) {
       appId,
       identifier,
       syncFolder,
-      containerDataFlags: primaryContainerDataFlags,
+      containerDataFlags: syncFlags,
       syncthingAppsFirstRun: state.syncthingAppsFirstRun,
       receiveOnlySyncthingAppsCache: state.receiveOnlySyncthingAppsCache,
       appLocation,
@@ -505,8 +512,13 @@ async function processContainerData(params) {
       else syncthingFolder.type = primaryRole.CREATED_FOLDER_TYPE;
     }
   } else {
-    // An s: folder sends from every holder.
+    // An s: folder sends from every holder, and its component runs on policy: what held
+    // it while the folder could not send is over.
     syncthingFolder.type = 'sendreceive';
+    if (appReconciler.hasControllerOpinion(appId)) {
+      appReconciler.clearControllerDesired(appId);
+      appReconciler.enqueue(appId);
+    }
   }
 
   // A folder an unfinished restore holds receives, in every mode, until healing
