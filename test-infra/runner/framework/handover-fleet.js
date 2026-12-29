@@ -11,7 +11,7 @@ import { bootAndPeer, installOnNodes } from './reconciler-suite.js';
 import { gComponent, watchGComponents } from './g-components.js';
 import { hideFolderVolume, showFolderVolume } from './volume-fixture.js';
 import {
-  getFolderConfig, getFolderStatus, isDaemonUp, isFolderSynced, readPath, scanFolder,
+  getFolderConfig, getFolderStatus, isDaemonUp, isFolderSynced, readPath, scanIntoError,
 } from './syncthing-real.js';
 import { REGISTRY_FAULTS_HOST, REGISTRY_REPO_HOST } from './subnet-config.js';
 
@@ -173,12 +173,7 @@ export async function placeHandoverApp(env, appName, components, { writes = true
      */
     loseVolume: (i, name) => hideFolderVolume(client(i).container, folderOf(name)),
     /** Has a node's syncthing scan a component's folder while its volume is away, which puts the folder in error. */
-    findVolumeAway: async (i, name) => {
-      await scanFolder(client(i), folderOf(name));
-      await waitFor(async () => (await getFolderStatus(client(i), folderOf(name))).state === 'error', {
-        timeout: 60000, interval: 1000, label: `syncthing on node ${i} has the folder of ${name} in error`,
-      });
-    },
+    findVolumeAway: (i, name) => scanIntoError(client(i), folderOf(name)),
     giveVolumeBack: (i, name) => showFolderVolume(client(i).container, folderOf(name)),
     /**
      * Samples a node's copy of what each g: component wrote every 2 s. `stop()` tells the names of

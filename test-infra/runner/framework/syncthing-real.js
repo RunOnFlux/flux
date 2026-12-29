@@ -193,6 +193,20 @@ export async function scanFolder(client, folderId) {
   if (r.exitCode !== 0) throw new Error(`syncthing-real: scan of ${folderId} failed: ${r.stderr || r.output}`);
 }
 
+/**
+ * Has the daemon scan a folder whose volume is away, and returns once it has the folder in
+ * error: without its marker a folder is read no further.
+ * @param {object} client
+ * @param {string} folderId
+ * @returns {Promise<void>}
+ */
+export async function scanIntoError(client, folderId) {
+  await scanFolder(client, folderId);
+  await waitFor(async () => (await getFolderStatus(client, folderId)).state === 'error', {
+    timeout: 60000, interval: 1000, label: `syncthing has ${folderId} in error`,
+  });
+}
+
 // What is actually on disk inside the folder, which is the only thing that
 // settles whether data moved. The index can describe files a node does not have.
 export async function listFolderFiles(client, path) {
