@@ -350,15 +350,16 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
       const evaluatedBefore = await evaluated();
       await installOnNodes(env, app, [index]);
       await client.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_FOLDER_STEP && d.key === folder, 120000, { afterId });
-      // The pass that takes the folder on, then the one that elects it for the first time.
+      // Two passes go by before the claim: the one that takes the folder on, and the
+      // one that elects it for the first time. Each counts as one evaluation.
       await nextPass();
       await waitForFolderTakenOn(client, `${name}_${name}`, 60000, { afterId });
       await waitFor(async () => {
-        if ((await evaluated()) > evaluatedBefore) return true;
+        if ((await evaluated()) >= evaluatedBefore + 2) return true;
         await nextPass();
         return false;
-      }, { timeout: 120000, interval: 500, label: 'fixture: the folder has been through its first election pass' });
-      expect(await evaluated(), 'fixture: election passes before the index claims a whole copy').to.equal(evaluatedBefore + 1);
+      }, { timeout: 120000, interval: 500, label: 'fixture: the folder has been taken on and been through its first election pass' });
+      expect(await evaluated(), 'fixture: passes over the folder before the index claims a whole copy').to.equal(evaluatedBefore + 2);
       expect(await client.getDecisionCount('syncthing:promotionRefused', folder, 'phantom_index_empty_disk'), 'fixture: promotions refused before the seed check').to.equal(0);
       await claimSyncedOverEmptyDisk(subnet.nodeIp(index + 1), folder);
       await client.releaseCheckpoint(BEFORE_FOLDER_STEP, folder);

@@ -1,8 +1,9 @@
 // weight: heavy
 /*
- * A standby keeping its own changes, whose volume no longer holds a file with bytes
- * while the cluster's index still does, is not found whole when FDM moves the app
- * to it: what it holds would replace the data on the holder that has it.
+ * A standby whose own changes left its volume without a file with bytes, while the
+ * cluster's index still lists the data, is not found whole when FDM moves the app to
+ * it: its data is held, it takes the other holder's copy back in place of its changes,
+ * and until it has, its folder does not send. The holder that has the data keeps it.
  *
  * Three single-writer apps, each with data the primary wrote and the standby holds.
  * With the standby's FluxOS down, as root on the node (no FluxOS operation writes a
@@ -11,9 +12,10 @@
  * symlink, an empty file beside the file mount): a change with no history but the
  * standby's own, counted under the same figure. FDM then names the standby, the primary stops the app and stays a
  * holder, and the standby's FluxOS starts. A holder with the data is there, so the
- * standby is not elected to seed; no holder runs the app, so it keeps its changes
- * and is judged as a synced copy. Its folder must stay receiving, and the other
- * holder must still hold the data.
+ * standby is not elected to seed; no holder runs the app, so it is judged as a synced
+ * copy keeping its changes, and refused over a stale index: its volume holds none of
+ * its data. From there its data is held, and the hold's heal reverts its changes to
+ * the other holder's copy.
  *
  * A standby already judged whole is not judged again when it is elected, so the
  * change is made before its FluxOS starts.
@@ -31,7 +33,7 @@ import {
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-describe('a standby keeping changes that left it no data is not made the primary over a holder that has it', function () {
+describe('a standby whose changes left it no data takes the other holder\'s copy back before it can send', function () {
   let env;
   let startedAt;
   dumpLogsOnFailure(() => env);
@@ -63,7 +65,7 @@ describe('a standby keeping changes that left it no data is not made the primary
   });
 
   fleet.apps.forEach((app) => {
-    it(`stays receiving as a synced copy: ${app.figure} alone says the copy is not the cluster's`, async function () {
+    it(`is refused as a synced copy: ${app.figure} alone says the copy is not the cluster's`, async function () {
       this.timeout(3 * SYNC_MS);
       const kept = await client(A).waitForEvent('syncthing:localChangesKept', (d) => d.folder === app.folder, SYNC_MS, { afterId: startedAt });
       expect(kept.data.reason, 'fixture: why the standby keeps its changes').to.equal('noHolderRunsTheApp');
@@ -71,8 +73,8 @@ describe('a standby keeping changes that left it no data is not made the primary
     });
   });
 
-  it('leaves the other holder its data', async function () {
-    this.timeout(3 * SYNC_MS);
-    await fleet.expectOtherHolderKeepsItsData(fleet.promotionRefusals);
+  it('takes the other holder\'s copy in place of its changes, that holder keeping its data throughout', async function () {
+    this.timeout(3 * SYNC_MS * fleet.apps.length);
+    await fleet.expectTakesTheOtherHoldersCopy(startedAt);
   });
 });

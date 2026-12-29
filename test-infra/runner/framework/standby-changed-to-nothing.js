@@ -190,23 +190,24 @@ export function standbyChangedToNothing(getEnv) {
   const holds = (i, app) => Promise.all(app.data.map((file) => readPath(client(i), `${app.root}/${file}`)));
   const whole = (app) => app.data.map(() => CONTENT);
 
+  const healed = (app) => client(A).getDecisionCount('syncthing:volumeLostItsData', app.folder, 'healed');
+
   /**
-   * With every folder judged again since, expects each still receiving and the other
-   * holder's data whole.
-   * @param {function(object): Promise<number>} refusals seedRefusals or promotionRefusals.
+   * Expects the standby, its data held since it was found without it, to have taken the
+   * other holder's copy in place of its own changes, with that holder's data whole
+   * throughout and the standby's folder never sending until it had.
+   * @param {number} since The standby's last event id before its FluxOS started.
    */
-  async function expectOtherHolderKeepsItsData(refusals) {
-    // A folder refused over a stale index has its data held from then on, and is judged by the hold's heal.
-    const judgements = async (app) => (await refusals(app)) + (await client(A).getDecisionCount('syncthing:volumeLostItsData', app.folder, 'held'));
-    const counted = await Promise.all(apps.map(judgements));
-    await waitFor(async () => (await Promise.all(apps.map(judgements))).every((now, i) => now > counted[i]), {
-      timeout: SYNC_MS, interval: 3000, label: 'the standby has judged every folder again',
-    });
+  async function expectTakesTheOtherHoldersCopy(since) {
     // eslint-disable-next-line no-restricted-syntax
     for (const app of apps) {
       /* eslint-disable no-await-in-loop */
-      expect(await folderType(A, app), `${app.name}: the standby's folder`).to.equal('receiveonly');
-      expect(await holds(B, app), `${app.name}: what the other holder has`).to.deep.equal(whole(app));
+      await waitFor(async () => {
+        expect(await holds(B, app), `${app.name}: what the other holder has`).to.deep.equal(whole(app));
+        if ((await healed(app)) === 0) expect(turnedToSend(app, since), `${app.name}: times the standby's folder turned to send before it had the data back`).to.equal(0);
+        return (await healed(app)) === 1 && JSON.stringify(await holds(A, app)) === JSON.stringify(whole(app));
+      }, { timeout: SYNC_MS, interval: 2000, label: `${app.name}: the standby has the other holder's data in place of its own changes` });
+      expect(await holds(B, app), `${app.name}: what the other holder has, once the standby has healed`).to.deep.equal(whole(app));
       /* eslint-enable no-await-in-loop */
     }
   }
@@ -239,7 +240,7 @@ export function standbyChangedToNothing(getEnv) {
   }
 
   return {
-    apps, boot, changeOnStandby, folderType, isUp, seedRefusals, promotionRefusals, expectStaysReceiving, expectOtherHolderKeepsItsData,
+    apps, boot, changeOnStandby, folderType, isUp, seedRefusals, promotionRefusals, expectStaysReceiving, expectTakesTheOtherHoldersCopy,
     expectHealsFromThePrimaryAndTakesOver,
   };
 }
