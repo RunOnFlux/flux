@@ -1144,6 +1144,16 @@ describe('volumeService tests', () => {
         expect(serviceHelperStub.runCommand.withArgs('mv').calledBefore(appsRuntimeStateStub.setVolumeImage)).to.equal(true);
       });
 
+      it('settles the top folder of the copy once it is mounted, and leaves one that could not be to the next look', async () => {
+        await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
+        sinon.assert.calledOnceWithExactly(topLevelStub.settleTopLevel, MOUNT);
+        expect(topLevelStub.settleTopLevel.calledAfter(serviceHelperStub.runCommand.withArgs('mount'))).to.equal(true);
+
+        mounted.add(COPY_MOUNT);
+        topLevelStub.settleTopLevel.rejects(new Error('The top folder of fluxweb_app could not be fixed'));
+        await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
+      });
+
       it('puts nothing in place over a filesystem something still holds, and mounts the volume again', async () => {
         serviceHelperStub.runCommand.withArgs('losetup').resolves({ error: null, stdout: `/dev/loop7: []: (${IMAGE})\n`, stderr: '' });
 
@@ -2131,6 +2141,30 @@ describe('volumeService tests', () => {
       expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
 
       expect(topLevelStub.settleTopLevel.callCount).to.equal(2);
+    });
+
+    // A new filesystem has the flag off, whatever was settled at the path before it.
+    it('is settled for a new filesystem mounted at a path this process has settled, and not again after', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      await volumeService.ensureAppVolumeMounted('app1');
+      topLevelStub.settleTopLevel.resetHistory();
+
+      await volumeService.settleMountedVolume(`${APPS_FOLDER}fluxapp1`);
+      sinon.assert.calledOnceWithExactly(topLevelStub.settleTopLevel, `${APPS_FOLDER}fluxapp1`);
+
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+      sinon.assert.calledOnce(topLevelStub.settleTopLevel);
+    });
+
+    it('is settled at the next look when it could not be for a new filesystem', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      await volumeService.ensureAppVolumeMounted('app1');
+      topLevelStub.settleTopLevel.onSecondCall().rejects(new Error('The top folder of fluxapp1 could not be fixed'));
+
+      await expect(volumeService.settleMountedVolume(`${APPS_FOLDER}fluxapp1`)).to.be.rejectedWith('could not be fixed');
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+
+      sinon.assert.calledThrice(topLevelStub.settleTopLevel);
     });
 
     it('a volume whose top folder cannot be fixed is not reported mounted', async () => {

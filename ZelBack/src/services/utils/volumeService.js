@@ -858,6 +858,8 @@ async function swapInShrinkCopyHeld(appId, image, copy) {
   await asRoot('rmdir', [copy.mountPoint]);
   await remountVolume();
   if (!await isPathMounted(volumeMount)) throw new Error(`the shrunk volume of ${appId} could not be mounted`);
+  // eslint-disable-next-line no-use-before-define
+  await settleMountedVolume(volumeMount).catch((failure) => log.error(`swapInShrinkCopy - ${failure.message}`));
 }
 
 /**
@@ -1541,6 +1543,22 @@ async function mountAppVolume(identifier) {
 const topLevelsFixed = new Set();
 
 /**
+ * Puts the top folder of a volume just mounted at an app's path as it is kept
+ * between starts (volumeTopLevel). Every mount of a filesystem new to the path
+ * ends with this: the flag is the filesystem's, and a new one has it off. One that
+ * could not be settled is settled again, or refused, by the next
+ * ensureAppVolumeMounted.
+ * @param {string} mountPoint Where the volume is mounted.
+ * @returns {Promise<void>}
+ * @throws {Error} When the top folder could not be put so.
+ */
+async function settleMountedVolume(mountPoint) {
+  topLevelsFixed.delete(mountPoint);
+  await volumeTopLevel.settleTopLevel(mountPoint);
+  topLevelsFixed.add(mountPoint);
+}
+
+/**
  * mountAppVolume, and the mounted volume's top folder as it is kept between
  * starts (volumeTopLevel): a volume whose top folder cannot be fixed is not one a
  * container may be given.
@@ -1553,13 +1571,11 @@ async function ensureAppVolumeMounted(identifier) {
   const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
   if (result.alreadyMounted && topLevelsFixed.has(mountPoint)) return result;
   try {
-    await volumeTopLevel.settleTopLevel(mountPoint);
+    await settleMountedVolume(mountPoint);
   } catch (error) {
-    topLevelsFixed.delete(mountPoint);
     log.error(`ensureAppVolumeMounted - ${error.message}`);
     return { mounted: false, reason: `top_folder_not_fixed: ${error.message}` };
   }
-  topLevelsFixed.add(mountPoint);
   return result;
 }
 
@@ -1820,6 +1836,7 @@ module.exports = {
   placementVolumesInGib,
   isOnReadOnlyFilesystem,
   ensureMountPathsExist,
+  settleMountedVolume,
   restTopLevelAsSpecified,
   settleFileMounts,
   moveUnclaimedEntries,

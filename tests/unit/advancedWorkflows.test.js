@@ -5210,9 +5210,22 @@ describe('advancedWorkflows tests', () => {
         volumeService = require('../../ZelBack/src/services/utils/volumeService');
         sinon.stub(volumeService, 'recordNewVolumeImage').resolves();
         sinon.stub(volumeService, 'useDirectIo').resolves();
+        sinon.stub(volumeService, 'settleMountedVolume').resolves();
       });
 
       const create = () => advancedWorkflows.createAppVolume(component, 'TestApp', true, null).then(() => null, (error) => error);
+
+      it('are looked at again only once the new volume\'s top folder is settled, and not when it could not be', async () => {
+        expect(await create()).to.equal(null);
+        sinon.assert.calledOnce(volumeService.settleMountedVolume);
+        expect(volumeService.settleMountedVolume.firstCall.args[0]).to.match(new RegExp(`${identifier}$`));
+        sinon.assert.callOrder(commands.withArgs('mount'), volumeService.settleMountedVolume, sharedVolumes.recheckContainersSharing);
+
+        sharedVolumes.recheckContainersSharing.resetHistory();
+        volumeService.settleMountedVolume.rejects(new Error('The top folder could not be fixed'));
+        expect((await create())?.message).to.equal('The top folder could not be fixed');
+        sinon.assert.notCalled(sharedVolumes.recheckContainersSharing);
+      });
 
       it('are down before the disk is measured, and looked at again once the volume is mounted', async () => {
         expect(await create()).to.equal(null);

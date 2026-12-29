@@ -875,6 +875,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     });
     if (mounted.error) throw mounted.error;
     await volumeService.useDirectIo(appDir);
+    await volumeService.settleMountedVolume(appDir);
     const mountingStatus2 = {
       status: 'Volume mounted',
     };
