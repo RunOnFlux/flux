@@ -1,10 +1,11 @@
 // A component's data as a restore meets it, and the damage a restore that stops part
 // way through leaves.
 //
-// The restore clears appdata with `find <appdata> -mindepth 1 -exec rm -rf {} +` and
-// fails when anything in it cannot be removed. A directory made immutable keeps
-// itself and what it holds while every other entry is deleted, so the failed clear
-// leaves appdata part deleted and part kept: neither the old copy nor the archive.
+// The restore clears appdata with `find <appdata> -mindepth 1 -delete`, in a file
+// operation's container, and fails when anything in it cannot be removed. A directory
+// made immutable keeps itself and what it holds while every other entry is deleted, so
+// the failed clear leaves appdata part deleted and part kept: neither the old copy nor
+// the archive.
 //
 // syncthing rebuilds a missing file from any local block with the same hash, in any
 // folder. Each file written here ends with a line naming its component, so no two
