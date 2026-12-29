@@ -121,6 +121,10 @@ const VOLUME_FAULT_EVENTS = {
   volume_reshaping: null,
   // FluxOS is checking the volume's filesystem.
   volume_checking: null,
+  // The volume holds none of its app's data, and what becomes of its folder is not settled yet.
+  volume_data_not_established: null,
+  // The look at a volume could not be ended, and it is not mounted in place meanwhile.
+  volume_look_not_ended: 'volume_host_fault',
 };
 
 /**

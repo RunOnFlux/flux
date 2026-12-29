@@ -129,6 +129,7 @@ describe('volumeService tests', () => {
         appVolumesPath: APP_VOLUMES,
         legacyAppVolumesPath: LEGACY_APP_VOLUMES,
         volumeShrinkPath: '/test/flux/volumeshrink',
+        volumeLookPath: '/test/flux/volumelook',
         APP_VOLUME_MOUNT_OPTIONS: require('../../ZelBack/src/services/utils/appConstants').APP_VOLUME_MOUNT_OPTIONS,
       },
       '../../lib/log': logStub,
@@ -2278,6 +2279,128 @@ describe('volumeService tests', () => {
 
       expect(result.mounted).to.be.false;
       expect(result.reason).to.include('mount_host_refused');
+    });
+
+    describe('a volume that is looked at before it is mounted in place', () => {
+      const IMAGE = '/dat/fluxapp1FLUXFSVOL';
+      const IN_PLACE = `${APPS_FOLDER}fluxapp1`;
+      const LOOK = '/test/flux/volumelook/fluxapp1';
+      const failed = (message) => ({ error: Object.assign(new Error(message), { code: 32 }), stdout: '', stderr: '' });
+      const ok = { error: null, stdout: '', stderr: '' };
+      let mounted;
+      let steps;
+      let answers;
+      let look;
+
+      beforeEach(() => {
+        mounted = new Set();
+        steps = [];
+        answers = { mount: () => ok, umount: () => ok, e2fsck: () => ok };
+        fsStub.promises.access.rejects(enoent());
+        fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+        fsStub.promises.access.withArgs(IMAGE).resolves();
+        fsStub.promises.readdir.resolves([]);
+        fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').callsFake(async () => mountinfoWith('/', ...mounted));
+        dispatchRunCommand({
+          mount: async ({ params }) => {
+            const answer = answers.mount(params.at(-1));
+            if (!answer.error) { mounted.add(params.at(-1)); steps.push(`mount ${params.at(-1)}`); }
+            return answer;
+          },
+          umount: async ({ params }) => {
+            const answer = answers.umount();
+            if (!answer.error) { mounted.delete(params[0]); steps.push(`umount ${params[0]}`); }
+            return answer;
+          },
+          blkid: async () => ({ error: null, stdout: 'ext4\n', stderr: '' }),
+          pgrep: async () => ({ error: Object.assign(new Error('none'), { code: 1 }), stdout: '', stderr: '' }),
+          e2fsck: async () => { steps.push('e2fsck'); return answers.e2fsck(); },
+        });
+        look = {
+          needed: sinon.stub().resolves(true),
+          judge: sinon.stub().callsFake(async (appId, at) => { steps.push(`judge ${at}`); return {}; }),
+          mountWhilePaused: sinon.stub().callsFake(async (appId, mount) => { steps.push('while paused'); return mount(); }),
+        };
+        volumeService.setVolumeLook(look);
+      });
+
+      const waited = { mounted: false, reason: 'volume_data_not_established' };
+
+      it('is mounted elsewhere, judged and unmounted there, and only then mounted in place', async () => {
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.include({ mounted: true, alreadyMounted: false });
+        expect(steps).to.deep.equal([`mount ${LOOK}`, `judge ${LOOK}`, `umount ${LOOK}`, `mount ${IN_PLACE}`]);
+        expect(callsFor('mount').map((call) => call.args[1].params.slice(0, 3))).to.deep.equal(Array(2).fill(['-o', 'loop,nosuid,nodev', IMAGE]));
+      });
+
+      it('is mounted in place at once when it needs no look', async () => {
+        look.needed.resolves(false);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+        expect(steps).to.deep.equal([`mount ${IN_PLACE}`]);
+      });
+
+      it('is not looked at when it is mounted already', async () => {
+        mounted.add(IN_PLACE);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ alreadyMounted: true });
+        expect(look.needed.called).to.equal(false);
+      });
+
+      it('is not mounted in place while it has to wait, and is looked at again when asked again', async () => {
+        look.judge.onFirstCall().resolves({ wait: true });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(mounted.size).to.equal(0);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+      });
+
+      it('is neither lost nor damaged while it waits', () => {
+        ['volume_data_not_established', 'volume_look_not_ended: target is busy'].forEach((reason) => {
+          expect(volumeService.isVolumeLost(reason)).to.equal(false);
+          expect(volumeService.isVolumeDamaged(reason)).to.equal(false);
+        });
+      });
+
+      it('waits when it could not be judged', async () => {
+        look.judge.rejects(new Error('unexpected'));
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(mounted.size).to.equal(0);
+      });
+
+      it('is mounted holding its folder paused when it is judged so', async () => {
+        look.judge.resolves({ whilePaused: true });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+        expect(steps).to.deep.equal([`mount ${LOOK}`, `umount ${LOOK}`, 'while paused', `mount ${IN_PLACE}`]);
+      });
+
+      it('waits when its folder is no longer paused', async () => {
+        look.judge.resolves({ whilePaused: true });
+        look.mountWhilePaused.resolves(null);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(mounted.size).to.equal(0);
+      });
+
+      it('is not mounted in place while the look cannot be unmounted', async () => {
+        answers.umount = () => failed('target is busy');
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_look_not_ended: target is busy' });
+        expect([...mounted]).to.deep.equal([LOOK]);
+      });
+
+      it('has a look a restart cut short ended first', async () => {
+        mounted.add(LOOK);
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(steps.slice(0, 2)).to.deep.equal([`umount ${LOOK}`, `mount ${LOOK}`]);
+      });
+
+      it('is looked at after the repair of a filesystem that did not mount', async () => {
+        let tries = 0;
+        answers.mount = () => { tries += 1; return tries === 1 ? failed('structure needs cleaning') : ok; };
+        answers.e2fsck = () => ({ error: Object.assign(new Error('exit 1'), { code: 1 }), stdout: '', stderr: '' });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+        expect(steps).to.deep.equal(['e2fsck', `mount ${LOOK}`, `judge ${LOOK}`, `umount ${LOOK}`, `mount ${IN_PLACE}`]);
+      });
+
+      it('says why when the mount in place is refused after the look', async () => {
+        answers.mount = (target) => (target === LOOK ? ok : failed('no free loop device'));
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'mount_host_refused: no free loop device' });
+      });
     });
 
     describe('a filesystem the kernel knows and does not mount', () => {

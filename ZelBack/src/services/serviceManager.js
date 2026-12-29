@@ -51,6 +51,7 @@ const tempMessageHold = require('./appMessaging/tempMessageHold');
 const messageStore = require('./appMessaging/messageStore');
 const crontabAndMountsCleanup = require('./appLifecycle/crontabAndMountsCleanup');
 const checkedVolume = require('./appLifecycle/checkedVolume');
+const volumeLook = require('./appMonitoring/volumeLook');
 const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
 const syncthingIgnorePolicy = require('./appSystem/syncthingIgnorePolicy');
 const networkRecovery = require('./appSystem/networkRecovery');
@@ -712,6 +713,8 @@ async function startFluxFunctions() {
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
     // a volume whose check outlasted the caller that started it
     volumeService.setOnUnawaitedCheckEnded(checkedVolume.settled);
+    // a replicated volume, before it is mounted where syncthing sees it
+    volumeService.setVolumeLook(volumeLook);
     // a volume unmounted under a running node is reconciled as it goes, and every volume once
     // the watch has missed a while; before boot settles its own pass over them is still to come
     volumeUnmountWatch.start({

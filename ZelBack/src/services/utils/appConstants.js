@@ -36,6 +36,9 @@ const legacyAppVolumesPath = `${fluxDirPath}appvolumes`;
 // Where the smaller volume a shrink copies into is mounted while it is filled: outside the apps
 // folder, so nothing that finds an app's volume by its mount point finds this one.
 const volumeShrinkPath = path.join(fluxDirPath, 'volumeshrink');
+// Where a volume is mounted to be looked at before it is mounted in place: outside the apps folder,
+// so syncthing has no folder there.
+const volumeLookPath = path.join(fluxDirPath, 'volumelook');
 
 // Database collections - Daemon
 const scannedHeightCollection = config.database.daemon.collections.scannedHeight;
@@ -184,6 +187,7 @@ module.exports = {
   appVolumesPath,
   legacyAppVolumesPath,
   volumeShrinkPath,
+  volumeLookPath,
 
   // Database collections
   scannedHeightCollection,

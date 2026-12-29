@@ -316,6 +316,48 @@ function ownCopyIsWholeWithoutBytes(syncStatus) {
 const VOLUME_WITHOUT_ITS_DATA = 'phantom_index_empty_disk';
 
 /**
+ * Whether the data syncthing's index lists for a folder is missing from a volume.
+ * @param {string} appId - App ID (also the syncthing folder id)
+ * @param {string} folderPath - Where the volume is mounted, which need not be the folder's own path
+ * @param {object} syncStatus getFolderSyncCompletion's answer
+ * @param {function(): Promise<string[]|null>} [readLines] The folder's ignore lines, null when
+ *   they are not known; syncthing's when not given.
+ * @returns {Promise<{missing: boolean|null, unreadable?: boolean}>} missing is null when it
+ *   could not be established; unreadable when that is because the volume could not be read
+ */
+async function indexedDataMissing(appId, folderPath, syncStatus, readLines = () => heldLines(appId)) {
+  // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
+  if (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0)) return { missing: false };
+  // Syncthing counts an empty file as a file, so a copy without bytes can still list
+  // files. The ones a volume holds before its app has written anything are its file
+  // mounts', which the node makes and the specification names; any other is the
+  // owner's data. Which they are is not known: the folder is left as it stands, as it
+  // is when its lines are not known.
+  let fileMountNames = null;
+  if (ownCopyIsWholeWithoutBytes(syncStatus)) {
+    if (syncStatus.localFiles === 0) return { missing: false };
+    fileMountNames = await appQueryService.fileMountNames(appId);
+    const nodesOwn = fileMountNames && await fileMounts.emptyFilesIndexed(appId, fileMountNames);
+    if (!nodesOwn) return { missing: null };
+    if (syncStatus.localFiles <= nodesOwn.local) return { missing: false };
+  }
+
+  // The index claims files, so it is answered by files on disk, on the same terms:
+  // any file below a directory the app mounts, and where file mounts are kept one with
+  // bytes, or, of an index of empty files alone, one the specification does not name.
+  // The directories and the file mounts' empty files that FluxOS builds the volume from
+  // survive a wipe, so counting them would answer every volume the same way and decide
+  // nothing.
+  // Which names the index counts is not known until syncthing has said which lines
+  // it holds: the folder is left as it stands, as it is when the volume cannot be read.
+  const lines = await readLines();
+  if (!lines) return { missing: null };
+  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false, fileMountNames });
+  if (!dataCheck.hasContent && !dataCheck.readable) return { missing: null, unreadable: true };
+  return { missing: !dataCheck.hasContent };
+}
+
+/**
  * Full safety check for a folder that is (or is about to be) sendreceive.
  * On top of the mount check, detects a stale ("phantom") index over an empty
  * volume: the cluster's index claims data, the disk holds none, and this node's
@@ -347,43 +389,17 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
 
   const syncStatus = decidedOn === undefined ? await getFolderSyncCompletion(appId) : decidedOn;
   if (!syncStatus) return { ...result, undecided: true };
-  // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
-  if (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0)) return result;
-  // Syncthing counts an empty file as a file, so a copy without bytes can still list
-  // files. The ones a volume holds before its app has written anything are its file
-  // mounts', which the node makes and the specification names; any other is the
-  // owner's data. Which they are is not known: the folder is left as it stands, as it
-  // is when its lines are not known.
-  let fileMountNames = null;
-  if (ownCopyIsWholeWithoutBytes(syncStatus)) {
-    if (syncStatus.localFiles === 0) return result;
-    fileMountNames = await appQueryService.fileMountNames(appId);
-    const nodesOwn = fileMountNames && await fileMounts.emptyFilesIndexed(appId, fileMountNames);
-    if (!nodesOwn) return { ...result, undecided: true };
-    if (syncStatus.localFiles <= nodesOwn.local) return result;
-  }
-
-  // The index claims files, so it is answered by files on disk, on the same terms:
-  // any file below a directory the app mounts, and where file mounts are kept one with
-  // bytes, or, of an index of empty files alone, one the specification does not name.
-  // The directories and the file mounts' empty files that FluxOS builds the volume from
-  // survive a wipe, so counting them would answer every volume the same way and decide
-  // nothing.
-  // Which names the index counts is not known until syncthing has said which lines
-  // it holds: the folder is left as it stands, as it is when the volume cannot be read.
-  const lines = await heldLines(appId);
-  if (!lines) return { ...result, undecided: true };
-  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false, fileMountNames });
+  const { missing, unreadable } = await indexedDataMissing(appId, folderPath, syncStatus);
   // An empty reading is acted on only where it is an answer. A volume no process on
   // this node could read says nothing about what it holds, and demoting on it stops a
   // running app over the node's own blindness - so it is reported as the fault it is,
   // and the folder is left as it stands.
-  if (!dataCheck.hasContent && !dataCheck.readable) {
+  if (unreadable) {
     noteSafetyObservation(appId, 'volume_unreadable', log.error, `verifySendReceiveFolderSafety - ${appId} volume could not be read even as root; the index claims ${syncStatus.globalBytes} bytes in ${syncStatus.globalFiles} files and nothing on this node can confirm or deny it.`);
     await appTamperingDetectionService.recordEvent(appId, 'volume_unreadable', 'Volume could not be read as root; mount safety undecidable');
-    return { ...result, undecided: true };
   }
-  if (!dataCheck.hasContent) {
+  if (missing === null) return { ...result, undecided: true };
+  if (missing) {
     result.isSafe = false;
     result.reason = VOLUME_WITHOUT_ITS_DATA;
     log.error(`verifySendReceiveFolderSafety - CRITICAL: ${appId} index claims ${syncStatus.globalBytes} bytes in ${syncStatus.globalFiles} files but the disk holds none of them - stale index over an empty volume; sendreceive would broadcast deletions.`);
@@ -2671,6 +2687,7 @@ module.exports = {
   ownCopyIsWhole,
   volumeHoldsItsData,
   VOLUME_WITHOUT_ITS_DATA,
+  indexedDataMissing,
   findSyncedPeer,
   folderHoldsNothing,
   isPathMounted,

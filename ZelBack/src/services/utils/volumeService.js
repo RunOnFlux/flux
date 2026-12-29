@@ -17,7 +17,7 @@ const fluxEventBus = require('./fluxEventBus');
 const mountedAnew = require('../appMonitoring/mountedAnew');
 const volumeTurn = require('./volumeTurn');
 const {
-  appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, APP_VOLUME_MOUNT_OPTIONS,
+  appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, volumeLookPath, APP_VOLUME_MOUNT_OPTIONS,
 } = require('./appConstants');
 
 /**
@@ -1759,6 +1759,66 @@ async function reportUnawaitedCheck(appId, mounting) {
   }
 }
 
+let volumeLook = null;
+
+/**
+ * @param {object} look What a volume is judged by before syncthing can see it (appMonitoring/volumeLook).
+ * @param {function(string): Promise<boolean>} look.needed Whether a component's volume is looked at.
+ * @param {function(string, string): Promise<{wait?: boolean, whilePaused?: boolean}>} look.judge Given
+ *   the docker app id and where the volume is mounted for the look: whether it may be mounted in place.
+ * @param {function(string, function(): Promise<object>): Promise<object|null>} look.mountWhilePaused
+ *   Runs a mount with the folder held paused; null when the folder is not paused.
+ */
+function setVolumeLook(look) {
+  volumeLook = look;
+}
+
+/**
+ * Unmounts a volume from where it was looked at. Two mounts of one image are never left to meet: a
+ * volume whose look has not ended is not mounted in place.
+ * @param {string} lookPoint
+ * @returns {Promise<string|null>} Why the look could not be ended, null once it is.
+ */
+async function endLook(lookPoint) {
+  if (!await isPathMounted(lookPoint)) return null;
+  const error = await asRoot('umount', [lookPoint], { hostMountNamespace: true });
+  if (!error) return null;
+  log.error(`ensureAppVolumeMounted - ${lookPoint} could not be unmounted: ${error.message}`);
+  return `volume_look_not_ended: ${error.message}`;
+}
+
+/**
+ * Readies the place a volume is looked at. A look a FluxOS restart cut short is ended first.
+ * @param {string} lookPoint
+ * @returns {Promise<string|null>} Why the volume cannot be looked at, null when it can.
+ */
+async function readyLook(lookPoint) {
+  const notEnded = await endLook(lookPoint);
+  if (notEnded) return notEnded;
+  const error = await asRoot('mkdir', ['-p', lookPoint]);
+  return error ? `mount_point_unavailable: ${error.message}` : null;
+}
+
+/**
+ * Judges a volume mounted for a look, ends the look, and mounts it in place when it may be.
+ * @param {string} appId Docker app identifier.
+ * @param {string} lookPoint Where it is mounted.
+ * @param {function(): Promise<{error: Error|null}>} mountInPlace
+ * @returns {Promise<{reason?: string, mountRes?: {error: Error|null}}>} The mount in place, or why
+ *   there was none.
+ */
+async function mountOnceLookedAt(appId, lookPoint, mountInPlace) {
+  const judged = await volumeLook.judge(appId, lookPoint).catch((error) => {
+    log.error(`ensureAppVolumeMounted - whether the volume of ${appId} holds its data could not be established: ${error.message}`);
+    return { wait: true };
+  });
+  const notEnded = await endLook(lookPoint);
+  if (notEnded) return { reason: notEnded };
+  if (judged.wait) return { reason: 'volume_data_not_established' };
+  const mountRes = judged.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace) : await mountInPlace();
+  return mountRes ? { mountRes } : { reason: 'volume_data_not_established' };
+}
+
 async function mountVolumeHeld(appId, turn) {
   const mountPoint = path.join(appsFolder, appId);
 
@@ -1937,10 +1997,19 @@ async function mountVolumeHeld(appId, turn) {
     }
   }
 
-  const mountImage = () => serviceHelper.runCommand('mount', {
-    runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, mountPoint], logError: false,
+  // Syncthing acts on a volume within seconds of its mount: it takes what the other holders wrote,
+  // and a folder that sends has them delete what is missing. So a replicated volume is first mounted
+  // where syncthing has no folder, with the options of the mount in place: one that left the
+  // filesystem's journal alone would not show what the app wrote last.
+  const lookPoint = await volumeLook?.needed(appId) ? path.join(volumeLookPath, appId) : null;
+  if (lookPoint) {
+    const notReady = await readyLook(lookPoint);
+    if (notReady) return { mounted: false, reason: notReady };
+  }
+  const mountImage = (target) => serviceHelper.runCommand('mount', {
+    runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, target], logError: false,
   });
-  let mountRes = await mountImage();
+  let mountRes = await mountImage(lookPoint ?? mountPoint);
   let kind = null;
   let found = null;
   const loopMachinery = !mountRes.error || await fs.access('/dev/loop-control').then(() => true).catch(() => false);
@@ -1953,7 +2022,7 @@ async function mountVolumeHeld(appId, turn) {
     // leaves one, or refused for a reason of the host's. The check tells which.
     if (kind === 'ext4') {
       found = await checkUnmountedVolume(appId, volumeFile, turn);
-      if (found === FilesystemCheck.REPAIRED) mountRes = await mountImage();
+      if (found === FilesystemCheck.REPAIRED) mountRes = await mountImage(lookPoint ?? mountPoint);
     }
   }
   if (mountRes.error) {
@@ -2004,6 +2073,16 @@ async function mountVolumeHeld(appId, turn) {
       return { mounted: false, reason: `mount_failed: ${mountRes.error.message}` };
     }
     return { mounted: false, reason: `volume_incomplete_install: ${mountRes.error.message}` };
+  }
+
+  if (lookPoint) {
+    const looked = await mountOnceLookedAt(appId, lookPoint, () => mountImage(mountPoint));
+    if (looked.reason) return { mounted: false, reason: looked.reason };
+    if (looked.mountRes.error) {
+      if (await isPathMounted(mountPoint)) return { mounted: true, alreadyMounted: true };
+      log.error(`ensureAppVolumeMounted - failed to mount ${volumeFile} at ${mountPoint}: ${looked.mountRes.error.message}`);
+      return { mounted: false, reason: `mount_host_refused: ${looked.mountRes.error.message}` };
+    }
   }
 
   log.info(`ensureAppVolumeMounted - mounted ${volumeFile} at ${mountPoint}`);
@@ -2359,6 +2438,7 @@ module.exports = {
   removeShrinkCopy,
   removeShrinkLeftovers,
   setOnUnawaitedCheckEnded,
+  setVolumeLook,
   forgetVolume,
   mountFault,
   resolveShrinkIntent,
