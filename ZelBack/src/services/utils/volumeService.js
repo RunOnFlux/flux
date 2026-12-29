@@ -14,6 +14,7 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const log = require('../../lib/log');
 const fluxEventBus = require('./fluxEventBus');
+const mountedAnew = require('../appMonitoring/mountedAnew');
 const volumeTurn = require('./volumeTurn');
 const {
   appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, APP_VOLUME_MOUNT_OPTIONS,
@@ -1723,7 +1724,10 @@ async function mountAppVolume(appId, { awaitCheck }) {
   if (held) return held.answer;
   const mounting = volumeTurn.hold(appId, null, async (turn) => {
     const result = await mountVolumeHeld(appId, turn);
-    if (result.mounted && !result.alreadyMounted) topLevelsFixed.delete(path.join(appsFolder, appId));
+    if (result.mounted && !result.alreadyMounted) {
+      topLevelsFixed.delete(path.join(appsFolder, appId));
+      mountedAnew.note(appId);
+    }
     turn.tell(result);
     return result;
   });

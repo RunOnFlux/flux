@@ -81,6 +81,8 @@ describe('a primary over a volume that does not mount', function () {
     const app = apps.none;
     const mark = client(FIRST).getLastEventId();
     await app.loseVolume(SECOND, 'db');
+    // Syncthing looks while the volume is away: its folder is in error until it is scanned again.
+    await app.findVolumeAway(SECOND, 'db');
     await app.loseVolume(FIRST, 'web');
 
     await app.waitForStayed(FIRST, mark, onlyDbOnFirst(app));

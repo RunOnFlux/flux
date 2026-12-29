@@ -123,20 +123,29 @@ describe('a primary back from a restart over a volume that does not mount', func
     const mark = client(FIRST).getLastEventId();
     // Only once the primary's copy is away: until then the standby could take the files again.
     await loseFolderToo(app);
+    // The standby's own next pass finds the files gone and asks for them, and needs them from then
+    // on. Parked before that pass, it answers from what syncthing says until then.
+    const heldFrom = client(SECOND).getLastEventId();
+    await client(SECOND).holdCheckpoint('syncthing:beforeFolderStep', app.folderOf('web'));
+    await client(SECOND).waitForEvent('checkpoint:held', (d) => d.name === 'syncthing:beforeFolderStep', 120000, { afterId: heldFrom });
     await app.removeData(SECOND, 'web');
     await scanFolder(client(SECOND), app.folderOf('web'));
     const lost = async () => {
       const status = await getFolderStatus(client(SECOND), app.folderOf('web'));
       return [status.state, status.needTotalItems, status.globalBytes > 0, status.receiveOnlyChangedDeletes > 0];
     };
-    await waitFor(async () => { expect(await lost()).to.deep.equal(['idle', 0, true, true]); return true; }, {
-      timeout: 60000, interval: 1000, label: 'fixture: the standby has recorded its files as gone and needs nothing',
-    });
-    await releaseFluxos(client(FIRST).container);
+    try {
+      await waitFor(async () => { expect(await lost()).to.deep.equal(['idle', 0, true, true]); return true; }, {
+        timeout: 60000, interval: 1000, label: 'fixture: the standby has recorded its files as gone and needs nothing',
+      });
+      await releaseFluxos(client(FIRST).container);
 
-    await app.waitForStayed(FIRST, mark, async () => {
-      expect(await app.runningOn(FIRST), 'the healthy component runs on').to.include('db');
-    });
-    expect(await lost(), 'what the standby said to the end').to.deep.equal(['idle', 0, true, true]);
+      await app.waitForStayed(FIRST, mark, async () => {
+        expect(await app.runningOn(FIRST), 'the healthy component runs on').to.include('db');
+      });
+      expect(await lost(), 'what the standby\'s syncthing said to the end').to.deep.equal(['idle', 0, true, true]);
+    } finally {
+      await client(SECOND).releaseAllCheckpoints();
+    }
   });
 });

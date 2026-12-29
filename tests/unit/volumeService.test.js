@@ -10,6 +10,7 @@ const { expect } = chai;
 // and `code` is what tells "not there" from "could not look". A fixture
 // without it exercises the wrong branch.
 const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+const mountedAnew = require('../../ZelBack/src/services/appMonitoring/mountedAnew');
 
 describe('volumeService tests', () => {
   const APPS_FOLDER = '/test/apps/folder/';
@@ -1761,6 +1762,7 @@ describe('volumeService tests', () => {
     });
 
     it('switches a volume it mounts', async () => {
+      mountedAnew.ids().forEach(mountedAnew.settle);
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
       deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sda1', target: '/dat' }]);
       fsStub.promises.access.rejects(enoent());
@@ -1778,8 +1780,13 @@ describe('volumeService tests', () => {
       const result = await volumeService.ensureAppVolumeMounted('app1');
 
       expect(result).to.include({ mounted: true, alreadyMounted: false });
+      expect(mountedAnew.ids(), 'noted for the syncthing monitor').to.deep.equal(['fluxapp1']);
       expect(losetupCalls()).to.have.length(1);
       expect(callsFor('mount')[0].callId).to.be.lessThan(losetupCalls()[0].callId);
+
+      mountedAnew.settle('fluxapp1');
+      expect((await volumeService.ensureAppVolumeMounted('app1')).alreadyMounted).to.equal(true);
+      expect(mountedAnew.ids(), 'one that was mounted already').to.deep.equal([]);
     });
 
     // A node upgrading with its apps up has every volume mounted buffered. The

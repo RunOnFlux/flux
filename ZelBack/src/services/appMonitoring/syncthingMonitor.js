@@ -49,6 +49,7 @@ const folderStates = require('./folderStates');
 const mountCheckOwed = require('./mountCheckOwed');
 const askedFolders = require('./askedFolders');
 const volumeLooks = require('./volumeLooks');
+const mountedAnew = require('./mountedAnew');
 const primaryRole = require('../appLifecycle/primaryRole');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
@@ -60,6 +61,7 @@ const {
   ownCopyIsWhole,
   volumeHoldsItsData,
   VOLUME_WITHOUT_ITS_DATA,
+  getFolderSyncCompletion,
 } = require('./syncthingFolderStateMachine');
 const {
   monitorFolderHealth,
@@ -77,6 +79,9 @@ const UNUSED_DEVICE_KEEP_MS = 24 * 60 * 60 * 1000;
 
 // Folders left without syncthing's marker, each said once, when it starts.
 const markerNotMade = new Set();
+
+// Folders syncthing is scanning at this monitor's word, and has not answered for.
+const scanAsked = new Set();
 
 
 /**
@@ -753,6 +758,48 @@ async function processContainerData(params) {
 }
 
 /**
+ * Has syncthing look again at the folders it put in error while their volume was away, now that
+ * the volume is mounted (mountedAnew). A folder that sends is scanned only once this pass found its
+ * data, as a scan publishes what is missing. One that is not looked at, or that syncthing does not
+ * answer for, is left for the next pass.
+ * @param {object} pass
+ * @param {Set<string>} pass.configuredIds The folders syncthing has.
+ * @param {Set<string>} pass.unsafeFolderIds Held out of this pass.
+ * @param {Set<string>} pass.dataFoundIds As checkAppFolderMounts gives it.
+ * @param {function(string): boolean} pass.free Whether no operation has had the folder's app since the pass began.
+ * @returns {Promise<void>}
+ */
+async function scanFoldersMountedAnew({
+  configuredIds, unsafeFolderIds, dataFoundIds, free,
+}) {
+  await Promise.all(mountedAnew.ids().map(async (id) => {
+    if (!configuredIds.has(id)) {
+      mountedAnew.settle(id);
+      return;
+    }
+    if (scanAsked.has(id) || unsafeFolderIds.has(id) || !free(id)) return;
+    const sends = () => globalState.promotedFolderIds?.has(id);
+    if (sends() && !dataFoundIds.has(id)) return;
+    const status = await getFolderSyncCompletion(id);
+    if (!status) return;
+    if (status.state !== 'error') {
+      mountedAnew.settle(id);
+      return;
+    }
+    // Read again: the folder can have been turned to send meanwhile.
+    if (sends() && !dataFoundIds.has(id)) return;
+    log.info(`syncthingAppsCore - ${id} is in error over a volume that is mounted again; asking syncthing to scan it`);
+    fluxEventBus.count('syncthing:folderPass', id, 'scannedMountedAnew');
+    scanAsked.add(id);
+    // Not waited for: a scan lasts as long as the volume is large.
+    syncthingService.scanFolder(id)
+      .then(() => mountedAnew.settle(id))
+      .catch((error) => log.warn(`syncthingAppsCore - ${id} was not scanned: ${error.message}`))
+      .finally(() => scanAsked.delete(id));
+  }));
+}
+
+/**
  * Processes every syncing component of an app.
  * @param {object} installedApp
  * @param {object} sharedParams What every component of the pass is processed with.
@@ -1093,6 +1140,8 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     const installedComponentIds = new Set(appOfFolder.keys());
     if (state.syncthingAppsFirstRun) {
       mountCheckOwed.owe(installedComponentIds);
+      // Syncthing runs on while FluxOS is down, so it may have seen a volume go that has come back.
+      installedComponentIds.forEach((id) => mountedAnew.note(id));
       mountCheckOwed.owe(allFolders
         .filter((folder) => folder.type === 'sendreceive' && ownedByUnreadableApp(folder.id))
         .map((folder) => folder.id));
@@ -1113,7 +1162,9 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // Nor is one left running over a volume that is not mounted: what its index lists
     // cannot be looked at, and it goes out to its peers as a copy that runs.
     const volumeAwayIds = await foldersOverAVolumeAway(installedFolders);
-    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds, ...volumeAwayIds]);
+    // A folder that sends is not scanned after its volume was away before its data is found.
+    const mountedAnewIds = mountedAnew.ids().filter((id) => sendingFolderIds.has(id) && installedComponentIds.has(id));
+    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds, ...volumeAwayIds, ...mountedAnewIds]);
     // What a folder that sends tells its peers is what its volume holds, and so is
     // what a folder without its marker would once it had one: both are checked
     // against the index, not only for their mount.
@@ -1466,6 +1517,14 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
         folderCache.designatedLeader = true;
       }
     }
+
+    // After every write of the pass: a folder it made to receive is one that receives here.
+    await scanFoldersMountedAnew({
+      configuredIds: new Set(allFolders.map((folder) => folder.id)),
+      unsafeFolderIds,
+      dataFoundIds,
+      free: (id) => readStands(appOf(id)),
+    });
 
     // Check for folder errors in parallel
     const folderErrorChecks = await Promise.all(

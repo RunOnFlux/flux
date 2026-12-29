@@ -12,6 +12,7 @@ const globalStateModule = require('../../ZelBack/src/services/utils/globalState'
 const { folderStates: folderStateMap } = globalStateModule;
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const mountCheckOwed = require('../../ZelBack/src/services/appMonitoring/mountCheckOwed');
+const mountedAnew = require('../../ZelBack/src/services/appMonitoring/mountedAnew');
 
 // Create mocks for all dependencies
 const dbHelperMock = {
@@ -361,6 +362,9 @@ describe('syncthingMonitor tests', () => {
     clock.restore();
     operationRegistry.clear();
     mountCheckOwed.keepOnly(() => false);
+    mountedAnew.ids().forEach(mountedAnew.settle);
+    syncthingFolderStateMachineMock.getFolderSyncCompletion.reset();
+    syncthingFolderStateMachineMock.getFolderSyncCompletion.resolves({ state: 'idle' });
   });
 
   // Which folders this node holds writable is answered by the FOLDER
@@ -3087,6 +3091,126 @@ describe('syncthingMonitor tests', () => {
 
         expect(markersAsked(), 'canary: both markers made').to.have.lengthOf(2);
         expect(scanned()).to.deep.equal([]);
+      });
+    });
+
+    describe('a folder whose volume is mounted again', () => {
+      beforeEach(() => syncthingMonitorHelpersMock.ensureStfolderExists.resolves('there'));
+
+      // a scan of the monitor's own is asked with no time limit
+      const scanned = () => syncthingServiceMock.scanFolder.args.filter((args) => args.length === 1).map(([id]) => id);
+      const stateOf = (state) => syncthingFolderStateMachineMock.getFolderSyncCompletion.withArgs('otherapp').resolves(state && { state });
+      const folders = (type) => syncthingServiceMock.getConfigFolders.resolves([
+        { id: 'heldapp', path: '/apps/heldapp', type: 'sendreceive' }, { id: 'otherapp', path: '/apps/otherapp', type },
+      ]);
+      // The first pass is over, and syncthing has the folder in error when the volume is back.
+      const comesBack = async (type, state = 'error') => {
+        folders(type);
+        syncthingServiceMock.scanFolder = sinon.stub().resolves({});
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+        expect(mountedAnew.ids(), 'fixture: nothing left from the start').to.deep.equal([]);
+        forgetCalls();
+        syncthingServiceMock.scanFolder.resetHistory();
+        stateOf(state);
+        mountedAnew.note('otherapp');
+      };
+
+      afterEach(() => {
+        delete syncthingServiceMock.scanFolder;
+      });
+
+      it('is scanned once where it receives', async () => {
+        await comesBack('receiveonly');
+        await clock.tickAsync(60000);
+
+        expect(scanned()).to.deep.equal(['otherapp']);
+        expect(mountedAnew.ids()).to.deep.equal([]);
+      });
+
+      it('is left alone when syncthing does not have it in error', async () => {
+        await comesBack('receiveonly', 'idle');
+        await clock.tickAsync(30000);
+
+        expect(scanned()).to.deep.equal([]);
+        expect(mountedAnew.ids()).to.deep.equal([]);
+      });
+
+      it('is scanned where it sends once its data is found', async () => {
+        await comesBack('sendreceive');
+        await clock.tickAsync(30000);
+
+        expect(verified()).to.deep.equal(['otherapp']);
+        expect(scanned()).to.deep.equal(['otherapp']);
+      });
+
+      it('is not scanned where it sends while its data is not shown to be there, and is once it is', async () => {
+        await comesBack('sendreceive');
+        syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').resolves({ isSafe: true, isMounted: true, undecided: true });
+        await clock.tickAsync(60000);
+        expect(verified(), 'looked at on every pass').to.deep.equal(['otherapp', 'otherapp']);
+        expect(scanned()).to.deep.equal([]);
+
+        syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').resolves({ isSafe: true, isMounted: true });
+        await clock.tickAsync(30000);
+        expect(scanned()).to.deep.equal(['otherapp']);
+      });
+
+      it('is not scanned where it sends and its data is gone', async () => {
+        await comesBack('sendreceive');
+        syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });
+        await clock.tickAsync(30000);
+
+        expect(scanned()).to.deep.equal([]);
+        expect(mountedAnew.ids()).to.deep.equal(['otherapp']);
+      });
+
+      it('is asked for again on the next pass when syncthing did not answer, and not while it has yet to', async () => {
+        await comesBack('receiveonly');
+        let fail;
+        syncthingServiceMock.scanFolder.withArgs('otherapp').onFirstCall().returns(new Promise((_resolve, reject) => { fail = reject; }));
+        syncthingServiceMock.scanFolder.withArgs('otherapp').resolves({});
+        await clock.tickAsync(60000);
+        expect(scanned(), 'while the first is unanswered').to.deep.equal(['otherapp']);
+
+        fail(new Error('socket hang up'));
+        await clock.tickAsync(30000);
+        expect(scanned()).to.deep.equal(['otherapp', 'otherapp']);
+        expect(mountedAnew.ids()).to.deep.equal([]);
+      });
+
+      it('waits for a pass that can read its state, and for the operation that has its app', async () => {
+        await comesBack('receiveonly', null);
+        await clock.tickAsync(30000);
+        expect(mountedAnew.ids(), 'unread').to.deep.equal(['otherapp']);
+
+        stateOf('error');
+        const backup = operationRegistry.acquire('otherapp', 'backup', 'test');
+        await clock.tickAsync(30000);
+        expect(scanned(), 'under an operation').to.deep.equal([]);
+
+        operationRegistry.release('otherapp', backup);
+        await clock.tickAsync(30000);
+        expect(scanned()).to.deep.equal(['otherapp']);
+      });
+
+      it('is looked at after a start of FluxOS too, which hears nothing of what syncthing saw meanwhile', async () => {
+        folders('receiveonly');
+        syncthingServiceMock.scanFolder = sinon.stub().resolves({});
+        stateOf('error');
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+
+        expect(scanned()).to.deep.equal(['otherapp']);
+      });
+
+      it('is forgotten when syncthing has no such folder', async () => {
+        await comesBack('receiveonly');
+        mountedAnew.note('unsyncedapp');
+        await clock.tickAsync(30000);
+
+        expect(scanned()).to.deep.equal(['otherapp']);
+        expect(mountedAnew.ids()).to.deep.equal([]);
       });
     });
 
