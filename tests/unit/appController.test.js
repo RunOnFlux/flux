@@ -108,6 +108,18 @@ describe('appController tests', () => {
       sinon.assert.calledOnceWithExactly(appsRuntimeState.setRestoreUnfinished, 'TestApp', false);
     });
 
+    it('leaves a volume that lost its data held: its owner\'s start releases only an unfinished restore', async () => {
+      verificationHelperStub.resolves(true);
+      stubInstalledApp({ name: 'TestApp', version: 3 });
+      sinon.stub(appsRuntimeState, 'dataHold').resolves({ reason: 'volumeLostItsData', at: 1, scanned: false });
+      sinon.stub(appsRuntimeState, 'releaseDataHold').resolves('volumeLostItsData');
+
+      await appController.appStart({ params: { appname: 'TestApp' }, query: {} }, { json: sinon.fake() });
+
+      sinon.assert.notCalled(appsRuntimeState.setRestoreUnfinished);
+      sinon.assert.notCalled(appsRuntimeState.releaseDataHold);
+    });
+
     it('leaves no record behind on a start when there was none', async () => {
       verificationHelperStub.resolves(true);
       stubInstalledApp({ name: 'TestApp', version: 3 });

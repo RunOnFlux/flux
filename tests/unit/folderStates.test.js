@@ -51,7 +51,7 @@ describe('folderStates tests', () => {
     });
   });
 
-  describe('restoreUnfinished', () => {
+  describe('dataHeld', () => {
     const { seedMarks } = require('../../ZelBack/src/services/utils/globalState');
     const claimed = () => folderStates.answer(new Set()).holding.fluxr_app;
 
@@ -64,14 +64,14 @@ describe('folderStates tests', () => {
     afterEach(() => seedMarks.clear());
 
     it('withdraws what was claimed, and the folder\'s place as a seed, from the moment the restore begins', () => {
-      folderStates.restoreUnfinished('fluxr_app', true);
+      folderStates.dataHeld('fluxr_app', true);
 
       expect(claimed()).to.deep.equal({ unreadable: true });
       expect(seedMarks.has('fluxr_app')).to.equal(false);
     });
 
     it('lets no pass claim anything until the restore\'s record is cleared', () => {
-      folderStates.restoreUnfinished('fluxr_app', true);
+      folderStates.dataHeld('fluxr_app', true);
 
       folderStates.measured('fluxr_app', { bytes: 0, newestModified: 0 });
       expect(claimed()).to.deep.equal({ unreadable: true });
@@ -82,8 +82,8 @@ describe('folderStates tests', () => {
     });
 
     it('has a peer wait until the restored folder is looked at, and then claims what it holds', () => {
-      folderStates.restoreUnfinished('fluxr_app', true);
-      folderStates.restoreUnfinished('fluxr_app', false);
+      folderStates.dataHeld('fluxr_app', true);
+      folderStates.dataHeld('fluxr_app', false);
 
       expect(folderStates.answer(new Set()).notLookedAt).to.deep.equal(['fluxr_app']);
       folderStates.measured('fluxr_app', { bytes: 7000, newestModified: 12 });
@@ -91,13 +91,13 @@ describe('folderStates tests', () => {
     });
 
     it('leaves the claim of a folder no restore held as it is when a record is cleared', () => {
-      folderStates.restoreUnfinished('fluxr_app', false);
+      folderStates.dataHeld('fluxr_app', false);
 
       expect(claimed()).to.deep.equal({ bytes: 5000, newestModified: 9 });
     });
 
     it('keeps no entry for a component that has no receive-only folder', () => {
-      folderStates.restoreUnfinished('fluxplain_app', true);
+      folderStates.dataHeld('fluxplain_app', true);
 
       expect(folderStateMap.has('fluxplain_app')).to.equal(false);
     });

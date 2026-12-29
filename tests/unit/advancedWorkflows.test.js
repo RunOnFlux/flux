@@ -81,8 +81,10 @@ describe('advancedWorkflows tests', () => {
   // does not stub itself.
   beforeEach(() => {
     sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
-    // no unfinished restore holds anything, unless a test says one does
+    // nothing holds any component's data, unless a test says something does
     sinon.stub(appsRuntimeState, 'isRestoreUnfinished').resolves(false);
+    sinon.stub(appsRuntimeState, 'dataHold').resolves(null);
+    sinon.stub(appsRuntimeState, 'releaseDataHold').resolves(null);
     // the node has room for every app, unless a test says it does not
     sinon.stub(hwRequirements, 'admitApp').resolves();
   });
@@ -5417,13 +5419,10 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(volSvc, 'recordNewVolumeImage').resolves();
       // eslint-disable-next-line global-require
       sinon.stub(require('node:fs').promises, 'writeFile').resolves();
-      appsRuntimeState.isRestoreUnfinished.withArgs(identifier).resolves(true);
-      sinon.stub(appsRuntimeState, 'setRestoreUnfinished').resolves();
-
       await advancedWorkflows.createAppVolume(syncComponent, 'TestApp', true, null).catch(() => {});
 
-      sinon.assert.calledWith(appsRuntimeState.setRestoreUnfinished, identifier, false);
-      sinon.assert.callOrder(volSvc.recordNewVolumeImage, appsRuntimeState.setRestoreUnfinished);
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.releaseDataHold, identifier);
+      sinon.assert.callOrder(volSvc.recordNewVolumeImage, appsRuntimeState.releaseDataHold);
     });
 
     describe('a decider\'s word that the component should run', () => {
@@ -6026,16 +6025,19 @@ describe('advancedWorkflows tests', () => {
 
     // The app was stopped for the archive; a backup that fails after that must
     // not leave it held down until FluxOS restarts.
-    it('refuses a component an unfinished restore holds, before it stops anything or touches the archive', async () => {
-      appsRuntimeState.isRestoreUnfinished.withArgs(folderId).resolves(true);
-      const res = makeRes();
+    [['an unfinished restore holds', 'restoreUnfinished', 'Refused: a restore of palworld did not finish'],
+      ['whose volume lost its data', 'volumeLostItsData', 'Refused: the volume of palworld lost its data']].forEach(([which, reason, told]) => {
+      it(`refuses a component ${which}, before it stops anything or touches the archive`, async () => {
+        appsRuntimeState.dataHold.withArgs(folderId).resolves({ reason, at: 1, scanned: false });
+        const res = makeRes();
 
-      const result = await advancedWorkflows.appendBackupTask(backupReq(), res);
+        const result = await advancedWorkflows.appendBackupTask(backupReq(), res);
 
-      expect(result).to.equal(false);
-      expect(res.write.getCalls().map((c) => String(c.args[0])).join('')).to.include('Refused: a restore of palworld did not finish');
-      sinon.assert.notCalled(appReconciler.holdStopped);
-      sinon.assert.notCalled(volumeArchive.pack);
+        expect(result).to.equal(false);
+        expect(res.write.getCalls().map((c) => String(c.args[0])).join('')).to.include(told);
+        sinon.assert.notCalled(appReconciler.holdStopped);
+        sinon.assert.notCalled(volumeArchive.pack);
+      });
     });
 
     it('lifts its hold on the app when the archive fails', async () => {

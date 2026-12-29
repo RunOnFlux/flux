@@ -72,7 +72,7 @@ describe('appReconciler tests', () => {
       },
       appsRuntimeState: {
         operatorStopState: sinon.stub().resolves({ stopped: false, force: false }),
-        isRestoreUnfinished: sinon.stub().resolves(false),
+        dataHold: sinon.stub().resolves(null),
         operatorStoppedOrThrow: sinon.stub().resolves(false),
         restartWaitMs: sinon.stub().resolves(0),
         recordRestart: sinon.stub().resolves(),
@@ -1542,20 +1542,21 @@ describe('appReconciler tests', () => {
       });
     });
 
-    // A restore that began replacing a component's data and did not finish holds
-    // it stopped, across a FluxOS restart, until a restore succeeds or the owner
-    // starts it.
-    it('keeps a component whose restore did not finish stopped', async () => {
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
-      await appReconciler.reconcile('www_App');
-      expect(stubs.dockerService.appDockerStart.called).to.be.false;
-      const state = await appReconciler.desiredRunState('www_App');
-      expect(state.reason).to.equal('restoreUnfinished');
+    // A component whose data is held is kept stopped, across a FluxOS restart, until
+    // the hold is released, and its reason is the hold's.
+    [['whose restore did not finish', 'restoreUnfinished'], ['whose volume lost its data', 'volumeLostItsData']].forEach(([which, reason]) => {
+      it(`keeps a component ${which} stopped`, async () => {
+        stubs.appsRuntimeState.dataHold.resolves({ reason, at: 1, scanned: false });
+        await appReconciler.reconcile('www_App');
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+        const state = await appReconciler.desiredRunState('www_App');
+        expect(state.reason).to.equal(reason);
+      });
     });
 
     it('reads an unfinished restore before the operation hold, under the operator lock', async () => {
       stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+      stubs.appsRuntimeState.dataHold.resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
       expect((await appReconciler.desiredRunState('www_App')).reason).to.equal('operatorStopped');
     });
 
@@ -2750,17 +2751,21 @@ describe('appReconciler tests', () => {
 
     afterEach(() => appReconciler.forgetDesiredState('db_App'));
 
-    it('writes no running for a component an unfinished restore holds, and says why', async () => {
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+    [['an unfinished restore holds', 'restoreUnfinished', 'RESTORE_UNFINISHED'],
+      ['whose volume lost its data', 'volumeLostItsData', 'VOLUME_LOST_ITS_DATA']].forEach(([which, reason, request]) => {
+      it(`writes no running for a component ${which}, and says why`, async () => {
+        stubs.appsRuntimeState.dataHold.resolves({ reason, at: 1, scanned: false });
 
-      expect(await appReconciler.setRunningUnlessOperatorStopped('db_App', 'masterSlave primary'))
-        .to.equal(appReconciler.RunRequest.RESTORE_UNFINISHED);
-      expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+        expect(await appReconciler.setRunningUnlessOperatorStopped('db_App', 'masterSlave primary'))
+          .to.equal(appReconciler.RunRequest[request]);
+        expect(appReconciler.RunRequest[request]).to.equal(reason);
+        expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+      });
     });
 
     // an unread record is not an absent one
     it('throws, writing nothing, while the record cannot be read', async () => {
-      stubs.appsRuntimeState.isRestoreUnfinished.rejects(new Error('database unavailable'));
+      stubs.appsRuntimeState.dataHold.rejects(new Error('database unavailable'));
 
       let error = null;
       await appReconciler.setRunningUnlessOperatorStopped('db_App', 'masterSlave primary').catch((err) => { error = err; });
@@ -2841,17 +2846,19 @@ describe('appReconciler tests', () => {
       expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
     });
 
-    it('adopts no running for a component an unfinished restore holds', async () => {
-      stubs.dockerService.dockerContainerInspect.resolves(running);
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+    [['an unfinished restore holds', 'restoreUnfinished'], ['whose volume lost its data', 'volumeLostItsData']].forEach(([which, reason]) => {
+      it(`adopts no running for a component ${which}`, async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(running);
+        stubs.appsRuntimeState.dataHold.resolves({ reason, at: 1, scanned: false });
 
-      expect(await appReconciler.adoptControllerDesired('db_App', 'running', 'masterSlave primary')).to.equal(false);
-      expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+        expect(await appReconciler.adoptControllerDesired('db_App', 'running', 'masterSlave primary')).to.equal(false);
+        expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+      });
     });
 
     it('still adopts stopped for a component an unfinished restore holds', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+      stubs.appsRuntimeState.dataHold.resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
 
       expect(await appReconciler.adoptControllerDesired('db_App', 'stopped', 'masterSlave standby')).to.equal(true);
     });

@@ -39,6 +39,8 @@ const {
 const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
 const fileMounts = require('../appSystem/fileMounts');
 const volumeService = require('../utils/volumeService');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { DataHold } = require('../appManagement/dataHolds');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
@@ -54,6 +56,7 @@ const {
   verifySendReceiveFolderSafety,
   ownCopyIsWhole,
   volumeHoldsItsData,
+  VOLUME_WITHOUT_ITS_DATA,
 } = require('./syncthingFolderStateMachine');
 const {
   monitorFolderHealth,
@@ -88,14 +91,15 @@ const markerNotMade = new Set();
  *
  * @param {string} appId - Docker app identifier
  * @param {string} appFolder - App folder path
- * @param {boolean} sending - Whether syncthing currently holds this folder sendreceive
+ * @param {boolean} checkData - Whether the volume is checked against syncthing's index
+ *  as well as for its mount
  * @returns {Promise<{isSafe: boolean, reason: string, volumeFileMissing?: boolean, deferred?: boolean}>}
  *  Result after any repair; volumeFileMissing when the mount found conclusively that
  *  the volume's image is not on this node; deferred when FluxOS is shrinking the
  *  volume, which leaves the folder for a later pass
  */
-async function verifyAppFolderMountWithRepair(appId, appFolder, sending) {
-  const verify = sending ? verifySendReceiveFolderSafety : verifyFolderMountSafety;
+async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
+  const verify = checkData ? verifySendReceiveFolderSafety : verifyFolderMountSafety;
   let mountSafety = await verify(appId, appFolder);
   if (!mountSafety.isSafe && !mountSafety.isMounted) {
     const mountAttempt = await volumeService.ensureAppVolumeMounted(appId);
@@ -123,6 +127,37 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, sending) {
 }
 
 /**
+ * Whether a folder syncthing holds is given its marker only once its data is found.
+ * The marker is what keeps syncthing from reading a volume that lost its data as one
+ * whose files were deleted: with it back, a folder that sends publishes the loss, and
+ * one that receives pulls into the volume, after which nothing tells it from a copy
+ * that never lost anything. A folder that sends is such a folder wherever its marker
+ * went. One that receives is while its volume is mounted (an unmounted one is the
+ * mount check's) and its component's data is not held: a held folder's loss is on
+ * record, and it needs its marker to take the data back.
+ * @param {{id: string, type: string}} folder As syncthing holds it.
+ * @param {string|false|null} [heldFor] syncthingFolderWrites.dataHoldReason's answer for
+ *   the folder, when the caller has read it; read here when not given.
+ * @returns {Promise<boolean>}
+ */
+async function markerWaitsForData(folder, heldFor) {
+  if (folder.type === 'sendreceive') return true;
+  if (!(await volumeService.isPathMounted(`${appsFolder}${folder.id}`))) return false;
+  return (heldFor === undefined ? await syncthingFolderWrites.dataHoldReason(folder.id) : heldFor) === false;
+}
+
+/**
+ * The folders, of those given, that have lost syncthing's marker and are not given it
+ * back before their data is found (markerWaitsForData).
+ * @param {Array<{id: string, type: string}>} folders As syncthing holds them.
+ * @returns {Promise<string[]>} Folder ids
+ */
+async function foldersWithoutTheirMarker(folders) {
+  const lost = await Promise.all(folders.map(async (folder) => !(await hasStfolder(`${appsFolder}${folder.id}`)) && markerWaitsForData(folder)));
+  return folders.filter((folder, i) => lost[i]).map((folder) => folder.id);
+}
+
+/**
  * The components of one installed app, each as its docker app identifier (which
  * IS its syncthing folder id) paired with the containerData that decides
  * whether it syncs. A version <= 3 app is a single component - itself.
@@ -147,7 +182,9 @@ function appComponents(installedApp) {
  * given gets exactly one verdict, and every consumer of that verdict reads it
  * from here. Nothing downstream re-derives it.
  * @param {Array} appsInstalled - List of installed apps
- * @param {Set<string>} sendingFolderIds - Folder ids syncthing currently holds sendreceive
+ * @param {Set<string>} dataCheckedIds - Folder ids whose volume is checked against
+ *  syncthing's index as well as for its mount: those syncthing holds sendreceive, and
+ *  those that have lost its marker
  * @param {Array<{appId: string, appName: string}>} extraFolders - Folder entries
  *  verified by id alone, for folders whose owning app's spec cannot be read
  * @param {number} readAt - The pass's operationRegistry.mark(): an app an operation
@@ -157,7 +194,7 @@ function appComponents(installedApp) {
  *  ids that verified safe (so a pending mount-verify flag on them can be resolved), and
  *  those of them whose volume was found to hold what the index lists
  */
-async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolders, readAt) {
+async function checkAppFolderMounts(appsInstalled, dataCheckedIds, extraFolders, readAt) {
   const unmountedApps = [];
   const verifiedSafeIds = [];
   const dataFoundIds = new Set();
@@ -166,7 +203,7 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
     const appFolder = `${appsFolder}${appId}`;
     let mountSafety;
     try {
-      mountSafety = await verifyAppFolderMountWithRepair(appId, appFolder, sendingFolderIds.has(appId));
+      mountSafety = await verifyAppFolderMountWithRepair(appId, appFolder, dataCheckedIds.has(appId));
     } catch (error) {
       // No verdict for this component: its check stays owed or flagged, and every other component gets its own.
       log.error(`checkAppFolderMounts - ${appId} mount check failed: ${error.message}`);
@@ -367,11 +404,20 @@ async function processContainerData(params) {
 
   const syncFolder = allFolders.find((x) => x.id === id);
 
-  // The marker is what keeps syncthing from reading a volume that lost its data as one
-  // whose files were deleted, which a folder that sends publishes. There it is made again
-  // only by a pass that found the data; without that the folder is left in error, and
-  // held out of this pass, for the next to check.
-  if (syncFolder?.type === 'sendreceive' && !dataFoundIds.has(appId) && !(await hasStfolder(folder))) {
+  // The hold on the component's data is read once per folder per pass, and everything
+  // below decides on that one answer. A hold that cannot be read decides nothing: the
+  // folder is left as it is for the pass, and no write makes it send meanwhile.
+  const holdRead = await syncthingFolderWrites.dataHoldReason(appId);
+  if (holdRead === null) {
+    fluxEventBus.count('syncthing:dataHold', appId, 'unknown');
+    return false;
+  }
+  let heldFor = holdRead;
+
+  // A folder that has lost its marker is given it back only by a pass that found its
+  // data (markerWaitsForData); without that it is left in error, and held out of this
+  // pass, for the next to check.
+  if (syncFolder && !dataFoundIds.has(appId) && !(await hasStfolder(folder)) && await markerWaitsForData(syncFolder, heldFor)) {
     if (!markerNotMade.has(appId)) log.warn(`processContainerData - ${appId} has lost syncthing's marker and its data is not shown to be there; leaving the folder in error until it is`);
     markerNotMade.add(appId);
     fluxEventBus.count('syncthing:folderPass', appId, 'markerNotMade');
@@ -438,45 +484,36 @@ async function processContainerData(params) {
   // Create base folder configuration
   const syncthingFolder = createSyncthingFolderConfig(id, label, folder, devices);
 
-  // The restore record is read once per folder per pass, and everything below
-  // decides on that one answer. A record that cannot be read decides nothing: the
-  // folder is left as it is for the pass, and no write makes it send meanwhile.
-  const recordRead = await syncthingFolderWrites.restoreRecord(appId);
-  if (recordRead === null) {
-    fluxEventBus.count('syncthing:restoreUnfinished', appId, 'unknown');
-    return false;
-  }
-  let restoreHeld = recordRead;
   let cannotSync = false;
 
   // An s: folder sends from every holder. What set one to receive says nothing of its
-  // data, so one found receiving sends again once its volume is found to hold that data,
-  // and what the app changed meanwhile goes out with the rest. Found without it, the
-  // folder is held: it comes back as an r: folder does, from a peer that has the data,
-  // its component started then and not before, and sends as soon as its own copy is
-  // whole. While neither is established it is left as it stands. A folder an unfinished
-  // restore holds is healed below.
+  // data, so one found receiving is asked what its volume holds before anything else.
+  // Without its data, the component's data is held from here. With it, the folder sends
+  // again: at once when nothing recorded it as coming back, and what the app changed
+  // meanwhile goes out with the rest; as soon as its own copy is whole when something
+  // did. While neither is established it is left as it stands.
   let comesBackAsReceiving = false;
-  if (primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !restoreHeld) {
+  if (primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !heldFor) {
+    const holdsItsData = await volumeHoldsItsData(appId, folder);
     const progress = state.receiveOnlySyncthingAppsCache.get(appId);
-    if (progress && !progress.restarted) {
+    if (holdsItsData === false) {
+      log.error(`processContainerData - ${appId} receives and its volume does not hold its data; its data is held until it is back from a peer`);
+      await appsRuntimeState.recordVolumeLostItsData(appId);
+      appReconciler.enqueue(appId);
+      heldFor = DataHold.VOLUME_LOST_ITS_DATA;
+    } else if (progress && !progress.restarted) {
       comesBackAsReceiving = !(await ownCopyIsWhole(appId, folder));
-    } else {
-      const holdsItsData = await volumeHoldsItsData(appId, folder);
-      if (holdsItsData === null) {
-        fluxEventBus.count('syncthing:folderPass', appId, 'dataNotEstablished');
-        unsafeFolderIds.add(appId);
-        return false;
-      }
-      if (!holdsItsData) {
-        log.error(`processContainerData - ${appId} receives and its volume does not hold its data; holding its component until the data is back from a peer`);
-        state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
-        appReconciler.setControllerDesired(appId, 'stopped', 'syncthing: its volume does not hold its data');
-        comesBackAsReceiving = true;
-      }
+    } else if (holdsItsData === null) {
+      fluxEventBus.count('syncthing:folderPass', appId, 'dataNotEstablished');
+      unsafeFolderIds.add(appId);
+      return false;
     }
   }
-  const syncFlags = comesBackAsReceiving ? 'r' : primaryContainerDataFlags;
+  // An s: folder that comes back, or whose volume lost its data, takes its data as an
+  // r: folder does: from a peer that has it, its component started then and not before,
+  // and it is nudged, and in the end removed, when it cannot take it.
+  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA;
+  const syncFlags = receivesFirst && primaryContainerDataFlags.includes('s') ? 'r' : primaryContainerDataFlags;
 
   // Handle receive-only or global sync flags
   if (syncFlags.includes('r') || syncFlags.includes('g')) {
@@ -484,7 +521,7 @@ async function processContainerData(params) {
     const wasReady = !!state.receiveOnlySyncthingAppsCache.get(appId)?.restarted;
     // Use state machine to manage folder sync transitions
     const {
-      syncthingFolder: updatedFolder, cache, skipProcessing, restoreHeld: heldAfterPass, cannotSync: stalled,
+      syncthingFolder: updatedFolder, cache, skipProcessing, heldFor: heldAfterPass, cannotSync: stalled,
     } = await manageFolderSyncState({
       appId,
       identifier,
@@ -499,11 +536,11 @@ async function processContainerData(params) {
       installedAppName,
       liveness,
       electedSiblings: electedFolderIds.includes(appId) ? electedFolderIds.filter((folderId) => folderId !== appId) : [],
-      restoreHeld,
+      heldFor,
       everyHolderWrites: comesBackAsReceiving,
     });
     // false once the pass healed it
-    restoreHeld = heldAfterPass;
+    heldFor = heldAfterPass;
     cannotSync = stalled === true;
 
     // Update cache if provided
@@ -539,23 +576,23 @@ async function processContainerData(params) {
   } else {
     // An s: folder sends from every holder, and its component runs on policy: what held
     // it while the folder could not send is over, and so is what was recorded of its
-    // coming back. A restore's record of the folder goes with the restore's hold.
+    // coming back. What a restore recorded of the folder goes with the restore's hold.
     syncthingFolder.type = 'sendreceive';
-    if (!restoreHeld) state.receiveOnlySyncthingAppsCache.delete(appId);
+    if (!heldFor) state.receiveOnlySyncthingAppsCache.delete(appId);
     if (appReconciler.hasControllerOpinion(appId)) {
       appReconciler.clearControllerDesired(appId);
       appReconciler.enqueue(appId);
     }
   }
 
-  // A folder an unfinished restore holds receives, in every mode, until healing
-  // from a peer that holds the data, a restore that finishes, or its owner's start
-  // releases it. Its type is written even for a g: folder, so one left sending is
-  // turned; one already receiving is left as it is. The state machine heals an r:
-  // or g: folder above; an s: folder, which it does not run for, is healed here.
-  if (restoreHeld) {
-    const shared = !(primaryContainerDataFlags.includes('r') || primaryContainerDataFlags.includes('g'));
-    if (!(shared && await healHeldSharedFolder(appId))) syncthingFolder.type = 'receiveonly';
+  // A folder whose component's data is held receives, in every mode, until the hold
+  // is released. Its type is written even for a g: folder, so one left sending is
+  // turned; one already receiving is left as it is. The state machine heals every
+  // folder it ran for above; an s: folder an unfinished restore holds, which it does
+  // not run for, is healed here.
+  if (heldFor) {
+    const healedHere = !(syncFlags.includes('r') || syncFlags.includes('g'));
+    if (!(healedHere && await healHeldSharedFolder(appId))) syncthingFolder.type = 'receiveonly';
   }
 
   // Add to tracking arrays
@@ -703,6 +740,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // Taken before anything the pass decides from is read: an app an operation
     // holds, or has taken since, is left for the next pass wherever this one acts.
     const readAt = operationRegistry.mark();
+    await appsRuntimeState.storeLossesNotStored();
     const readStands = (appName) => operationRegistry.freeSince(appName, readAt);
     // Get list of all installed apps
     const appsInstalled = await installedAppsFn();
@@ -912,11 +950,13 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // the specification reads.
     mountCheckOwed.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
     const pendingFolderIds = syncthingEventsConsumer.mountVerifyPendingIds();
-    // A folder that sends is not given its marker back before its data is found.
-    const sendingInstalledIds = [...sendingFolderIds].filter((id) => installedComponentIds.has(id));
-    const markerThere = await Promise.all(sendingInstalledIds.map((id) => hasStfolder(`${appsFolder}${id}`)));
-    const markerLostIds = sendingInstalledIds.filter((id, i) => !markerThere[i]);
+    // No folder is given its marker back before its data is found.
+    const markerLostIds = await foldersWithoutTheirMarker(allFolders.filter((folder) => installedComponentIds.has(folder.id)));
     const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds]);
+    // What a folder that sends tells its peers is what its volume holds, and so is
+    // what a folder without its marker would once it had one: both are checked
+    // against the index, not only for their mount.
+    const dataCheckedIds = new Set([...sendingFolderIds, ...markerLostIds]);
     const appsToVerify = appsMatchingFolderIds(appsInstalled.data, [...idsToVerify]);
     // A mount check that ended in an outcome answers both the flag and the check
     // owed since start.
@@ -943,7 +983,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
       .filter((folder) => idsToVerify.has(folder.id))
       .map((folder) => ({ appId: folder.id, appName: folder.id.slice(folder.id.lastIndexOf('_') + 1) }));
     const { unmountedApps, verifiedSafeIds, dataFoundIds } = (appsToVerify.length > 0 || unreadableFolderEntries.length > 0)
-      ? await checkAppFolderMounts(appsToVerify, sendingFolderIds, unreadableFolderEntries, readAt)
+      ? await checkAppFolderMounts(appsToVerify, dataCheckedIds, unreadableFolderEntries, readAt)
       : { unmountedApps: [], verifiedSafeIds: [], dataFoundIds: new Set() };
     // safe mount = the condition the flag exists for is gone
     verifiedSafeIds.forEach(mountCheckDone);
@@ -981,6 +1021,10 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
         // whose spec cannot be read to say it does not, is held before the
         // demotion, whatever the demotion does.
         const held = ownerIds.has(appId) || unreadableIds.has(appId);
+        // A volume found without its data has the component's data held from here,
+        // before its folder is touched: once it receives, a file that arrives makes
+        // the volume look as if it held its data.
+        if (reason === VOLUME_WITHOUT_ITS_DATA) await appsRuntimeState.recordVolumeLostItsData(appId);
         // The demotion abandons a promotion in progress as it is called, before
         // the hold is written, so the promotion cannot ask to run it after.
         const demoting = primaryRole.demoteForSafety(appId);

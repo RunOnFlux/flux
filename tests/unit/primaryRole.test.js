@@ -20,7 +20,7 @@ const FOLDER = 'fluxn8n_n8napp';
  * to one shared log.
  */
 function loadRole({
-  primary = false, changeType, folder = null, operatorStopped = false, superseded = false, restoreUnfinished = false,
+  primary = false, changeType, folder = null, operatorStopped = false, superseded = false, heldFor = false,
   inSlot = async () => {}, afterRun = () => {},
 } = {}) {
   const calls = [];
@@ -37,7 +37,7 @@ function loadRole({
       await inSlot();
       if (unless()) return RunRequest.STOOD_DOWN;
       if (operatorStopped) return RunRequest.OPERATOR_STOPPED;
-      if (restoreUnfinished) return RunRequest.RESTORE_UNFINISHED;
+      if (heldFor) return heldFor;
       if (superseded) return RunRequest.SUPERSEDED;
       reconciler.committed = [id];
       afterRun();
@@ -64,7 +64,7 @@ function loadRole({
     }),
     patchFolder: sinon.spy(async (id, fields) => { note('patch')(id, fields); return { status: 'success' }; }),
     folderConfig: sinon.stub().resolves(folder),
-    restoreHolds: sinon.stub().resolves(restoreUnfinished),
+    dataHoldReason: sinon.stub().resolves(heldFor),
     FOLDER_TYPE_SETTLE_MS: 60000,
   };
   const bus = {
@@ -171,20 +171,23 @@ describe('primaryRole', () => {
 
       expect(t.calls.filter(([name]) => name === 'folder')).to.deep.equal([['folder', FOLDER, 'sendreceive'], ['folder', FOLDER, 'receiveonly']]);
       expect(t.roleEvents().at(-1)).to.deep.equal({
-        identifier: APP, from: 'promoting', to: 'standby', reason: 'its operator lock or restore record could not be read',
+        identifier: APP, from: 'promoting', to: 'standby', reason: 'its operator lock or the hold on its data could not be read',
       });
     });
 
-    it('makes the folder receive again when an unfinished restore holds the component', async () => {
-      const t = loadRole({ restoreUnfinished: true });
+    [['an unfinished restore holds the component', RunRequest.RESTORE_UNFINISHED, 'a restore of its data did not finish'],
+      ['its volume lost its data', RunRequest.VOLUME_LOST_ITS_DATA, 'its volume lost its data']].forEach(([which, heldFor, reason]) => {
+      it(`makes the folder receive again when ${which}`, async () => {
+        const t = loadRole({ heldFor });
 
-      expect(t.role.promote(APP, FOLDER)).to.equal(true);
-      await t.role.whenSettled(APP);
+        expect(t.role.promote(APP, FOLDER)).to.equal(true);
+        await t.role.whenSettled(APP);
 
-      expect(t.calls.filter(([name]) => name === 'folder')).to.deep.equal([['folder', FOLDER, 'sendreceive'], ['folder', FOLDER, 'receiveonly']]);
-      expect(t.reconciler.committed).to.deep.equal([]);
-      expect(t.roleEvents().at(-1)).to.deep.equal({
-        identifier: APP, from: 'promoting', to: 'standby', reason: 'a restore of its data did not finish',
+        expect(t.calls.filter(([name]) => name === 'folder')).to.deep.equal([['folder', FOLDER, 'sendreceive'], ['folder', FOLDER, 'receiveonly']]);
+        expect(t.reconciler.committed).to.deep.equal([]);
+        expect(t.roleEvents().at(-1)).to.deep.equal({
+          identifier: APP, from: 'promoting', to: 'standby', reason,
+        });
       });
     });
 
@@ -542,14 +545,18 @@ describe('primaryRole', () => {
       expect(returned(t)).to.deep.equal([{ identifier: APP, outcome: 'kept' }]);
     });
 
-    it('stays paused, sending nothing, while an unfinished restore holds the component', async () => {
-      const t = loadRole({ folder: PAUSED_SENDING, restoreUnfinished: true });
+    [['an unfinished restore holds the component', RunRequest.RESTORE_UNFINISHED, 'restoreUnfinished'],
+      ['its volume lost its data', RunRequest.VOLUME_LOST_ITS_DATA, 'volumeLostItsData'],
+      ['the hold on its data cannot be read', null, 'holdUnread']].forEach(([which, heldFor, counted]) => {
+      it(`stays paused, sending nothing, while ${which}`, async () => {
+        const t = loadRole({ folder: PAUSED_SENDING, heldFor });
 
-      await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
+        await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
 
-      expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder' || c[0] === 'setRunningUnlessOperatorStopped')).to.deep.equal([]);
-      expect(returned(t)).to.deep.equal([]);
-      sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'restoreUnfinished');
+        expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder' || c[0] === 'setRunningUnlessOperatorStopped')).to.deep.equal([]);
+        expect(returned(t)).to.deep.equal([]);
+        sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, counted);
+      });
     });
 
     it('stays paused while a holder cannot be ruled out', async () => {

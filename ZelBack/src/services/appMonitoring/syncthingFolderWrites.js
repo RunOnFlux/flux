@@ -10,6 +10,7 @@ const { appsFolder } = require('../utils/appConstants');
 const { OWNED_FOLDER_SETTINGS } = require('./syncthingMonitorHelpers');
 const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { DataHold } = require('../appManagement/dataHolds');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
 
 // Every write FluxOS makes to an app folder's syncthing config goes through this
@@ -370,22 +371,26 @@ function volumeMounted(folderId) {
   return volumeService.isPathMounted(`${appsFolder}${folderId}`);
 }
 
-// A restore that stopped part way through replacing a component's data leaves a
-// directory that is neither copy. Until a restore of it finishes, its owner starts
-// it, or healing from a peer that holds the data clears the record, no write makes
-// its folder send.
-const RESTORE_UNFINISHED_REFUSAL = Object.freeze({ status: 'error', data: { message: 'a restore of its data did not finish: the folder does not send' } });
+// A component whose data is held (appsRuntimeState.dataHold) has a directory that is
+// not the app's data: a restore stopped part way through replacing it, or its volume
+// lost it. Until the hold is released, no write makes its folder send.
+const DATA_HELD_REFUSALS = Object.freeze({
+  [DataHold.RESTORE_UNFINISHED]: Object.freeze({ status: 'error', data: { message: 'a restore of its data did not finish: the folder does not send' } }),
+  [DataHold.VOLUME_LOST_ITS_DATA]: Object.freeze({ status: 'error', data: { message: 'its volume lost its data: the folder does not send' } }),
+});
+const DATA_HOLD_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'whether its data is held could not be read: the folder does not send' } });
 
 /**
  * @param {string} folderId
- * @returns {Promise<boolean|null>} whether an unfinished restore holds the
- *   folder's component, or null when the record cannot be read
+ * @returns {Promise<string|false|null>} why the data of the folder's component is held
+ *   (an DataHold), false when nothing holds it, or null when the
+ *   record cannot be read
  */
-async function restoreRecord(folderId) {
+async function dataHoldReason(folderId) {
   try {
-    return await appsRuntimeState.isRestoreUnfinished(folderId);
+    return (await appsRuntimeState.dataHold(folderId))?.reason ?? false;
   } catch (error) {
-    log.warn(`Syncthing folder ${folderId}: the restore record could not be read (${error.message})`);
+    log.warn(`Syncthing folder ${folderId}: whether its data is held could not be read (${error.message})`);
     return null;
   }
 }
@@ -394,10 +399,10 @@ async function restoreRecord(folderId) {
  * What a refusal asks: a record that cannot be read holds the folder, so nothing
  * it guards happens on a record nobody read.
  * @param {string} folderId
- * @returns {Promise<boolean>} whether an unfinished restore may hold the folder's component
+ * @returns {Promise<boolean>} whether the data of the folder's component may be held
  */
-async function restoreHolds(folderId) {
-  return (await restoreRecord(folderId)) !== false;
+async function dataMayBeHeld(folderId) {
+  return (await dataHoldReason(folderId)) !== false;
 }
 
 /**
@@ -416,8 +421,9 @@ async function sendsOnceUnpaused(folderId) {
  */
 async function sendRefusal(folderId) {
   if (!(await volumeMounted(folderId))) return UNMOUNTED_REFUSAL;
-  if (await restoreHolds(folderId)) return RESTORE_UNFINISHED_REFUSAL;
-  return null;
+  const held = await dataHoldReason(folderId);
+  if (held === null) return DATA_HOLD_UNREAD_REFUSAL;
+  return held ? DATA_HELD_REFUSALS[held] : null;
 }
 
 async function patchNow(folderId, fields) {
@@ -714,8 +720,8 @@ module.exports = {
   pauseAllFolders,
   putFolders,
   patchFolder,
-  restoreHolds,
-  restoreRecord,
+  dataMayBeHeld,
+  dataHoldReason,
   refetchDeviceIndex,
   deleteFolder,
   mark,

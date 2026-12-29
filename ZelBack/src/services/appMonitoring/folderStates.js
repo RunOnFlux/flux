@@ -11,7 +11,7 @@ const dockerService = require('../dockerService');
 // leaves out one this node cannot seed, and reads every other as no claim.
 //
 // Written where each fact becomes known: the install and a volume recreate, the
-// monitor pass, a promotion, a restore's record, the removal. Nothing else removes an
+// monitor pass, a promotion, a hold on its data, the removal. Nothing else removes an
 // entry.
 
 const FolderState = Object.freeze({
@@ -22,8 +22,9 @@ const FolderState = Object.freeze({
   // Looked at, with nothing to rank: its holdings could not be read, it has sent
   // everything it held, or it is a ready standby.
   NO_CLAIM: 'noClaim',
-  // An unfinished restore holds it: what is there is neither the copy that was nor the
-  // one that comes, whatever a pass measures of it. Read by a peer as no claim.
+  // Its data is held (appsRuntimeState.dataHold): an unfinished restore left it neither
+  // the copy that was nor the one that comes, or its volume lost its data. Whatever a
+  // pass measures of it, it is read by a peer as no claim.
   RESTORING: 'restoring',
   // Held out of the monitor pass because its volume is not safe to act on or its app's
   // specification cannot be read, with its volume image still on the node: what it
@@ -81,35 +82,35 @@ function removed(folderId) {
   globalState.publishedFileBytes.delete(folderId);
 }
 
-function isRestoring(folderId) {
+function isHeld(folderId) {
   return globalState.folderStates.get(folderId)?.state === FolderState.RESTORING;
 }
 
 /**
- * Follows the record of an unfinished restore (appsRuntimeState.setRestoreUnfinished).
- * While it stands the folder claims nothing and is no seed. Cleared, what the folder
- * holds is not looked at yet. A folder with no entry is not a receive-only one.
+ * Follows the hold on a folder's data (appsRuntimeState.dataHold). While it stands the
+ * folder claims nothing and is no seed. Released, what the folder holds is not looked
+ * at yet. A folder with no entry is not a receive-only one.
  * @param {string} folderId
- * @param {boolean} unfinished
+ * @param {boolean} held
  */
-function restoreUnfinished(folderId, unfinished) {
+function dataHeld(folderId, held) {
   if (!globalState.folderStates.has(folderId)) return;
-  if (unfinished) {
+  if (held) {
     globalState.folderStates.set(folderId, { state: FolderState.RESTORING });
     globalState.seedMarks.delete(folderId);
-  } else if (isRestoring(folderId)) {
+  } else if (isHeld(folderId)) {
     globalState.folderStates.set(folderId, { state: FolderState.NOT_LOOKED_AT });
   }
 }
 
 /**
- * Records what a monitor pass measured of a folder. One an unfinished restore holds
- * stays without a claim.
+ * Records what a monitor pass measured of a folder. One whose data is held stays
+ * without a claim.
  * @param {string} folderId
  * @param {{bytes: number, newestModified: number}|null} holdings null when they could not be read.
  */
 function measured(folderId, holdings) {
-  if (isRestoring(folderId)) return;
+  if (isHeld(folderId)) return;
   globalState.folderStates.set(folderId, holdings
     ? { state: FolderState.MEASURED, bytes: holdings.bytes, newestModified: holdings.newestModified }
     : { state: FolderState.NO_CLAIM });
@@ -191,7 +192,7 @@ function publishesBytes(folderId) {
  * @param {string} folderId
  */
 function settled(folderId) {
-  if (globalState.folderStates.get(folderId)?.state === FolderState.MEASURED || isRestoring(folderId)) return;
+  if (globalState.folderStates.get(folderId)?.state === FolderState.MEASURED || isHeld(folderId)) return;
   globalState.folderStates.set(folderId, { state: FolderState.NO_CLAIM });
 }
 
@@ -250,7 +251,7 @@ module.exports = {
   receiveOnlyFolderIds,
   recreated,
   removed,
-  restoreUnfinished,
+  dataHeld,
   sending,
   settled,
   specUnreadable,

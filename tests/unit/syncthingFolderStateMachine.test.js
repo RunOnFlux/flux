@@ -202,17 +202,18 @@ async function checksSettled() {
   }
 }
 
-// Whether an unfinished restore holds a folder's component, and its clear.
+// Whether the data of a folder's component is held, and the hold's release.
 const syncthingFolderWritesMock = {
-  restoreRecord: sinon.stub().resolves(false),
-  // as the module derives it: a record nobody read holds
-  restoreHolds: async (folderId) => (await syncthingFolderWritesMock.restoreRecord(folderId)) !== false,
+  dataHoldReason: sinon.stub().resolves(false),
+  // as the module derives it: a hold nobody read holds
+  dataMayBeHeld: async (folderId) => (await syncthingFolderWritesMock.dataHoldReason(folderId)) !== false,
   exclusive: sinon.stub().callsFake(async (ids, write) => write()),
 };
 const appsRuntimeStateMock = {
-  setRestoreUnfinished: sinon.stub().resolves(),
-  unfinishedRestore: sinon.stub(),
-  setRestoreScanned: sinon.stub().resolves(),
+  dataHold: sinon.stub(),
+  setHoldScanned: sinon.stub().resolves(),
+  releaseDataHold: sinon.stub().resolves(),
+  recordVolumeLostItsData: sinon.stub().resolves(true),
   getVolumeImage: sinon.stub().resolves(null),
   isVolumeOwed: sinon.stub().resolves(false),
 };
@@ -249,12 +250,15 @@ describe('syncthingFolderStateMachine tests', () => {
     syncthingIgnorePolicyMock.heldLines.reset();
     linesHeld();
     globalStateMock.folderStates.clear();
-    syncthingFolderWritesMock.restoreRecord.reset();
-    syncthingFolderWritesMock.restoreRecord.resolves(false);
-    appsRuntimeStateMock.setRestoreUnfinished.resetHistory();
-    appsRuntimeStateMock.unfinishedRestore.reset();
-    appsRuntimeStateMock.setRestoreScanned.reset();
-    appsRuntimeStateMock.setRestoreScanned.resolves();
+    syncthingFolderWritesMock.dataHoldReason.reset();
+    syncthingFolderWritesMock.dataHoldReason.resolves(false);
+    appsRuntimeStateMock.dataHold.reset();
+    appsRuntimeStateMock.setHoldScanned.reset();
+    appsRuntimeStateMock.setHoldScanned.resolves();
+    appsRuntimeStateMock.releaseDataHold.reset();
+    appsRuntimeStateMock.releaseDataHold.resolves();
+    appsRuntimeStateMock.recordVolumeLostItsData.reset();
+    appsRuntimeStateMock.recordVolumeLostItsData.resolves(true);
     appsRuntimeStateMock.getVolumeImage.reset();
     appsRuntimeStateMock.getVolumeImage.resolves(null);
     appsRuntimeStateMock.isVolumeOwed.reset();
@@ -901,388 +905,586 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(result.syncthingFolder).to.equal(mockParams.syncthingFolder);
     });
 
-    describe('a single-writer folder an unfinished restore holds', () => {
-      const PEER = '10.0.0.2:16127';
-      // what syncthing reports for a copy that is whole against the cluster's index
-      const syncedStatus = (changes = {}) => ({
-        globalBytes: 4096, inSyncBytes: 4096, state: 'idle', receiveOnlyChangedFiles: 0, ...changes,
-      });
-      // a peer that holds the data: connected, and complete against the folder's index
-      const aPeerHoldsTheData = () => {
-        syncthingServiceMock.getConfig.resolves({
-          folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
+    [['an unfinished restore holds', 'restoreUnfinished'], ['whose volume lost its data holds it', 'volumeLostItsData']].forEach(([which, reason]) => {
+      describe(`a single-writer folder ${which}`, () => {
+        const PEER = '10.0.0.2:16127';
+        // what syncthing reports for a copy that is whole against the cluster's index
+        const syncedStatus = (changes = {}) => ({
+          globalBytes: 4096, inSyncBytes: 4096, state: 'idle', receiveOnlyChangedFiles: 0, ...changes,
         });
-        syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
-      };
-      // no peer: the folder lists this node alone
-      const noPeer = () => syncthingServiceMock.getConfig.resolves({
-        folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'SELF' }] }],
-      });
-
-      // the folder receiving and unpaused, and a scan of it asked for since the record
-      // was set has finished
-      const RECORD_AT = 1000;
-      const record = (scanned) => appsRuntimeStateMock.unfinishedRestore.withArgs('test-app').resolves({ at: RECORD_AT, scanned });
-      const scannedSinceTheRestore = () => {
-        syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({
-          id: 'test-app', type: 'receiveonly', paused: false, devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }],
-        });
-        record(true);
-      };
-      // lets a scan the pass asked for, and what its answer writes, settle
-      const settle = () => new Promise((resolve) => { setImmediate(resolve); });
-
-      beforeEach(() => {
-        mockParams.containerDataFlags = 'g';
-        fsMock.promises.readdir.resolves([]);
-        mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
-          restarted: false, numberOfExecutions: 1, leaderStreak: 5,
-        });
-        mockParams.restoreHeld = true;
-        scannedSinceTheRestore();
-      });
-
-      // Syncthing counts local changes only in a receiving folder it has scanned, and
-      // scans no paused folder: counts it has not scanned since the restore read as
-      // no changes over a disk the restore left part replaced.
-      describe('on counts syncthing has not scanned since the restore', () => {
-        const unscanned = {
-          'the folder sends': () => syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'sendreceive', paused: false, devices: [] }),
-          'the folder is paused': () => syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'receiveonly', paused: true, devices: [] }),
-          'syncthing is scanning it': () => syncthingServiceMock.getDbStatus.resolves(syncedStatus({ state: 'scanning', receiveOnlyChangedDeletes: 3 })),
-          'no scan asked for since the restore has finished': () => record(false),
-          'the record carries no time': () => appsRuntimeStateMock.unfinishedRestore.withArgs('test-app').resolves({ at: null, scanned: true }),
-          'the record cannot be read': () => appsRuntimeStateMock.unfinishedRestore.withArgs('test-app').rejects(new Error('connection reset')),
+        // a peer that holds the data: connected, and complete against the folder's index
+        const aPeerHoldsTheData = () => {
+          syncthingServiceMock.getConfig.resolves({
+            folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
+          });
+          syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
         };
-        Object.entries(unscanned).forEach(([why, arrange]) => {
-          it(`neither reverts nor releases it when ${why}`, async () => {
+        // no peer: the folder lists this node alone
+        const noPeer = () => syncthingServiceMock.getConfig.resolves({
+          folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'SELF' }] }],
+        });
+
+        // the folder receiving and unpaused, and a scan of it asked for since the record
+        // was set has finished
+        const RECORD_AT = 1000;
+        const record = (scanned) => appsRuntimeStateMock.dataHold.withArgs('test-app').resolves({ reason, at: RECORD_AT, scanned });
+        const scannedSinceTheRestore = () => {
+          syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({
+            id: 'test-app', type: 'receiveonly', paused: false, devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }],
+          });
+          record(true);
+        };
+        // lets a scan the pass asked for, and what its answer writes, settle
+        const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+        beforeEach(() => {
+          mockParams.containerDataFlags = 'g';
+          fsMock.promises.readdir.resolves([]);
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
+            restarted: false, numberOfExecutions: 1, leaderStreak: 5,
+          });
+          mockParams.heldFor = reason;
+          scannedSinceTheRestore();
+          // the component's container is there and not running
+          dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: false } });
+        });
+
+        // Syncthing counts local changes only in a receiving folder it has scanned, and
+        // scans no paused folder: counts it has not scanned since the restore read as
+        // no changes over a disk the restore left part replaced.
+        describe('on counts syncthing has not scanned since the restore', () => {
+          const unscanned = {
+            'the folder sends': () => syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'sendreceive', paused: false, devices: [] }),
+            'the folder is paused': () => syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'receiveonly', paused: true, devices: [] }),
+            'syncthing is scanning it': () => syncthingServiceMock.getDbStatus.resolves(syncedStatus({ state: 'scanning', receiveOnlyChangedDeletes: 3 })),
+            'no scan asked for since the restore has finished': () => record(false),
+            'the record carries no time': () => appsRuntimeStateMock.dataHold.withArgs('test-app').resolves({ reason, at: null, scanned: true }),
+            'the record cannot be read': () => appsRuntimeStateMock.dataHold.withArgs('test-app').rejects(new Error('connection reset')),
+          };
+          Object.entries(unscanned).forEach(([why, arrange]) => {
+            it(`neither reverts nor releases it when ${why}`, async () => {
+              aPeerHoldsTheData();
+              mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+              syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+              arrange();
+
+              await stateMachine.manageFolderSyncState(mockParams);
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+
+              if (why !== 'syncthing is scanning it') syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.cache.restarted, 'the election reads this as ready to start').to.not.equal(true);
+            });
+          });
+        });
+
+        it('asks syncthing for one scan of a receiving, unpaused folder, and marks the record when it finishes', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+          record(false);
+          let finish;
+          syncthingServiceMock.scanFolder.returns(new Promise((resolve) => { finish = resolve; }));
+
+          await stateMachine.manageFolderSyncState(mockParams);
+          await stateMachine.manageFolderSyncState(mockParams);
+          sinon.assert.calledOnceWithMatch(syncthingServiceMock.scanFolder, 'test-app');
+          sinon.assert.notCalled(appsRuntimeStateMock.setHoldScanned);
+
+          finish({});
+          await settle();
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setHoldScanned, 'test-app', { reason, at: RECORD_AT, scanned: false });
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        it('reverts what the restore left on the pass after the scan it asked for finished', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 2 }));
+          record(false);
+          appsRuntimeStateMock.setHoldScanned.callsFake(async () => record(true));
+
+          await stateMachine.manageFolderSyncState(mockParams);
+          await settle();
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+          expect(result.cache.restarted).to.not.equal(true);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        it('asks again on a later pass when the scan it asked for did not finish', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+          record(false);
+          syncthingServiceMock.scanFolder.rejects(new Error('folder is restarting'));
+
+          await stateMachine.manageFolderSyncState(mockParams);
+          await settle();
+          await stateMachine.manageFolderSyncState(mockParams);
+          await settle();
+
+          sinon.assert.calledTwice(syncthingServiceMock.scanFolder);
+          sinon.assert.notCalled(appsRuntimeStateMock.setHoldScanned);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        // A component still running can write after a scan has read its files.
+        Object.entries({
+          'still runs': () => dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: true } }),
+          'cannot be read from docker': () => dockerServiceMock.dockerContainerInspect.rejects(new Error('docker unavailable')),
+        }).forEach(([why, arrange]) => {
+          it(`asks no scan, and neither reverts nor releases, while the component's container ${why}`, async () => {
             aPeerHoldsTheData();
             mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
             syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+            record(false);
             arrange();
 
-            await stateMachine.manageFolderSyncState(mockParams);
-            sinon.assert.notCalled(syncthingServiceMock.dbRevert);
-
-            if (why !== 'syncthing is scanning it') syncthingServiceMock.getDbStatus.resolves(syncedStatus());
             const result = await stateMachine.manageFolderSyncState(mockParams);
+            await settle();
 
-            sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-            expect(result.cache.restarted, 'the election reads this as ready to start').to.not.equal(true);
+            sinon.assert.notCalled(syncthingServiceMock.scanFolder);
+            sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+            sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+            expect(result.heldFor).to.equal(reason);
           });
         });
-      });
 
-      it('asks syncthing for one scan of a receiving, unpaused folder, and marks the record when it finishes', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
-        record(false);
-        let finish;
-        syncthingServiceMock.scanFolder.returns(new Promise((resolve) => { finish = resolve; }));
-
-        await stateMachine.manageFolderSyncState(mockParams);
-        await stateMachine.manageFolderSyncState(mockParams);
-        sinon.assert.calledOnceWithMatch(syncthingServiceMock.scanFolder, 'test-app');
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreScanned);
-
-        finish({});
-        await settle();
-        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setRestoreScanned, 'test-app', RECORD_AT);
-        sinon.assert.notCalled(syncthingServiceMock.dbRevert);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('reverts what the restore left on the pass after the scan it asked for finished', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 2 }));
-        record(false);
-        appsRuntimeStateMock.setRestoreScanned.callsFake(async () => record(true));
-
-        await stateMachine.manageFolderSyncState(mockParams);
-        await settle();
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
-        expect(result.cache.restarted).to.not.equal(true);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('asks again on a later pass when the scan it asked for did not finish', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-        record(false);
-        syncthingServiceMock.scanFolder.rejects(new Error('folder is restarting'));
-
-        await stateMachine.manageFolderSyncState(mockParams);
-        await settle();
-        await stateMachine.manageFolderSyncState(mockParams);
-        await settle();
-
-        sinon.assert.calledTwice(syncthingServiceMock.scanFolder);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreScanned);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('asks no scan of a folder that is paused or sends', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-        record(false);
-
-        syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'receiveonly', paused: true, devices: [] });
-        await stateMachine.manageFolderSyncState(mockParams);
-        syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'sendreceive', paused: false, devices: [] });
-        await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.notCalled(syncthingServiceMock.scanFolder);
-      });
-
-      it('decides on the counts read after the record says scanned, not the pass\'s earlier reading', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        // the pass reads the folder before the record: the scan finishes between the two
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-        appsRuntimeStateMock.unfinishedRestore.withArgs('test-app').callsFake(async () => {
-          syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 2 }));
-          return { at: RECORD_AT, scanned: true };
-        });
-
-        await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('is not ready when it is the only holder, though syncthing calls its leftovers synced', async () => {
-        noPeer();
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(result.cache.restarted, 'the election reads this as ready to start').to.not.equal(true);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('is not seeded as a cold-start leader', async () => {
-        noPeer();
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves({
-          globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0,
-        });
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(result.cache.restarted).to.not.equal(true);
-        expect(result.cache.designatedLeader).to.not.equal(true);
-      });
-
-      it('is released once it has synced from a peer that holds the data and keeps no local change', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setRestoreUnfinished, 'test-app', false);
-        expect(result.restoreHeld, 'what the pass tells the monitor of the record').to.equal(false);
-      });
-
-      it('tells the monitor the record still holds a folder it did not heal', async () => {
-        noPeer();
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(result.restoreHeld).to.equal(true);
-      });
-
-      it('reads no record of its own: it decides on the one the monitor read for the pass', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-
-        await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.notCalled(syncthingFolderWritesMock.restoreRecord);
-      });
-
-      it('reverts the deletions it holds to the peers\' copy, and stays held until they are gone', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
-        expect(result.cache.restarted).to.not.equal(true);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('claims no holdings while held, so no peer defers to it', async () => {
-        noPeer();
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-
-        globalStateMock.folderStates.set('test-app', { state: 'notLookedAt' });
-
-        await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(globalStateMock.folderStates.get('test-app')).to.deep.equal({ state: 'restoring' });
-      });
-
-      it('claims none at any moment of the pass, whatever it claimed before', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
-        globalStateMock.folderStates.set('test-app', { state: 'measured', bytes: 7, newestModified: 3 });
-        let whileHealing;
-        syncthingServiceMock.dbRevert.callsFake(async () => {
-          whileHealing = { ...globalStateMock.folderStates.get('test-app') };
-          return { status: 'success', data: {} };
-        });
-
-        await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(whileHealing).to.deep.equal({ state: 'restoring' });
-      });
-
-      it('stays held, without throwing, when its healed record cannot be cleared', async () => {
-        aPeerHoldsTheData();
-        mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-        appsRuntimeStateMock.setRestoreUnfinished.rejects(new Error('database unavailable'));
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(result.cache.restarted).to.not.equal(true);
-        appsRuntimeStateMock.setRestoreUnfinished.resolves();
-      });
-
-      it('is not released by its own folder sending, with no connected peer holding the data', async () => {
-        syncthingServiceMock.getConfig.resolves({
-          folders: [{ id: 'test-app', type: 'sendreceive', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
-        });
-        syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'unknown' });
-        mockParams.syncFolder = { id: 'test-app', type: 'sendreceive' };
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-
-        await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-
-      it('releases a shared folder only from a connected peer that holds the data', async () => {
-        syncthingServiceMock.getConfig.resolves({
-          folders: [{ id: 'test-app', type: 'sendreceive', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
-        });
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-        syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'unknown' });
-
-        expect(await stateMachine.healHeldSharedFolder('test-app'), 'released with no connected peer').to.equal(false);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-
-        syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
-        expect(await stateMachine.healHeldSharedFolder('test-app'), 'released from a connected peer').to.equal(true);
-        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setRestoreUnfinished, 'test-app', false);
-      });
-
-      describe('holding the app', () => {
-        afterEach(() => operationRegistry.clear());
-
-        it('holds the app while it decides, so no restore sets a record it then clears', async () => {
+        it('asks for the scan on the first pass that finds the container stopped', async () => {
           aPeerHoldsTheData();
-          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
-          let answer;
-          syncthingServiceMock.getDbCompletion.callsFake(() => new Promise((resolve) => { answer = resolve; }));
-
-          const healing = stateMachine.healHeldSharedFolder('test-app');
-          await settle();
-
-          expect(operationRegistry.acquire('test-app', 'restore', 'test'), 'a restore asked for while the heal decides').to.equal(null);
-          syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
-          answer({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
-          expect(await healing).to.equal(true);
-          expect(operationRegistry.isHeld('test-app'), 'released once the heal ends').to.equal(false);
-        });
-
-        it('holds a v1-3 app under the app\'s name, as a restore does', async () => {
-          let answer;
-          appsRuntimeStateMock.unfinishedRestore.withArgs('fluxlegacyapp').callsFake(() => new Promise((resolve) => { answer = resolve; }));
-
-          const healing = stateMachine.healHeldSharedFolder('fluxlegacyapp');
-          await settle();
-
-          expect(operationRegistry.acquire('legacyapp', 'restore', 'test'), 'a restore asked for while the heal decides').to.equal(null);
-          answer(null);
-          expect(await healing).to.equal(false);
-          expect(operationRegistry.isHeld('legacyapp'), 'released once the heal ends').to.equal(false);
-        });
-
-        it('does not run while another operation holds the app, and the folder stays held', async () => {
-          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
           syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
-          operationRegistry.acquire('test-app', 'restore', 'test');
+          record(false);
+          dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: true } });
+          await stateMachine.manageFolderSyncState(mockParams);
+          sinon.assert.notCalled(syncthingServiceMock.scanFolder);
 
-          expect(await stateMachine.healHeldSharedFolder('test-app')).to.equal(false);
+          dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: false } });
+          await stateMachine.manageFolderSyncState(mockParams);
+          await settle();
+
+          sinon.assert.calledOnceWithMatch(syncthingServiceMock.scanFolder, 'test-app');
+        });
+
+        it('asks no scan of a folder that is paused or sends', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+          record(false);
+
+          syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'receiveonly', paused: true, devices: [] });
+          await stateMachine.manageFolderSyncState(mockParams);
+          syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'sendreceive', paused: false, devices: [] });
+          await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.notCalled(syncthingServiceMock.scanFolder);
+        });
+
+        it('decides on the counts read after the record says scanned, not the pass\'s earlier reading', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          // the pass reads the folder before the record: the scan finishes between the two
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+          appsRuntimeStateMock.dataHold.withArgs('test-app').callsFake(async () => {
+            syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 2 }));
+            return { reason, at: RECORD_AT, scanned: true };
+          });
+
+          await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        it('is not ready when it is the only holder, though syncthing calls its leftovers synced', async () => {
+          noPeer();
+          mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(result.cache.restarted, 'the election reads this as ready to start').to.not.equal(true);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        // Nothing releases an unfinished restore in a cluster whose index lists nothing.
+        if (reason === 'restoreUnfinished') {
+          it('is not seeded as a cold-start leader', async () => {
+            noPeer();
+            mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+            syncthingServiceMock.getDbStatus.resolves({
+              globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0,
+            });
+
+            const result = await stateMachine.manageFolderSyncState(mockParams);
+
+            expect(result.cache.restarted).to.not.equal(true);
+            expect(result.cache.designatedLeader).to.not.equal(true);
+            sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+            sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          });
+        }
+
+        // No holder has the data to heal from, and nothing is left for a send to delete.
+        if (reason === 'volumeLostItsData') {
+          describe('in a cluster whose index lists nothing', () => {
+            const nothingListed = (changes = {}) => {
+              noPeer();
+              mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+              syncthingServiceMock.getDbStatus.resolves({
+                globalBytes: 0, globalFiles: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0, ...changes,
+              });
+            };
+            const holds = (files) => syncthingServiceMock.eachDbLocalChanged.callsFake(feed({ files }));
+            const SAVED = {
+              name: 'appdata/world.sav', type: 'FILE_INFO_TYPE_FILE', size: 700, modified: '2026-01-01T00:00:00Z',
+            };
+
+            it('is released as it stands, nothing reverted, when it holds data of its own', async () => {
+              nothingListed({ receiveOnlyChangedFiles: 1, receiveOnlyChangedDeletes: 3 });
+              holds([SAVED]);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+              expect(result.heldFor).to.equal(false);
+            });
+
+            it('sheds its changes first, and stays held that pass, when it holds none', async () => {
+              nothingListed({ receiveOnlyChangedDeletes: 3 });
+              holds([]);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            });
+
+            it('is released once it holds no data and no change', async () => {
+              nothingListed();
+              holds([]);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+              expect(result.heldFor).to.equal(false);
+            });
+
+            it('stays held while what it holds cannot be read', async () => {
+              nothingListed({ receiveOnlyChangedDeletes: 3 });
+              syncthingServiceMock.eachDbLocalChanged.rejects(new Error('syncthing unavailable'));
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            });
+
+            it('stays held while whether the index lists files of the owner\'s cannot be said', async () => {
+              nothingListed({ globalFiles: 2 });
+              appQueryServiceMock.fileMountNames.resolves(null);
+              holds([]);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            });
+
+            it('stays held on counts syncthing has not scanned since the hold', async () => {
+              nothingListed();
+              holds([SAVED]);
+              record(false);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            });
+          });
+
+          // A held copy that cannot take the data is nudged, and in the end removed.
+          describe('while it cannot take the data', () => {
+            const MIN = 60 * 1000;
+            const stalled = (progress) => {
+              aPeerHoldsTheData();
+              syncthingServiceMock.getConfig.resolves({
+                folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'PEER-DEVICE' }] }],
+              });
+              mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+              syncthingServiceMock.getDbStatus.resolves({
+                globalBytes: 4096, inSyncBytes: 1024, state: 'idle', receiveOnlyChangedFiles: 0,
+              });
+              mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
+                restarted: false, numberOfExecutions: 1, lastProgressBytes: 1024, ...progress,
+              });
+            };
+
+            it('is nudged once it has made no progress for the stall time', async () => {
+              stalled({ lastProgressAt: Date.now() - 4 * MIN });
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.calledOnce(syncthingServiceMock.systemPause);
+              expect(result.cannotSync).to.equal(undefined);
+              expect(result.heldFor).to.equal(reason);
+            });
+
+            it('is to be removed with sustained evidence, whatever its volume now holds', async () => {
+              stalled({
+                lastProgressAt: Date.now() - 30 * MIN, nudgeCount: 3, lastNudgeAt: Date.now() - 16 * MIN, evidenceSince: Date.now() - 25 * MIN,
+              });
+              syncthingServiceMock.getDbStatus.resolves({
+                globalBytes: 4096, inSyncBytes: 1024, state: 'idle', receiveOnlyChangedFiles: 1,
+              });
+              mockParams.everyHolderWrites = true;
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
+            });
+
+            it('is left alone while it is making progress', async () => {
+              stalled({ lastProgressBytes: 512, lastProgressAt: Date.now() - 30 * MIN });
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(syncthingServiceMock.systemPause);
+              expect(result.cannotSync).to.equal(undefined);
+            });
+          });
+        } else {
+          it('is neither nudged nor removed while it cannot take the data', async () => {
+            const MIN = 60 * 1000;
+            aPeerHoldsTheData();
+            mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+            syncthingServiceMock.getDbStatus.resolves({
+              globalBytes: 4096, inSyncBytes: 1024, state: 'idle', receiveOnlyChangedFiles: 0,
+            });
+            mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
+              restarted: false, numberOfExecutions: 1, lastProgressBytes: 1024, lastProgressAt: Date.now() - 30 * MIN, nudgeCount: 3, lastNudgeAt: Date.now() - 16 * MIN, evidenceSince: Date.now() - 25 * MIN,
+            });
+
+            const result = await stateMachine.manageFolderSyncState(mockParams);
+
+            sinon.assert.notCalled(syncthingServiceMock.systemPause);
+            expect(result.cannotSync).to.equal(undefined);
+          });
+        }
+
+        it('is released once it has synced from a peer that holds the data and keeps no local change', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+          expect(result.heldFor, 'what the pass tells the monitor of the hold').to.equal(false);
+        });
+
+        it('tells the monitor the record still holds a folder it did not heal', async () => {
+          noPeer();
+          mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(result.heldFor).to.equal(reason);
+        });
+
+        it('reads no record of its own: it decides on the one the monitor read for the pass', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+
+          await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.notCalled(syncthingFolderWritesMock.dataHoldReason);
+        });
+
+        it('reverts the deletions it holds to the peers\' copy, and stays held until they are gone', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+          expect(result.cache.restarted).to.not.equal(true);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        it('claims no holdings while held, so no peer defers to it', async () => {
+          noPeer();
+          mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+
+          globalStateMock.folderStates.set('test-app', { state: 'notLookedAt' });
+
+          await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(globalStateMock.folderStates.get('test-app')).to.deep.equal({ state: 'restoring' });
+        });
+
+        it('claims none at any moment of the pass, whatever it claimed before', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+          globalStateMock.folderStates.set('test-app', { state: 'measured', bytes: 7, newestModified: 3 });
+          let whileHealing;
+          syncthingServiceMock.dbRevert.callsFake(async () => {
+            whileHealing = { ...globalStateMock.folderStates.get('test-app') };
+            return { status: 'success', data: {} };
+          });
+
+          await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(whileHealing).to.deep.equal({ state: 'restoring' });
+        });
+
+        it('stays held, without throwing, when its healed record cannot be cleared', async () => {
+          aPeerHoldsTheData();
+          mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+          appsRuntimeStateMock.releaseDataHold.rejects(new Error('database unavailable'));
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(result.cache.restarted).to.not.equal(true);
+          appsRuntimeStateMock.releaseDataHold.resolves();
+        });
+
+        it('is not released by its own folder sending, with no connected peer holding the data', async () => {
+          syncthingServiceMock.getConfig.resolves({
+            folders: [{ id: 'test-app', type: 'sendreceive', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
+          });
+          syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'unknown' });
+          mockParams.syncFolder = { id: 'test-app', type: 'sendreceive' };
+          mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+
+          await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        });
+
+        it('releases a shared folder only from a connected peer that holds the data', async () => {
+          syncthingServiceMock.getConfig.resolves({
+            folders: [{ id: 'test-app', type: 'sendreceive', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }] }],
+          });
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+          syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'unknown' });
+
+          expect(await stateMachine.healHeldSharedFolder('test-app'), 'released with no connected peer').to.equal(false);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+
+          syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
+          expect(await stateMachine.healHeldSharedFolder('test-app'), 'released from a connected peer').to.equal(true);
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+        });
+
+        describe('holding the app', () => {
+          afterEach(() => operationRegistry.clear());
+
+          it('holds the app while it decides, so no restore sets a record it then clears', async () => {
+            aPeerHoldsTheData();
+            syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+            let answer;
+            syncthingServiceMock.getDbCompletion.callsFake(() => new Promise((resolve) => { answer = resolve; }));
+
+            const healing = stateMachine.healHeldSharedFolder('test-app');
+            await settle();
+
+            expect(operationRegistry.acquire('test-app', 'restore', 'test'), 'a restore asked for while the heal decides').to.equal(null);
+            syncthingServiceMock.getDbCompletion.resolves({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
+            answer({ completion: 100, globalBytes: 4096, remoteState: 'valid' });
+            expect(await healing).to.equal(true);
+            expect(operationRegistry.isHeld('test-app'), 'released once the heal ends').to.equal(false);
+          });
+
+          it('holds a v1-3 app under the app\'s name, as a restore does', async () => {
+            let answer;
+            appsRuntimeStateMock.dataHold.withArgs('fluxlegacyapp').callsFake(() => new Promise((resolve) => { answer = resolve; }));
+
+            const healing = stateMachine.healHeldSharedFolder('fluxlegacyapp');
+            await settle();
+
+            expect(operationRegistry.acquire('legacyapp', 'restore', 'test'), 'a restore asked for while the heal decides').to.equal(null);
+            answer(null);
+            expect(await healing).to.equal(false);
+            expect(operationRegistry.isHeld('legacyapp'), 'released once the heal ends').to.equal(false);
+          });
+
+          it('does not run while another operation holds the app, and the folder stays held', async () => {
+            aPeerHoldsTheData();
+            syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+            operationRegistry.acquire('test-app', 'restore', 'test');
+
+            expect(await stateMachine.healHeldSharedFolder('test-app')).to.equal(false);
+
+            sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+            sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+            expect(operationRegistry.get('test-app').type, 'the restore still holds it').to.equal('restore');
+          });
+        });
+
+        it('reverts nothing when no peer holds the data, and stays held', async () => {
+          noPeer();
+          mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
 
           sinon.assert.notCalled(syncthingServiceMock.dbRevert);
-          sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-          expect(operationRegistry.get('test-app').type, 'the restore still holds it').to.equal('restore');
+          expect(result.cache.restarted).to.not.equal(true);
+          sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
         });
       });
 
-      it('reverts nothing when no peer holds the data, and stays held', async () => {
-        noPeer();
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        sinon.assert.notCalled(syncthingServiceMock.dbRevert);
-        expect(result.cache.restarted).to.not.equal(true);
-        sinon.assert.notCalled(appsRuntimeStateMock.setRestoreUnfinished);
-      });
-    });
-
-    describe('a replicated (r:) folder an unfinished restore holds', () => {
-      beforeEach(() => {
-        mockParams.containerDataFlags = 'r';
-        fsMock.promises.readdir.resolves([]);
-        mockParams.restoreHeld = true;
-        mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
-        syncthingServiceMock.getConfig.resolves({
-          folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'SELF' }] }],
+      describe(`a replicated (r:) folder ${which}`, () => {
+        beforeEach(() => {
+          mockParams.containerDataFlags = 'r';
+          fsMock.promises.readdir.resolves([]);
+          mockParams.heldFor = reason;
+          mockParams.appLocation.resolves([{ ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 }]);
+          syncthingServiceMock.getConfig.resolves({
+            folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'SELF' }] }],
+          });
+          syncthingServiceMock.getDbStatus.resolves({
+            globalBytes: 4096, inSyncBytes: 4096, state: 'idle', receiveOnlyChangedFiles: 0,
+          });
         });
-        syncthingServiceMock.getDbStatus.resolves({
-          globalBytes: 4096, inSyncBytes: 4096, state: 'idle', receiveOnlyChangedFiles: 0,
+
+        it('takes healing, and receives, when the folder already sends', async () => {
+          mockParams.syncFolder = { id: 'test-app', type: 'sendreceive' };
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: true });
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          expect(result.syncthingFolder.type).to.equal('receiveonly');
+          expect(result.cache.restarted).to.equal(false);
+          sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
         });
-      });
 
-      it('takes healing, and receives, when the folder already sends', async () => {
-        mockParams.syncFolder = { id: 'test-app', type: 'sendreceive' };
-        mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: true });
+        it('takes healing when its folder was settled as ready', async () => {
+          mockParams.syncFolder = { id: 'test-app', type: 'receiveonly' };
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: true });
 
-        const result = await stateMachine.manageFolderSyncState(mockParams);
+          const result = await stateMachine.manageFolderSyncState(mockParams);
 
-        expect(result.syncthingFolder.type).to.equal('receiveonly');
-        expect(result.cache.restarted).to.equal(false);
-        sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
-      });
-
-      it('takes healing when its folder was settled as ready', async () => {
-        mockParams.syncFolder = { id: 'test-app', type: 'receiveonly' };
-        mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: true });
-
-        const result = await stateMachine.manageFolderSyncState(mockParams);
-
-        expect(result.syncthingFolder.type).to.equal('receiveonly');
-        expect(result.cache.restarted).to.equal(false);
+          expect(result.syncthingFolder.type).to.equal('receiveonly');
+          expect(result.cache.restarted).to.equal(false);
+        });
       });
     });
 
@@ -1832,6 +2034,46 @@ describe('syncthingFolderStateMachine tests', () => {
 
       expect(result.syncthingFolder.type, 'the empty volume was promoted').to.equal('receiveonly');
       sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
+    });
+
+    describe('a synced copy whose volume is found without its data at the promotion check', () => {
+      const syncedOver = (disk) => {
+        fsMock.promises.readdir.resolves(disk);
+        mockParams.syncFolder = { id: 'test-app', type: 'receiveonly' };
+        mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: false, numberOfExecutions: 1 });
+        mockParams.appLocation.resolves([
+          { ip: '10.0.0.0:16127', runningSince: '2026-01-01T00:00:00Z', broadcastedAt: 1000 },
+          { ip: '10.0.0.1:16127', runningSince: '2026-01-01T00:01:00Z', broadcastedAt: 1000 },
+        ]);
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 500000, globalFiles: 12, inSyncBytes: 500000, state: 'idle', receiveOnlyChangedFiles: 0,
+        });
+      };
+
+      ['r', 'g'].forEach((mode) => {
+        it(`has its data held, and is not made ready, as a ${mode}: folder`, async () => {
+          mockParams.containerDataFlags = mode;
+          syncedOver([]);
+          appReconcilerMock.enqueue.resetHistory();
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'test-app');
+          sinon.assert.calledWith(appReconcilerMock.enqueue, 'test-app');
+          expect(result.cache.restarted).to.not.equal(true);
+        });
+      });
+
+      it('holds nothing when the promotion is refused for a volume that is not mounted', async () => {
+        mockParams.containerDataFlags = 'r';
+        syncedOver([]);
+        volumeServiceMock.isPathMounted.resolves(false);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
+        expect(result.cache.restarted).to.not.equal(true);
+      });
     });
 
     it('should elect leader and start immediately', async () => {
@@ -2403,6 +2645,20 @@ describe('syncthingFolderStateMachine tests', () => {
         axiosMock.get.resolves({ data: { data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 5 } } } } });
         await stateMachine.manageFolderSyncState(mockParams);
         expect(globalStateMock.seedMarks.has('test-app')).to.equal(false);
+      });
+
+      it('has its data held when the volume it would seed from is found without its data', async () => {
+        confirmedSeed();
+        rivalAnswers({});
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 1000, globalFiles: 1, inSyncBytes: 1000, state: 'idle', receiveOnlyChangedFiles: 0,
+        });
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'test-app');
+        expect(result.syncthingFolder.type).to.equal('receiveonly');
+        expect(result.cache.restarted).to.not.equal(true);
       });
 
       it('goes back to intent when it is not safe to seed after all', async () => {
@@ -3224,14 +3480,28 @@ describe('syncthingFolderStateMachine tests', () => {
           expect(result.cache.restarted).to.be.true;
         });
 
-        it('is reverted once its volume has lost its data', async () => {
+        it('has its data held, and is neither reverted nor promoted here, once its volume is found without its data', async () => {
           sharedCandidate();
           dataGone();
+          appReconcilerMock.enqueue.resetHistory();
 
           const result = await checkedPass();
 
-          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+          sinon.assert.calledWith(appsRuntimeStateMock.recordVolumeLostItsData, 'test-app');
+          sinon.assert.calledWith(appReconcilerMock.enqueue, 'test-app');
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingServiceMock.getDbLocalChanged);
+          expect(result.syncthingFolder.type).to.equal('receiveonly');
           expect(result.cache.restarted).to.be.false;
+        });
+
+        it('holds nothing while its volume holds its data, or while that cannot be said', async () => {
+          sharedCandidate();
+          await pass();
+          syncthingIgnorePolicyMock.heldLines.resolves(null);
+          await pass();
+
+          sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
         });
 
         it('is neither reverted nor promoted while whether its volume holds its data cannot be said', async () => {
@@ -5287,6 +5557,13 @@ describe('syncthingFolderStateMachine tests', () => {
           linesHeld();
           volumeServiceMock.isPathMounted.rejects(new Error('the mount table could not be read'));
           expect(await holds({}), 'the mount').to.equal(null);
+        });
+
+        it('is null for a volume that is not mounted: nothing was found of what it holds', async () => {
+          volumeServiceMock.isPathMounted.resolves(false);
+          expect(await holds({}), 'an empty directory').to.equal(null);
+          dataOnDisk();
+          expect(await holds({}), 'files on the bare directory').to.equal(null);
         });
 
         it('is judged on the status it is given', async () => {

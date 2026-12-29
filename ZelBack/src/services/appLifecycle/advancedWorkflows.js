@@ -71,6 +71,7 @@ const syncthingServiceModule = require('../syncthingService');
 const registryManagerModule = require('../appDatabase/registryManager');
 const { getContainerDataFlags, requiresSyncing } = require('../appMonitoring/syncthingMonitorHelpers');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { DataHold } = require('../appManagement/dataHolds');
 const { stopAppMonitoring } = require('../appManagement/appInspector');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const globalState = require('../utils/globalState');
@@ -826,8 +827,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
     unfinishedFile = null;
     await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
-    // an unfinished restore describes the data on the volume this one replaces
-    if (await appsRuntimeState.isRestoreUnfinished(appId)) await appsRuntimeState.setRestoreUnfinished(appId, false);
+    // a hold on its data describes the volume this one replaces
+    await appsRuntimeState.releaseDataHold(appId);
 
     const makeDirectory = {
       status: 'Making directory...',
@@ -2456,16 +2457,22 @@ async function appendBackupTask(req, res) {
         throw new Error(`Refused: no specifications found for ${appname}`);
       }
       const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
-      // A component an unfinished restore holds is not the app's data, and its
-      // archive would replace the last good one: no backup of it, forced or not.
+      // A component whose data is held is not the app's data, and its archive
+      // would replace the last good one: no backup of it, forced or not.
       const unfinished = [];
+      const lost = [];
       // eslint-disable-next-line no-restricted-syntax
       for (const component of requested) {
         // eslint-disable-next-line no-await-in-loop
-        if (await appsRuntimeState.isRestoreUnfinished(syncthingFolderIdForComponent(appname, component))) unfinished.push(component);
+        const held = await appsRuntimeState.dataHold(syncthingFolderIdForComponent(appname, component));
+        if (held?.reason === DataHold.RESTORE_UNFINISHED) unfinished.push(component);
+        else if (held) lost.push(component);
       }
       if (unfinished.length > 0) {
         throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
+      }
+      if (lost.length > 0) {
+        throw new Error(`Refused: the volume of ${lost.join(', ')} lost its data, so what it holds is not the app's. It can be backed up once the data is back from another instance.`);
       }
       const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
       const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));

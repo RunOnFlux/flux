@@ -330,7 +330,9 @@ async function writeOperatorStopped(appname, stopped, { awaitPass = false, force
       if (!awaitsElection) await appsRuntimeState.setOperatorStopped(id, stopped, lockOptions);
       // A start is the owner accepting the component's data as it is, including
       // a folder a restore left half-replaced. A restart is not: it is what a
-      // restore sends every other instance, and it accepts nothing.
+      // restore sends every other instance, and it accepts nothing. A volume that
+      // lost its data stays held: accepted as it is, its folder would send the
+      // loss to every other holder.
       if (!stopped && !alsoRestart && await appsRuntimeState.isRestoreUnfinished(id)) {
         await appsRuntimeState.setRestoreUnfinished(id, false);
       }
@@ -407,6 +409,7 @@ const PENDING_REASONS = {
   invalidSpec: 'its specification cannot be actuated',
   notInstalled: 'it is not installed on this node',
   restoreUnfinished: 'a restore of its data did not finish: restore it again, or start it to keep its data as it is',
+  volumeLostItsData: 'its volume lost its data: it starts once the data is back from another instance, or restore it',
   operationHold: 'a backup or restore holds it',
   awaitsSharedVolume: 'a volume it shares with another component is still syncing to this node',
 };
@@ -966,7 +969,7 @@ async function restartRunning(appname) {
 /**
  * Each component of an app on this node: whether its container runs, whether
  * the reconciler means it to, and its reason when it does not - an operator stop,
- * an unfinished restore, a backup or restore holding it, the election, its
+ * an unfinished restore, a volume that lost its data, a backup or restore holding it, the election, its
  * restart policy; whether its container exists, when its current or last run
  * began, and Docker's health-check verdict. The app's owner and the Flux team, who start and stop it.
  * @param {object} req Request with `appname` in params or query.

@@ -11,6 +11,7 @@ const { Edge } = require('../utils/asyncGate');
 const operationRegistry = require('../utils/operationRegistry');
 const appInspector = require('../appManagement/appInspector');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { DataHold } = require('../appManagement/dataHolds');
 const appQueryService = require('../appQuery/appQueryService');
 const containerHealthMonitor = require('./containerHealthMonitor');
 const appUninstaller = require('../appLifecycle/appUninstaller');
@@ -31,8 +32,9 @@ const { localAppsInformation } = require('../utils/appConstants');
 //
 // Desired state inputs:
 //   operatorStopped (durable, appsRuntimeState) - user lock, wins over all.
-//   restoreUnfinished (durable, appsRuntimeState) - a restore began replacing the
-//                                                 component's data and did not finish.
+//   dataHold (durable, appsRuntimeState)        - its data on this node is not the app's:
+//                                                 a restore began replacing it and did not
+//                                                 finish, or its volume lost it.
 //   operationDesired (in-memory, below)         - a backup or restore holding it stopped.
 //   controllerDesired (in-memory, below)        - election/sync output for g:/r:.
 //   leavingCopies     (in-memory, below)        - a copy being handed back, any mode.
@@ -497,9 +499,8 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
     return { desired: false, reason, force: operatorStop.force };
   }
   // Rejects when the read fails, as the lock does: an unread mark is not a cleared one.
-  if (await appsRuntimeState.isRestoreUnfinished(identifier)) {
-    return { desired: false, reason: 'restoreUnfinished', force: false };
-  }
+  const held = await appsRuntimeState.dataHold(identifier);
+  if (held) return { desired: false, reason: held.reason, force: false };
   if (operationDesired.get(identifier) === 'stopped') return { desired: false, reason: 'operationHold', force: false };
   if (leavingCopies.has(identifier)) return { desired: false, reason: 'leavingCopy', force: false };
   if (spec.isG || spec.isR) {
@@ -1847,8 +1848,9 @@ const RunRequest = Object.freeze({
   WRITTEN: 'written',
   // the operator has it stopped, and the lock holds it
   OPERATOR_STOPPED: 'operatorStopped',
-  // a restore of its data did not finish, and the record holds it
-  RESTORE_UNFINISHED: 'restoreUnfinished',
+  // its data is held, and the record holds it: one per DataHold
+  RESTORE_UNFINISHED: DataHold.RESTORE_UNFINISHED,
+  VOLUME_LOST_ITS_DATA: DataHold.VOLUME_LOST_ITS_DATA,
   // the caller's `unless` answered true
   STOOD_DOWN: 'stoodDown',
   // another writer decided while this awaited
@@ -1885,7 +1887,7 @@ function writeIfUnchanged(identifier, writes, state) {
  * @param {() => boolean} [options.unless] Asked once the slot is held and again
  *   after the lock is read; true at either writes nothing.
  * @returns {Promise<string>} A RunRequest.
- * @throws When the lock or the restore record cannot be read: an unread hold is
+ * @throws When the lock or the hold on its data cannot be read: an unread hold is
  *   not an absent one.
  */
 async function setRunningUnlessOperatorStopped(rawIdentifier, reason, { unless = () => false } = {}) {
@@ -1901,8 +1903,9 @@ async function setRunningUnlessOperatorStopped(rawIdentifier, reason, { unless =
       outcome = RunRequest.OPERATOR_STOPPED;
       return;
     }
-    if (await appsRuntimeState.isRestoreUnfinished(identifier)) {
-      outcome = RunRequest.RESTORE_UNFINISHED;
+    const held = await appsRuntimeState.dataHold(identifier);
+    if (held) {
+      outcome = held.reason;
       return;
     }
     // `unless` is set from outside the slot, so it is asked again after the reads
@@ -1973,11 +1976,11 @@ async function adoptControllerDesired(rawIdentifier, state, reason) {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_ADOPT, identifier);
     try {
       if (await appsRuntimeState.operatorStoppedOrThrow(identifier)) return;
-      // a component a restore left part replaced is not adopted as running
-      if (state === 'running' && await appsRuntimeState.isRestoreUnfinished(identifier)) return;
+      // a component whose data is held is not adopted as running
+      if (state === 'running' && await appsRuntimeState.dataHold(identifier)) return;
     } catch (error) {
       // an unread hold is not an absent one
-      log.warn(`appReconciler - ${identifier}: not adopting ${state}, the operator lock or restore record could not be read: ${error.message}`);
+      log.warn(`appReconciler - ${identifier}: not adopting ${state}, the operator lock or the hold on its data could not be read: ${error.message}`);
       return;
     }
     const actual = await dockerActual(identifier);

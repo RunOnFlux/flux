@@ -368,12 +368,12 @@ describe('appInstaller tests', () => {
   // default with a ten second delay, so it indexes the directory while the container is
   // writing into it. An ignore does not withdraw what already replicated.
   describe('a local directory is covered before it exists', () => {
-    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), recordContainerCreated = sinon.stub().resolves(), sharedVolumes = { volumesCatchingUp: sinon.stub().returns([]) }) => proxyquire(
+    const softInstaller = (volumeService, ignorePolicy, dataHold = sinon.stub().resolves(null), recordContainerCreated = sinon.stub().resolves(), sharedVolumes = { volumesCatchingUp: sinon.stub().returns([]) }) => proxyquire(
       '../../ZelBack/src/services/appLifecycle/appInstaller',
       {
         ...baseStubs,
         './sharedVolumes': sharedVolumes,
-        '../appManagement/appsRuntimeState': { isRestoreUnfinished, recordContainerCreated },
+        '../appManagement/appsRuntimeState': { dataHold, recordContainerCreated },
         // The real derivation, because the folder asked about has to be the
         // component-qualified one that syncthing knows this volume by.
         '../dockerService': { ...baseStubs['../dockerService'], getAppIdentifier: (name) => `flux${name}` },
@@ -423,8 +423,8 @@ describe('appInstaller tests', () => {
     // what that is, and the install returns whether it started one.
     describe('what a soft install says it started', () => {
       const written = (res) => res.write.args.map(([chunk]) => (typeof chunk === 'string' ? chunk : JSON.stringify(chunk))).join('\n');
-      const install = async (containerData, options, isRestoreUnfinished, shared = undefined) => {
-        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, isRestoreUnfinished, undefined, shared);
+      const install = async (containerData, options, dataHold, shared = undefined) => {
+        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, dataHold, undefined, shared);
         baseStubs['../dockerService'].appDockerStart.resetHistory();
         const spec = {
           name: 'web', repotag: 'a/b:1', containerData, ports: [], domains: [], environmentParameters: [], commands: [],
@@ -464,11 +464,14 @@ describe('appInstaller tests', () => {
         sinon.assert.calledOnceWithExactly(shared.recheck, 'web_myapp');
       });
 
-      it('holds a component an unfinished restore holds, and says only that', async () => {
-        const { started, said } = await install('s:/data', { start: true }, sinon.stub().resolves(true));
-        expect(started).to.equal(false);
-        expect(said).to.include('web_myapp is not started: a restore of its data did not finish');
-        expect(said).to.not.include('Starting component');
+      [['an unfinished restore holds', 'restoreUnfinished', 'a restore of its data did not finish'],
+        ['whose volume lost its data', 'volumeLostItsData', 'its volume lost its data']].forEach(([which, reason, told]) => {
+        it(`holds a component ${which}, and says only that`, async () => {
+          const { started, said } = await install('s:/data', { start: true }, sinon.stub().resolves({ reason, at: 1, scanned: false }));
+          expect(started).to.equal(false);
+          expect(said).to.include(`web_myapp is not started: ${told}`);
+          expect(said).to.not.include('Starting component');
+        });
       });
     });
 
@@ -487,21 +490,27 @@ describe('appInstaller tests', () => {
       sinon.assert.callOrder(appDockerCreate, recordContainerCreated);
     });
 
-    // A soft install keeps the volume, and with it a restore that did not finish on it.
-    [['an unfinished restore holds', sinon.stub().resolves(true)],
-      ['whose restore record cannot be read', sinon.stub().rejects(new Error('database unavailable'))]].forEach(([which, isRestoreUnfinished]) => {
-      it(`does not start a component ${which}`, async () => {
-        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, isRestoreUnfinished);
+    // A soft install keeps the volume, and with it a hold on its data.
+    [['an unfinished restore holds', sinon.stub().resolves({ reason: 'restoreUnfinished', at: 1, scanned: false }), 'a restore of its data did not finish'],
+      ['whose volume lost its data', sinon.stub().resolves({ reason: 'volumeLostItsData', at: 1, scanned: false }), 'its volume lost its data'],
+      ['whose hold cannot be read', sinon.stub().rejects(new Error('database unavailable')), 'could not be read']].forEach(([which, dataHold, told]) => {
+      it(`does not start a component ${which}, and says why`, async () => {
+        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, dataHold);
         const { appDockerStart } = baseStubs['../dockerService'];
         appDockerStart.resetHistory();
         const spec = {
           name: 'web', repotag: 'a/b:1', containerData: 's:/data', ports: [], domains: [], environmentParameters: [], commands: [],
         };
 
-        await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: true });
+        const written = [];
+        const res = { write: (line) => written.push(line) };
 
-        sinon.assert.calledWith(isRestoreUnfinished, 'web_myapp');
+        await installer.installApplicationSoft(spec, 'myapp', true, res, { name: 'myapp', compose: [spec] }, { start: true });
+
+        sinon.assert.calledWith(dataHold, 'web_myapp');
         expect(appDockerStart.called, 'the held component was started').to.equal(false);
+        const said = written.map((line) => (typeof line === 'string' ? line : JSON.stringify(line))).join('\n');
+        expect(said).to.include('web_myapp is not started: ').and.to.include(told);
       });
     });
 

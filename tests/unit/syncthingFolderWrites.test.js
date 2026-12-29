@@ -38,7 +38,7 @@ const recordCollection = {
 // no device has been taken out of a folder, unless a test says otherwise.
 const mountEveryVolume = () => {
   sinon.stub(volumeService, 'isPathMounted').resolves(true);
-  sinon.stub(appsRuntimeState, 'isRestoreUnfinished').resolves(false);
+  sinon.stub(appsRuntimeState, 'dataHold').resolves(null);
   configFolders().resolves([]);
   records = new Map();
   asked = [];
@@ -802,96 +802,101 @@ describe('a folder whose volume is not mounted', () => {
   });
 });
 
-describe('a folder whose component an unfinished restore holds', () => {
-  beforeEach(mountEveryVolume);
+[['an unfinished restore holds', 'restoreUnfinished', 'a restore of its data did not finish'],
+  ['whose volume lost its data holds it', 'volumeLostItsData', 'its volume lost its data']].forEach(([which, reason, told]) => {
+  describe(`a folder whose component ${which}`, () => {
+    beforeEach(mountEveryVolume);
 
-  const folder = 'fluxapp_app';
-  const path = `${appsFolder}${folder}`;
-  let adjust;
+    const folder = 'fluxapp_app';
+    const path = `${appsFolder}${folder}`;
+    let adjust;
 
-  beforeEach(() => {
-    appsRuntimeState.isRestoreUnfinished.withArgs(folder).resolves(true);
-    configFolders().resolves([{ id: folder, path, type: 'receiveonly' }]);
-    adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
-  });
+    beforeEach(() => {
+      appsRuntimeState.dataHold.withArgs(folder).resolves({ reason, at: 1, scanned: false });
+      configFolders().resolves([{ id: folder, path, type: 'receiveonly' }]);
+      adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+    });
 
-  afterEach(() => {
-    sinon.restore();
-  });
+    afterEach(() => {
+      sinon.restore();
+    });
 
-  it('is not made to send', async () => {
-    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
-    sinon.assert.notCalled(adjust);
-  });
+    it('is not made to send', async () => {
+      expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
+      sinon.assert.notCalled(adjust);
+    });
 
-  it('is not kept sending when it already sends', async () => {
-    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive' }]);
+    it('is not kept sending when it already sends', async () => {
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive' }]);
 
-    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
-  });
+      expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
+    });
 
-  it('is still made to receive', async () => {
-    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive' }]);
+    it('is still made to receive', async () => {
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive' }]);
 
-    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'receiveonly')).to.equal(true);
-    sinon.assert.calledWithMatch(adjust, 'patch', { type: 'receiveonly' }, folder);
-  });
+      expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'receiveonly')).to.equal(true);
+      sinon.assert.calledWithMatch(adjust, 'patch', { type: 'receiveonly' }, folder);
+    });
 
-  it('refuses a patch that would make it send', async () => {
-    const response = await syncthingFolderWrites.patchFolder(folder, { type: 'sendreceive' });
+    it('refuses a patch that would make it send, and says why', async () => {
+      const response = await syncthingFolderWrites.patchFolder(folder, { type: 'sendreceive' });
 
-    expect(response.status).to.equal('error');
-    sinon.assert.notCalled(adjust);
-  });
+      expect(response.status).to.equal('error');
+      expect(response.data.message).to.equal(`${told}: the folder does not send`);
+      expect(await syncthingFolderWrites.dataHoldReason(folder)).to.equal(reason);
+      sinon.assert.notCalled(adjust);
+    });
 
-  it('refuses a whole-folder write that would make it send, writing nothing', async () => {
-    let error = null;
-    await syncthingFolderWrites.putFolders([{ id: folder, path, type: 'sendreceive' }]).catch((err) => { error = err; });
+    it('refuses a whole-folder write that would make it send, writing nothing', async () => {
+      let error = null;
+      await syncthingFolderWrites.putFolders([{ id: folder, path, type: 'sendreceive' }]).catch((err) => { error = err; });
 
-    expect(error?.message).to.include(folder);
-    sinon.assert.notCalled(adjust);
-  });
+      expect(error?.message).to.include(folder);
+      sinon.assert.notCalled(adjust);
+    });
 
-  it('is held when the record cannot be read', async () => {
-    appsRuntimeState.isRestoreUnfinished.withArgs(folder).rejects(new Error('database unavailable'));
+    it('is held when the record cannot be read', async () => {
+      appsRuntimeState.dataHold.withArgs(folder).rejects(new Error('database unavailable'));
 
-    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
-    expect(await syncthingFolderWrites.restoreHolds(folder)).to.equal(true);
-    sinon.assert.notCalled(adjust);
-  });
+      expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(false);
+      expect(await syncthingFolderWrites.dataMayBeHeld(folder)).to.equal(true);
+      sinon.assert.notCalled(adjust);
+    });
 
-  it('is not unpaused while it is set to send, and is while it is set to receive', async () => {
-    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive', paused: true }]);
-    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
-    sinon.assert.notCalled(adjust);
+    it('is not unpaused while it is set to send, and is while it is set to receive', async () => {
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive', paused: true }]);
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+      sinon.assert.notCalled(adjust);
 
-    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: true }]);
-    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
-    sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
-  });
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: true }]);
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+      sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
+    });
 
-  it('is not unpaused when the record cannot be read, nor when its config cannot be', async () => {
-    appsRuntimeState.isRestoreUnfinished.withArgs(folder).rejects(new Error('database unavailable'));
-    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive', paused: true }]);
-    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+    it('is not unpaused when the record cannot be read, nor when its config cannot be', async () => {
+      appsRuntimeState.dataHold.withArgs(folder).rejects(new Error('database unavailable'));
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive', paused: true }]);
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
 
-    appsRuntimeState.isRestoreUnfinished.withArgs(folder).resolves(true);
-    syncthingService.getConfigFolders.rejects(new Error('syncthing unavailable'));
-    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
-    sinon.assert.notCalled(adjust);
-  });
+      appsRuntimeState.dataHold.withArgs(folder).resolves({ reason, at: 1, scanned: false });
+      syncthingService.getConfigFolders.rejects(new Error('syncthing unavailable'));
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+      sinon.assert.notCalled(adjust);
+    });
 
-  it('reads as unknown, not as clear, when the record cannot be read', async () => {
-    appsRuntimeState.isRestoreUnfinished.withArgs(folder).rejects(new Error('database unavailable'));
+    it('reads as unknown, not as clear, when the record cannot be read', async () => {
+      appsRuntimeState.dataHold.withArgs(folder).rejects(new Error('database unavailable'));
 
-    expect(await syncthingFolderWrites.restoreRecord(folder)).to.equal(null);
-  });
+      expect(await syncthingFolderWrites.dataHoldReason(folder)).to.equal(null);
+    });
 
-  it('is made to send once the record is cleared', async () => {
-    appsRuntimeState.isRestoreUnfinished.withArgs(folder).resolves(false);
+    it('is made to send once the record is cleared', async () => {
+      appsRuntimeState.dataHold.withArgs(folder).resolves(null);
 
-    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(true);
-    sinon.assert.calledWithMatch(adjust, 'patch', { type: 'sendreceive' }, folder);
+      expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(true);
+      sinon.assert.calledWithMatch(adjust, 'patch', { type: 'sendreceive' }, folder);
+    });
   });
 });
 

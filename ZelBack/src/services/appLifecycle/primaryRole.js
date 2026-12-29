@@ -34,7 +34,7 @@ const { PeerComponent } = require('../appMonitoring/peerComponent');
 //   primary runs here, folder receives        | sendreceive                | -            | holdAsPrimary
 //   not primary here, folder sends            | receiveonly, scanned       | -            | holdAsStandby
 //   not primary here, folder sends, paused    | by who runs it elsewhere   | -            | holdAsStandby
-//   unsafe mount / restore left partial data  | receiveonly, first, no scan| stopped      | demoteForSafety
+//   unsafe mount / its data is held           | receiveonly, first, no scan| stopped      | demoteForSafety
 //
 // "Scanned" means syncthing confirmed the scan finished; a folder whose scan
 // does not finish keeps sending, and the next election pass tries again.
@@ -106,7 +106,7 @@ async function sendThenRun(identifier, appId, change) {
     // folder stops sending
     log.error(`primaryRole - not starting ${identifier}: ${error.message}`);
     await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly');
-    return { to: Role.STANDBY, reason: 'its operator lock or restore record could not be read' };
+    return { to: Role.STANDBY, reason: 'its operator lock or the hold on its data could not be read' };
   }
   const { RunRequest } = appReconciler;
   if (outcome === RunRequest.WRITTEN) return Role.PRIMARY;
@@ -116,9 +116,10 @@ async function sendThenRun(identifier, appId, change) {
     // decides an operator start.
     return { to: Role.STANDBY, reason: 'its operator stopped it' };
   }
-  if (outcome === RunRequest.RESTORE_UNFINISHED) {
+  if (outcome === RunRequest.RESTORE_UNFINISHED || outcome === RunRequest.VOLUME_LOST_ITS_DATA) {
     await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly');
-    return { to: Role.STANDBY, reason: 'a restore of its data did not finish' };
+    const why = outcome === RunRequest.RESTORE_UNFINISHED ? 'a restore of its data did not finish' : 'its volume lost its data';
+    return { to: Role.STANDBY, reason: why };
   }
   // Stood down, or another decision was made while it waited: nothing runs it
   // here, so its folder stops sending, and the next election pass decides again.
@@ -317,10 +318,11 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
       if (discarded) fluxEventBus.publish('primaryRole:returned', { identifier, outcome: 'discarded' });
       return;
     }
-    // A restore left its data part replaced: it stays paused, sending nothing, until
-    // the record is cleared.
-    if (await syncthingFolderWrites.restoreHolds(appId)) {
-      fluxEventBus.count('primaryRole:returned', identifier, 'restoreUnfinished');
+    // Its data is held, or whether it is cannot be read: it stays paused, sending
+    // nothing, until the hold is released.
+    const held = await syncthingFolderWrites.dataHoldReason(appId);
+    if (held !== false) {
+      fluxEventBus.count('primaryRole:returned', identifier, held ?? 'holdUnread');
       return;
     }
     // It is the component's writer, and no other holder has taken over: it goes
