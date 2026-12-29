@@ -1208,6 +1208,21 @@ describe('syncthingFolderStateMachine tests', () => {
               expect(result.heldFor).to.equal(false);
             });
 
+            it('has the reconciler look at its component once it is released, and not while it stays held', async () => {
+              nothingListed({ receiveOnlyChangedDeletes: 3 });
+              holds([]);
+              await stateMachine.manageFolderSyncState(mockParams);
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              sinon.assert.neverCalledWith(appReconcilerMock.enqueue, 'test-app');
+
+              nothingListed();
+              await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+              sinon.assert.calledWithExactly(appReconcilerMock.enqueue, 'test-app');
+              sinon.assert.callOrder(appsRuntimeStateMock.releaseDataHold, appReconcilerMock.enqueue);
+            });
+
             it('stays held while what it holds cannot be read', async () => {
               nothingListed({ receiveOnlyChangedDeletes: 3 });
               syncthingServiceMock.eachDbLocalChanged.rejects(new Error('syncthing unavailable'));
@@ -1319,6 +1334,7 @@ describe('syncthingFolderStateMachine tests', () => {
           const result = await stateMachine.manageFolderSyncState(mockParams);
 
           sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+          sinon.assert.calledWithExactly(appReconcilerMock.enqueue, 'test-app');
           expect(result.heldFor, 'what the pass tells the monitor of the hold').to.equal(false);
         });
 
@@ -1391,6 +1407,7 @@ describe('syncthingFolderStateMachine tests', () => {
           const result = await stateMachine.manageFolderSyncState(mockParams);
 
           expect(result.cache.restarted).to.not.equal(true);
+          sinon.assert.neverCalledWith(appReconcilerMock.enqueue, 'test-app');
           appsRuntimeStateMock.releaseDataHold.resolves();
         });
 

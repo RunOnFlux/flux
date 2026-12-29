@@ -1215,7 +1215,9 @@ async function revertHeld(appId, syncStatus, why) {
 }
 
 /**
- * Releases a healed folder's hold.
+ * Releases a healed folder's hold, and has the reconciler look at the component: the
+ * hold may be all that kept it stopped, and a component that runs on policy is started
+ * by nothing else until the reconciler's next sweep.
  * @param {string} appId Folder id.
  * @param {string} counter The hold's counter.
  * @param {string} outcome What is counted: healed, or released with nothing to heal from.
@@ -1231,6 +1233,7 @@ async function releaseHeld(appId, counter, outcome, why) {
   }
   fluxEventBus.count(counter, appId, outcome);
   log.info(`healHeldFolder - ${appId} ${why}; its data is no longer held`);
+  appReconciler.enqueue(appId);
   return true;
 }
 
