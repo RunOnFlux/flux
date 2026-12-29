@@ -2321,6 +2321,7 @@ describe('volumeService tests', () => {
         look = {
           needed: sinon.stub().resolves(true),
           judge: sinon.stub().callsFake(async (appId, at) => { steps.push(`judge ${at}`); return {}; }),
+          judgeMounted: sinon.stub().callsFake(async (appId, at) => { steps.push(`judge mounted ${at}`); return {}; }),
           mountWhilePaused: sinon.stub().callsFake(async (appId, mount) => { steps.push('while paused'); return mount(); }),
         };
         volumeService.setVolumeLook(look);
@@ -2340,10 +2341,33 @@ describe('volumeService tests', () => {
         expect(steps).to.deep.equal([`mount ${IN_PLACE}`]);
       });
 
-      it('is not looked at when it is mounted already', async () => {
+      it('is judged where it is, once, when this process finds it mounted', async () => {
         mounted.add(IN_PLACE);
-        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ alreadyMounted: true });
-        expect(look.needed.called).to.equal(false);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true, alreadyMounted: true });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true, alreadyMounted: true });
+        expect(steps).to.deep.equal([`judge mounted ${IN_PLACE}`]);
+      });
+
+      it('is not given to anything while that judge waits, and is judged again when asked again', async () => {
+        mounted.add(IN_PLACE);
+        look.judgeMounted.onFirstCall().resolves({ wait: true });
+        look.judgeMounted.onSecondCall().rejects(new Error('unexpected'));
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+      });
+
+      it('is not judged again once this process has looked at it and mounted it', async () => {
+        await volumeService.ensureAppVolumeMounted('app1');
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(look.judgeMounted.called).to.equal(false);
+      });
+
+      it('is judged again as another volume once it was deleted', async () => {
+        await volumeService.ensureAppVolumeMounted('app1');
+        volumeService.forgetVolume('fluxapp1');
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(look.judgeMounted.calledOnce).to.equal(true);
       });
 
       it('is not mounted in place while it has to wait, and is looked at again when asked again', async () => {

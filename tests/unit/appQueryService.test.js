@@ -291,6 +291,31 @@ describe('appQueryService tests', () => {
     });
   });
 
+  describe('replicates', () => {
+    const installed = (...apps) => {
+      dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('appsDatabase') });
+      dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => apps.filter((app) => query.name.$in.includes(app.name)));
+    };
+
+    it('says of each component whether its specification has syncthing replicate its volume', async () => {
+      installed({
+        name: 'shop',
+        version: 8,
+        compose: [{ name: 'db', containerData: 'r:/data' }, { name: 'files', containerData: 's:/data' }, { name: 'game', containerData: 'g:/data' }, { name: 'web', containerData: '/www' }],
+      }, { name: 'old', version: 3, containerData: 's:/data' });
+      expect(await Promise.all(['fluxdb_shop', 'fluxfiles_shop', 'fluxgame_shop', 'fluxold', 'fluxweb_shop'].map((id) => appQueryService.replicates(id))))
+        .to.deep.equal([true, true, true, true, false]);
+    });
+
+    it('answers null for a component none installed has, one whose specification does not decrypt, and a table that cannot be read', async () => {
+      installed({ name: 'shop', version: 8, enterprise: 'CIPHERTEXT', hash: 'replicates1', compose: [] });
+      expect(await appQueryService.replicates('fluxdb_other')).to.equal(null);
+      expect(await appQueryService.replicates('fluxdb_shop')).to.equal(null);
+      dbHelperStub.findInDatabase.rejects(new Error('database down'));
+      expect(await appQueryService.replicates('fluxdb_shop')).to.equal(null);
+    });
+  });
+
   describe('fileMountNames', () => {
     const component = (name, containerData) => ({ name, containerData });
     // The table, read as the filter asks.

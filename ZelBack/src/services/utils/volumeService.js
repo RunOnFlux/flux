@@ -729,6 +729,8 @@ function mountFault(appId) {
  * @param {string} appId Docker app identifier.
  */
 function forgetVolume(appId) {
+  // eslint-disable-next-line no-use-before-define
+  judged.delete(appId);
   lastFound.delete(appId);
   mountFaults.delete(appId);
 }
@@ -1791,12 +1793,16 @@ async function reportUnawaitedCheck(appId, mounting) {
 }
 
 let volumeLook = null;
+// The volumes this process has judged since each was mounted, or found mounted.
+const judged = new Set();
 
 /**
  * @param {object} look What a volume is judged by before syncthing can see it (appMonitoring/volumeLook).
  * @param {function(string): Promise<boolean>} look.needed Whether a component's volume is looked at.
  * @param {function(string, string): Promise<{wait?: boolean, whilePaused?: boolean}>} look.judge Given
  *   the docker app id and where the volume is mounted for the look: whether it may be mounted in place.
+ * @param {function(string, string): Promise<{wait?: boolean}>} look.judgeMounted judge, for a volume
+ *   this process finds mounted.
  * @param {function(string, function(): Promise<object>): Promise<object|null>} look.mountWhilePaused
  *   Runs a mount with the folder held paused; null when the folder is not paused.
  */
@@ -1831,6 +1837,17 @@ async function readyLook(lookPoint) {
 }
 
 /**
+ * @param {string} appId Docker app identifier.
+ * @returns {function(Error): {wait: boolean}} What a judge that fails has said: nothing, so it is asked again.
+ */
+function notJudged(appId) {
+  return (error) => {
+    log.error(`ensureAppVolumeMounted - whether the volume of ${appId} holds its data could not be established: ${error.message}`);
+    return { wait: true };
+  };
+}
+
+/**
  * Judges a volume mounted for a look, ends the look, and mounts it in place when it may be.
  * @param {string} appId Docker app identifier.
  * @param {string} lookPoint Where it is mounted.
@@ -1839,14 +1856,11 @@ async function readyLook(lookPoint) {
  *   there was none.
  */
 async function mountOnceLookedAt(appId, lookPoint, mountInPlace) {
-  const judged = await volumeLook.judge(appId, lookPoint).catch((error) => {
-    log.error(`ensureAppVolumeMounted - whether the volume of ${appId} holds its data could not be established: ${error.message}`);
-    return { wait: true };
-  });
+  const verdict = await volumeLook.judge(appId, lookPoint).catch(notJudged(appId));
   const notEnded = await endLook(lookPoint);
   if (notEnded) return { reason: notEnded };
-  if (judged.wait) return { reason: 'volume_data_not_established' };
-  const mountRes = judged.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace) : await mountInPlace();
+  if (verdict.wait) return { reason: 'volume_data_not_established' };
+  const mountRes = verdict.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace) : await mountInPlace();
   return mountRes ? { mountRes } : { reason: 'volume_data_not_established' };
 }
 
@@ -1903,6 +1917,11 @@ async function mountVolumeHeld(appId, turn) {
       await recordHostFilesystem(appId, known.path);
     }
     await useDirectIo(mountPoint);
+    if (!judged.has(appId) && await volumeLook?.needed(appId)) {
+      const verdict = await volumeLook.judgeMounted(appId, mountPoint).catch(notJudged(appId));
+      if (verdict.wait) return { mounted: false, reason: 'volume_data_not_established' };
+    }
+    judged.add(appId);
     return { mounted: true, alreadyMounted: true };
   }
 
@@ -2117,6 +2136,7 @@ async function mountVolumeHeld(appId, turn) {
   }
 
   log.info(`ensureAppVolumeMounted - mounted ${volumeFile} at ${mountPoint}`);
+  judged.add(appId);
   lastFound.delete(appId);
   await useDirectIo(mountPoint);
   // An image found by the search is recorded now that it is known to mount, so

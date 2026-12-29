@@ -169,6 +169,23 @@ async function installedAppSpecs(query = {}) {
 }
 
 /**
+ * The installed component a docker app identifier names, with its app. Rejects when the installed
+ * apps cannot be read.
+ * @param {string} identifier
+ * @returns {Promise<{app: object, component: object}|undefined>} undefined when no app whose
+ *   specification can be read has it
+ */
+async function installedComponent(identifier) {
+  const bare = dockerService.getBaseAppName(identifier);
+  const names = [...new Set([identifier, bare].map((name) => name.slice(name.lastIndexOf('_') + 1)))];
+  const { readable } = await decryptEnterpriseApps(await installedAppSpecs({ name: { $in: names } }), { formatSpecs: false });
+  const owners = readable.flatMap((app) => (Array.isArray(app.compose)
+    ? app.compose.map((component) => ({ app, component, name: `${component.name}_${app.name}` }))
+    : [{ app, component: app, name: app.name }]));
+  return owners.find(({ name }) => dockerService.getAppIdentifier(name) === identifier);
+}
+
+/**
  * The names of the file mounts in a component's volume, as the installed
  * specification of its app gives them: its own and the files other components
  * mount from it.
@@ -177,16 +194,25 @@ async function installedAppSpecs(query = {}) {
  */
 async function fileMountNames(identifier) {
   try {
-    const bare = dockerService.getBaseAppName(identifier);
-    const names = [...new Set([identifier, bare].map((name) => name.slice(name.lastIndexOf('_') + 1)))];
-    const { readable } = await decryptEnterpriseApps(await installedAppSpecs({ name: { $in: names } }), { formatSpecs: false });
-    const owners = readable.flatMap((app) => (Array.isArray(app.compose)
-      ? app.compose.map((component) => ({ app, component, name: `${component.name}_${app.name}` }))
-      : [{ app, component: app, name: app.name }]));
-    const owner = owners.find(({ name }) => dockerService.getAppIdentifier(name) === identifier);
+    const owner = await installedComponent(identifier);
     return (owner && mountParser.volumeMountsOf(owner.app, owner.component)?.files) ?? null;
   } catch (error) {
     log.warn(`fileMountNames - the file mounts of ${identifier} could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Whether syncthing replicates a component's volume, by its specification.
+ * @param {string} identifier Docker app identifier.
+ * @returns {Promise<boolean|null>} null when its specification cannot be read
+ */
+async function replicates(identifier) {
+  try {
+    const owner = await installedComponent(identifier);
+    return owner ? Boolean(mountParser.getComponentSyncMode(owner.component.containerData)) : null;
+  } catch (error) {
+    log.warn(`replicates - the specification of ${identifier} could not be read: ${error.message}`);
     return null;
   }
 }
@@ -1225,6 +1251,7 @@ module.exports = {
   holdingsAccount,
   installedAppSpecs,
   fileMountNames,
+  replicates,
   installedApps,
   installedAppsListedAt,
   decryptEnterpriseApps,

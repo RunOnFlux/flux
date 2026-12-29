@@ -7,19 +7,17 @@
 // the volume is mounted in place. What syncthing takes after that does no harm: the hold's heal
 // reverts the deletions it counts (appsRuntimeState.recordVolumeLostItsData).
 
-const fs = require('node:fs').promises;
-const path = require('node:path');
 const log = require('../../lib/log');
-const serviceHelper = require('../serviceHelper');
 const syncthingService = require('../syncthingService');
+const appQueryService = require('../appQuery/appQueryService');
 const primaryRole = require('../appLifecycle/primaryRole');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
-const { hasStfolder } = require('./syncthingMonitorHelpers');
+const { checkDirectoryHasSyncScopedContent, linesOnVolume } = require('./volumeContents');
 const { DataHold } = require('../appManagement/dataHolds');
 const globalState = require('../utils/globalState');
-const { checkDirectoryHasSyncScopedContent, getFolderSyncCompletion, indexedDataMissing } = require('./syncthingFolderStateMachine');
+const { getFolderSyncCompletion, indexedDataMissing } = require('./syncthingFolderStateMachine');
 
 const MOUNT = Object.freeze({});
 const HELD = Object.freeze({ held: true });
@@ -37,61 +35,53 @@ async function folderOf(appId) {
 }
 
 /**
- * Whether a component's volume is looked at before it is mounted in place: syncthing has a folder
- * for it, or does not say.
+ * Whether a component's volume is looked at before anything uses it: its data is replicated, or
+ * neither its specification nor syncthing says that it is not.
  * @param {string} appId Docker app identifier.
  * @returns {Promise<boolean>}
  */
 async function needed(appId) {
-  return (await folderOf(appId)) !== undefined;
+  return (await appQueryService.replicates(appId)) ?? (await folderOf(appId)) !== undefined;
 }
 
 /**
- * The ignore lines on a volume, which are the ones syncthing goes by once it is mounted. Syncthing
- * is not asked: it reads them from the folder's own path, where the volume is not mounted yet.
- * @param {string} at Where the volume is mounted.
- * @returns {Promise<string[]|null>} null when they could not be read
- */
-async function linesOn(at) {
-  const file = path.join(at, '.stignore');
-  const text = await fs.readFile(file, 'utf8').catch(async (error) => {
-    if (error.code === 'ENOENT') return '';
-    const read = await serviceHelper.runCommand('cat', { runAsRoot: true, params: [file], logError: false });
-    return read.error ? null : read.stdout;
-  });
-  return text === null ? null : text.split('\n').map((line) => line.trim()).filter(Boolean);
-}
-
-/**
- * Whether a volume holds its data, asked with it mounted where syncthing has no folder.
+ * Whether a volume holds its data, asked before anything can have written to it since it came back.
  *
- *   it carries no marker                    | mounted: syncthing halts the folder itself
  *   it holds data, or cannot be read        | mounted: syncthing takes neither for a deletion
  *   syncthing does not answer               | waits
- *   the folder is paused                    | mounted while it is: syncthing does nothing with it,
- *                                           | and the monitor looks before it unpauses it
+ *   the folder is paused                    | mounted while it is, once syncthingFolderWrites has
+ *                                           | judged it: its index cannot be read, and an s:
+ *                                           | component starts before the monitor's first pass
  *   no data is listed, or none of it was    | mounted: an app without data, or a joining copy
  *   ever here                               |
  *   its data is gone                        | held and set to receive, then mounted
+ *
+ * Syncthing's marker says nothing of the data: a repair can keep it and lose the files, and an s:
+ * component would start, and write, on a volume that has lost both.
  *
  * @param {string} appId Docker app identifier.
  * @param {string} at Where the volume is mounted.
  * @returns {Promise<{wait?: boolean, whilePaused?: boolean, held?: boolean}>}
  */
 async function judgeData(appId, at) {
-  if (!(await hasStfolder(at))) return MOUNT;
-  const lines = await linesOn(at);
+  const lines = await linesOnVolume(at);
   if (!lines) return MOUNT;
   const disk = await checkDirectoryHasSyncScopedContent(at, lines, { countDirs: false, limit: 1 });
   if (disk.hasContent || !disk.readable) return MOUNT;
 
   const folder = await folderOf(appId);
   if (folder === null) {
-    log.warn(`volumeLook - the volume of ${appId} holds none of its data and syncthing does not answer; not mounted until it does`);
+    log.warn(`volumeLook - the volume of ${appId} holds none of its data and syncthing does not answer; not used until it does`);
     return WAIT;
   }
   if (!folder) return MOUNT;
-  if (folder.paused) return MOUNT_WHILE_PAUSED;
+  if (folder.paused) {
+    const verdict = await syncthingFolderWrites.judgePausedVolume(appId, { at });
+    if (verdict === syncthingFolderWrites.Unpause.WAIT) return WAIT;
+    // held now, or an app without data: the reconciler reads which
+    appReconciler.enqueue(appId);
+    return MOUNT_WHILE_PAUSED;
+  }
   const status = await getFolderSyncCompletion(appId);
   // a paused folder has no state
   if (!status?.state) return WAIT;
@@ -157,6 +147,20 @@ async function judge(appId, at) {
 }
 
 /**
+ * judge, for a volume found mounted by a process that has not looked at it: what mounted it was
+ * another process, or an old @reboot job. A container that runs has had its volume all along, and
+ * what the volume lacks is its app's doing.
+ * @param {string} appId Docker app identifier.
+ * @param {string} at Where the volume is mounted.
+ * @returns {Promise<{wait?: boolean}>} As judge gives it; waits while docker does not say.
+ */
+async function judgeMounted(appId, at) {
+  const actual = await appReconciler.dockerActual(appId);
+  if (!actual.reachable || actual.indeterminate) return WAIT;
+  return actual.running || actual.paused ? MOUNT : judge(appId, at);
+}
+
+/**
  * Mounts a volume with its folder held paused: no write of FluxOS's reaches the folder meanwhile.
  * @template T
  * @param {string} appId Docker app identifier.
@@ -167,4 +171,6 @@ function mountWhilePaused(appId, mount) {
   return syncthingFolderWrites.exclusive([appId], async () => ((await folderOf(appId))?.paused ? mount() : null));
 }
 
-module.exports = { needed, judge, mountWhilePaused };
+module.exports = {
+  needed, judge, judgeMounted, mountWhilePaused,
+};
