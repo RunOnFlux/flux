@@ -4208,8 +4208,10 @@ describe('syncthingFolderStateMachine tests', () => {
         };
 
         it('takes back what another holder has, and keeps every file its app last wrote', async () => {
+          appsRuntimeStateMock.changesAreTheApps.resolves(true);
           await passes(20);
           expect(released, 'released').to.equal(true);
+          sinon.assert.neverCalledWith(appsRuntimeStateMock.setChangesAreTheApps, 'test-app', true);
           expect(volume).to.deep.equal({ missing: [], own: OWN });
           expect(ignored, 'files still held back').to.equal(null);
           sinon.assert.calledOnce(syncthingServiceMock.dbRevert);
@@ -5772,6 +5774,18 @@ describe('syncthingFolderStateMachine tests', () => {
         expect(result.cache.restarted).to.equal(true);
       });
 
+      it('has its changes on record as its app\'s no more once it is released, and not before', async () => {
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 4096, inSyncBytes: 4096, needBytes: 0, needFiles: 0, state: 'idle',
+        });
+        appsRuntimeStateMock.releaseDataHold.onFirstCall().rejects(new Error('database down'));
+        await stateMachine.manageFolderSyncState(mockParams);
+        sinon.assert.notCalled(appsRuntimeStateMock.setChangesAreTheApps);
+
+        await stateMachine.manageFolderSyncState(mockParams);
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setChangesAreTheApps, 'test-app', false);
+      });
+
       it('answers a caller that only asks whether the hold was released with no', async () => {
         expect(await stateMachine.healHeldSharedFolder('test-app')).to.equal(false);
       });
@@ -5860,14 +5874,17 @@ describe('syncthingFolderStateMachine tests', () => {
         });
       };
 
-      it('is not to be removed while it was sending when held, holds changes of its own and its volume holds its data', async () => {
-        stalled({ heldWhileSending: true }, { receiveOnlyChangedFiles: 1 });
+      [['its entry says it was sending when held', true, false], ['its changes are on record as its app\'s', false, true]].forEach(([how, heldWhileSending, onRecord]) => {
+        it(`is handed over, neither removed nor nudged, while it holds changes of its own and its volume holds its data: ${how}`, async () => {
+          stalled({ heldWhileSending }, { receiveOnlyChangedFiles: 1 });
+          appsRuntimeStateMock.changesAreTheApps.resolves(onRecord);
 
-        const result = await stateMachine.manageFolderSyncState(mockParams);
+          const result = await stateMachine.manageFolderSyncState(mockParams);
 
-        expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
-        sinon.assert.calledOnce(syncthingServiceMock.systemPause);
-        expect(result.cache.nudgeCount).to.equal(4);
+          expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.holdData, 'test-app', 'handingOver');
+          sinon.assert.notCalled(syncthingServiceMock.systemPause);
+        });
       });
 
       it('is to be removed when its volume has lost its data', async () => {
