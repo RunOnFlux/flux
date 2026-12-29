@@ -7,7 +7,7 @@
 //     node's installapplocally endpoint (deterministic, fast, you pick the nodes).
 import { pushImage, pushTestApp } from './registry-helper.js';
 import {
-  startTicker, stopTicker, advanceBlock, driveUntil,
+  startTicker, stopTicker, advanceBlock, driveUntil, getState, holdRpc, releaseRpc,
 } from './daemon-control.js';
 import { dbClient } from './db-client.js';
 import {
@@ -731,4 +731,31 @@ export async function stopOverHiddenVolume(client, name) {
   const stopped = await execInContainer(client.container, `docker stop ${volumeAppId(name)}`);
   if (stopped.exitCode !== 0) throw new Error(`stopOverHiddenVolume: ${name} was not stopped: ${stopped.output}`);
   await waitForReconcileActuated(client, identifier, 'volumeUnavailable', 90000, { afterId: beforeStop });
+}
+
+/**
+ * Holds a node's record of the chain a block behind its node list, with the block ticker stopped.
+ * The list fetch a block brings is held at fluxd, the explorer is held before the next block, and
+ * the fetch is answered once the chain has that block. Resolves once the list is ahead.
+ * @param {object} client A confirmed node.
+ * @returns {Promise<function(): Promise<void>>} Lets the explorer go on.
+ */
+export async function holdRecordBehindList(client) {
+  await stopTicker();
+  await holdRpc(client.ip, 'viewdeterministicfluxnodelist');
+  try {
+    const mark = client.getLastEventId();
+    await advanceBlock();
+    const { currentHeight: recorded } = await getState();
+    await client.waitForEvent('block:processed', (d) => d.height === recorded, 60000, { afterId: mark });
+    await client.holdCheckpoint('explorer:beforeBlock');
+    await advanceBlock();
+    await releaseRpc(client.ip);
+    await waitFor(async () => (await client.getNodeList()).some((node) => Number(node.last_confirmed_height) > recorded), {
+      timeout: 60000, interval: 500, label: `the node list past block ${recorded}, which the record ends at`,
+    });
+  } finally {
+    await releaseRpc(client.ip);
+  }
+  return () => client.releaseCheckpoint('explorer:beforeBlock');
 }

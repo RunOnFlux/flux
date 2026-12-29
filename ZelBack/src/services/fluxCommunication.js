@@ -7,6 +7,7 @@ const { callerAddress } = require('./utils/apiSocket');
 const serviceHelper = require('./serviceHelper');
 const messageStore = require('./appMessaging/messageStore');
 const heldAppMessages = require('./appMessaging/heldAppMessages');
+const heldEvictions = require('./appMessaging/heldEvictions');
 const dbHelper = require('./dbHelper');
 const messageVerifier = require('./appMessaging/messageVerifier');
 const admissionQuorum = require('./appMessaging/admissionQuorum');
@@ -436,10 +437,7 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
           await messageStore.removeLocationForAppRemoved(event.data.ip, appName, event.data.broadcastedAt);
         }
       } else if (event.type === 'evicted') {
-        // no node takes an eviction of the address it holds
-        if (!socketAddressesMatch(event.ip, fluxNetworkHelper.getKnownLocalSocketAddress())) {
-          await messageStore.applyEviction(event.ip, Date.parse(event.createdAt));
-        }
+        await heldEvictions.take(event.ip, Date.parse(event.createdAt));
       } else if (event.type === 'ipchanged') {
         await messageStore.storeAppStateEvent(event.type, { message: event.data, envelope: event.envelope });
         if (await messageStore.storeIPChangedMessage(event.data) === true) {

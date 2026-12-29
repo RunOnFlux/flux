@@ -3898,8 +3898,9 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnceWithExactly(evictStub, SENDER, createdAt.getTime());
     });
 
-    it('hands an eviction without a time over as unreadable, for messageStore to take as now', async () => {
+    it('takes an eviction without a time as made when it is heard', async () => {
       const evictStub = sinon.stub(messageStore, 'applyEviction').resolves();
+      const heardFrom = Date.now();
 
       await fluxCommunication.handleAppRunningSyncResponse({
         data: { type: 'fluxapprunningsync', messages: [{ type: 'evicted', ip: SENDER }], done: true },
@@ -3907,7 +3908,7 @@ describe('fluxCommunication tests', () => {
 
       sinon.assert.calledOnce(evictStub);
       expect(evictStub.firstCall.args[0]).to.equal(SENDER);
-      expect(Number.isNaN(evictStub.firstCall.args[1])).to.equal(true);
+      expect(evictStub.firstCall.args[1]).to.be.within(heardFrom, Date.now());
     });
   });
 

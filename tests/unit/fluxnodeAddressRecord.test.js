@@ -461,6 +461,23 @@ describe('fluxnodeAddressRecord', () => {
       expect(await fluxnodeAddressRecord.whenRecorded(base + 1, 20)).to.equal(false);
     });
 
+    it('given no time, waits for the block however long it takes', async () => {
+      await block(base, []);
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const answered = sinon.spy();
+      try {
+        fluxnodeAddressRecord.whenRecorded(base + 1).then(answered);
+        await clock.tickAsync(24 * 60 * 60 * 1000);
+        sinon.assert.notCalled(answered);
+      } finally {
+        clock.restore();
+      }
+
+      await block(base + 1, []);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      sinon.assert.calledOnceWithExactly(answered, true);
+    });
+
     it('resolves for every block up to the height the explorer resumes at, and no further', async () => {
       const reached = fluxnodeAddressRecord.whenRecorded(base, 10_000);
 

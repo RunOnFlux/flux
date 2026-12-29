@@ -223,7 +223,7 @@ describe('messageStore location ordering', () => {
     const evictRowOlderThanNow = async () => {
       const now = Date.now();
       await collection.insertOne(row('app', ip, now - 5 * 60 * 1000));
-      await messageStore.applyEviction(ip, now);
+      return messageStore.applyEviction(ip, now);
     };
 
     it('keeps its rows and records no eviction, so none reaches a peer', async () => {
@@ -258,14 +258,14 @@ describe('messageStore location ordering', () => {
 
     it('evicts a node the chain did not move', async () => {
       chain({ movedAt: null });
-      await evictRowOlderThanNow();
+      expect(await evictRowOlderThanNow(), 'what became of it').to.equal(messageStore.EvictionOutcome.APPLIED);
 
       expect(await find('app')).to.equal(null);
     });
 
     it('judges nothing while the record is behind the node list', async () => {
       chain({ movedAt: null, recordHolds: false });
-      await evictRowOlderThanNow();
+      expect(await evictRowOlderThanNow(), 'what became of it').to.equal(messageStore.EvictionOutcome.RECORD_BEHIND);
 
       expect(await find('app')).to.not.equal(null);
       expect(await eviction()).to.equal(null);
@@ -277,6 +277,15 @@ describe('messageStore location ordering', () => {
       await evictRowOlderThanNow();
 
       expect(await find('app')).to.not.equal(null);
+    });
+  });
+
+  describe('holdsLocationsAt', () => {
+    it('is so for an address with a row, and for no other', async () => {
+      await collection.insertOne(row('app', ip, Date.now()));
+
+      expect(await messageStore.holdsLocationsAt(ip)).to.equal(true);
+      expect(await messageStore.holdsLocationsAt(otherIp)).to.equal(false);
     });
   });
 

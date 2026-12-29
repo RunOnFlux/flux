@@ -55,16 +55,16 @@ function noteRecorded(height) {
 
 /**
  * Resolves true once the record holds every block up to `height`, false after
- * `timeoutMs` without it.
+ * `timeoutMs` without it. Given no `timeoutMs` it waits for the block alone.
  * @param {number} height
- * @param {number} timeoutMs
+ * @param {number} [timeoutMs]
  * @returns {Promise<boolean>}
  */
 function whenRecorded(height, timeoutMs) {
   if (recordedHeight >= height) return Promise.resolve(true);
   return new Promise((resolve) => {
     const waiter = { height };
-    const timer = setTimeout(() => waiter.resolve(false), timeoutMs);
+    const timer = timeoutMs === undefined ? null : setTimeout(() => waiter.resolve(false), timeoutMs);
     waiter.resolve = (reached) => {
       clearTimeout(timer);
       waiters.delete(waiter);
