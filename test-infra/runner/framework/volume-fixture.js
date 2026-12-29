@@ -205,6 +205,24 @@ export async function showFolderVolume(container, folderId) {
 }
 
 /**
+ * Deletes everything an app put on a volume hideFolderVolume moved aside, as a repair that lost
+ * the app's directory leaves it: syncthing's marker and ignore file stay, unless `marker` is false.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {object} [options]
+ * @param {boolean} [options.marker] Whether syncthing's marker stays.
+ */
+export async function emptyHiddenVolume(container, folderId, { marker = true } = {}) {
+  const left = await run(
+    container,
+    `d=$(mktemp -d) && mount -o loop ${sq(hiddenImage(folderId))} "$d" && find "$d/appdata" -mindepth 1 -delete`
+      + `${marker ? '' : ' && chattr -i "$d" && rm -rf "$d/.stfolder"'}`
+      + ' && echo "files=$(find "$d/appdata" -mindepth 1 | wc -l) marker=$(test -d "$d/.stfolder" && echo yes || echo no)"; r=$?; umount "$d" && rmdir "$d"; exit $r',
+    `empty the volume of ${folderId}`,
+  );
+  if (left.trim() !== `files=0 marker=${marker ? 'yes' : 'no'}`) throw new Error(`emptyHiddenVolume: ${folderId} was left as ${left}`);
+}
+
+/**
  * destroyFolderVolume for an app whose one component shares its name.
  */
 export async function destroyVolume(container, name) {

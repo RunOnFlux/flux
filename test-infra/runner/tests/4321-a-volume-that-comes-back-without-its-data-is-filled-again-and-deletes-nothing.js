@@ -1,0 +1,290 @@
+// weight: heavy
+/*
+ * A volume that comes back without its data is found so before syncthing can see it: its copy is
+ * filled again from the other holder, which loses nothing.
+ *
+ * Two nodes hold an s:, an r: and a g: app on real syncthing, each with two files, and an app
+ * without data. The volume of one of them goes; the node, which cannot tell why, stops its
+ * component and has the folder receive. While it is away the volume loses everything the app put
+ * on it, and it comes back
+ *   - with syncthing's marker, as a repair that lost the app's directory leaves it. Syncthing then
+ *     goes on by itself: a save of the other holder's is taken, and the volume holds a file. The
+ *     monitor is held from before the volume is back until that has happened, so what is recorded
+ *     of the volume by then was found before it was mounted in place;
+ *   - without the marker. Syncthing halts the folder, and the monitor's pass finds the volume so;
+ *   - with syncthing down. Whether the volume lost anything cannot be told, and it is not mounted
+ *     until syncthing answers. One that holds its data is mounted meanwhile;
+ *   - with the other holder cut off. The copy stays held, receiving and stopped, until it is back.
+ * What a held copy does beyond that, whatever found its volume so, is suite 1843's.
+ */
+import {
+  describe, it, before, afterEach,
+} from 'mocha';
+import { expect } from 'chai';
+import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
+import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
+import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
+import { electMaster, resetFdm } from '../framework/fdm-control.js';
+import { isAppContainerRunning } from '../framework/container.js';
+import { waitFor, waitForUp, waitForDown } from '../framework/wait.js';
+import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import {
+  isDaemonUp, getFolderStatus, holdsEveryFile, scanFolder, scanIntoError, stopDaemon, startDaemon, dropConnections, getConnectedDevices, getDeviceId,
+} from '../framework/syncthing-real.js';
+import { hideFolderVolume, showFolderVolume, emptyHiddenVolume } from '../framework/volume-fixture.js';
+import { fileMountHolders } from '../framework/file-mount-replication.js';
+import { strayEntries } from '../framework/stray-entries.js';
+import { lostVolumes, LOST } from '../framework/lost-volume.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { afterTeardown } from '../framework/teardown-hook.js';
+
+const HOLDER = 1; // its volume goes
+const OTHER = 2;
+const HOLDERS = [HOLDER, OTHER];
+const SYNC_MS = 240000;
+const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
+// Locations outlive the time the component is stopped, as they do in production.
+const LOCATION_TTL_S = 30 * 60;
+const NOT_ESTABLISHED = 'volume_data_not_established';
+const PASSES = 3;
+
+describe('a volume that comes back without its data', function () {
+  let env;
+  let cut = false;
+  let down = false;
+  dumpLogsOnFailure(() => env);
+
+  const stamp = Date.now();
+  const client = (node) => env.clients[node];
+  const volumes = lostVolumes(() => env, SYNC_MS);
+  const app = (tag, mode, files) => {
+    const name = `e2eback${tag}${stamp}`;
+    const holders = fileMountHolders(() => env, { appName: name, file: 'settings.conf', syncMs: SYNC_MS });
+    // `files` is what every holder is to have, by path: a case that has the other holder save adds to it.
+    return {
+      mode, name, files, ...holders, strays: strayEntries(() => env, holders, SYNC_MS),
+    };
+  };
+  const saves = () => ({ 'appdata/world.sav': 'world-1', 'appdata/players.sav': 'players-1' });
+  const shared = app('s', 's', saves());
+  const running = app('r', 'r', saves());
+  const elected = app('g', 'g', saves());
+  const bare = app('bare', 's', {});
+  const APPS = [shared, running, elected, bare];
+  // A g: app's other holder is a standby, whose app does not run and saves nothing.
+  const otherRuns = (a) => a.mode !== 'g';
+
+  const holds = async (a, node, files = a.files) => Object.fromEntries(
+    await Promise.all(Object.keys(files).map(async (file) => [file, await a.read(node, file)])),
+  );
+  const keeps = async (a) => expect(await holds(a, OTHER), `${a.name}: what the other holder has`).to.deep.equal(a.files);
+  const until = (a, condition, label, timeout = SYNC_MS) => waitFor(async () => {
+    await keeps(a);
+    return condition();
+  }, { timeout, interval: 1000, label: `${a.name}: ${label}` });
+  const mounted = async (a) => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted';
+  const stored = (a) => dbClient(HOLDER + 1).dataHold(a.identifier);
+  const up = (a) => isAppContainerRunning(client(HOLDER).container, a.name);
+
+  // The other holder's app saves a file of its own, which its syncthing then lists.
+  async function otherSaves(a, name) {
+    await a.inApp(OTHER, `sh -c "echo ${name} > /appdata/${name}.sav"`);
+    await scanFolder(client(OTHER), a.folderId);
+    a.files = { ...a.files, [`appdata/${name}.sav`]: name };
+  }
+
+  // The volume is away, the component stopped, the folder receiving and in error.
+  async function volumeGoes(a) {
+    await hideFolderVolume(client(HOLDER).container, a.folderId);
+    await a.strays.types([HOLDER], ['receiveonly'], `${a.name}: its folder receives while its volume is away`);
+    await waitForDown(client(HOLDER), a.name, 'the app is stopped', { timeout: 120000 });
+    await scanIntoError(client(HOLDER), a.folderId);
+  }
+
+  // As volumeGoes, with everything the app put on the volume lost, and a save of the other holder's it has not got.
+  async function volumeGoesAndLosesItsData(a, { marker, save }) {
+    await volumeGoes(a);
+    if (otherRuns(a)) {
+      await otherSaves(a, save);
+      await waitFor(async () => (await getFolderStatus(client(HOLDER), a.folderId)).needFiles === 1, {
+        timeout: SYNC_MS, interval: 2000, label: `${a.name}: the holder's syncthing has heard of the other holder's save`,
+      });
+    }
+    await emptyHiddenVolume(client(HOLDER).container, a.folderId, { marker });
+    expect((await getFolderStatus(client(HOLDER), a.folderId)).localFiles, `fixture: ${a.name}: the files syncthing still lists for the emptied volume`).to.be.at.least(2);
+  }
+
+  const comesBack = async (a) => {
+    await showFolderVolume(client(HOLDER).container, a.folderId);
+    await until(a, () => mounted(a), 'its volume is mounted again');
+  };
+
+  // Every file is on both holders, and the copy runs and sends as before.
+  async function filledAgain(a) {
+    await until(a, async () => Object.entries(await holds(a, HOLDER)).every(([file, content]) => content === a.files[file]), 'every file is back on the holder', 2 * SYNC_MS);
+    await until(a, () => up(a), 'its component runs again');
+    await a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`);
+    expect(await stored(a), `${a.name}: the hold as the node has it stored`).to.equal(false);
+    await Promise.all(HOLDERS.map((node) => scanFolder(client(node), a.folderId)));
+    await until(a, () => holdsEveryFile(client(OTHER), a.folderId, Object.keys(a.files).length), 'the other holder is in sync with a holder that sends');
+  }
+
+  before(async function () {
+    this.timeout(1500000);
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: 3,
+      syncthing: 'binary',
+      tickerAutostart: false,
+      configOverrides: {
+        fluxapps: {
+          minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S, volumeOperations: { image: executorImageReference() },
+        },
+      },
+    });
+    await mirrorExecutorImage();
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
+    await Promise.all(HOLDERS.map((node) => waitFor(() => isDaemonUp(client(node)), {
+      timeout: 180000, interval: 3000, label: `syncthing daemon up on node ${node}`,
+    })));
+    await resetFdm();
+    await Promise.all(APPS.map((a) => pushBusybox(a.name, 'v1')));
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of APPS) {
+      /* eslint-disable no-await-in-loop */
+      const built = await buildSeedableSyncthingApp({
+        name: a.name, mode: a.mode, instances: HOLDERS.length, extraMounts: [FILE_MOUNT],
+      });
+      if (a.mode === 'g') await electMaster(a.name, client(HOLDER).ip);
+      await installOnNodes(env, built, [HOLDER]);
+      await waitForUp(client(HOLDER), a.name, `${a.name} runs on its first holder`, { timeout: SYNC_MS, interval: 3000 });
+      await installOnNodes(env, built, [OTHER]);
+      await a.strays.types(HOLDERS, ['sendreceive', otherRuns(a) ? 'sendreceive' : 'receiveonly'], `${a.name}: its folders`);
+      if (otherRuns(a)) await waitForUp(client(OTHER), a.name, `${a.name} runs on its second holder`, { timeout: SYNC_MS, interval: 3000 });
+      const files = Object.entries(a.files);
+      if (files.length) {
+        await a.inApp(HOLDER, `sh -c "${files.map(([file, content]) => `echo ${content} > /${file}`).join('; ')}"`);
+        await scanFolder(client(HOLDER), a.folderId);
+        await waitFor(async () => (await holds(a, OTHER))['appdata/players.sav'] === 'players-1' && (await holds(a, OTHER))['appdata/world.sav'] === 'world-1', {
+          timeout: SYNC_MS, interval: 2000, label: `${a.name}: its files reach the other holder`,
+        });
+        await waitFor(() => holdsEveryFile(client(OTHER), a.folderId, files.length), {
+          timeout: SYNC_MS, interval: 2000, label: `${a.name}: the other holder's index lists them`,
+        });
+      }
+      /* eslint-enable no-await-in-loop */
+    }
+  });
+
+  // A case that fails leaves no monitor held, no daemon down and no holders cut off for the next.
+  afterEach(async function () {
+    this.timeout(180000);
+    await Promise.all(HOLDERS.map((node) => client(node).releaseAllCheckpoints().catch(() => {})));
+    if (down) {
+      await startDaemon(client(HOLDER)).catch(() => {});
+      down = false;
+    }
+    if (cut) {
+      await env.healPartition([HOLDER], [OTHER]).catch(() => {});
+      cut = false;
+    }
+  });
+
+  afterTeardown(async function () {
+    await resetFdm().catch(() => {});
+    await env?.teardown();
+  });
+
+  [shared, running, elected].forEach((a) => {
+    it(`${a.mode}: with syncthing's marker, is found so before it is mounted in place, and is filled again`, async function () {
+      this.timeout(8 * SYNC_MS);
+      await volumeGoesAndLosesItsData(a, { marker: true, save: 'whileaway' });
+      await volumes.holdMonitor(HOLDER);
+      const mark = client(HOLDER).getLastEventId();
+
+      await comesBack(a);
+      expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume once it is mounted, the monitor held`).to.equal(true);
+      expect(await stored(a), `${a.name}: the hold as the node has it stored once the volume is mounted`).to.equal(LOST);
+      if (otherRuns(a)) {
+        await otherSaves(a, 'onceback');
+        await until(a, async () => (await a.read(HOLDER, 'appdata/onceback.sav')) === 'onceback', 'syncthing has put a file on the emptied volume by itself');
+        expect(await a.read(HOLDER, 'appdata/world.sav'), `fixture: ${a.name}: a file the volume lost`).to.equal('');
+      }
+
+      await volumes.letOn(HOLDER);
+      await filledAgain(a);
+    });
+  });
+
+  [shared, running, elected].forEach((a) => {
+    it(`${a.mode}: without the marker, is mounted, found so by the monitor, and filled again`, async function () {
+      this.timeout(8 * SYNC_MS);
+      await volumeGoesAndLosesItsData(a, { marker: false, save: 'nomarker' });
+      await volumes.holdMonitor(HOLDER);
+      const mark = client(HOLDER).getLastEventId();
+
+      await comesBack(a);
+      expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume before the monitor has looked`).to.equal(false);
+      expect(await volumes.state(a, HOLDER), `${a.name}: syncthing's state of the folder without its marker`).to.equal('error');
+
+      await volumes.onePass(HOLDER);
+      await until(a, () => volumes.recorded(a, HOLDER, mark, true), 'the monitor has found the volume without its data');
+      await volumes.letOn(HOLDER);
+      await filledAgain(a);
+    });
+  });
+
+  it('is not mounted while syncthing does not answer, where one that holds its data is; and is filled again once it does', async function () {
+    this.timeout(10 * SYNC_MS);
+    await volumeGoesAndLosesItsData(shared, { marker: true, save: 'daemondown' });
+    await volumeGoes(running);
+    await volumeGoes(bare);
+    const mark = client(HOLDER).getLastEventId();
+    down = true;
+    await stopDaemon(client(HOLDER));
+
+    await Promise.all([shared, running, bare].map((a) => showFolderVolume(client(HOLDER).container, a.folderId)));
+    await Promise.all([shared, bare].map((a) => client(HOLDER).waitForEvent(
+      'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'volumeUnavailable' && d.reason === NOT_ESTABLISHED, SYNC_MS, { afterId: mark },
+    )));
+    await until(running, () => mounted(running), 'the volume that holds its data is mounted');
+    expect(await isDaemonUp(client(HOLDER)), 'fixture: syncthing answers').to.equal(false);
+    expect([await mounted(shared), await mounted(bare)], 'the volumes without data are mounted').to.deep.equal([false, false]);
+    expect(await stored(shared), 'a hold, before it can be told whether anything was lost').to.equal(false);
+
+    await startDaemon(client(HOLDER));
+    down = false;
+    await until(shared, () => volumes.recorded(shared, HOLDER, mark, true), 'its volume is found without its data once syncthing answers');
+    await filledAgain(shared);
+    await filledAgain(running);
+    await until(bare, () => up(bare), 'the app without data runs again');
+    expect([running, bare].map((a) => volumes.recorded(a, HOLDER, mark, true)), 'holds of a volume that lost nothing').to.deep.equal([false, false]);
+  });
+
+  it('stays held, receiving and stopped, while the other holder is cut off, and is filled again once it is back', async function () {
+    this.timeout(8 * SYNC_MS);
+    const a = shared;
+    await volumeGoesAndLosesItsData(a, { marker: true, save: 'cutoff' });
+    await env.partitionGroups([HOLDER], [OTHER]);
+    cut = true;
+    await dropConnections(client(HOLDER), [client(OTHER)]);
+
+    await comesBack(a);
+    expect(await stored(a), 'the hold as the node has it stored').to.equal(LOST);
+    const from = await volumes.heldPasses(a, HOLDER);
+    await volumes.passes(HOLDER, PASSES);
+    expect(await volumes.heldPasses(a, HOLDER), 'passes that found it held').to.be.at.least(from + PASSES);
+    expect(await volumes.folderType(a, HOLDER), 'its folder').to.equal('receiveonly');
+    expect(await up(a), 'its component runs').to.equal(false);
+    expect(await stored(a), 'the hold, after those passes').to.equal(LOST);
+
+    await env.healPartition([HOLDER], [OTHER]);
+    cut = false;
+    const peer = await getDeviceId(client(OTHER));
+    await waitFor(async () => (await getConnectedDevices(client(HOLDER))).includes(peer), {
+      timeout: SYNC_MS, interval: 2000, label: 'the holders\' syncthing are connected again',
+    });
+    await filledAgain(a);
+  });
+});
