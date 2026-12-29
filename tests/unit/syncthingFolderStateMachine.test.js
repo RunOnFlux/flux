@@ -4117,6 +4117,92 @@ describe('syncthingFolderStateMachine tests', () => {
         });
       });
 
+      // An r: component runs while its folder sends. A copy that was sending when it was
+      // held from sending has changes of its app's; a joining copy, whose entry says no
+      // such thing, has none.
+      describe('on an r: folder that was sending when it was held', () => {
+        const MADE_HERE = ['LOCAL-D:9'];
+        const heldCandidate = (entry) => {
+          pollutedCandidate();
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: false, numberOfExecutions: 1, ...entry });
+          status({ receiveOnlyChangedFiles: 2, receiveOnlyChangedDeletes: 1 });
+          changes({ name: 'appdata/written-here', version: MADE_HERE }, { name: 'appdata/app.pid', version: FROM_PRIMARY, deleted: true });
+          heldElsewhere('appdata/app.pid');
+        };
+        const dataGone = () => fsMock.promises.readdir.resolves([]);
+
+        it('is kept while its volume holds its data, and goes out with the folder', async () => {
+          heldCandidate({ heldWhileSending: true });
+
+          const result = await pass();
+          await checksSettled();
+
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingServiceMock.getDbLocalChanged);
+          expect(result.syncthingFolder.type).to.equal('sendreceive');
+          expect(result.cache.restarted).to.be.true;
+        });
+
+        it('says nothing of how it was held once it is promoted', async () => {
+          heldCandidate({ heldWhileSending: true });
+
+          const result = await pass();
+
+          expect(result.cache).to.not.have.property('heldWhileSending');
+        });
+
+        it('has its data held once its volume has lost it, and is neither reverted nor promoted', async () => {
+          heldCandidate({ heldWhileSending: true });
+          dataGone();
+
+          const result = await checkedPass();
+
+          sinon.assert.calledWith(appsRuntimeStateMock.recordVolumeLostItsData, 'test-app');
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          expect(result.syncthingFolder.type).to.equal('receiveonly');
+          expect(result.cache.restarted).to.be.false;
+        });
+
+        it('is neither reverted nor promoted while whether its volume holds its data cannot be said, and is kept once it can', async () => {
+          heldCandidate({ heldWhileSending: true });
+          syncthingIgnorePolicyMock.heldLines.resolves(null);
+
+          const waiting = await checkedPass();
+
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingServiceMock.getDbLocalChanged);
+          expect(waiting.syncthingFolder.type).to.equal('receiveonly');
+          expect(waiting.cache.restarted).to.be.false;
+
+          syncthingIgnorePolicyMock.heldLines.resolves([]);
+          const result = await pass();
+
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          expect(result.syncthingFolder.type).to.equal('sendreceive');
+          expect(result.cache.restarted).to.be.true;
+        });
+
+        it('is reverted on a copy that was not sending when it was held', async () => {
+          heldCandidate({ heldWhileSending: false });
+
+          await checkedPass();
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+        });
+
+        it('is judged by who runs the app on a g: folder, whatever its entry says', async () => {
+          heldCandidate({ heldWhileSending: true });
+          mockParams.containerDataFlags = 'g';
+          status();
+          changes({ name: 'appdata/stray', version: MADE_HERE });
+          peerComponentMock.componentStateOnOtherHolders.resolves('running');
+
+          await checkedPass();
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+        });
+      });
+
       // A change only this node made, on a single-writer folder, is the app's data
       // while no other holder runs the app - its own writes as an earlier primary
       // included - and junk beside a holder that runs it.
@@ -5559,6 +5645,49 @@ describe('syncthingFolderStateMachine tests', () => {
 
       it('is to be removed when it holds no change of its own', async () => {
         stalled({});
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
+      });
+    });
+
+    describe('an r: copy coming back, with sustained evidence it cannot take the data', () => {
+      const stalled = (entry, changed) => {
+        setupIdleNoProgress({
+          lastProgressBytes: 500,
+          lastProgressAt: Date.now() - 30 * MIN,
+          nudgeCount: 3,
+          lastNudgeAt: Date.now() - 16 * MIN,
+          evidenceSince: Date.now() - 25 * MIN,
+          ...entry,
+        });
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 1000, inSyncBytes: 500, state: 'idle', ...changed,
+        });
+      };
+
+      it('is not to be removed while it was sending when held, holds changes of its own and its volume holds its data', async () => {
+        stalled({ heldWhileSending: true }, { receiveOnlyChangedFiles: 1 });
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
+        sinon.assert.calledOnce(syncthingServiceMock.systemPause);
+        expect(result.cache.nudgeCount).to.equal(4);
+      });
+
+      it('is to be removed when its volume has lost its data', async () => {
+        stalled({ heldWhileSending: true }, { receiveOnlyChangedFiles: 1 });
+        fsMock.promises.readdir.resolves([]);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
+      });
+
+      it('is to be removed when it was not sending when held, whatever it has changed', async () => {
+        stalled({}, { receiveOnlyChangedFiles: 1 });
 
         const result = await stateMachine.manageFolderSyncState(mockParams);
 

@@ -2090,7 +2090,7 @@ describe('a folder whose volume has gone away', () => {
     appsRuntimeState.recordComingBack.rejects(new Error('connection pool closed'));
 
     expect((await syncthingFolderWrites.pauseForVolumeAway(folder)).status).to.equal('success');
-    expect(globalState.receiveOnlySyncthingAppsCache.get(folder)).to.deep.equal({ numberOfExecutions: 0 });
+    expect(globalState.receiveOnlySyncthingAppsCache.get(folder)).to.deep.equal({ numberOfExecutions: 0, heldWhileSending: true });
   });
 
   it('stores nothing of a pause syncthing refused', async () => {
@@ -2136,12 +2136,37 @@ describe('a folder whose volume has gone away', () => {
     expect(globalState.receivingFolderIds.has(folder), 'removed, and not put back').to.equal(false);
   });
 
-  it('is recorded as coming back from the start, whatever it had reached', async () => {
-    globalState.receiveOnlySyncthingAppsCache.set(folder, { numberOfExecutions: 9, restarted: true, nudgeCount: 2 });
+  // An r: component runs while its folder sends, so what a copy paused while it was sending has
+  // changed is its app's. The record the pause writes says which it was.
+  describe('its record as coming back', () => {
+    const recorded = async ({ type, record }) => {
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type, paused: false }]);
+      if (record) globalState.receiveOnlySyncthingAppsCache.set(folder, record);
+      await syncthingFolderWrites.pauseForVolumeAway(folder);
+      return globalState.receiveOnlySyncthingAppsCache.get(folder);
+    };
 
-    await syncthingFolderWrites.pauseForVolumeAway(folder);
+    it('starts from the beginning, whatever it had reached, and says a folder that was sending was', async () => {
+      expect(await recorded({ type: 'sendreceive', record: { numberOfExecutions: 9, nudgeCount: 2 } })).to.deep.equal({ numberOfExecutions: 0, heldWhileSending: true });
+    });
 
-    expect(globalState.receiveOnlySyncthingAppsCache.get(folder)).to.deep.equal({ numberOfExecutions: 0 });
+    it('says a folder that was receiving was not', async () => {
+      expect(await recorded({ type: 'receiveonly', record: { restarted: false, numberOfExecutions: 3 } })).to.deep.equal({ numberOfExecutions: 0, heldWhileSending: false });
+    });
+
+    it('keeps what it said of a folder paused again while it still receives', async () => {
+      expect(await recorded({ type: 'receiveonly', record: { numberOfExecutions: 2, heldWhileSending: true } })).to.deep.equal({ numberOfExecutions: 0, heldWhileSending: true });
+    });
+
+    it('takes a copy that was promoted, and is found receiving, as one that was sending', async () => {
+      expect(await recorded({ type: 'receiveonly', record: { restarted: true } })).to.deep.equal({ numberOfExecutions: 0, heldWhileSending: true });
+    });
+
+    it('says a folder whose type cannot be read was not sending, unless its record says so', async () => {
+      syncthingService.getConfigFolders.rejects(new Error('socket hang up'));
+      await syncthingFolderWrites.pauseForVolumeAway(folder);
+      expect(globalState.receiveOnlySyncthingAppsCache.get(folder)).to.deep.equal({ numberOfExecutions: 0, heldWhileSending: false });
+    });
   });
 
   it('is no longer among the folders this node tells its peers it sends', async () => {

@@ -1606,10 +1606,12 @@ function receiveOnlyChanges(syncStatus) {
  *    earlier writes as primary included, and a revert has nothing to restore them
  *    from. Whether a holder runs it is asked on every pass that would revert, so a
  *    folder kept while none did is reverted once one does.
- * A folder every holder writes to (s:) is never reverted here: while its volume holds
- * its data a change made here is the app's, until that can be said the folder is
- * neither reverted nor promoted, and a volume found without its data has the
- * component's data held (appsRuntimeState.recordVolumeLostItsData), whose heal reverts it.
+ * A folder whose own changes are its app's is never reverted here: while its volume holds
+ * its data a change made here is the app's, until that can be said the folder is neither
+ * reverted nor promoted, and a volume found without its data has the component's data held
+ * (appsRuntimeState.recordVolumeLostItsData), whose heal reverts it. That is a folder every
+ * holder writes to (s:), and an r: folder that was sending when it was held from sending: its
+ * component ran until then, where a joining copy's has not yet.
  * A kept folder's changes do not hold the node back from taking over: promoted, it
  * publishes them. Which changes the folder holds comes from localChangeCheck, and is
  * acted on only while the folder is still the one it was checked against. Until then,
@@ -1626,8 +1628,8 @@ function receiveOnlyChanges(syncStatus) {
  * @param {Function} options.isCurrent - Whether `folderCache` is still the folder's entry
  * @param {Function|null} options.othersRunTheApp - What the app's other holders are doing
  *   with it, as a PeerComponent state; null when every holder runs it
- * @param {Function|null} [options.volumeHoldsItsData] - For a folder every holder
- *   writes to, whether its volume holds its data (volumeHoldsItsData); null for any other
+ * @param {Function|null} [options.volumeHoldsItsData] - For a folder whose own changes
+ *   are its app's, whether its volume holds its data (volumeHoldsItsData); null for any other
  * @returns {Promise<boolean>} True when the folder has local changes it does not
  *   keep: a revert was asked for, whether to revert cannot be said yet, or its data
  *   is now held
@@ -1661,7 +1663,7 @@ async function revertLocalChangesIfSynced(appId, syncStatus, folderCache, { isCu
       return true;
     }
     delete cache.waitingOnData;
-    if (held) return keep('volumeHoldsItsData', 'is written by every holder and its volume holds its data');
+    if (held) return keep('volumeHoldsItsData', 'holds changes of its app\'s and its volume holds its data');
     await holdForLostVolume(appId);
     return true;
   }
@@ -1848,6 +1850,8 @@ async function nudgeOrRemoveStalled({
  * @param {Function} [params.onHealed] Called once this pass releases that hold.
  * @param {boolean} [params.everyHolderWrites] Whether the folder is one every holder
  *   writes to (s:), which is reverted only when its volume has lost its data.
+ * @param {Object} params.cache The folder's entry. `heldWhileSending` on it says the
+ *   folder was sending when it was held from sending, and goes when it is promoted.
  * @returns {Promise<Object>} Updated folder config and cache
  */
 async function handleReceiveOnlyTransition(params) {
@@ -1868,6 +1872,8 @@ async function handleReceiveOnlyTransition(params) {
   } = params;
 
   const folderPath = syncthingFolder.path || `${appsFolder}${appId}/appdata`;
+  // A g: folder's own changes are judged by who runs the app (othersRunTheApp).
+  const ownChangesAreTheApps = everyHolderWrites || (cache.heldWhileSending === true && !containerDataFlags.includes('g'));
   // This process may have started after the record was written.
   if (heldFor) folderStates.dataHeld(appId, true);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_HOLDINGS, appId);
@@ -2203,6 +2209,7 @@ async function handleReceiveOnlyTransition(params) {
     }
 
     cache.restarted = true;
+    delete cache.heldWhileSending;
     return { syncthingFolder, cache };
   }
 
@@ -2263,6 +2270,7 @@ async function handleReceiveOnlyTransition(params) {
           requestStart(appId, 'syncthing empty cluster join');
         }
         cache.restarted = true;
+        delete cache.heldWhileSending;
         return { syncthingFolder, cache };
       }
     }
@@ -2300,7 +2308,7 @@ async function handleReceiveOnlyTransition(params) {
     if (await revertLocalChangesIfSynced(appId, syncStatus, cache, {
       isCurrent: () => receiveOnlySyncthingAppsCache.get(appId) === cache,
       othersRunTheApp,
-      volumeHoldsItsData: everyHolderWrites ? () => volumeHoldsItsData(appId, folderPath, syncStatus) : null,
+      volumeHoldsItsData: ownChangesAreTheApps ? () => volumeHoldsItsData(appId, folderPath, syncStatus) : null,
     })) {
       return { syncthingFolder, cache };
     }
@@ -2326,6 +2334,7 @@ async function handleReceiveOnlyTransition(params) {
         requestStart(appId, 'syncthing synced start');
       }
       cache.restarted = true;
+      delete cache.heldWhileSending;
       return { syncthingFolder, cache };
     }
 
@@ -2335,8 +2344,9 @@ async function handleReceiveOnlyTransition(params) {
       syncStatus,
       aPeerHasData,
       syncthingFolder,
-      // An s: folder's own changes are the app's data while its volume holds what the index lists.
-      keepsItsOwnChanges: async () => everyHolderWrites && receiveOnlyChanges(syncStatus) > 0
+      // Where a folder's own changes are its app's, they are the app's data while its volume holds
+      // what the index lists.
+      keepsItsOwnChanges: async () => ownChangesAreTheApps && receiveOnlyChanges(syncStatus) > 0
         && (await volumeHoldsItsData(appId, folderPath, syncStatus)) !== false,
       handsOver: true,
     });
