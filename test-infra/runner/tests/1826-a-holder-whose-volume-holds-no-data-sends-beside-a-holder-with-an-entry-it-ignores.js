@@ -43,7 +43,7 @@ import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, getFolders, getFolderStatus, scanFolder,
+  isDaemonUp, getFolders, holdsEveryFile, scanFolder,
 } from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
@@ -86,11 +86,9 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
   // Files with bytes under the names that replicate on a holder of this build.
   const dataFiles = async (node, a) => Number(await a.sh(node, `find ${a.volume}/appdata -type f -size +0 | wc -l`));
   const holdsEmptyFiles = async (node, a) => (await a.sh(node, `cd ${a.volume} && ls ${EMPTY_FILES.join(' ')} 2>/dev/null | wc -l`)) === String(EMPTY_FILES.length);
-  // A folder of empty files holds no bytes: whole when the node's index lists every file the cluster's does.
-  const holdsEveryFile = (node, a) => waitFor(async () => {
-    const status = await getFolderStatus(client(node), a.folderId);
-    return status.globalFiles >= EMPTY_FILES.length && status.localFiles === status.globalFiles && status.needFiles === 0;
-  }, { timeout: SYNC_MS, interval: 2000, label: `node ${node}'s index lists every file of ${a.name}` });
+  const everyFileArrives = (node, a) => waitFor(() => holdsEveryFile(client(node), a.folderId, EMPTY_FILES.length), {
+    timeout: SYNC_MS, interval: 2000, label: `node ${node}'s index lists every file of ${a.name}`,
+  });
   const refusals = async (node, a) => (await count(node, a, 'syncthing:promotionRefused', PHANTOM)) + (await count(node, a, 'syncthing:seedRefused', PHANTOM));
 
   before(async function () {
@@ -166,7 +164,7 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     await marked.sh(UPGRADED, `cd ${marked.volume} && touch ${EMPTY_FILES.join(' ')}`);
     await scanFolder(client(UPGRADED), marked.folderId);
     await waitFor(() => holdsEmptyFiles(GIVEN, marked), { timeout: SYNC_MS, interval: 2000, label: 'fixture: the empty files reach the other holder' });
-    await holdsEveryFile(GIVEN, marked);
+    await everyFileArrives(GIVEN, marked);
     // eslint-disable-next-line no-restricted-syntax
     for (const a of [marked, bare]) {
       // eslint-disable-next-line no-await-in-loop
@@ -264,7 +262,7 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
     }, { timeout: 2 * SYNC_MS, interval: 1000, label: 'the emptied holder has its empty files again and sends' });
     await waitForUp(emptied, marked.name, 'the component runs again on the holder that was emptied', { timeout: SYNC_MS, interval: 3000 });
     expect(emptied.getEventBuffer().filter((e) => e.id > mark && e.event === 'app:removed' && e.data?.name === marked.name), 'removals of the app from the emptied holder').to.deep.equal([]);
-    await holdsEveryFile(UPGRADED, marked);
+    await everyFileArrives(UPGRADED, marked);
     await keeps();
   });
 

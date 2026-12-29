@@ -63,11 +63,19 @@ export async function getFolderStatus(client, folderId) {
   return api(client, `/rest/db/status?folder=${encodeURIComponent(folderId)}`);
 }
 
+// What this node's syncthing makes of another device's copy of a folder: { completion,
+// needItems, needDeletes, needBytes, globalBytes, remoteState, ... }. Completion is of
+// bytes, so it reads 100 for any copy of a folder that holds none; before v2.1.2 a
+// directory counts as 128.
+export async function getPeerCompletion(client, folderId, deviceId) {
+  return api(client, `/rest/db/completion?folder=${encodeURIComponent(folderId)}&device=${encodeURIComponent(deviceId)}`);
+}
+
 // How this node's syncthing sees another device's side of a folder: 'valid' while
 // that device shares it over a live connection, 'paused', 'notSharing' or
 // 'unknown' otherwise. What FluxOS reads a peer's connection to the folder from.
 export async function getRemoteState(client, folderId, deviceId) {
-  return (await api(client, `/rest/db/completion?folder=${encodeURIComponent(folderId)}&device=${encodeURIComponent(deviceId)}`)).remoteState;
+  return (await getPeerCompletion(client, folderId, deviceId)).remoteState;
 }
 
 // A folder is complete when the index describes something and the disk holds all
@@ -80,6 +88,13 @@ export async function isFolderSynced(client, folderId) {
   } catch {
     return false;
   }
+}
+
+// Whether this node's index lists every file the cluster's does, `atLeast` of them. The
+// question for a folder of empty files, which holds no bytes for isFolderSynced to count.
+export async function holdsEveryFile(client, folderId, atLeast) {
+  const s = await getFolderStatus(client, folderId);
+  return s.globalFiles >= atLeast && s.localFiles === s.globalFiles && s.needFiles === 0;
 }
 
 // The devices this node's syncthing is configured with, as {deviceID, name}.

@@ -113,6 +113,19 @@ export async function destroyVolume(container, name) {
 }
 
 /**
+ * Makes a directory take, lose and rename no entry, as root or anyone else, until the
+ * returned function is called. Syncthing goes on running and stays connected: what it
+ * would put there or remove from there is left undone.
+ * @param {string} container
+ * @param {string} dir
+ * @returns {Promise<function(): Promise<void>>}
+ */
+export async function fixEntries(container, dir) {
+  await run(container, `test -d ${sq(dir)} && chattr +i ${sq(dir)}`, `fix the entries of ${dir}`);
+  return async () => { await run(container, `chattr -i ${sq(dir)}`, `let ${dir} take entries again`); };
+}
+
+/**
  * uid:gid of a path, as seen on the node. Follows nothing.
  */
 export async function ownerOf(container, path) {
