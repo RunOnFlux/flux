@@ -15,11 +15,14 @@ const fileMounts = require('./fileMounts');
  * entry in it while the flag is on, and only the node lifts it. What is inside
  * each entry stays as writable as it was.
  *
- * The flag is on at rest and through every container start, with one exception:
- * while a node on an earlier release can hold an app (fileMounts.keptInFolder is
- * false), a volume with file mounts replicates them by their names at the top,
- * which syncthing replaces by a rename. Its top folder is fixed for each start
- * and open at rest.
+ * The flag is on at rest and through every container start, with one exception, a
+ * volume whose app has file mounts in it while syncthing has something to put at
+ * its top. Its top folder is fixed for each start and open at rest:
+ * - while a node on an earlier release can hold the app (fileMounts.keptInFolder
+ *   is false), the file mounts replicate by their names at the top, which
+ *   syncthing replaces by a rename;
+ * - until the volume has its file-mounts folder. A volume an earlier release made
+ *   has none, and on a node that only receives the folder syncthing makes it.
  *
  * Every function here takes the path a volume is MOUNTED at. On a path with no
  * volume mounted the flag belongs to the bare mount point, which is fixed for a
@@ -38,6 +41,13 @@ const NODE_FOLDERS = [STAGING_ROOT, ...OWN_FOLDERS];
 // One turn at a time per volume, so the flag is never set under a write the node
 // is making at the top, nor lifted under a start that has just read it.
 const turns = new Map();
+
+// Whether a volume's app has file mounts in it, by its mount, as the specification
+// said when it was last read (restAsSpecified).
+const specified = new Map();
+
+// Whether this process last left a volume's top folder fixed, by its mount.
+const leftFixed = new Map();
 
 /**
  * Sets or lifts the immutable flag on a volume's top folder.
@@ -109,12 +119,16 @@ async function makeNodeFolders(mount, beforeMaking = async () => {}) {
 }
 
 /**
- * Whether a volume's top folder is fixed between container starts.
+ * Whether a volume's top folder is fixed between container starts. Until the
+ * specification has been read, a volume is taken to have file mounts when it has
+ * their folder.
  * @param {string} mount
  * @returns {Promise<boolean>}
  */
 async function fixedAtRest(mount) {
-  return fileMounts.keptInFolder() || !(await fileMounts.hasFolder(mount));
+  const hasFolder = await fileMounts.hasFolder(mount);
+  if (!(specified.get(mount) ?? hasFolder)) return true;
+  return fileMounts.keptInFolder() && hasFolder;
 }
 
 /**
@@ -144,8 +158,10 @@ async function inTurn(mount, work) {
   const set = async (fixed) => {
     if (left === fixed) return;
     left = null;
+    leftFixed.delete(mount);
     await setFlag(mount, fixed);
     left = fixed;
+    leftFixed.set(mount, fixed);
   };
   const top = {
     open: () => set(false),
@@ -185,6 +201,21 @@ async function inTurn(mount, work) {
  */
 async function settleTopLevel(mount) {
   await inTurn(mount, (top) => top.rest());
+}
+
+/**
+ * Keeps a volume's top folder between starts as its app's specification has it
+ * (fixedAtRest), and puts it so now when it was last left otherwise: the
+ * specification has only now been read, or has changed, or the file-mounts folder
+ * has come.
+ * @param {string} mount Where the volume is mounted.
+ * @param {boolean} hasFileMounts Whether the app has file mounts in the volume, whichever component mounts them.
+ * @returns {Promise<void>}
+ * @throws {Error} When the top folder could not be put so.
+ */
+async function restAsSpecified(mount, hasFileMounts) {
+  specified.set(mount, hasFileMounts);
+  if (leftFixed.get(mount) !== await fixedAtRest(mount)) await settleTopLevel(mount);
 }
 
 /**
@@ -240,6 +271,7 @@ module.exports = {
   NODE_FOLDERS,
   makeNodeFolders,
   settleTopLevel,
+  restAsSpecified,
   withTopLevel,
   withTopLevelOpen,
   whileTopLevelsFixed,

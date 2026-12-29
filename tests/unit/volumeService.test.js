@@ -63,6 +63,7 @@ describe('volumeService tests', () => {
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([]), listAllMounts: sinon.stub().resolves([]) };
     // The top folder takes its flag, and work asked for with it open is run.
     topLevelStub = {
+      restAsSpecified: sinon.stub().resolves(),
       settleTopLevel: sinon.stub().resolves(),
       withTopLevelOpen: sinon.stub().callsFake((mount, work) => work()),
       withTopLevel: sinon.stub().callsFake((mount, work) => work(openTopStub)),
@@ -2240,6 +2241,26 @@ describe('volumeService tests', () => {
         await volumeService.ensureMountPathsExist(web, 'testapp', true, app, { starting: true });
         expect(settled()).to.deep.equal([[`${APPS_FOLDER}fluxdb_testapp`, ['app.ini']]]);
       });
+    });
+
+    it('restTopLevelAsSpecified says whether the app has file mounts in the component\'s volume, whichever component mounts them', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxwebserver_testapp');
+      const app = { name: 'testapp', compose: [{ name: 'webserver' }, { name: 'sidecar' }] };
+      mountParserStub.volumeMountsOf = sinon.stub().returns({ folders: ['mods'], local: [], files: ['config.yaml'] });
+
+      await volumeService.restTopLevelAsSpecified(app, app.compose[0], 'webserver_testapp');
+      sinon.assert.calledOnceWithExactly(mountParserStub.volumeMountsOf, app, app.compose[0]);
+      sinon.assert.calledOnceWithExactly(topLevelStub.restAsSpecified, `${APPS_FOLDER}fluxwebserver_testapp`, true);
+
+      topLevelStub.restAsSpecified.resetHistory();
+      mountParserStub.volumeMountsOf.returns({ folders: ['mods'], local: [], files: [] });
+      await volumeService.restTopLevelAsSpecified(app, app.compose[0], 'webserver_testapp');
+      sinon.assert.calledOnceWithExactly(topLevelStub.restAsSpecified, `${APPS_FOLDER}fluxwebserver_testapp`, false);
+
+      topLevelStub.restAsSpecified.resetHistory();
+      mountParserStub.volumeMountsOf.returns(null);
+      await expect(volumeService.restTopLevelAsSpecified(app, app.compose[0], 'webserver_testapp')).to.be.rejectedWith('cannot be read');
+      sinon.assert.notCalled(topLevelStub.restAsSpecified);
     });
 
     it('settleFileMounts settles a component\'s file mounts in its volume\'s turn, and asks nothing of one without any', async () => {

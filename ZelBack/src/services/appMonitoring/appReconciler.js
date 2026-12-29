@@ -1117,6 +1117,10 @@ async function reconcile(rawIdentifier) {
     return;
   }
 
+  // Whichever copy this node holds: syncthing has to be able to put a file mount at
+  // the top of a volume that only receives.
+  await volumeService.restTopLevelAsSpecified(spec.appSpec, spec.comp, identifier)
+    .catch((error) => log.warn(`appReconciler - ${identifier} top folder not kept as specified: ${error.message}`));
   // Whether or not the container runs: a file mount's two names are one file
   // before anything reads either. A mount that is not a plain file is refused
   // again where a start looks at it. A replicated volume is settled only on the

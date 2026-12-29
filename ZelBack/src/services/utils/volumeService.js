@@ -1639,6 +1639,22 @@ async function ensureMountSource(mountPoint, name, isFile, { catchingUp = false 
 }
 
 /**
+ * Keeps the top folder of a component's mounted volume between starts as the app's
+ * specification has it (volumeTopLevel.restAsSpecified). Its file mounts are its own
+ * and the files other components mount from it.
+ * @param {object} appSpecifications The app's specification.
+ * @param {object} component The component's specification (the app's own, for an app without components).
+ * @param {string} identifier Component identifier (comp_app) or app name.
+ * @returns {Promise<void>}
+ * @throws {Error} When the top folder could not be put so, or the specification cannot be read.
+ */
+async function restTopLevelAsSpecified(appSpecifications, component, identifier) {
+  const mounts = mountParser.volumeMountsOf(appSpecifications, component);
+  if (!mounts) throw new Error(`The specification of ${identifier}'s app cannot be read`);
+  await volumeTopLevel.restAsSpecified(path.join(appsFolder, dockerService.getAppIdentifier(identifier)), mounts.files.length > 0);
+}
+
+/**
  * Settles the file mounts of a component whose volume is mounted (fileMounts),
  * whether or not its container runs: a volume an earlier release made gets its
  * file-mounts folder, and two copies that have come apart become one file. Its
@@ -1804,6 +1820,7 @@ module.exports = {
   placementVolumesInGib,
   isOnReadOnlyFilesystem,
   ensureMountPathsExist,
+  restTopLevelAsSpecified,
   settleFileMounts,
   moveUnclaimedEntries,
   isPathMounted,

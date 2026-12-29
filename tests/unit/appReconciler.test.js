@@ -64,6 +64,7 @@ describe('appReconciler tests', () => {
       volumeService: {
         ensureMountPathsExist: sinon.stub().resolves(),
         ensureAppVolumeMounted: sinon.stub().resolves({ mounted: true, alreadyMounted: true }),
+        restTopLevelAsSpecified: sinon.stub().resolves(),
         settleFileMounts: sinon.stub().resolves(),
         moveUnclaimedEntries: sinon.stub().resolves([]),
         // the heal will not destroy a container whose volume it cannot verify
@@ -572,6 +573,19 @@ describe('appReconciler tests', () => {
       expect(stubs.volumeService.settleFileMounts.firstCall.args).to.deep.equal([localSpec, localSpec.compose[0], 'www_App']);
     });
 
+    it('carries on with a component whose top folder could not be kept as specified, and touches none on a volume that is not mounted', async () => {
+      stubs.volumeService.restTopLevelAsSpecified.rejects(new Error('The top folder of fluxwww_App could not be opened'));
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      await appReconciler.reconcile('www_App');
+      expect(stubs.log.warn.getCalls().some((c) => /top folder not kept as specified/.test(c.args[0]))).to.equal(true);
+      sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+
+      stubs.volumeService.restTopLevelAsSpecified.resetHistory();
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'mount_failed: bad superblock' });
+      await appReconciler.reconcile('www_App');
+      sinon.assert.notCalled(stubs.volumeService.restTopLevelAsSpecified);
+    });
+
     it('moves what nothing names at the top of a mounted volume, and carries on when it cannot', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
       await appReconciler.reconcile('www_App');
@@ -597,6 +611,19 @@ describe('appReconciler tests', () => {
           await appReconciler.reconcile('www_App');
 
           sinon.assert.calledTwice(stubs.volumeService.moveUnclaimedEntries);
+        });
+
+        it('has its top folder kept as the specification has it, whichever copy the node holds, before anything is settled in it', async () => {
+          await appReconciler.reconcile('www_App');
+          stubs.globalState.promotedFolderIds = new Set(['fluxother_App']);
+          await appReconciler.reconcile('www_App');
+          stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
+          await appReconciler.reconcile('www_App');
+
+          const { restTopLevelAsSpecified, settleFileMounts } = stubs.volumeService;
+          expect(restTopLevelAsSpecified.args).to.deep.equal(Array(3).fill([localSpec, localSpec.compose[0], 'www_App']));
+          sinon.assert.calledOnce(settleFileMounts);
+          sinon.assert.callOrder(restTopLevelAsSpecified, restTopLevelAsSpecified, restTopLevelAsSpecified, settleFileMounts);
         });
 
         it('has its file mounts settled on the node whose folder sends', async () => {

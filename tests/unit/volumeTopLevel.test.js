@@ -415,4 +415,87 @@ describe('volumeTopLevel tests', () => {
       expect(flagCommands()).to.deep.equal([`+i ${mount}`, `+i ${mount}`]);
     });
   });
+
+  // A node that only receives a volume's folder adds nothing to it, so a volume an
+  // earlier release made has no file-mounts folder there until syncthing makes it.
+  describe('restAsSpecified', () => {
+    const fileMountsFolder = () => path.join(mount, 'file-mounts');
+
+    beforeEach(async () => {
+      await fs.mkdir(path.join(mount, '.flux-op'));
+      await fs.mkdir(path.join(mount, 'backup', 'local'), { recursive: true });
+      await fs.mkdir(path.join(mount, 'backup', 'remote'));
+    });
+
+    [
+      { floor: 'while an earlier release can hold the app', keptInFolder: false, onceTheFolderHasCome: 'stays open' },
+      { floor: 'once every holder keeps file mounts in the folder', keptInFolder: true, onceTheFolderHasCome: 'is fixed' },
+    ].forEach(({ floor, keptInFolder, onceTheFolderHasCome }) => {
+      describe(floor, () => {
+        beforeEach(async () => {
+          sinon.stub(fileMounts, 'keptInFolder').returns(keptInFolder);
+          await volumeTopLevel.settleTopLevel(mount);
+          expect(flagCommands(), 'before the specification is read').to.deep.equal([`+i ${mount}`]);
+          commands.length = 0;
+        });
+
+        it(`opens a volume the specification gives file mounts and that has no folder for them, and ${onceTheFolderHasCome} once it has`, async () => {
+          await volumeTopLevel.restAsSpecified(mount, true);
+          expect(flagCommands()).to.deep.equal([`-i ${mount}`]);
+
+          commands.length = 0;
+          await fs.mkdir(fileMountsFolder());
+          await volumeTopLevel.restAsSpecified(mount, true);
+          expect(flagCommands()).to.deep.equal(keptInFolder ? [`+i ${mount}`] : []);
+        });
+
+        it('has such a volume open again after a start', async () => {
+          await volumeTopLevel.restAsSpecified(mount, true);
+          commands.length = 0;
+
+          await volumeTopLevel.whileTopLevelsFixed([mount], async () => {});
+
+          expect(flagCommands()).to.deep.equal([`+i ${mount}`, `-i ${mount}`]);
+        });
+
+        it('leaves a volume without file mounts fixed, and runs nothing', async () => {
+          await volumeTopLevel.restAsSpecified(mount, false);
+
+          expect(commands).to.deep.equal([]);
+        });
+
+        it('fixes a volume whose specification no longer gives it file mounts', async () => {
+          await volumeTopLevel.restAsSpecified(mount, true);
+          commands.length = 0;
+
+          await volumeTopLevel.restAsSpecified(mount, false);
+
+          expect(flagCommands()).to.deep.equal([`+i ${mount}`]);
+        });
+
+        it('runs nothing again for a volume left as it is specified', async () => {
+          await volumeTopLevel.restAsSpecified(mount, true);
+          commands.length = 0;
+
+          await volumeTopLevel.restAsSpecified(mount, true);
+
+          expect(commands).to.deep.equal([]);
+        });
+
+        it('asks again for a volume whose flag did not take', async () => {
+          serviceHelper.runCommand.withArgs('chattr').resolves({ error: new Error('Operation not supported') });
+          await expect(volumeTopLevel.restAsSpecified(mount, true)).to.be.rejectedWith('could not be opened');
+
+          serviceHelper.runCommand.withArgs('chattr').callsFake(async (command, { params }) => {
+            commands.push([command, params]);
+            return { error: null, stdout: '', stderr: '' };
+          });
+          commands.length = 0;
+          await volumeTopLevel.restAsSpecified(mount, true);
+
+          expect(flagCommands()).to.deep.equal([`-i ${mount}`]);
+        });
+      });
+    });
+  });
 });
