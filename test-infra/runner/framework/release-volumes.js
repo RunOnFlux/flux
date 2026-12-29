@@ -138,8 +138,14 @@ export function releaseVolume(getEnv, mode, contents) {
     await app.sh(node, `cd ${volume} && rm -f ${files.map(([path]) => path).join(' ')} && for f in ${left.join(' ')}; do [ ! -d $(dirname $f) ] || touch $f; done`);
     await gone(node);
   };
-  const stoppedOverPhantom = (node, mark) => client(node).getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:desiredChanged'
-    && e.data?.identifier === app.identifier && e.data.state === 'stopped' && String(e.data.reason).includes(PHANTOM));
+  // Held for it, and its container then stopped or found stopped.
+  const stoppedOverPhantom = async (node, mark) => {
+    const since = client(node).getEventBuffer().filter((e) => e.id > mark && e.data?.identifier === app.identifier);
+    const held = since.find((e) => e.event === 'reconciler:desiredChanged' && e.data.state === 'stopped' && String(e.data.reason).includes(PHANTOM));
+    if (!held) return false;
+    return since.some((e) => e.id > held.id && e.event === 'reconciler:actuated' && e.data.action === 'stopped')
+      || !(await isAppContainerRunning(client(node).container, name));
+  };
 
   return {
     ...app, name, mode, contents, files, folderType, holds, judged, refusals, place, runsOn, lose, stoppedOverPhantom,

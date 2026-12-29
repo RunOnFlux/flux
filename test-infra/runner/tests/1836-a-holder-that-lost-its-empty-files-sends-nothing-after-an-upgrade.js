@@ -3,15 +3,16 @@
  * A holder whose volume lost the owner's empty files is stopped at its first start on this
  * build and deletes them from no other holder.
  *
- * An `r:` app and a `g:` app with two empty files of the owner's in `appdata`, and an `r:`
- * app with an empty file at the volume's top that no specification names, each with a file
- * mount nothing was ever written to, installed on the release. The files go from the
+ * An `r:`, a `g:` and an `s:` app with two empty files of the owner's in `appdata`, an `s:`
+ * app with a save there, and an `r:` app with an empty file at the volume's top that no
+ * specification names, each with a file mount nothing was ever written to, installed on the
+ * release. The files go from the
  * holder that runs the apps as it takes this build, with the file mounts left, as a wipe
  * leaves them. Syncthing there still lists the files, and a folder that sends deletes on
  * every holder what its index lists and its disk does not have. FluxOS stops each
  * component over it, the holder still on the release has its files throughout, and the
- * files in `appdata` come back from it: to the `r:` app's holder at once, with its
- * component running again, and to the `g:` app's once FDM has moved the app to the other
+ * files in `appdata` come back from it: to an `r:` or `s:` app's holder at once,
+ * with its component running again, and to the `g:` app's once FDM has moved the app to the other
  * holder, since a former primary keeps what it changed while no holder runs the app.
  *
  * Real syncthing, because what the holder's index lists is the subject.
@@ -35,7 +36,7 @@ describe('a holder that lost its empty files, through an upgrade', function () {
   let mark;
   dumpLogsOnFailure(() => env);
 
-  const apps = [['r', 'emptyFiles'], ['g', 'emptyFiles'], ['r', 'emptyFileNothingNames']]
+  const apps = [['r', 'emptyFiles'], ['g', 'emptyFiles'], ['s', 'emptyFiles'], ['s', 'data'], ['r', 'emptyFileNothingNames']]
     .map(([mode, contents]) => releaseVolume(() => env, mode, contents));
 
   before(async function () {
@@ -73,7 +74,7 @@ describe('a holder that lost its empty files, through an upgrade', function () {
         await waitForUp(env.clients[OTHER], app.name, `${app.name}: the other holder runs it`, { timeout: SYNC_MS, interval: 3000 });
         await keeps();
       }
-      if (app.contents === 'emptyFiles') {
+      if (app.contents !== 'emptyFileNothingNames') {
         await waitFor(async () => {
           await keeps();
           return app.holds(HOLDER);

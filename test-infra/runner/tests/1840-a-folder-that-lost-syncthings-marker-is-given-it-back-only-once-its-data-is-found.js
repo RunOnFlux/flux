@@ -186,7 +186,9 @@ describe('a folder that lost syncthing\'s marker', function () {
 
       const mark = await loseMarker(a, HOLDER, { data: true });
       await until(() => client(HOLDER).getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:desiredChanged'
-        && e.data?.identifier === a.identifier && e.data.state === 'stopped' && String(e.data.reason).includes(PHANTOM)), 'its component is stopped over a stale index');
+        && e.data?.identifier === a.identifier && e.data.state === 'stopped' && String(e.data.reason).includes(PHANTOM)), 'its component is held over a stale index');
+      await until(() => client(HOLDER).getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:actuated'
+        && e.data?.identifier === a.identifier && e.data.action === 'stopped'), 'its component is stopped');
       await until(() => hasMarker(a, HOLDER), 'its marker is made once it receives');
       // Whatever a scan can publish, on either side, it has.
       await Promise.all(HOLDERS.map((node) => scanFolder(client(node), a.folderId)));
