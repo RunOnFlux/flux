@@ -482,6 +482,7 @@ module.exports = {
     pullStallMs: 90000,
     dockerProbeTimeoutMs: 20000,
     dockerStopSlackMs: 30000,
+    maxStopTimeoutSeconds: 45,
     dockerRequestTimeoutMs: 120000,
     // events per message of an answer to a peer's state sync
     syncAnswerBatchSize: 2000,

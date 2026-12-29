@@ -8043,6 +8043,25 @@ describe('advancedWorkflows tests', () => {
         publish = sinon.spy(fluxEventBus, 'publish');
       });
 
+      // A container keeps the stop time it was made with, so a new one comes with a new container.
+      [
+        ['the app gives', 'an app', 'stopTimeout:30', '', ['web', 'db']],
+        ['the app takes back', 'stopTimeout:30', 'an app', '', ['web', 'db']],
+        ['the app gives, of the components with none of their own', 'an app', 'stopTimeout:30', 'stopTimeout:40', ['web']],
+        ['nothing changes', 'an app; stopTimeout:30', 'the app, stopTimeout = 30', '', []],
+        ['no container has', 'an app', 'another text', '', []],
+      ].forEach(([title, before, after, ofDb, replaced]) => {
+        it(`replaces ${replaced.join(' and ') || 'no container'} for a stop time ${title}`, async () => {
+          const components = [web, { ...db, description: ofDb }];
+          update({ ...v8(components, 'oldhash'), description: before }, { ...v8(components, 'newhash'), description: after });
+
+          const { kind } = await advancedWorkflows.applyAppUpdate('myapp');
+
+          expect(kind).to.equal(replaced.length ? 'switched' : 'applied');
+          expect(softUninstallComponent.args.map(([, , component]) => component.name).sort()).to.deep.equal([...replaced].sort());
+        });
+      });
+
       it('installs a component the update adds with a volume of its own, and leaves the one it keeps running', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 

@@ -75,6 +75,7 @@ const folderStates = require('../appMonitoring/folderStates');
 const appNetworkLinker = require('./appNetworkLinker');
 const { authOf } = require('../utils/privileges');
 const { AsyncLock } = require('../utils/asyncLock');
+const descriptionKeys = require('../utils/descriptionKeys');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
 const admissionQuorum = require('../appMessaging/admissionQuorum');
 const { RemovalOutcome } = require('../utils/removalOutcome');
@@ -4326,14 +4327,15 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
   // check if the app spec was changed
   const auxAppSpecifications = JSON.parse(JSON.stringify(appSpecifications));
   const auxInstalledApp = JSON.parse(JSON.stringify(installedApp));
-  delete auxAppSpecifications.description;
+  // Of a description, only the stop times are something a container is made with.
+  auxAppSpecifications.description = descriptionKeys.stopTimeoutsOf(appSpecifications);
   delete auxAppSpecifications.expire;
   delete auxAppSpecifications.hash;
   delete auxAppSpecifications.height;
   delete auxAppSpecifications.instances;
   delete auxAppSpecifications.owner;
 
-  delete auxInstalledApp.description;
+  auxInstalledApp.description = descriptionKeys.stopTimeoutsOf(installedApp);
   delete auxInstalledApp.expire;
   delete auxInstalledApp.hash;
   delete auxInstalledApp.height;
@@ -4498,7 +4500,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           || shrinking.has(appSpecifications.compose[componentIndex]?.name)));
     };
     const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
-      && !mountsChanged(appComponent) && !shrinking.has(appComponent.name);
+      && !mountsChanged(appComponent) && !shrinking.has(appComponent.name)
+      && descriptionKeys.stopTimeoutOf(installedApp, installedComponent) === descriptionKeys.stopTimeoutOf(appSpecifications, appComponent);
 
     const changedImages = appSpecifications.compose
       .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))

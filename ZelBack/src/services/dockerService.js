@@ -15,6 +15,7 @@ const fluxEventBus = require('./utils/fluxEventBus');
 const cpuBurstHelper = require('./utils/cpuBurstHelper');
 const LogFrameDecoder = require('./utils/logFrameDecoder');
 const appSlice = require('./appLifecycle/appSlice');
+const descriptionKeys = require('./utils/descriptionKeys');
 const { requirePlainMountSources } = require('./utils/plainPaths');
 const { appsFolder } = require('./utils/appConstants');
 
@@ -27,8 +28,8 @@ const docker = new Docker();
 const PROBE_TIMEOUT_MS = config.fluxapps.dockerProbeTimeoutMs;
 const STOP_SLACK_MS = config.fluxapps.dockerStopSlackMs;
 const REQUEST_TIMEOUT_MS = config.fluxapps.dockerRequestTimeoutMs;
-// docker's own stop deadline when a stop names none, and no container sets its own.
-const DEFAULT_STOP_SECONDS = 10;
+// docker's own stop deadline, for a stop that names none of a container that has none.
+const DEFAULT_STOP_SECONDS = descriptionKeys.DOCKER_STOP_SECONDS;
 
 /**
  * A deadline for one docker request, as the abort signal docker-modem sets on it.
@@ -1132,6 +1133,7 @@ async function expandStorageAndNodeEnv(env, cmd, appName, identifier) {
 async function appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs) {
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const nanoCpus = cpuLimit(Math.round(appSpecifications.cpu * 1e9));
+  const stopTimeout = descriptionKeys.stopTimeoutOf(fullAppSpecs, appSpecifications);
   let exposedPorts = {};
   let portBindings = {};
   if (appSpecifications.version === 1) {
@@ -1349,6 +1351,8 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
     Tty: false,
     ExposedPorts: exposedPorts,
     Labels: containerLabels,
+    // What a stop or a restart of it takes that names no time, dockerd's own included.
+    ...(stopTimeout !== null && { StopTimeout: stopTimeout }),
     HostConfig: {
       NanoCPUs: nanoCpus,
       Memory: Math.round(appSpecifications.ram * 1024 * 1024),
@@ -1508,7 +1512,7 @@ async function appDockerStart(idOrName) {
  * Stops app's docker.
  *
  * @param {string} idOrName
- * @param {number} [timeout] Seconds to wait before Docker sends SIGKILL. Uses Docker default (~10s) when omitted.
+ * @param {number} [timeout] Seconds to wait before Docker sends SIGKILL. The container's own, or Docker's 10, when omitted.
  * @returns {string} message
  */
 async function appDockerStop(idOrName, timeout) {
@@ -1531,7 +1535,7 @@ async function appDockerStop(idOrName, timeout) {
 
   try {
     const opts = timeout !== undefined ? { t: timeout } : {};
-    opts.abortSignal = deadline(stopBudgetMs(timeout));
+    opts.abortSignal = deadline(stopBudgetMs(timeout ?? containerInfo.Config?.StopTimeout));
     await dockerContainer.stop(opts);
   } finally {
     globalState.stoppingContainers.delete(dockerName);
@@ -1564,8 +1568,8 @@ async function appDockerRestart(idOrName) {
   const dockerName = getDockerName(idOrName);
   globalState.stoppingContainers.add(dockerName);
   try {
-    // a restart is a stop at docker's own deadline, then a start
-    await dockerContainer.restart({ abortSignal: deadline(stopBudgetMs() + REQUEST_TIMEOUT_MS) });
+    // a restart is a stop within the container's own time, then a start
+    await dockerContainer.restart({ abortSignal: deadline(stopBudgetMs(containerInfo.Config?.StopTimeout) + REQUEST_TIMEOUT_MS) });
   } finally {
     globalState.stoppingContainers.delete(dockerName);
   }

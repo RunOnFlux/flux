@@ -71,6 +71,14 @@ describe('appTurns tests', () => {
       });
     });
 
+    it('makes a slot, and the late-start point, as much longer as its containers may take to stop', async () => {
+      spec = specOf({ description: 'stopTimeout:40' });
+      const { timing } = await appTurns.scheduleOf(APP);
+      expect(timing.turnMs).to.equal(2 * (30000 + 30000) + 60000);
+      expect(timing.lateMs).to.equal(2 * (20000 + 30000));
+      expect(timing.quietMs).to.equal(60000);
+    });
+
     it('makes each holder a group when a component syncs its data', async () => {
       spec = specOf({ compose: [component('a'), component('b', 'g:/data')] });
       expect((await appTurns.scheduleOf(APP)).groups).to.equal(30);

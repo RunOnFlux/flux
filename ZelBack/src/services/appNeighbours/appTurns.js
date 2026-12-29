@@ -26,6 +26,7 @@ const dbHelper = require('../dbHelper');
 const serviceHelper = require('../serviceHelper');
 const appQueryService = require('../appQuery/appQueryService');
 const mountParser = require('../utils/mountParser');
+const descriptionKeys = require('../utils/descriptionKeys');
 const { globalAppsInformation } = require('../utils/appConstants');
 const groupSchedule = require('./groupSchedule');
 const neighbourRing = require('./neighbourRing');
@@ -70,24 +71,13 @@ async function takesTurns(appName) {
 }
 
 /**
- * Whether an app's description carries `<key>:true` (`=` for `:`, spaces around it, and any case
- * of the key read the same).
- * @param {object} spec
- * @param {string} key
- * @returns {boolean}
- */
-function asksFor(spec, key) {
-  return typeof spec?.description === 'string' && new RegExp(`\\b${key}\\s*[:=]\\s*true\\b`, 'i').test(spec.description);
-}
-
-/**
  * Whether an app asks that a holder be up only once its components pass their health checks:
  * `waitHealthy:true` in its description.
  * @param {object} spec
  * @returns {boolean}
  */
 function waitsHealthy(spec) {
-  return asksFor(spec, 'waitHealthy');
+  return descriptionKeys.asksFor(spec, 'waitHealthy');
 }
 
 /**
@@ -97,7 +87,7 @@ function waitsHealthy(spec) {
  * @returns {boolean}
  */
 function keepsQuorum(spec) {
-  return asksFor(spec, 'quorum');
+  return descriptionKeys.asksFor(spec, 'quorum');
 }
 
 /**
@@ -112,14 +102,16 @@ async function scheduleOf(appName) {
   const turns = config.fluxapps.appTurns;
   const components = spec.version <= 3 ? 1 : Math.max(1, (spec.compose ?? []).length);
   const synced = mountParser.syncedComponentIdentifiers(spec).length > 0;
+  // A slot and the late-start point are how long an operation keeps the app down.
+  const extraStopMs = descriptionKeys.extraStopMs(spec);
   return {
     groups: groupSchedule.groupCount(spec.instances ?? 1, { sharePercent: turns.sharePercent, synced }),
     instances: spec.instances ?? 1,
     quorum: keepsQuorum(spec),
     specHash: spec.hash ?? null,
     timing: {
-      turnMs: groupSchedule.turnMs(components, turns),
-      lateMs: components * turns.switchMsPerComponent,
+      turnMs: groupSchedule.turnMs(components, turns) + extraStopMs,
+      lateMs: components * turns.switchMsPerComponent + extraStopMs,
       quietMs: turns.quietMs,
       shrinkWindowMs: turns.inPlaceShrinkMs,
     },

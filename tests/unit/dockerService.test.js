@@ -1864,6 +1864,20 @@ describe('dockerService tests', () => {
       expect(dockerStub.firstCall.args[0].HostConfig.NanoCPUs).to.equal(100000000);
     });
 
+    it('makes the container with the stop time its description names, its component\'s before the app\'s', async () => {
+      const nodeApp = {
+        ...baseNodeApp, containerPorts: [], ports: [], version: 3,
+      };
+
+      await dockerService.appDockerCreate(nodeApp, appName, true, { description: 'an app' });
+      await dockerService.appDockerCreate(nodeApp, appName, true, { description: 'stopTimeout:30' });
+      await dockerService.appDockerCreate({ ...nodeApp, description: 'stopTimeout:40' }, appName, true, { description: 'stopTimeout:30' });
+      await dockerService.appDockerCreate({ ...nodeApp, description: 'stopTimeout:20' }, appName, false);
+
+      expect(dockerStub.args[0][0]).to.not.have.property('StopTimeout');
+      expect(dockerStub.args.slice(1).map(([options]) => options.StopTimeout)).to.deep.equal([30, 40, 20]);
+    });
+
     it('lets the container swap exactly the GB of swap its component paid for', async () => {
       const nodeApp = {
         ...baseNodeApp,
@@ -2469,6 +2483,24 @@ describe('dockerService tests', () => {
 
       expect(settled).to.be.an('error');
       expect(ms).to.equal(10000 + SLACK);
+    });
+
+    it('ends a stop that names no wait at the container\'s own plus slack', async () => {
+      stubContainerListing();
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves({ State: { Running: true }, Config: { StopTimeout: 60 }, Mounts: [] });
+
+      const stop = await expireAndSettle(dockerService.appDockerStop('website'));
+      expect(stop.requestLine).to.match(/^POST \/containers\/.+\/stop /);
+      expect(stop.ms).to.equal(60000 + SLACK);
+    });
+
+    it('gives a restart the container\'s own wait and a start', async () => {
+      stubContainerListing();
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves({ State: { Running: true }, Config: { StopTimeout: 60 }, Mounts: [] });
+
+      const { ms } = await expireAndSettle(dockerService.appDockerRestart('website'));
+
+      expect(ms).to.equal(60000 + SLACK + REQUEST);
     });
 
     it('ends a force removal at the request deadline', async () => {

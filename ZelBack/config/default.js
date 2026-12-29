@@ -748,6 +748,10 @@ module.exports = {
     // `docker stop` answers nothing until its container exits, so a stop's deadline is
     // its own SIGKILL wait plus this, and is never used alone.
     dockerStopSlackMs: 30000,
+    // The most an app's owner can give a container to end in (`stopTimeout` in a description).
+    // A legacy node's shutdown has to fit it: pm2 kills FluxOS 60 s after it signals, and the
+    // folders go to the peers once the containers have ended.
+    maxStopTimeoutSeconds: 45,
     // Any other short docker request: create, start, kill, remove, update, a network or
     // image change, a log read. Past it the request is cancelled and fails; docker may
     // still complete it.
