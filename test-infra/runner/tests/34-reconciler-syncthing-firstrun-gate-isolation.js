@@ -8,38 +8,34 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp, buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { setSynced, resetSyncState } from '../framework/syncthing-control.js';
+import { dbClient } from '../framework/db-client.js';
 import { getSubnetConfig, REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import {
   waitFor, waitForReconcileActuated, waitForFolderTakenOn, waitForReconcilerDesiredChanged,
 } from '../framework/wait.js';
-import { bootAndPeer, installOnNodes, seedSyncScopedData } from '../framework/reconciler-suite.js';
+import {
+  bootAndPeer, installOnNodes, seedSyncScopedData, stopOverHiddenVolume,
+} from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-// One app whose volume can never be mounted must not stop the rest of the node
+// One app whose volume does not mount must not stop the rest of the node
 // working. The syncthing monitor's first-run mount-safety pass sets
-// `syncthingAppsFirstRun`, and masterSlaveApps refuses to elect any g: primary
-// node-wide until that flag clears. The monitor used to abandon the whole cycle
-// the moment ANY app folder was unmounted, and it cleared the flag only after
-// reaching the end - so a single app whose backing image is gone (unrepairable,
-// so it never resolves) held the flag set forever and every masterSlave app on
-// that node stopped electing, silently and permanently.
+// `syncthingAppsFirstRun`, and masterSlaveApps elects no g: primary on the node
+// until that flag clears, so an app whose volume never mounts must not hold it.
 //
-// The blast radius is not limited to syncthing apps: checkAppFolderMounts walks
-// every component of every installed app with no containerData filter, so the
-// app that jams the gate here is a PLAIN one - exactly the production shape,
-// where an unrelated app's missing volume froze two customers' g: apps.
+// checkAppFolderMounts walks every component of every installed app with no
+// containerData filter, so the app that could hold the flag here is a PLAIN one.
 //
-// The state is reached the way production reaches it: the volume is demolished
-// (image deleted, so the monitor's own repair cannot succeed) and FluxOS is
-// restarted, which re-enters the first-run path.
+// Its image cannot be read, as on a disk that answers with errors: the node
+// cannot tell that the volume is lost, so it keeps the app and tries again
+// every 30 s. FluxOS is restarted over it, which runs the first-run pass.
 
 const subnet = getSubnetConfig();
 
 const appId = (name) => `flux${name}_${name}`;
 const appDir = (name) => `/mnt/appdata/flux-apps/${appId(name)}`;
-const volFile = (name) => `/mnt/appdata/${appId(name)}FLUXFSVOL`;
 
 async function isUp(client, appName) {
   const status = await getAppContainerStatus(client.container, appName);
@@ -51,7 +47,7 @@ describe('one unmountable app does not block g: election node-wide', function ()
   dumpLogsOnFailure(() => env);
 
   const ts = Date.now();
-  const jamName = `e2ejam${ts}`; // plain app on node 0, volume demolished
+  const jamName = `e2ejam${ts}`; // plain app on node 0, its volume unreadable
   const gName = `e2egate${ts}`; // g: app held by nodes 0 and 1
   const jamIdentifier = `${jamName}_${jamName}`;
   const gIdentifier = `${gName}_${gName}`;
@@ -117,23 +113,15 @@ describe('one unmountable app does not block g: election node-wide', function ()
     await env?.teardown();
   });
 
-  it('jams node 0 with an app whose volume can never be mounted, then restarts FluxOS', async function () {
+  it('jams node 0 with an app whose volume does not mount, then restarts FluxOS', async function () {
     this.timeout(240000);
     const client = env.clients[0];
-    const afterId = client.getLastEventId();
-
-    // Demolish the volume BEFORE stopping the container: a die event over a
-    // still-healthy volume gets re-mounted and restarted by the self-heal. The
-    // lazy unmount detaches the dir under the running container silently, and
-    // deleting the backing image makes the repair permanently impossible -
-    // which is what makes the old gate latch rather than merely stall.
-    const r = await execInContainer(client.container,
-      `umount -l ${appDir(jamName)} && rm -f ${volFile(jamName)} && docker stop ${appId(jamName)} >/dev/null 2>&1`);
-    expect(r.exitCode, `jam setup failed: ${r.output}`).to.equal(0);
-    await waitForReconcileActuated(client, jamIdentifier, 'volumeUnavailable', 90000, { afterId });
+    await stopOverHiddenVolume(client, jamName);
 
     // re-enter the first-run mount-safety path with the jam in place
+    const beforeRestart = client.getLastEventId();
     await restartFluxos(client.container);
+    await waitForReconcileActuated(client, jamIdentifier, 'volumeUnavailable', 120000, { afterId: beforeRestart });
   });
 
   it('still elects: the g: app follows the FDM primary away from the jammed node', async function () {
@@ -167,6 +155,7 @@ describe('one unmountable app does not block g: election node-wide', function ()
     this.timeout(90000);
     const client = env.clients[0];
 
+    expect(await dbClient(1).localAppNames(), 'the jammed app left the node, so nothing jams it').to.include(jamName);
     expect(await isUp(client, jamName)).to.equal(false);
     const probe = await execInContainer(client.container, `find ${appDir(jamName)} -mindepth 1 2>/dev/null | head -5 | wc -l`);
     expect(probe.stdout.trim()).to.equal('0');

@@ -21,13 +21,14 @@ import { fluxTeamKey } from './keys.js';
 import {
   waitForDaemonReady, waitForConfirmed, waitForBlockProcessed, waitForAppInstalled, waitFor,
   waitForInstallSettled,
-  waitForFolderTakenOn, waitForBootSettled, waitForUp,
+  waitForFolderTakenOn, waitForBootSettled, waitForUp, waitForReconcileActuated,
 } from './wait.js';
 import { throwIfInfraDead, sleepUnlessInfraDead } from './infra-death.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from './subnet-config.js';
 import { dialerCount, expectedPeerTotal, ringPeerFloors } from './peer-topology.js';
 import { setSynced, setSyncState, setNoPeerData } from './syncthing-control.js';
 import { execInContainer } from './container.js';
+import { appId as volumeAppId, hideFolderVolume } from './volume-fixture.js';
 
 // A folder the suite pins "synced" (setSynced reports a non-zero global index)
 // must also HOLD data on disk, like any really-synced folder. Seeded apps write
@@ -710,4 +711,24 @@ export async function seedSimpleApp(env, appName) {
   const app = await buildSimpleApp(appName);
   const index = await seedAndInstall(env, app);
   return { app, index };
+}
+
+/**
+ * Leaves an app of one component, which shares its name, stopped over a volume the node cannot
+ * mount and keeps trying to (hideFolderVolume). A running container keeps the volume it started
+ * with and is left alone, so it is stopped here; resolves once the node has passed the stopped
+ * component and deferred its start.
+ * @param {object} client
+ * @param {string} name
+ * @returns {Promise<void>}
+ */
+export async function stopOverHiddenVolume(client, name) {
+  const identifier = `${name}_${name}`;
+  const beforeHide = client.getLastEventId();
+  await hideFolderVolume(client.container, volumeAppId(name));
+  await waitForReconcileActuated(client, identifier, 'volumeUnavailable', 90000, { afterId: beforeHide });
+  const beforeStop = client.getLastEventId();
+  const stopped = await execInContainer(client.container, `docker stop ${volumeAppId(name)}`);
+  if (stopped.exitCode !== 0) throw new Error(`stopOverHiddenVolume: ${name} was not stopped: ${stopped.output}`);
+  await waitForReconcileActuated(client, identifier, 'volumeUnavailable', 90000, { afterId: beforeStop });
 }
