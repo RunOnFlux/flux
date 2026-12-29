@@ -414,6 +414,7 @@ export async function buildSeedableSyncthingApp({
   sibling = false,
   extraMounts = [],
   enterprise = false,
+  hdd = 1,
   ...rest
 }) {
   const compose = [{
@@ -428,7 +429,7 @@ export async function buildSeedableSyncthingApp({
     containerData: [`${mode}:/appdata`, ...extraMounts].join('|'),
     cpu: 0.1,
     ram: 100,
-    hdd: 1,
+    hdd,
     repoauth: '',
   }];
 
