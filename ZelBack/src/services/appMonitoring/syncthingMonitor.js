@@ -30,6 +30,7 @@ const {
   sortAndFilterLocations,
   buildDeviceConfiguration,
   createSyncthingFolderConfig,
+  hasStfolder,
   ensureStfolderExists,
   getContainerDataFlags,
   requiresSyncing,
@@ -65,6 +66,9 @@ const globalAppsLocations = config.database.appsglobal.collections.appsLocations
 // standby that remembers a primary no location names any more still has to prove
 // that primary gone before it starts the app; with the entry deleted it never can.
 const UNUSED_DEVICE_KEEP_MS = 24 * 60 * 60 * 1000;
+
+// Folders left without syncthing's marker, each said once, when it starts.
+const markerNotMade = new Set();
 
 
 /**
@@ -146,13 +150,15 @@ function appComponents(installedApp) {
  *  verified by id alone, for folders whose owning app's spec cannot be read
  * @param {number} readAt - The pass's operationRegistry.mark(): an app an operation
  *  holds, or has taken since, gets no verdict
- * @returns {Promise<{unmountedApps: Array, verifiedSafeIds: string[]}>} Apps with
- *  unmounted folders, each saying whether its volume image is gone, and the folder
- *  ids that verified safe (so a pending mount-verify flag on them can be resolved)
+ * @returns {Promise<{unmountedApps: Array, verifiedSafeIds: string[], dataFoundIds: Set<string>}>} Apps with
+ *  unmounted folders, each saying whether its volume image is gone, the folder
+ *  ids that verified safe (so a pending mount-verify flag on them can be resolved), and
+ *  those of them whose volume was found to hold what the index lists
  */
 async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolders, readAt) {
   const unmountedApps = [];
   const verifiedSafeIds = [];
+  const dataFoundIds = new Set();
 
   const verifyOne = async (appId, appName) => {
     const appFolder = `${appsFolder}${appId}`;
@@ -172,6 +178,7 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
     if (mountSafety.isSafe) {
       fluxEventBus.count('syncthing:folderPass', appId, 'mountVerified');
       verifiedSafeIds.push(appId);
+      if (!mountSafety.undecided) dataFoundIds.add(appId);
     } else {
       // Folder exists but mount is not safe (empty and not mounted - likely unmounted loop device)
       unmountedApps.push({
@@ -205,7 +212,7 @@ async function checkAppFolderMounts(appsInstalled, sendingFolderIds, extraFolder
     if (!acted) fluxEventBus.count('syncthing:folderPass', appId, 'mountLeftToOperation');
   }
 
-  return { unmountedApps, verifiedSafeIds };
+  return { unmountedApps, verifiedSafeIds, dataFoundIds };
 }
 
 /**
@@ -333,6 +340,7 @@ async function processContainerData(params) {
     liveness,
     electedFolderIds = [],
     unsafeFolderIds,
+    dataFoundIds,
   } = params;
 
   const containersData = containerData.split('|');
@@ -355,6 +363,21 @@ async function processContainerData(params) {
 
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_FOLDER_STEP, appId);
 
+  const syncFolder = allFolders.find((x) => x.id === id);
+
+  // The marker is what keeps syncthing from reading a volume that lost its data as one
+  // whose files were deleted, which a folder that sends publishes. There it is made again
+  // only by a pass that found the data; without that the folder is left in error, and
+  // held out of this pass, for the next to check.
+  if (syncFolder?.type === 'sendreceive' && !dataFoundIds.has(appId) && !(await hasStfolder(folder))) {
+    if (!markerNotMade.has(appId)) log.warn(`processContainerData - ${appId} has lost syncthing's marker and its data is not shown to be there; leaving the folder in error until it is`);
+    markerNotMade.add(appId);
+    fluxEventBus.count('syncthing:folderPass', appId, 'markerNotMade');
+    unsafeFolderIds.add(appId);
+    return false;
+  }
+  markerNotMade.delete(appId);
+
   // Ensure .stfolder directory exists at appId level - refused on an
   // unmounted dir (the marker may only ever live inside the volume)
   const markerReady = await ensureStfolderExists(folder);
@@ -365,14 +388,10 @@ async function processContainerData(params) {
     return false;
   }
 
-  const syncFolder = allFolders.find((x) => x.id === id);
-
   // A folder syncthing holds and found without its marker is in error until it next
-  // scans, which it does on its rescan interval. For one that only receives, the scan
-  // is asked for now that the marker is made, and not waited for. One that sends is
-  // left to the interval: its scan publishes as deletions whatever the volume no
-  // longer holds.
-  if (markerReady === 'made' && syncFolder?.type === 'receiveonly') {
+  // scans, which it does on its rescan interval: the scan is asked for now that the
+  // marker is made, and not waited for.
+  if (markerReady === 'made' && syncFolder) {
     syncthingService.scanFolder(id).catch((error) => log.warn(`processContainerData - ${appId}: syncthing was not asked to scan after its marker was made: ${error.message}`));
   }
 
@@ -834,9 +853,10 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // component this pass gives no verdict is checked by a later one. After
     // that, a vanished mount takes the folder's .stfolder marker with it,
     // syncthing halts the folder and raises FolderErrors, and only the flagged
-    // folders are verified here (checkAppFolderMounts repairs an unmounted volume
-    // itself when the backing image still exists, so a non-empty unmountedApps
-    // means repair failed too). Both are durable levels, resolved only by a
+    // folders, and those that send and have no marker, are verified here
+    // (checkAppFolderMounts repairs an unmounted volume itself when the backing
+    // image still exists, so a non-empty unmountedApps means repair failed too).
+    // The first two are durable levels, resolved only by a
     // completed outcome below - never consumed by being read - so a pass that
     // fails mid-action leaves them standing and the next pass retries; the
     // guard does not depend on FolderErrors ever re-firing.
@@ -853,7 +873,11 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // the specification reads.
     mountCheckOwed.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
     const pendingFolderIds = syncthingEventsConsumer.mountVerifyPendingIds();
-    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds()]);
+    // A folder that sends is not given its marker back before its data is found.
+    const sendingInstalledIds = [...sendingFolderIds].filter((id) => installedComponentIds.has(id));
+    const markerThere = await Promise.all(sendingInstalledIds.map((id) => hasStfolder(`${appsFolder}${id}`)));
+    const markerLostIds = sendingInstalledIds.filter((id, i) => !markerThere[i]);
+    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds]);
     const appsToVerify = appsMatchingFolderIds(appsInstalled.data, [...idsToVerify]);
     // A mount check that ended in an outcome answers both the flag and the check
     // owed since start.
@@ -879,9 +903,9 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
       .filter((folder) => folder.type === 'sendreceive' && ownedByUnreadableApp(folder.id))
       .filter((folder) => idsToVerify.has(folder.id))
       .map((folder) => ({ appId: folder.id, appName: folder.id.slice(folder.id.lastIndexOf('_') + 1) }));
-    const { unmountedApps, verifiedSafeIds } = (appsToVerify.length > 0 || unreadableFolderEntries.length > 0)
+    const { unmountedApps, verifiedSafeIds, dataFoundIds } = (appsToVerify.length > 0 || unreadableFolderEntries.length > 0)
       ? await checkAppFolderMounts(appsToVerify, sendingFolderIds, unreadableFolderEntries, readAt)
-      : { unmountedApps: [], verifiedSafeIds: [] };
+      : { unmountedApps: [], verifiedSafeIds: [], dataFoundIds: new Set() };
     // safe mount = the condition the flag exists for is gone
     verifiedSafeIds.forEach(mountCheckDone);
 
@@ -1012,6 +1036,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
       foldersConfiguration,
       newFoldersConfiguration,
       unsafeFolderIds,
+      dataFoundIds,
     };
 
     // Process all installed apps

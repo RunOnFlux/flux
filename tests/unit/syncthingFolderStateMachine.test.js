@@ -5041,12 +5041,12 @@ describe('syncthingFolderStateMachine tests', () => {
 
         it('is left as it stands when syncthing does not say which of its files are file mounts\'', async () => {
           fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(null);
-          expect((await verdict(emptyFiles)).isSafe).to.be.true;
+          expect(await verdict(emptyFiles)).to.include({ isSafe: true, undecided: true });
         });
 
         it('is left as it stands when the specification cannot be read', async () => {
           appQueryServiceMock.fileMountNames.withArgs('test-app').resolves(null);
-          expect((await verdict(emptyFiles)).isSafe).to.be.true;
+          expect(await verdict(emptyFiles)).to.include({ isSafe: true, undecided: true });
           sinon.assert.notCalled(fileMountsMock.emptyFilesIndexed);
         });
 
@@ -5101,6 +5101,19 @@ describe('syncthingFolderStateMachine tests', () => {
           expect((await verdict({ localFiles: 2 })).isSafe).to.be.true;
           expect((await verdict({ localFiles: 3 })).isSafe).to.be.false;
         });
+      });
+
+      it('is safe, and nothing says its data is there, when syncthing does not say what its index or its lines are', async () => {
+        syncthingIgnorePolicyMock.heldLines.resolves(null);
+        expect(await verdict({ localBytes: 5000 })).to.include({ isSafe: true, undecided: true });
+        syncthingServiceMock.getDbStatus.rejects(new Error('syncthing did not answer'));
+        expect(await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app')).to.include({ isSafe: true, undecided: true });
+      });
+
+      it('is decided when the disk holds data, and when the index lists nothing', async () => {
+        expect(await verdict({ globalBytes: 0, globalFiles: 0, inSyncBytes: 0 })).to.not.have.property('undecided');
+        fsMock.promises.readdir.withArgs('/apps/test-app/appdata').resolves([dirent('world.sav')]);
+        expect(await verdict({ localBytes: 5000 })).to.include({ isSafe: true }).and.not.have.property('undecided');
       });
 
       it('is judged on the status it is given', async () => {

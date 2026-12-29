@@ -589,15 +589,19 @@ function ownCopyIsWholeWithoutBytes(syncStatus) {
  * @param {string} folderPath - Syncthing folder path
  * @param {object} [options]
  * @param {object} [options.syncStatus] The status the caller decided on.
- * @returns {Promise<{isSafe: boolean, reason: string, isMounted: boolean, hasContent: boolean}>}
+ * @returns {Promise<{isSafe: boolean, reason: string, isMounted: boolean, hasContent: boolean, undecided?: boolean}>}
+ *   undecided when the mount is good and whether the disk holds what the index lists
+ *   could not be established: the folder is safe to leave as it stands, and nothing says
+ *   its data is there.
  */
 async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: decidedOn } = {}) {
   const result = await verifyFolderMountSafety(appId, folderPath);
   if (!result.isSafe) return result;
 
   const syncStatus = decidedOn === undefined ? await getFolderSyncCompletion(appId) : decidedOn;
+  if (!syncStatus) return { ...result, undecided: true };
   // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
-  if (!syncStatus || (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0))) return result;
+  if (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0)) return result;
   // Syncthing counts an empty file as a file, so a copy without bytes can still list
   // files. The ones a volume holds before its app has written anything are its file
   // mounts', which the node makes and the specification names; any other is the
@@ -608,7 +612,8 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
     if (syncStatus.localFiles === 0) return result;
     fileMountNames = await appQueryService.fileMountNames(appId);
     const nodesOwn = fileMountNames && await fileMounts.emptyFilesIndexed(appId, fileMountNames);
-    if (!nodesOwn || syncStatus.localFiles <= nodesOwn.local) return result;
+    if (!nodesOwn) return { ...result, undecided: true };
+    if (syncStatus.localFiles <= nodesOwn.local) return result;
   }
 
   // The index claims files, so it is answered by files on disk, on the same terms:
@@ -620,7 +625,7 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
   // Which names the index counts is not known until syncthing has said which lines
   // it holds: the folder is left as it stands, as it is when the volume cannot be read.
   const lines = await heldLines(appId);
-  if (!lines) return result;
+  if (!lines) return { ...result, undecided: true };
   const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false, fileMountNames });
   // An empty reading is acted on only where it is an answer. A volume no process on
   // this node could read says nothing about what it holds, and demoting on it stops a
@@ -629,7 +634,7 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
   if (!dataCheck.hasContent && !dataCheck.readable) {
     noteSafetyObservation(appId, 'volume_unreadable', log.error, `verifySendReceiveFolderSafety - ${appId} volume could not be read even as root; the index claims ${syncStatus.globalBytes} bytes in ${syncStatus.globalFiles} files and nothing on this node can confirm or deny it.`);
     await appTamperingDetectionService.recordEvent(appId, 'volume_unreadable', 'Volume could not be read as root; mount safety undecidable');
-    return result;
+    return { ...result, undecided: true };
   }
   if (!dataCheck.hasContent) {
     result.isSafe = false;
