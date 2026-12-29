@@ -772,7 +772,7 @@ const FEATURE_64BIT = 0x80;
 const VOLUME_LOST_REASONS = new Set([
   'volume_file_missing', 'volume_incomplete_install', 'volume_image_unrecognised', 'host_filesystem_absent', 'host_filesystem_readonly',
 ]);
-// Here, and not made whole by the check that loses nothing: it left errors, or did not finish. A
+// Here, and not made whole by the check FluxOS makes by itself: it left errors, or did not finish. A
 // check that does not finish is not waited on. The app is down meanwhile, and what follows for a
 // damaged volume loses nothing by it: the app is given up only for a whole copy on another node,
 // and a full repair finds nothing to do on a filesystem that is whole.

@@ -8,7 +8,7 @@
  * A repair that does not finish says nothing of the volume. It is let run however much it prints,
  * it is made again after each wait of volumeRepairRetryMs, and the app is given up when the last
  * try does not finish either. The last copy of synced data is not: it is tried until a repair
- * finishes. When the check that loses nothing does not finish, the volume is
+ * finishes. When the check FluxOS makes by itself does not finish, the volume is
  * treated as a damaged one at once. An image that holds nothing to repair is given up at the first try.
  * A removal of the app does not wait for a repair that will not end. While a repair has the volume
  * nothing mounts it, a mount made outside FluxOS included.

@@ -1,6 +1,6 @@
 /**
  * What a node does with an installed app a component of which has a data volume that does not
- * mount, once ensureAppVolumeMounted has made the repairs that lose nothing.
+ * mount, once ensureAppVolumeMounted has made the repairs e2fsck makes unasked.
  *
  * LOST - its image is not on the node, is not the one the node made, or is on a disk that is gone
  * or failing. There is nothing to repair: the app is given up, and the network places it on a

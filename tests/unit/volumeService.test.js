@@ -2470,7 +2470,7 @@ describe('volumeService tests', () => {
           mounts = [exits(32), exits(0)];
           checks = [exits(code)];
           expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
-          expect(ran('e2fsck'), 'only the repairs that lose nothing').to.deep.equal([['-f', '-p', LOOP]]);
+          expect(ran('e2fsck'), 'only the repairs it makes unasked').to.deep.equal([['-f', '-p', LOOP]]);
         });
       });
 

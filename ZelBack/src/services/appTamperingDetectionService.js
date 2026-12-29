@@ -111,7 +111,7 @@ const VOLUME_FAULT_EVENTS = {
   top_folder_not_fixed: 'volume_host_fault',
   // The check of a volume that did not mount, or whose shrink was cut short, did not finish.
   volume_check_unfinished: 'volume_host_fault',
-  // A damaged filesystem, which the check that loses nothing does not make whole.
+  // A damaged filesystem, which the check FluxOS makes by itself does not make whole.
   volume_damaged: 'volume_host_fault',
   // FluxOS deleted the image itself, in a teardown a restart cut short, or owes
   // the component a volume it has not finished making: no fault.
