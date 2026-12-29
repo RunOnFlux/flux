@@ -183,6 +183,16 @@ const SYNCTHING_INTERNAL_NAMES = ['.stfolder', '.stignore', '.stversions'];
 const SYNCTHING_TEMPORARY_PREFIXES = ['.syncthing.', '~syncthing~'];
 
 /**
+ * Whether a file is the temporary one of a pull, at any depth of a folder: one
+ * syncthing never indexes, and can leave behind.
+ * @param {string} name - a single path component, not a path
+ * @returns {boolean}
+ */
+function isSyncthingTemporaryName(name) {
+  return typeof name === 'string' && SYNCTHING_TEMPORARY_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+/**
  * Whether a name in a folder is syncthing's own: one it never indexes, whatever
  * .stignore says. Its marker, its ignore file, its versions folder, and the
  * temporary file of a pull under way, which it makes, renames and clears itself.
@@ -190,8 +200,7 @@ const SYNCTHING_TEMPORARY_PREFIXES = ['.syncthing.', '~syncthing~'];
  * @returns {boolean}
  */
 function isSyncthingsOwnName(name) {
-  return SYNCTHING_INTERNAL_NAMES.includes(name)
-    || SYNCTHING_TEMPORARY_PREFIXES.some((prefix) => typeof name === 'string' && name.startsWith(prefix));
+  return SYNCTHING_INTERNAL_NAMES.includes(name) || isSyncthingTemporaryName(name);
 }
 
 /** Whether an ignore line, anchored at the folder root, keeps this name off the network. */
@@ -335,6 +344,8 @@ module.exports = {
   isSyncthingsOwnName,
   syncthingIgnoreLines,
   isSyncedRootName,
+  isSyncthingTemporaryName,
+  SYNCTHING_TEMPORARY_PREFIXES,
   isLiteralIgnoreName,
   isStagingName,
   isReservedName,

@@ -5073,6 +5073,12 @@ describe('syncthingFolderStateMachine tests', () => {
             expect((await verdict(emptyFiles)).isSafe, 'in the folder').to.be.true;
           });
 
+          it('is unsafe when only temporary files of syncthing\'s are beside them, at any depth', async () => {
+            onDisk(['server.json', '.syncthing.notes.txt.tmp'], ['server.json', '.syncthing.server.json.tmp']);
+            fsMock.promises.readdir.withArgs('/apps/test-app/appdata').resolves([dirent('.syncthing.a.lock.tmp'), dirent('~syncthing~b.lock.tmp')]);
+            expect((await verdict(emptyFiles)).reason).to.equal('phantom_index_empty_disk');
+          });
+
           it('is unsafe when that file is gone and only the file mount\'s own are left', async () => {
             onDisk(['server.json'], ['server.json']);
             expect((await verdict(emptyFiles)).reason).to.equal('phantom_index_empty_disk');
@@ -5352,7 +5358,7 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(findCall(), 'the refused subtree is asked of root').to.exist;
       expect(findCall().args[1].runAsRoot).to.be.true;
       expect(findCall().args[1].params).to.deep.equal([
-        '/apps/test-app/appdata', '-type', 'f', '-print', '-quit',
+        '/apps/test-app/appdata', '-type', 'f', '!', '-name', '.syncthing.*', '!', '-name', '~syncthing~*', '-print', '-quit',
       ]);
     });
 

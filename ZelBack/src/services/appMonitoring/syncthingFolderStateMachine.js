@@ -33,7 +33,9 @@ const messageHelper = require('../messageHelper');
 const fileMounts = require('../appSystem/fileMounts');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const operationRegistry = require('../utils/operationRegistry');
-const { isSyncedRootName, FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
+const {
+  isSyncedRootName, isSyncthingTemporaryName, SYNCTHING_TEMPORARY_PREFIXES, FILE_MOUNTS_FOLDER,
+} = require('../appSystem/volumeReservedNames');
 const { heldLines } = require('../appSystem/syncthingIgnorePolicy');
 const primaryRole = require('../appLifecycle/primaryRole');
 const { componentStateOnOtherHolders, PeerComponent } = require('./peerComponent');
@@ -113,17 +115,18 @@ function noteSafetyObservation(appId, observation, logFn, message) {
  * @param {number} limit - Stop counting once this many entries are found
  * @param {{excludeNames?: string[], excludeDirs?: string[],
  *   excludeRoot?: (name: string) => boolean, countDirs?: boolean, bytesOnly?: boolean,
- *   fileMountNames?: string[]|null}} options
+ *   fileMountNames?: string[]|null, syncedOnly?: boolean}} options
  *   Skips, whether a (non-excluded) directory counts as content in its own right rather
  *   than only as a subtree to descend into, whether only a file with bytes counts,
  *   at any depth, with a file that cannot be stat'd counting as one, and which names are
  *   file mounts': an empty file at the root or in its file-mounts folder is the node's
- *   when it has one of these names, and whatever its name when they are null.
+ *   when it has one of these names, and whatever its name when they are null. With
+ *   `syncedOnly`, the temporary file of a pull counts at no depth: no index lists it.
  * @returns {Promise<{count: number, unreadable: string[]}>} Entries found (capped at
  *   limit), and the absolute paths of the directories that could not be read
  */
 async function countFilesUpTo(dirPath, limit, {
-  excludeNames = [], excludeDirs = [], excludeRoot = null, countDirs = false, bytesOnly = false, fileMountNames = null,
+  excludeNames = [], excludeDirs = [], excludeRoot = null, countDirs = false, bytesOnly = false, fileMountNames = null, syncedOnly = false,
 } = {}) {
   // A file that cannot be stat'd is not shown to hold anything. It counts as empty
   // rather than as content, so a read this process is refused cannot be what keeps a
@@ -166,7 +169,7 @@ async function countFilesUpTo(dirPath, limit, {
           if (count >= limit) break;
         }
         pending.push({ dir: path.join(current.dir, entry.name), isRoot: false, holdsFileMounts: current.isRoot && entry.name === FILE_MOUNTS_FOLDER });
-      } else if (entry.isFile() && !excludeNames.includes(entry.name)) {
+      } else if (entry.isFile() && !excludeNames.includes(entry.name) && !(syncedOnly && isSyncthingTemporaryName(entry.name))) {
         // A FILE MOUNT'S EMPTY FILE IS THE NODE'S. An f: mount is a single file bound
         // into the container, and docker creates a DIRECTORY where a bind source is
         // missing - so FluxOS makes the file itself when it builds the volume,
@@ -248,7 +251,8 @@ const PRIVILEGED_PROBE_LIMIT = 8;
  */
 async function privilegedSubtreeHoldsContent(dirPath, countDirs, bytesOnly = false) {
   if (!path.isAbsolute(dirPath)) return PrivilegedProbe.UNKNOWN;
-  const files = bytesOnly ? ['-type', 'f', '-size', '+0c'] : ['-type', 'f'];
+  const notTemporary = SYNCTHING_TEMPORARY_PREFIXES.flatMap((prefix) => ['!', '-name', `${prefix}*`]);
+  const files = ['-type', 'f', ...(bytesOnly ? ['-size', '+0c'] : []), ...notTemporary];
   const scope = countDirs ? ['-mindepth', '1'] : files;
   const probe = await serviceHelper.runCommand('find', {
     runAsRoot: true,
@@ -322,6 +326,7 @@ async function checkDirectoryHasSyncScopedContent(dirPath, lines, {
     countDirs,
     bytesOnly,
     fileMountNames,
+    syncedOnly: true,
   });
   if (count > 0 || unreadable.length === 0) {
     return { hasContent: count > 0, fileCount: count, readable: true };
