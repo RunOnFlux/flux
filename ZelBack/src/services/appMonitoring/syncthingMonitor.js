@@ -368,9 +368,11 @@ async function processContainerData(params) {
   const syncFolder = allFolders.find((x) => x.id === id);
 
   // A folder syncthing holds and found without its marker is in error until it next
-  // scans, which it does on its rescan interval: the scan is asked for now that the
-  // marker is made, and not waited for.
-  if (markerReady === 'made' && syncFolder) {
+  // scans, which it does on its rescan interval. For one that only receives, the scan
+  // is asked for now that the marker is made, and not waited for. One that sends is
+  // left to the interval: its scan publishes as deletions whatever the volume no
+  // longer holds.
+  if (markerReady === 'made' && syncFolder?.type === 'receiveonly') {
     syncthingService.scanFolder(id).catch((error) => log.warn(`processContainerData - ${appId}: syncthing was not asked to scan after its marker was made: ${error.message}`));
   }
 
