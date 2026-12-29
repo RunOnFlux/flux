@@ -1,6 +1,7 @@
 const chai = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 const { expect } = chai;
 
@@ -231,6 +232,17 @@ describe('operationsController tests', () => {
       await controller.getOperation(mkReq({ params: { jobId: handle.jobId } }), res);
 
       expect(res.status.calledWith(404)).to.equal(true);
+    });
+
+    it('reads a job to a session caller whose Flux ID owns it', async () => {
+      const controller = build();
+      const handle = jobRegistry.start({ kind: 'test', owner: 'F1' });
+      const res = mkRes();
+
+      await controller.getOperation(mkReq({ headers: {}, sessionCaller: new SessionCaller({ fluxid: 'F1', team: false }), params: { jobId: handle.jobId } }), res);
+
+      expect(res.status.calledWith(404)).to.equal(false);
+      expect(res.json.firstCall.args[0].data.jobId).to.equal(handle.jobId);
     });
 
     it('400s when no jobId was given at all', async () => {

@@ -10,7 +10,6 @@ const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
-const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('../daemonService/daemonServiceUtils');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
@@ -74,8 +73,9 @@ const installedSpecRecord = require('./installedSpecRecord');
 const fluxosTrial = require('../utils/fluxosTrial');
 const folderStates = require('../appMonitoring/folderStates');
 const appNetworkLinker = require('./appNetworkLinker');
-const { Privilege, authOf } = require('../utils/privileges');
+const { authOf } = require('../utils/privileges');
 const { AsyncLock } = require('../utils/asyncLock');
+const descriptionKeys = require('../utils/descriptionKeys');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
 const admissionQuorum = require('../appMessaging/admissionQuorum');
 const { RemovalOutcome } = require('../utils/removalOutcome');
@@ -1261,6 +1261,23 @@ async function installedSpecification(appName) {
   return { ...specificationFormatter(decrypted), hash, height };
 }
 
+// Told that a redeploy has replaced an app's containers, or one component's: the old ones are
+// down, and what comes up is newer than anything asked of them until now. `kind` is `redeploy`
+// where the volumes stay and `reinstall` where they went too. A reinstall of the whole app is an
+// install, which appInstaller tells of.
+let onRenewed = async () => {};
+/**
+ * Sets what is told of a renewal. It is awaited, and does not fail the redeploy.
+ * @param {function(string, string|null, string): Promise<void>} callback (appName, component, kind)
+ */
+function setOnRenewed(callback) {
+  onRenewed = callback;
+}
+async function renewed(appName, component, kind) {
+  await onRenewed(appName, component, kind)
+    .catch((error) => log.error(`advancedWorkflows - ${appName}: its ${kind} was not recorded against its instructions: ${error.message}`));
+}
+
 /**
  * Runs a redeploy of the app as it is installed: its installed specification is
  * read once the redeploy holds the app. A redeploy never changes the app's
@@ -1357,6 +1374,7 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
     } else {
       await softUninstallSimpleApp(appSpecs, appSpecs.name, dockerService.getAppIdentifier(appSpecs.name), res);
     }
+    await renewed(appSpecs.name, null, 'redeploy');
     const appRedeployResponse = messageHelper.createSuccessMessage('Application softly removed. Awaiting installation...');
     log.info(appRedeployResponse);
     tell(appRedeployResponse);
@@ -1513,6 +1531,7 @@ async function softRedeployOneComponent(appSpecifications, componentName, res, o
       // sampling a container that was gone.
       await appUninstaller.softUninstallComponent(appName, componentAppId, componentSpec, res, stopAppMonitoring);
       componentRemoved = true;
+      await renewed(appName, componentName, 'redeploy');
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} softly removed. Awaiting installation...`);
@@ -1656,6 +1675,7 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
       // reconciler, which installs it on one.
       await appUninstaller.hardUninstallComponent(appName, dockerService.getAppIdentifier(fullComponentName), componentSpec, res, stopAppMonitoring, false, { owesVolume: true });
       componentRemoved = true;
+      await renewed(appName, componentName, 'reinstall');
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} removed. Awaiting installation...`);
       log.info(appRedeployResponse);
@@ -1747,18 +1767,6 @@ async function redeployComponentAPI(req, res) {
     force = force || req.query.force || false;
     force = serviceHelper.ensureBoolean(force);
 
-    // This refuses the node operator, and a redeploy is an
-    // uninstall followed by a reinstall. With force it is the hard one, which
-    // unmounts the component's volume and rm -rf's it - the app's data on this
-    // node is gone. The same gate appremove asks for, which this would otherwise
-    // be the way around.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
-
     res.setHeader('Content-Type', 'application/json');
 
     // This response has one owner and it is here. The redeploy paths below write
@@ -1834,17 +1842,6 @@ async function redeployAPI(req, res) {
     force = force || req.query.force || false;
     force = serviceHelper.ensureBoolean(force);
 
-    // This refuses the node operator, and a redeploy is an
-    // uninstall followed by a reinstall. With force it is the hard one, which
-    // unmounts the component's volume and rm -rf's it - the app's data on this
-    // node is gone. The same gate appremove asks for, which this would otherwise
-    // be the way around.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     if (global) {
       // Dynamic require to avoid circular dependency
       // eslint-disable-next-line global-require
@@ -2158,25 +2155,22 @@ async function startApplication(identifiers) {
 }
 
 /**
- * Restarts an app once an update has rebuilt it, through the reconciler: each
- * component gets a restart request, and the reconciler bounces the ones it keeps
- * running on this node and starts none it keeps stopped. A g: component on a
- * standby stays down - the election decides where it runs - and so does one its
- * owner stopped. A stopped component the reconciler does start counts as
- * restarted, so it is not bounced again once it runs.
- * @param {string} appname App name, or `<component>_<app>` for one component.
+ * Restarts the components an update left running, once the others are back. A
+ * component looks its siblings up by name, and one that keeps what it found at
+ * its start goes on using the address of a container the update replaced. The
+ * containers the update made have started since, and are not restarted.
+ *
+ * Through the reconciler: each component gets a restart request, and the
+ * reconciler bounces the ones it keeps running on this node and starts none it
+ * keeps stopped. A g: component on a standby stays down - the election decides
+ * where it runs - and so does one its owner stopped. A stopped component the
+ * reconciler does start counts as restarted, so it is not bounced again once it
+ * runs. It acts once the update lets go of the app (keptComponentsPassed).
+ * @param {string[]} identifiers The components, as `<component>_<app>`.
  * @returns {Promise<void>}
  */
-async function appDockerRestart(appname) {
+async function restartKeptComponents(identifiers) {
   try {
-    const mainAppName = appname.split('_')[1] || appname;
-    const appSpecs = await registryManagerModule.getApplicationSpecifications(mainAppName);
-    if (!appSpecs) {
-      throw new Error('Application not found');
-    }
-    const identifiers = appname.includes('_') || appSpecs.version <= 3
-      ? [appname]
-      : appSpecs.compose.map((appComponent) => `${appComponent.name}_${appSpecs.name}`);
     // eslint-disable-next-line no-restricted-syntax
     for (const identifier of identifiers) {
       // eslint-disable-next-line no-await-in-loop
@@ -2185,6 +2179,18 @@ async function appDockerRestart(appname) {
   } catch (error) {
     log.error(error);
   }
+}
+
+/**
+ * Waits until the reconciler has passed each component restartKeptComponents asked
+ * for, all at once. Only for an app no operation holds: a pass on a held app is put
+ * off, not carried out. One pass each: a restart that docker refuses is the
+ * reconciler's to try again, and holds nothing up.
+ * @param {string[]} identifiers The components, as `<component>_<app>`.
+ * @returns {Promise<void>}
+ */
+async function keptComponentsPassed(identifiers) {
+  await Promise.all(identifiers.map((identifier) => appReconciler.applyIntent(identifier, () => {}, { awaitPass: true })));
 }
 
 /**
@@ -2403,167 +2409,160 @@ async function appendBackupTask(req, res) {
     return false;
   }
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized === true) {
-      // eslint-disable-next-line global-require
-      const registryManager = require('../appDatabase/registryManager');
-      const appDetails = await registryManager.getApplicationGlobalSpecifications(appname);
-      if (!appDetails) {
-        throw new Error(`Refused: no specifications found for ${appname}`);
-      }
-      const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
-      // A component an unfinished restore holds is not the app's data, and its
-      // archive would replace the last good one: no backup of it, forced or not.
-      const unfinished = [];
-      // eslint-disable-next-line no-restricted-syntax
-      for (const component of requested) {
-        // eslint-disable-next-line no-await-in-loop
-        if (await appsRuntimeState.isRestoreUnfinished(syncthingFolderIdForComponent(appname, component))) unfinished.push(component);
-      }
-      if (unfinished.length > 0) {
-        throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
-      }
-      const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
-      const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));
-
-      // An archive is only worth keeping if this instance holds a complete copy.
-      // A synced app's data lives on every instance, and a backup is deliberately
-      // taken from a standby - the quiescent one - so the question is never "is
-      // this the primary" but "is this copy whole". An index that is behind, or
-      // absent entirely (a folder syncthing was never configured with), yields an
-      // archive of whatever happens to be on disk, which can be nothing at all.
-      // Checked BEFORE anything is stopped: a refusal must not cost a healthy app
-      // an outage.
-      const incomplete = [];
-      // eslint-disable-next-line no-restricted-syntax
-      for (const { componentName, folderId } of syncedComponents) {
-        // eslint-disable-next-line no-await-in-loop
-        const { status: syncStatus, reason } = await syncthingFolderStateMachine
-          .probeFolderSyncCompletion(folderId);
-        if (reason === 'absent') {
-          incomplete.push(`${componentName}: no syncthing folder - this instance has never synced`);
-        } else if (reason === 'unknown') {
-          // Syncthing not answering says nothing about the data. Refusing is
-          // still right - an archive of an unverified copy is the thing that
-          // looks fine now and loses data when it is restored months later -
-          // but the reason given has to be the one that actually happened.
-          incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
-        } else if (syncStatus.globalBytes === 0) {
-          // With nothing in the global index there is nothing to be a fraction
-          // of, and the percentage defaults to 100 - which would tell an operator
-          // the copy is complete in the same breath as refusing it. isSynced is
-          // already false here for the same reason; only the wording was wrong.
-          incomplete.push(`${componentName}: nothing in the sync index yet - cannot confirm this copy holds the data`);
-        } else if (!syncStatus.isSynced) {
-          incomplete.push(`${componentName}: ${syncStatus.syncPercentage.toFixed(2)}% synced (${syncStatus.inSyncBytes}/${syncStatus.globalBytes} bytes)`);
-        }
-      }
-      if (incomplete.length > 0) {
-        const summary = incomplete.join('; ');
-        if (!force) {
-          throw new Error(`Refusing to back up an incomplete copy - ${summary}. Back up from a fully synced instance, or repeat with force to archive what is on disk anyway.`);
-        }
-        log.warn(`appendBackupTask - ${appname} forced over an incomplete copy - ${summary}`);
-        await sendChunk(res, `WARNING: backing up an incomplete copy - ${summary}\n`);
-      }
-
-      // Hold the data still by pausing the folders being archived - the folder
-      // runner stops, so nothing writes underneath the archive. Deleting them
-      // instead (as this once did) loses the folder config, and only the
-      // syncthing monitor's per-app pass ever puts it back; on a node where that
-      // pass cannot complete, the app silently stops being redundant forever.
-      // eslint-disable-next-line no-restricted-syntax
-      for (const { folderId } of syncedComponents) {
-        // eslint-disable-next-line no-await-in-loop
-        await sendChunk(res, `Pausing syncthing folder ${folderId}\n`);
-        // eslint-disable-next-line no-await-in-loop
-        const held = await setSyncthingFolderPaused(folderId, true);
-        if (held === 'held') pausedFolderIds.push(folderId);
-        // An unheld folder is still pulling, so the archive would be taken over
-        // data that moves underneath it. A torn archive is the thing this whole
-        // path exists to stop being created.
-        if (held === 'failed') {
-          throw new Error(`Refused: ${folderId} could not be held still, so an archive taken now could be inconsistent`);
-        }
-      }
-
-      operationRegistry.throwIfPreempted(signal);
-      await sendChunk(res, 'Stopping application...\n');
-      const stopVerdict = await stopApplication(appname, (line) => sendChunk(res, `${line}\n`), (ids) => { heldIds = ids; });
-      operationRegistry.throwIfPreempted(signal);
-      // Same reason the folders are held: an archive taken while a container is
-      // still writing is torn, and a torn archive is what this path exists to
-      // stop being created.
-      if (!stopVerdict.stopped) {
-        throw new Error(`Refused: ${stopVerdict.refusal}, so an archive taken now could be inconsistent - try again`);
-      }
-      await pauseUnlessStopped(5 * 1000, signal);
-      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BACKUP_BEFORE_ARCHIVE, appname);
-      // eslint-disable-next-line global-require
-      const IOUtils = require('../IOUtils');
-      // eslint-disable-next-line no-restricted-syntax
-      for (const component of backup) {
-        operationRegistry.throwIfPreempted(signal);
-        if (component.backup) {
-          // eslint-disable-next-line no-await-in-loop
-          const { error: mountError, mounts } = await IOUtils.getVolumeInfo(appname, component.component, 'B', 0, 'mount');
-          if (mountError || !mounts.length) {
-            throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
-          }
-          const targetPath = `${mounts[0].mount}/appdata`;
-          const tarGzPath = `${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`;
-          // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const existStatus = await IOUtils.checkFileExists(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          if (existStatus === true) {
-            // eslint-disable-next-line no-await-in-loop
-            await sendChunk(res, `Removing exists backup archive for ${component.component.toLowerCase()}...\n`);
-            // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          }
-          // eslint-disable-next-line no-await-in-loop
-          await sendChunk(res, `Creating backup archive for ${component.component.toLowerCase()}...\n`);
-          // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const tarStatus = await IOUtils.createTarGz(targetPath, tarGzPath, { signal });
-          if (tarStatus.status === false) {
-            // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-            operationRegistry.throwIfPreempted(signal);
-            throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${tarStatus.error}`);
-          }
-        }
-      }
-      await pauseUnlessStopped(5 * 1000, signal);
-      // the archive is written - let the folders sync again before the app is
-      // brought back, so redundancy is restored at the earliest safe moment
-      // eslint-disable-next-line no-restricted-syntax
-      for (const folderId of pausedFolderIds) {
-        // eslint-disable-next-line no-await-in-loop
-        await setSyncthingFolderPaused(folderId, false);
-      }
-      pausedFolderIds.length = 0;
-      await sendChunk(res, 'Starting application...\n');
-      // The reconciler brings each component back where its other inputs put it:
-      // a g: component as its election decides, an operator-stopped one stays down.
-      const releasing = heldIds;
-      heldIds = [];
-      await startApplication(releasing);
-      await sendChunk(res, 'Finalizing...\n');
-      await pauseUnlessStopped(5 * 1000, signal);
-      res.end();
-      return true;
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
+    // eslint-disable-next-line global-require
+    const registryManager = require('../appDatabase/registryManager');
+    const appDetails = await registryManager.getApplicationGlobalSpecifications(appname);
+    if (!appDetails) {
+      throw new Error(`Refused: no specifications found for ${appname}`);
     }
+    const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
+    // A component an unfinished restore holds is not the app's data, and its
+    // archive would replace the last good one: no backup of it, forced or not.
+    const unfinished = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const component of requested) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await appsRuntimeState.isRestoreUnfinished(syncthingFolderIdForComponent(appname, component))) unfinished.push(component);
+    }
+    if (unfinished.length > 0) {
+      throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
+    }
+    const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
+    const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));
+
+    // An archive is only worth keeping if this instance holds a complete copy.
+    // A synced app's data lives on every instance, and a backup is deliberately
+    // taken from a standby - the quiescent one - so the question is never "is
+    // this the primary" but "is this copy whole". An index that is behind, or
+    // absent entirely (a folder syncthing was never configured with), yields an
+    // archive of whatever happens to be on disk, which can be nothing at all.
+    // Checked BEFORE anything is stopped: a refusal must not cost a healthy app
+    // an outage.
+    const incomplete = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { componentName, folderId } of syncedComponents) {
+      // eslint-disable-next-line no-await-in-loop
+      const { status: syncStatus, reason } = await syncthingFolderStateMachine
+        .probeFolderSyncCompletion(folderId);
+      if (reason === 'absent') {
+        incomplete.push(`${componentName}: no syncthing folder - this instance has never synced`);
+      } else if (reason === 'unknown') {
+        // Syncthing not answering says nothing about the data. Refusing is
+        // still right - an archive of an unverified copy is the thing that
+        // looks fine now and loses data when it is restored months later -
+        // but the reason given has to be the one that actually happened.
+        incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
+      } else if (syncStatus.globalBytes === 0) {
+        // With nothing in the global index there is nothing to be a fraction
+        // of, and the percentage defaults to 100 - which would tell an operator
+        // the copy is complete in the same breath as refusing it. isSynced is
+        // already false here for the same reason; only the wording was wrong.
+        incomplete.push(`${componentName}: nothing in the sync index yet - cannot confirm this copy holds the data`);
+      } else if (!syncStatus.isSynced) {
+        incomplete.push(`${componentName}: ${syncStatus.syncPercentage.toFixed(2)}% synced (${syncStatus.inSyncBytes}/${syncStatus.globalBytes} bytes)`);
+      }
+    }
+    if (incomplete.length > 0) {
+      const summary = incomplete.join('; ');
+      if (!force) {
+        throw new Error(`Refusing to back up an incomplete copy - ${summary}. Back up from a fully synced instance, or repeat with force to archive what is on disk anyway.`);
+      }
+      log.warn(`appendBackupTask - ${appname} forced over an incomplete copy - ${summary}`);
+      await sendChunk(res, `WARNING: backing up an incomplete copy - ${summary}\n`);
+    }
+
+    // Hold the data still by pausing the folders being archived - the folder
+    // runner stops, so nothing writes underneath the archive. Deleting them
+    // instead (as this once did) loses the folder config, and only the
+    // syncthing monitor's per-app pass ever puts it back; on a node where that
+    // pass cannot complete, the app silently stops being redundant forever.
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { folderId } of syncedComponents) {
+      // eslint-disable-next-line no-await-in-loop
+      await sendChunk(res, `Pausing syncthing folder ${folderId}\n`);
+      // eslint-disable-next-line no-await-in-loop
+      const held = await setSyncthingFolderPaused(folderId, true);
+      if (held === 'held') pausedFolderIds.push(folderId);
+      // An unheld folder is still pulling, so the archive would be taken over
+      // data that moves underneath it. A torn archive is the thing this whole
+      // path exists to stop being created.
+      if (held === 'failed') {
+        throw new Error(`Refused: ${folderId} could not be held still, so an archive taken now could be inconsistent`);
+      }
+    }
+
+    operationRegistry.throwIfPreempted(signal);
+    await sendChunk(res, 'Stopping application...\n');
+    const stopVerdict = await stopApplication(appname, (line) => sendChunk(res, `${line}\n`), (ids) => { heldIds = ids; });
+    operationRegistry.throwIfPreempted(signal);
+    // Same reason the folders are held: an archive taken while a container is
+    // still writing is torn, and a torn archive is what this path exists to
+    // stop being created.
+    if (!stopVerdict.stopped) {
+      throw new Error(`Refused: ${stopVerdict.refusal}, so an archive taken now could be inconsistent - try again`);
+    }
+    await pauseUnlessStopped(5 * 1000, signal);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BACKUP_BEFORE_ARCHIVE, appname);
+    // eslint-disable-next-line global-require
+    const IOUtils = require('../IOUtils');
+    // eslint-disable-next-line no-restricted-syntax
+    for (const component of backup) {
+      operationRegistry.throwIfPreempted(signal);
+      if (component.backup) {
+        // eslint-disable-next-line no-await-in-loop
+        const { error: mountError, mounts } = await IOUtils.getVolumeInfo(appname, component.component, 'B', 0, 'mount');
+        if (mountError || !mounts.length) {
+          throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
+        }
+        const targetPath = `${mounts[0].mount}/appdata`;
+        const tarGzPath = `${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`;
+        // eslint-disable-next-line no-await-in-loop
+        await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
+        // eslint-disable-next-line no-await-in-loop
+        await requireRegularFile(tarGzPath);
+        // eslint-disable-next-line no-await-in-loop
+        const existStatus = await IOUtils.checkFileExists(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+        if (existStatus === true) {
+          // eslint-disable-next-line no-await-in-loop
+          await sendChunk(res, `Removing exists backup archive for ${component.component.toLowerCase()}...\n`);
+          // eslint-disable-next-line no-await-in-loop
+          await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await sendChunk(res, `Creating backup archive for ${component.component.toLowerCase()}...\n`);
+        // eslint-disable-next-line no-await-in-loop
+        await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
+        // eslint-disable-next-line no-await-in-loop
+        await requireRegularFile(tarGzPath);
+        // eslint-disable-next-line no-await-in-loop
+        const tarStatus = await IOUtils.createTarGz(targetPath, tarGzPath, { signal });
+        if (tarStatus.status === false) {
+          // eslint-disable-next-line no-await-in-loop
+          await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+          operationRegistry.throwIfPreempted(signal);
+          throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${tarStatus.error}`);
+        }
+      }
+    }
+    await pauseUnlessStopped(5 * 1000, signal);
+    // the archive is written - let the folders sync again before the app is
+    // brought back, so redundancy is restored at the earliest safe moment
+    // eslint-disable-next-line no-restricted-syntax
+    for (const folderId of pausedFolderIds) {
+      // eslint-disable-next-line no-await-in-loop
+      await setSyncthingFolderPaused(folderId, false);
+    }
+    pausedFolderIds.length = 0;
+    await sendChunk(res, 'Starting application...\n');
+    // The reconciler brings each component back where its other inputs put it:
+    // a g: component as its election decides, an operator-stopped one stays down.
+    const releasing = heldIds;
+    heldIds = [];
+    await startApplication(releasing);
+    await sendChunk(res, 'Finalizing...\n');
+    await pauseUnlessStopped(5 * 1000, signal);
+    res.end();
+    return true;
   } catch (error) {
     log.error(error);
     // eslint-disable-next-line no-restricted-syntax
@@ -2667,11 +2666,6 @@ async function appendRestoreTask(req, res) {
     return false;
   }
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
     // eslint-disable-next-line global-require
     const registryManager = require('../appDatabase/registryManager');
     const appDetails = await registryManager.getApplicationGlobalSpecifications(appname);
@@ -3304,12 +3298,6 @@ async function updateAppGlobaly(params) {
  */
 async function updateAppGlobalyApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     // eslint-disable-next-line global-require
     const { peerManager } = require('../utils/peerState');
     if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
@@ -4348,14 +4336,15 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
   // check if the app spec was changed
   const auxAppSpecifications = JSON.parse(JSON.stringify(appSpecifications));
   const auxInstalledApp = JSON.parse(JSON.stringify(installedApp));
-  delete auxAppSpecifications.description;
+  // Of a description, only the stop times are something a container is made with.
+  auxAppSpecifications.description = descriptionKeys.stopTimeoutsOf(appSpecifications);
   delete auxAppSpecifications.expire;
   delete auxAppSpecifications.hash;
   delete auxAppSpecifications.height;
   delete auxAppSpecifications.instances;
   delete auxAppSpecifications.owner;
 
-  delete auxInstalledApp.description;
+  auxInstalledApp.description = descriptionKeys.stopTimeoutsOf(installedApp);
   delete auxInstalledApp.expire;
   delete auxInstalledApp.hash;
   delete auxInstalledApp.height;
@@ -4519,11 +4508,16 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           || newVolume.has(appSpecifications.compose[componentIndex]?.name)
           || shrinking.has(appSpecifications.compose[componentIndex]?.name)));
     };
-    const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
-      && !mountsChanged(appComponent) && !shrinking.has(appComponent.name);
+    // Kept: its container stays up through the update. Every other component of the
+    // new specification gets a new one.
+    const kept = new Set(appSpecifications.compose
+      .filter((component) => JSON.stringify(installedComponentNamed(component.name)) === JSON.stringify(component)
+        && !mountsChanged(component) && !shrinking.has(component.name)
+        && descriptionKeys.stopTimeoutOf(installedApp, component) === descriptionKeys.stopTimeoutOf(appSpecifications, component))
+      .map((component) => component.name));
 
     const changedImages = appSpecifications.compose
-      .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))
+      .filter((component) => !kept.has(component.name))
       .map((component) => ({ specs: component, isComponent: true }));
     const resizes = resized.map((component) => ({ appId: identifierOf(component), hdd: component.hdd }));
     if (!await mayReplace(appSpecifications, { images: changedImages, resizes }, op)) return { kind: 'declined' };
@@ -4543,6 +4537,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const releaseVolumes = reserveVolumes(appSpecifications.name, [...shrinking.values()]);
     if (!releaseVolumes) return { kind: 'busy' };
 
+    let restarting = [];
     try {
       // Announced at the version it held until its containers have started on the new one.
       await appsRuntimeState.setSwitchingFrom(appSpecifications.name, installedApp.hash);
@@ -4559,7 +4554,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           // eslint-disable-next-line no-await-in-loop
           await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${installedComponent.name}_${appSpecifications.name} removed: the update drops it.`);
-        } else if (unchanged(installedComponent, appComponent)) {
+        } else if (kept.has(appComponent.name)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
           // eslint-disable-next-line no-continue
           continue;
@@ -4642,7 +4637,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
             allComponentsBack = false;
             break;
           }
-        } else if (unchanged(installedComponent, appComponent)) {
+        } else if (kept.has(appComponent.name)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
         } else {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
@@ -4657,12 +4652,14 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         }
       }
       if (!allComponentsBack) await handToReconciler(appSpecifications);
-      // Announced and restarted only if it is actually back.
+      // Announced, and what it kept restarted, only if it is actually back. An update
+      // that made no container left every component at the address it had.
       if (allComponentsBack) {
         log.warn(`Composed application ${appSpecifications.name} updated.`);
-        log.warn(`Restarting application ${appSpecifications.name}`);
-        // eslint-disable-next-line no-use-before-define
-        await appDockerRestart(appSpecifications.name);
+        if (kept.size < appSpecifications.compose.length) {
+          restarting = [...kept].map((name) => `${name}_${appSpecifications.name}`);
+          await restartKeptComponents(restarting);
+        }
         announceComponentsRedeployed(appSpecifications.name, replaced);
         fluxEventBus.publish('app:updated', {
           name: appSpecifications.name,
@@ -4690,6 +4687,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     } finally {
       releaseVolumes();
     }
+    return { kind: 'switched', restarting };
   }
 }
 
@@ -4744,7 +4742,8 @@ async function updateApp(appName, rewrittenWithoutRedeploy, op, { prepareOnly = 
  * goes as far as it can without taking anything down: a change that restarts nothing (a
  * description, an owner, a term) is written, and for one that restarts components the node is
  * checked to fit it and its new images are pulled. Runs under the app's manager, and is refused
- * while another operation holds the app.
+ * while another operation holds the app. A switch is over once the components it kept have been
+ * restarted, which the reconciler does only after the operation has let go of the app.
  * @param {string} appName
  * @param {{prepareOnly?: boolean}} [options]
  * @returns {Promise<{kind: ('current'|'applied'|'ready'|'declined'|'deferred'|'busy'|'switched'),
@@ -4776,7 +4775,9 @@ async function applyAppUpdate(appName, { prepareOnly = false } = {}) {
     const imageManager = require('../appSecurity/imageManager');
     imageManager.requestComplianceSweep(rewrittenWithoutRedeploy);
   }
-  return outcome ?? { kind: 'switched' };
+  const { restarting = [], ...result } = outcome ?? { kind: 'switched' };
+  await keptComponentsPassed(restarting);
+  return result;
 }
 
 /**
@@ -5811,6 +5812,7 @@ module.exports = {
   softRedeploy,
   softRedeployOntoTaggedImages,
   SoftRedeployOutcome,
+  setOnRenewed,
   softRedeployComponent,
   hardRedeployComponent,
   redeployAPI,

@@ -14,12 +14,14 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { sessionFor, sessionGrantsConfig, startSessionLog } from '../framework/session-grants.js';
 
 // An app registered and not yet paid for exists only as a temporary message.
 // installapplocally places registered apps, for the flux team, and never one of
 // these. testappinstall tries one out in a test run - its containers run outside
 // the app machinery and are removed, and nothing is installed - for its owner or
-// the flux team, and refuses any other caller before a container is made.
+// the flux team, and refuses any other caller before a container is made. The owner
+// is the same caller signing in by zelidauth or by a session grant.
 
 const REAL_NODES = 3;
 const NODE = 0;
@@ -29,6 +31,7 @@ describe('who may place or test an app by hand', function () {
   dumpLogsOnFailure(() => env);
   let appName;
   let messageHash;
+  const grants = sessionGrantsConfig();
   const client = () => env.clients[NODE];
   const authAs = async (key) => (await authenticate(client().url, key)).zelidauth;
 
@@ -51,7 +54,7 @@ describe('who may place or test an app by hand', function () {
       hookCtx: this,
       nodes: REAL_NODES,
       tickerAutostart: false,
-      configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1 } },
+      configOverrides: { ...grants, fluxapps: { minOutgoing: 1, minIncoming: 1 } },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     await Promise.all(env.clients.map((c) => waitForBootSettled(c, 240000)));
@@ -68,6 +71,7 @@ describe('who may place or test an app by hand', function () {
     await waitFor(async () => (await client().getTempMessages(messageHash)).data?.length > 0, {
       timeout: 60000, interval: 2000, label: 'the node holds the temporary message',
     });
+    await startSessionLog(env.clients, grants);
   });
 
   afterTeardown(async function () {
@@ -105,6 +109,22 @@ describe('who may place or test an app by hand', function () {
     const body = await client().testAppInstall(messageHash, await authAs(appOwnerKey()));
 
     expect(body, 'the owner\'s test did not run the app').to.match(new RegExp(`Flux App ${appName} successfully installed and launched`));
+    await assertTornDown();
+  });
+
+  it('refuses another user\'s session grant testing it', async function () {
+    this.timeout(120000);
+    const res = await sessionFor(userKey()).request(client(), 'GET', `/apps/testappinstall/${messageHash}`);
+
+    expect(String(JSON.stringify(res.data)), 'another user\'s grant was not refused').to.match(/Unauthorized/);
+    await assertTornDown();
+  });
+
+  it('lets its owner test it through a session grant', async function () {
+    this.timeout(300000);
+    const res = await sessionFor(appOwnerKey()).request(client(), 'GET', `/apps/testappinstall/${messageHash}`);
+
+    expect(String(res.data), 'the owner\'s grant did not run the app').to.match(new RegExp(`Flux App ${appName} successfully installed and launched`));
     await assertTornDown();
   });
 

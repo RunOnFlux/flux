@@ -1,4 +1,5 @@
 const chai = require('chai');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 const config = require('config');
 const { ObjectId } = require('mongodb');
 const proxyquire = require('proxyquire');
@@ -783,6 +784,22 @@ describe('verificationHelperUtils tests', () => {
       it('refuses the registry owner, whose files these are not', async () => {
         await installLocally('1previousOwnerOfThisNameXXXXXXXXXXXX');
         expect(await verificationHelperUtils.verifyAppOwnerOrFluxTeamSession(ownerAuth, 'PolkadotNode')).to.be.false;
+      });
+
+      it('admits only the owner it was installed for into its containers', async () => {
+        await installLocally('1previousOwnerOfThisNameXXXXXXXXXXXX');
+        expect(await verificationHelperUtils.verifyInstalledAppOwnerSession(ownerAuth, 'PolkadotNode')).to.be.false;
+        await installLocally('1KPKzyp9VyB9ouAA4spZ48x8g32sxLVK6W');
+        expect(await verificationHelperUtils.verifyInstalledAppOwnerSession(ownerAuth, 'PolkadotNode')).to.be.true;
+      });
+
+      it('never admits the flux team into an app\'s containers, by login or by grant', async () => {
+        await installLocally('1KPKzyp9VyB9ouAA4spZ48x8g32sxLVK6W');
+        expect(await verificationHelperUtils.verifyAppOwnerOrFluxTeamSession(teamAuth, 'PolkadotNode'), 'the team is admitted where it may be').to.be.true;
+        expect(await verificationHelperUtils.verifyInstalledAppOwnerSession(teamAuth, 'PolkadotNode')).to.be.false;
+        const teamGrant = new SessionCaller({ fluxid: config.fluxTeamFluxID, team: true });
+        expect(await verificationHelperUtils.verifyAppOwnerOrFluxTeamSession(teamGrant, 'PolkadotNode'), 'a team grant is admitted where it may be').to.be.true;
+        expect(await verificationHelperUtils.verifyInstalledAppOwnerSession(teamGrant, 'PolkadotNode')).to.be.false;
       });
 
       it('still admits the owner it was installed for, and the flux team', async () => {

@@ -31,7 +31,6 @@ const {
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const globalState = require('../utils/globalState');
 const { registryOperation, registryWritten } = require('../utils/registryCache');
-const { Privilege, authOf } = require('../utils/privileges');
 
 /**
  * The support team addresses a teamSupportAddress fork names.
@@ -465,14 +464,6 @@ async function requestAppsMessage(apps, incoming) {
  */
 async function requestAppMessageAPI(req, res) {
   try {
-    // only flux team and node owner can do this
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
-
     let { hash } = req.params;
     hash = hash || req.query.hash;
 

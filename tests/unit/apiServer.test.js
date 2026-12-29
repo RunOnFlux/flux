@@ -564,23 +564,6 @@ describe('apiServer SIGTERM handling tests', () => {
       expect(firstEnd).to.be.greaterThanOrEqual(3);
     });
 
-    it('should pass timeout of 9 to appDockerStop', async () => {
-      const receivedTimeouts = [];
-
-      await stopFluxContainers(defaultDeps({
-        dockerListContainers: async () => [
-          { Names: ['/fluxApp1'], Id: 'abc' },
-        ],
-        appDockerStop: async (name, timeout) => {
-          receivedTimeouts.push(timeout);
-          return 'stopped';
-        },
-        onStopped: () => {},
-      }));
-
-      expect(receivedTimeouts).to.deep.equal([9]);
-    });
-
     it('should force-kill when stop fails and kill succeeds', async () => {
       const killedContainers = [];
 
@@ -604,6 +587,7 @@ describe('handleSigterm drains syncthing folders before it exits', () => {
   let exitStub;
   let drainStub;
   let stopStub;
+  let inspectStub;
   let setShutdownStub;
 
   beforeEach(() => {
@@ -614,6 +598,7 @@ describe('handleSigterm drains syncthing folders before it exits', () => {
     globalState.runningAppsCache.clear();
     sinon.stub(dockerService, 'dockerListContainers').resolves([{ Names: ['/fluxprobe_app'] }]);
     stopStub = sinon.stub(dockerService, 'appDockerStop').resolves();
+    inspectStub = sinon.stub(dockerService, 'dockerContainerInspect').resolves({ Config: {} });
     drainStub = sinon.stub(syncthingService, 'drainFoldersToPeers').resolves([]);
     sinon.stub(syncthingFolderWrites, 'pauseAllFolders').resolves({ paused: [], failed: [] });
     sinon.stub(verifyPool, 'stop');
@@ -657,6 +642,69 @@ describe('handleSigterm drains syncthing folders before it exits', () => {
     await apiServer.handleSigterm();
 
     expect(drainStub.firstCall.args[0]).to.equal(0);
+  });
+
+  it('has the time of what stops FluxOS: pm2 on a legacy node, systemd on Arcane', () => {
+    expect(apiServer.shutdownBudgetMs(false)).to.equal(PM2_KILL_TIMEOUT_MS - 5000);
+    expect(apiServer.shutdownBudgetMs(true)).to.equal(85000);
+  });
+
+  describe('the time each container has to end in', () => {
+    const stopTimes = () => Object.fromEntries(stopStub.getCalls().map((call) => [call.args[0], call.args[1]]));
+
+    it('is the one it was made with, and 9 seconds for one made with none', async () => {
+      dockerService.dockerListContainers.onFirstCall().resolves([{ Names: ['/fluxdb_app'] }, { Names: ['/fluxweb_app'] }, { Names: ['/fluxquick_app'] }]);
+      dockerService.dockerListContainers.onSecondCall().resolves([]);
+      inspectStub.withArgs('fluxdb_app').resolves({ Config: { StopTimeout: 45 } });
+      inspectStub.withArgs('fluxquick_app').resolves({ Config: { StopTimeout: 3 } });
+
+      await apiServer.handleSigterm();
+
+      expect(stopTimes()).to.deep.equal({ fluxdb_app: 45, fluxweb_app: 9, fluxquick_app: 3 });
+    });
+
+    it('is 9 seconds for one docker does not describe', async () => {
+      inspectStub.rejects(new Error('no such container'));
+
+      await apiServer.handleSigterm();
+
+      expect(stopTimes()).to.deep.equal({ fluxprobe_app: 9 });
+    });
+
+    it('ends before the time FluxOS itself has, in the second pass too', async () => {
+      const now = sinon.stub(performance, 'now').returns(1000);
+      inspectStub.resolves({ Config: { StopTimeout: 45 } });
+      stopStub.onFirstCall().callsFake(async () => { now.returns(1000 + 35500); });
+      stopStub.onSecondCall().callsFake(async () => { now.returns(1000 + PM2_KILL_TIMEOUT_MS); });
+
+      await apiServer.handleSigterm();
+
+      expect(stopStub.getCalls().map((call) => call.args[1]), '55 s in all, 35.5 of them gone').to.deep.equal([45, 19]);
+    });
+
+    // Docker takes a time below zero as no limit at all.
+    it('is a second once FluxOS has none left', async () => {
+      const now = sinon.stub(performance, 'now').returns(1000);
+      stopStub.onFirstCall().callsFake(async () => { now.returns(1000 + 2 * PM2_KILL_TIMEOUT_MS); });
+
+      await apiServer.handleSigterm();
+
+      expect(stopStub.getCalls().map((call) => call.args[1])).to.deep.equal([9, 1]);
+    });
+
+    it('is waited for no longer than FluxOS itself has', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      stopStub.returns(new Promise(() => {}));
+
+      const shutdown = apiServer.handleSigterm();
+      await clock.tickAsync(PM2_KILL_TIMEOUT_MS - 5000 - 1);
+      sinon.assert.notCalled(drainStub);
+      await clock.tickAsync(2); // the second pass finds no time left
+      await shutdown;
+
+      expect(drainStub.firstCall.args[0]).to.equal(0);
+      sinon.assert.calledWith(exitStub, 0);
+    });
   });
 
   it('stops every decider and start path before it lists the containers to stop', async () => {

@@ -157,7 +157,7 @@ describe('an r: or s: component a restore left part replaced sends nothing and h
       await heldInvariant(writer, R);
       if (!(await restoreRecord(writer, R.identifier)) || (await heldPasses(writer, R)) < 1) return false;
       // the holdings form of the answer, which a node or the Flux team may read
-      const { data } = await client(writer).post('/apps/promotedfolders', {}, { zelidauth: auth });
+      const { data } = await client(writer).post('/apps/promotedfolderholdings', {}, { zelidauth: auth });
       const seen = JSON.stringify(data);
       expect(data?.holding, `fixture: the Flux team reads holdings: ${seen}`).to.be.an('object');
       expect(data.folders, `the held folder is offered as writable: ${seen}`).to.not.include(R.folder);

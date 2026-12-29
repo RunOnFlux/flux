@@ -142,19 +142,14 @@ function answerCallback(req, res, payload) {
 
 /**
  * Takes the wallet's callback and leaves its transaction id for the listener.
- * The wallet chooses its own content type; the server has parsed it into
- * `req.body` whichever it chose. A callback is a few fields, so one over
- * MAX_BODY_SIZE bytes is refused.
+ * The wallet chooses its own content type; the route has parsed it into
+ * `req.body` whichever it chose, and read no more than MAX_BODY_SIZE bytes of it.
  *
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {void}
  */
 function receivePaymentCallback(req, res) {
-  if (req.bodyBytes > MAX_BODY_SIZE) {
-    res.status(413).json(messageHelper.createErrorMessage('Request body too large'));
-    return;
-  }
   answerCallback(req, res, req.body);
 }
 
@@ -232,6 +227,7 @@ function wsRespondPayment(ws, paymentid) {
 }
 
 module.exports = {
+  MAX_BODY_SIZE,
   paymentRequest,
   receivePaymentCallback,
   wsRespondPayment,

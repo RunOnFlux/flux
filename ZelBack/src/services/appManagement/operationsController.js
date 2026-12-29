@@ -1,24 +1,22 @@
 const messageHelper = require('../messageHelper');
-const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
 const jobRegistry = require('../utils/jobRegistry');
 const log = require('../../lib/log');
-const { Privilege, authOf } = require('../utils/privileges');
+const { authOf } = require('../utils/privileges');
+const { callerFluxId } = require('../sessionGrants/sessionCaller');
 
 // The one status resource for every long-running operation this node accepts.
 // Endpoints that start work answer 202 with a job handle and point here; this
 // owns the polling contract so no endpoint has to invent one.
 
 /**
- * The FluxID a caller is authenticated as, or null. Jobs registered with an
+ * The FluxID of the signed-in caller the router admitted. Jobs registered with an
  * owner are only readable by that identity; jobs registered without one treat
  * the jobId itself as the capability.
+ * @param {import('express').Request} req
+ * @returns {string|null}
  */
-async function callerFluxId(req) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-  if (!authorized) return null;
-  const auth = serviceHelper.ensureObject(authOf(req));
-  return auth ? auth.zelid : null;
+function authenticatedFluxId(req) {
+  return callerFluxId(authOf(req));
 }
 
 /**
@@ -118,7 +116,7 @@ async function getOperation(req, res) {
       return res.status(400).json(messageHelper.createErrorMessage('Missing jobId'));
     }
 
-    const view = jobRegistry.get(jobId, await callerFluxId(req), { sinceSeq: readCursor(req) });
+    const view = jobRegistry.get(jobId, authenticatedFluxId(req), { sinceSeq: readCursor(req) });
     // Unknown, expired and not-yours are one answer: a jobId must not tell a
     // caller whether someone else has an operation running.
     if (!view) {
@@ -152,7 +150,7 @@ async function cancelOperation(req, res) {
       return res.status(400).json(messageHelper.createErrorMessage('Missing jobId'));
     }
 
-    const owner = await callerFluxId(req);
+    const owner = authenticatedFluxId(req);
     const view = jobRegistry.get(jobId, owner);
     if (!view) {
       return res.status(404).json(messageHelper.createErrorMessage('Operation not found'));

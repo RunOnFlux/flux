@@ -2,8 +2,8 @@
 /*
  * A redeploy waits for a restart the reconciler has under way on its app.
  *
- * An update applied in place ends by asking the reconciler to restart the app, and
- * the reconciler restarts the container once the update has let the app go. That
+ * An update that replaces one component asks the reconciler to restart the one it
+ * kept, and the reconciler does so once the update has let the app go. That
  * restart is held where it is about to happen, and the owner redeploys the app.
  * The redeploy takes the app and, before it takes anything down, waits for the
  * restart: the container stays as it was while the restart is held, and the node
@@ -41,10 +41,11 @@ describe('a redeploy waits for a restart under way', function () {
   let env;
   dumpLogsOnFailure(() => env);
   const appName = `e2ewaitrs${Date.now()}`;
-  const identifier = `${appName}_${appName}`;
+  const [KEPT, REPLACED] = ['db', 'web'];
+  const identifier = `${KEPT}_${appName}`;
   const subject = () => env.clients[SUBJECT];
   let app;
-  const container = () => getAppContainerId(subject().container, appName, appName);
+  const container = () => getAppContainerId(subject().container, appName, KEPT);
   const eventsAfter = (mark, name, predicate) => subject().getEventBuffer()
     .filter((e) => e.id > mark && e.event === name && predicate(e.data));
 
@@ -61,9 +62,9 @@ describe('a redeploy waits for a restart under way', function () {
       env,
       name: appName,
       instances: 1,
-      compose: [{
-        name: appName,
-        description: 'an app restarted and redeployed at once',
+      compose: [KEPT, REPLACED].map((name) => ({
+        name,
+        description: 'an app updated and redeployed at once',
         repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
         ports: [],
         domains: [''],
@@ -75,7 +76,7 @@ describe('a redeploy waits for a restart under way', function () {
         ram: 100,
         hdd: 1,
         repoauth: '',
-      }],
+      })),
     });
     await installOnNodes(env, app, [SUBJECT]);
     await stopTicker();
@@ -94,7 +95,7 @@ describe('a redeploy waits for a restart under way', function () {
 
     const mark = subject().getLastEventId();
     await subject().holdCheckpoint(BEFORE_RESTART, identifier);
-    const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0].description = 'the same app, described again'; });
+    const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[1].environmentParameters = ['CHANGED=1']; });
     await deliverApp(env, updated, [SUBJECT]);
     const restartHeld = async () => subject().getEventBuffer()
       .some((e) => e.id > mark && e.event === 'checkpoint:held' && e.data.name === BEFORE_RESTART && e.data.key === identifier);

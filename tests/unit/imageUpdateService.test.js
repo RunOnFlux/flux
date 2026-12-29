@@ -34,6 +34,14 @@ const registryCredentialHelperStub = {
   getCredentials: sinon.stub(),
 };
 
+const appTurnsStub = {
+  inForce: sinon.stub().returns(false),
+  takesTurns: sinon.stub().resolves(true),
+  decide: sinon.stub(),
+  goingDown: sinon.stub().resolves(true),
+  backUp: sinon.stub().resolves(1),
+};
+
 const serviceHelperStub = {
   delay: sinon.stub().resolves(),
 };
@@ -75,6 +83,7 @@ const imageUpdateService = proxyquire('../../ZelBack/src/services/imageUpdateSer
   './utils/registryCredentialHelper': registryCredentialHelperStub,
   './utils/imageVerifier': { ImageVerifier: MockImageVerifier },
   './serviceHelper': serviceHelperStub,
+  './appNeighbours/appTurns': appTurnsStub,
 });
 
 describe('imageUpdateService tests', () => {
@@ -475,6 +484,81 @@ describe('imageUpdateService tests', () => {
       // Should still only have one active interval
       imageUpdateService.stopImageUpdateService();
       sinon.assert.calledWith(logStub.info, 'Image update service stopped');
+    });
+  });
+
+  describe('updateApp, in this holder\'s turn', () => {
+    const APP = { name: 'QuorumApp', version: 8 };
+    const COMPONENTS = [{ name: 'etcd', remoteDigest: `sha256:${'a'.repeat(64)}` }, { name: 'pg', remoteDigest: `sha256:${'b'.repeat(64)}` }];
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ now: 1000000, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      Object.values(appTurnsStub).forEach((stub) => stub.resetHistory());
+      appTurnsStub.inForce.returns(true);
+      appTurnsStub.takesTurns.resolves(true);
+      appTurnsStub.goingDown.resolves(true);
+      appTurnsStub.decide.resolves({ go: true, why: 'clear', askAt: 2000000 });
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.reset();
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.REDEPLOYED);
+    });
+
+    afterEach(() => {
+      imageUpdateService.stopImageUpdateService();
+      clock.restore();
+      appTurnsStub.inForce.returns(false);
+    });
+
+    it('names the images it moves onto the same way on every holder, whatever the order', () => {
+      const operation = imageUpdateService.imageOperationOf(COMPONENTS);
+      expect(imageUpdateService.imageOperationOf([...COMPONENTS].reverse())).to.equal(operation);
+      expect(imageUpdateService.imageOperationOf([COMPONENTS[0], { ...COMPONENTS[1], remoteDigest: `sha256:${'c'.repeat(64)}` }])).to.not.equal(operation);
+    });
+
+    it('redeploys in its turn once a neighbour took its down, and then says it is up', async () => {
+      expect(await imageUpdateService.updateApp(APP, COMPONENTS)).to.equal(true);
+      sinon.assert.calledWith(appTurnsStub.decide, 'QuorumApp', 'short', imageUpdateService.imageOperationOf(COMPONENTS));
+      sinon.assert.calledOnce(advancedWorkflowsStub.softRedeployOntoTaggedImages);
+      sinon.assert.callOrder(appTurnsStub.goingDown, advancedWorkflowsStub.softRedeployOntoTaggedImages, appTurnsStub.backUp);
+    });
+
+    it('says it is up when the redeploy took nothing down', async () => {
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.NOT_STARTED);
+      expect(await imageUpdateService.updateApp(APP, COMPONENTS)).to.equal(false);
+      sinon.assert.calledOnce(appTurnsStub.backUp);
+    });
+
+    it('waits when refused, and asks again when the turn allows', async () => {
+      appTurnsStub.decide.onFirstCall().resolves({ go: false, why: 'the cap on holders down is reached', askAt: 1060000 });
+      expect(await imageUpdateService.updateApp(APP, COMPONENTS)).to.equal(false);
+      sinon.assert.notCalled(advancedWorkflowsStub.softRedeployOntoTaggedImages);
+      sinon.assert.notCalled(appTurnsStub.backUp);
+      await clock.tickAsync(60000);
+      sinon.assert.calledTwice(appTurnsStub.decide);
+      sinon.assert.calledOnce(advancedWorkflowsStub.softRedeployOntoTaggedImages);
+    });
+
+    it('does not ask twice for the same images while it waits', async () => {
+      appTurnsStub.decide.resolves({ go: false, why: 'not its group\'s turn', askAt: 5000000 });
+      await imageUpdateService.updateApp(APP, COMPONENTS);
+      await imageUpdateService.updateApp(APP, COMPONENTS);
+      sinon.assert.calledOnce(appTurnsStub.decide);
+    });
+
+    it('stays up when no neighbour took its down', async () => {
+      appTurnsStub.goingDown.resolves(false);
+      expect(await imageUpdateService.updateApp(APP, COMPONENTS)).to.equal(false);
+      sinon.assert.notCalled(advancedWorkflowsStub.softRedeployOntoTaggedImages);
+    });
+
+    it('redeploys at once while app neighbours are not in force, or the app takes no turns', async () => {
+      appTurnsStub.inForce.returns(false);
+      expect(await imageUpdateService.updateApp(APP, COMPONENTS)).to.equal(true);
+      appTurnsStub.inForce.returns(true);
+      appTurnsStub.takesTurns.resolves(false);
+      expect(await imageUpdateService.updateApp(APP, COMPONENTS)).to.equal(true);
+      sinon.assert.notCalled(appTurnsStub.decide);
+      sinon.assert.calledTwice(advancedWorkflowsStub.softRedeployOntoTaggedImages);
     });
   });
 });

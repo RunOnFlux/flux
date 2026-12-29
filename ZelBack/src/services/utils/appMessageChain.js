@@ -117,6 +117,17 @@ function messagesThatCount(messages, positions = new Map()) {
 }
 
 /**
+ * The registration an app name's messages that count descend from: the newest registration among
+ * them. Every later update renews that registration, so it names the app across updates, renewals
+ * and transfers, and a registration of the name after it names another app.
+ * @param {object[]} counted the name's messages that count, oldest first (messagesThatCount)
+ * @returns {object|null}
+ */
+function registrationThatCounts(counted) {
+  return counted.filter(isRegistration).at(-1) ?? null;
+}
+
+/**
  * The message in force for one app name: the newest that counts, whether or not its term still
  * runs (isInForce answers that).
  * @param {object[]} messages the name's permanent messages
@@ -157,4 +168,5 @@ module.exports = {
   isInForce,
   messagesThatCount,
   registeredByAnotherAfterTerm,
+  registrationThatCounts,
 };

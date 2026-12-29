@@ -34,3 +34,15 @@ if [ -n "$FLUX_TEST_CONFIG" ]; then
     fs.writeFileSync(target, `module.exports = ${JSON.stringify(merged, null, 2)};\n`);
   '
 fi
+
+# The FluxOS version this node reports, where the runner names the release the fleet is
+# (FLUX_TEST_VERSION): stamped into package.json, which FluxOS reads its version from.
+if [ -n "$FLUX_TEST_VERSION" ]; then
+  node -e '
+    const fs = require("fs");
+    const target = "/flux/package.json";
+    const pkg = JSON.parse(fs.readFileSync(target, "utf8"));
+    pkg.version = process.env.FLUX_TEST_VERSION;
+    fs.writeFileSync(target, `${JSON.stringify(pkg, null, 2)}\n`);
+  '
+fi

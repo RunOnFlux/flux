@@ -1,8 +1,6 @@
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
 const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
-const { Privilege, authOf } = require('../utils/privileges');
 
 let response = messageHelper.createErrorMessage();
 
@@ -94,7 +92,7 @@ async function estimatePriority(req, res) {
 }
 
 /**
- * To validate an address. Address required as parameter for RPC call. Only accessible by admins.
+ * To validate an address. Address required as parameter for RPC call.
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {object} Message.
@@ -109,21 +107,13 @@ async function validateAddress(req, res) {
     rpcparameters = [fluxaddress];
   }
   response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
-  if (!res) {
-    delete response.data.ismine;
-    delete response.data.iswatchonly;
-
-    return response;
-  }
-
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
+  // Whether the node's wallet holds an address is the node's own business.
+  if (response.data) {
     delete response.data.ismine;
     delete response.data.iswatchonly;
   }
 
-  return res.json(response);
+  return res ? res.json(response) : response;
 }
 
 /**

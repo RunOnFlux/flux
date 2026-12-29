@@ -13,7 +13,7 @@ const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const imageUpdateService = require('../../ZelBack/src/services/imageUpdateService');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
+const { authOf } = require('../../ZelBack/src/services/utils/privileges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const { InstallOutcome } = require('../../ZelBack/src/services/utils/installOutcome');
@@ -284,17 +284,6 @@ describe('advancedWorkflows tests', () => {
     // The gate IS the policy: appownerorfluxteam refuses the node operator, and a
     // forced redeploy rm -rf's the component's volume, so admitting them here
     // would be the way around the appremove gate that already refuses them.
-    it('gates a component redeploy on the privilege that refuses the node operator', async () => {
-      req.params.appname = 'myapp';
-      req.params.component = 'frontend';
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await advancedWorkflows.redeployComponentAPI(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-    });
 
     it('should handle force parameter from query string', async () => {
       req.params.appname = 'myapp';
@@ -340,17 +329,6 @@ describe('advancedWorkflows tests', () => {
         setHeader: sinon.stub(),
         writableEnded: false,
       };
-    });
-
-    it('gates a redeploy on the privilege that refuses the node operator', async () => {
-      req.params.appname = 'myapp';
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await advancedWorkflows.redeployAPI(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
     });
 
     it('hands a global redeploy its share for this node, which runs in process', async () => {
@@ -6005,15 +5983,6 @@ describe('advancedWorkflows tests', () => {
     // node operator - so the string this asks for is the whole of the policy. An
     // archive of a customer's volume is theirs, and taking one off the node is
     // not their host's to order.
-    it('gates a backup on the privilege that refuses the node operator', async () => {
-      verificationHelper.verifyPrivilege.resolves(false);
-      const req = backupReq();
-
-      await advancedWorkflows.appendBackupTask(req, makeRes());
-
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-      sinon.assert.notCalled(IOUtils.createTarGz);
-    });
   });
 
   describe('appendRestoreTask tests', () => {
@@ -7016,15 +6985,6 @@ describe('advancedWorkflows tests', () => {
     // node operator - so the string this asks for is the whole of the policy. A
     // restore overwrites a customer's volume from an archive the caller names,
     // which makes it the most destructive of the file verbs, not the mildest.
-    it('gates a restore on the privilege that refuses the node operator', async () => {
-      verificationHelper.verifyPrivilege.resolves(false);
-      const req = restoreReq();
-
-      await advancedWorkflows.appendRestoreTask(req, makeRes());
-
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-      sinon.assert.notCalled(IOUtils.getVolumeInfo);
-    });
   });
 
   describe('a soft redeploy replaces the app in place', () => {
@@ -8083,6 +8043,25 @@ describe('advancedWorkflows tests', () => {
         publish = sinon.spy(fluxEventBus, 'publish');
       });
 
+      // A container keeps the stop time it was made with, so a new one comes with a new container.
+      [
+        ['the app gives', 'an app', 'stopTimeout:30', '', ['web', 'db']],
+        ['the app takes back', 'stopTimeout:30', 'an app', '', ['web', 'db']],
+        ['the app gives, of the components with none of their own', 'an app', 'stopTimeout:30', 'stopTimeout:40', ['web']],
+        ['nothing changes', 'an app; stopTimeout:30', 'the app, stopTimeout = 30', '', []],
+        ['no container has', 'an app', 'another text', '', []],
+      ].forEach(([title, before, after, ofDb, replaced]) => {
+        it(`replaces ${replaced.join(' and ') || 'no container'} for a stop time ${title}`, async () => {
+          const components = [web, { ...db, description: ofDb }];
+          update({ ...v8(components, 'oldhash'), description: before }, { ...v8(components, 'newhash'), description: after });
+
+          const { kind } = await advancedWorkflows.applyAppUpdate('myapp');
+
+          expect(kind).to.equal(replaced.length ? 'switched' : 'applied');
+          expect(softUninstallComponent.args.map(([, , component]) => component.name).sort()).to.deep.equal([...replaced].sort());
+        });
+      });
+
       it('installs a component the update adds with a volume of its own, and leaves the one it keeps running', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 
@@ -8098,6 +8077,112 @@ describe('advancedWorkflows tests', () => {
         expect(updated()).to.deep.equal([{
           name: 'myapp', hash: 'newhash', added: ['db'], dropped: [], replaced: [],
         }]);
+      });
+
+      // A component an update leaves running holds what it looked up at its start: the
+      // address of a sibling the update has replaced.
+      describe('the restart of what it keeps', () => {
+        const cache = { ...web, name: 'cache', ports: ['31002'], containerData: 'g:/data' };
+        const restarted = () => appsRuntimeState.requestRestart.args.map(([identifier]) => identifier);
+
+        beforeEach(() => {
+          sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
+        });
+
+        it('restarts each component it keeps once the replaced one is back, and not the replaced one', async () => {
+          update(v8([web, db, cache], 'oldhash'), v8([web, { ...db, description: 'again' }, cache], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(installApplicationSoft);
+          expect(restarted()).to.deep.equal(['web_myapp', 'cache_myapp']);
+          expect(appsRuntimeState.requestRestart.firstCall.calledAfter(installApplicationSoft.firstCall), 'restarted before its sibling was back').to.equal(true);
+        });
+
+        it('restarts what it keeps when it adds a component, and not the one it adds', async () => {
+          update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(registerAppLocally);
+          expect(restarted()).to.deep.equal(['web_myapp']);
+        });
+
+        it('restarts nothing when it replaced every component', async () => {
+          update(v8([web], 'oldhash'), v8([{ ...web, description: 'again' }], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(installApplicationSoft);
+          expect(restarted()).to.deep.equal([]);
+        });
+
+        it('restarts nothing when it made no container', async () => {
+          update(v8([web, db], 'oldhash'), v8([db, web], 'newhash'));
+
+          await updateInstalledApps();
+
+          expect(updated(), 'canary: the update was applied').to.have.lengthOf(1);
+          sinon.assert.notCalled(installApplicationSoft);
+          sinon.assert.notCalled(registerAppLocally);
+          expect(restarted()).to.deep.equal([]);
+        });
+
+        it('restarts nothing when a component did not come back', async () => {
+          installApplicationSoft.rejects(new Error('image pull failed'));
+          update(v8([web, db], 'oldhash'), v8([web, { ...db, description: 'again' }], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.calledOnce(installApplicationSoft);
+          expect(restarted()).to.deep.equal([]);
+        });
+
+        // The reconciler decides what runs on this node: it bounces a component it
+        // keeps running and starts none it keeps stopped, so a standby's g:
+        // component is not started beside its primary's.
+        it('asks the reconciler, inside its slot for the component, and never docker', async () => {
+          update(v8([cache, db], 'oldhash'), v8([cache, { ...db, description: 'again' }], 'newhash'));
+
+          await updateInstalledApps();
+
+          sinon.assert.alwaysCalledWith(appReconciler.applyIntent, 'cache_myapp', sinon.match.func);
+          sinon.assert.calledOnceWithExactly(appsRuntimeState.requestRestart, 'cache_myapp');
+          expect(appReconciler.applyIntent.firstCall.calledBefore(appsRuntimeState.requestRestart.firstCall)).to.equal(true);
+          sinon.assert.notCalled(dockerServiceModule.appDockerRestart);
+        });
+
+        // The reconciler puts off a pass on an app an operation holds, so the request is
+        // written while the update holds the app and waited for once it does not.
+        it('is over only once every one of them has been passed, all at once, with the app let go', async () => {
+          update(v8([web, db, cache], 'oldhash'), v8([web, { ...db, description: 'again' }, cache], 'newhash'));
+          const asked = [];
+          const passes = [];
+          appReconciler.applyIntent.callsFake(async (identifier, mutate, { awaitPass = false } = {}) => {
+            await mutate();
+            if (!awaitPass) {
+              asked.push([identifier, operationRegistry.isHeld('myapp')]);
+              return false;
+            }
+            return new Promise((resolve) => { passes.push({ identifier, held: operationRegistry.isHeld('myapp'), end: () => resolve(true) }); });
+          });
+
+          let over = false;
+          const updating = advancedWorkflows.applyAppUpdate('myapp').then((outcome) => { over = true; return outcome; });
+          while (passes.length < 2) {
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((resolve) => { setImmediate(resolve); });
+          }
+
+          expect(asked, 'asked for while the update holds the app').to.deep.equal([['web_myapp', true], ['cache_myapp', true]]);
+          expect(passes.map(({ identifier, held }) => [identifier, held])).to.deep.equal([['web_myapp', false], ['cache_myapp', false]]);
+          expect(restarted(), 'each asked for once').to.deep.equal(['web_myapp', 'cache_myapp']);
+          passes[0].end();
+          await new Promise((resolve) => { setImmediate(resolve); });
+          expect(over, 'over with a component still to be restarted').to.equal(false);
+          passes[1].end();
+          expect(await updating).to.deep.equal({ kind: 'switched' });
+        });
       });
 
       // The pass reads the apps only to pick which to ask about; the app's manager
@@ -8912,12 +8997,9 @@ describe('advancedWorkflows tests', () => {
 
     // The node records the new specification before it builds the replacement,
     // so the row cannot say the reinstall is done. The announcement does, once
-    // every replaced component is back and the app's restart requested.
+    // every replaced component is back.
     describe('announcing the replaced components', () => {
       let publish;
-      let dockerRestart;
-      let requestRestart;
-      let applyIntent;
       let installApplicationSoft;
 
       beforeEach(() => {
@@ -8930,9 +9012,9 @@ describe('advancedWorkflows tests', () => {
         sinon.stub(registryManager, 'getApplicationSpecifications').resolves(newSpec);
         sinon.stub(volumeService, 'ensureMountPathsExist').resolves();
         sinon.stub(appInspector, 'startAppMonitoring');
-        dockerRestart = sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
-        requestRestart = sinon.stub(appsRuntimeState, 'requestRestart').resolves();
-        applyIntent = sinon.stub(appReconciler, 'applyIntent').callsFake(async (identifier, mutate) => {
+        sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
+        sinon.stub(appsRuntimeState, 'requestRestart').resolves();
+        sinon.stub(appReconciler, 'applyIntent').callsFake(async (identifier, mutate) => {
           await mutate();
           return true;
         });
@@ -8941,7 +9023,7 @@ describe('advancedWorkflows tests', () => {
 
       const redeployedEvents = () => publish.getCalls().filter((c) => c.args[0] === 'app:componentRedeployed');
 
-      it('announces each replaced component after the app is back and its restart requested', async () => {
+      it('announces each replaced component once the app is back', async () => {
         await updateInstalledApps();
 
         const events = redeployedEvents();
@@ -8949,32 +9031,7 @@ describe('advancedWorkflows tests', () => {
         expect(events[0].args[1]).to.deep.equal({
           name: 'myapp', component: 'web', identifier: 'web_myapp', hard: false,
         });
-        sinon.assert.calledWith(requestRestart, 'web_myapp');
-        expect(requestRestart.lastCall.calledBefore(events[0]), 'announced after the restart is requested').to.equal(true);
-      });
-
-      // The reconciler decides what runs on this node: it bounces a component it
-      // keeps running and starts none it keeps stopped, so a standby's g:
-      // component is not started beside its primary's.
-      it('restarts the app through the reconciler, never by docker', async () => {
-        await updateInstalledApps();
-
-        expect(requestRestart.called, 'the fixture reached the restart').to.equal(true);
-        sinon.assert.calledWith(applyIntent, 'web_myapp', sinon.match.func);
-        expect(applyIntent.firstCall.calledBefore(requestRestart.firstCall), 'the request is written inside the reconciler\'s slot').to.equal(true);
-        expect(dockerRestart.called, 'docker restarted a container').to.equal(false);
-      });
-
-      it('requests a restart of every component of the app, its g: components included', async () => {
-        registryManager.getApplicationSpecifications.resolves({
-          ...newSpec,
-          compose: [...newSpec.compose, { ...newSpec.compose[0], name: 'db', containerData: 'g:/data' }],
-        });
-
-        await updateInstalledApps();
-
-        expect(requestRestart.args.map(([identifier]) => identifier)).to.deep.equal(['web_myapp', 'db_myapp']);
-        expect(applyIntent.args.map(([identifier]) => identifier)).to.deep.equal(['web_myapp', 'db_myapp']);
+        expect(events[0].calledAfter(installApplicationSoft.lastCall), 'announced once it is back').to.equal(true);
       });
 
       it('announces nothing when a component does not come back', async () => {
@@ -11012,6 +11069,107 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
 
 // A hard redeploy writes the app's row again; the row's hash and height are what
 // the expiry sweep and the node's announcements read.
+// What a redeploy tells the app's instructions of (setOnRenewed): what it replaced, once the old
+// is down, and nothing where it replaced nothing.
+describe('a redeploy tells of what it replaced', () => {
+  /* eslint-disable global-require */
+  const generalService = require('../../ZelBack/src/services/generalService');
+  const fluxosTrial = require('../../ZelBack/src/services/utils/fluxosTrial');
+  const globalState = require('../../ZelBack/src/services/utils/globalState');
+  const upnpd = require('../../ZelBack/src/services/upnpd');
+  /* eslint-enable global-require */
+  const component = (name) => ({
+    name,
+    description: `${name} component`,
+    repotag: `runonflux/${name}:latest`,
+    ports: [],
+    domains: [],
+    environmentParameters: [],
+    commands: [],
+    containerPorts: [],
+    containerData: '/data',
+    cpu: 0.1,
+    ram: 100,
+    hdd: 1,
+    tiered: false,
+  });
+  const row = () => ({
+    version: 4, name: 'twoparts', description: 'an app of two', owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', compose: [component('web'), component('db')], instances: 3, nodes: [],
+  });
+  let told;
+
+  beforeEach(() => {
+    resetGlobalState();
+    globalState.policyReady = true;
+    told = sinon.stub().resolves();
+    advancedWorkflows.setOnRenewed(told);
+    sinon.stub(serviceHelper, 'delay').resolves();
+    sinon.stub(hwRequirements, 'admitApp').resolves();
+    sinon.stub(hwRequirements, 'pinState').resolves(hwRequirements.PinState.UNPINNED);
+    sinon.stub(fluxosTrial, 'settled').resolves();
+    sinon.stub(generalService, 'nodeTier').resolves('cumulus');
+    sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+    sinon.stub(dbHelper, 'findOneInDatabase').resolves(row());
+    sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
+    sinon.stub(upnpd, 'upnpKnown').returns(true);
+    sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+    sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
+    sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
+    sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
+    sinon.stub(appInstaller, 'ensureAppDockerNetwork').resolves();
+    sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
+    sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
+    sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+    sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
+    sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
+  });
+
+  afterEach(() => {
+    advancedWorkflows.setOnRenewed(async () => {});
+    sinon.restore();
+    resetGlobalState();
+  });
+
+  const KINDS = {
+    'a redeploy of the app': [() => advancedWorkflows.softRedeploy('twoparts', null), ['twoparts', null, 'redeploy'], 'softUninstallComponent', 'installApplicationSoft'],
+    'a redeploy of a component': [() => advancedWorkflows.softRedeployComponent('twoparts', 'web', null), ['twoparts', 'web', 'redeploy'], 'softUninstallComponent', 'installApplicationSoft'],
+    'a reinstall of a component': [() => advancedWorkflows.hardRedeployComponent('twoparts', 'web', null), ['twoparts', 'web', 'reinstall'], 'hardUninstallComponent', 'registerAppLocally'],
+  };
+  Object.entries(KINDS).forEach(([title, [run, renewed, takesDown, putsBack]]) => {
+    it(`${title}: once the old is down and before the new is made`, async () => {
+      await run();
+      expect(told.args).to.deep.equal([renewed]);
+      expect(told.firstCall.calledAfter(appUninstaller[takesDown].lastCall), 'told before the old was down').to.equal(true);
+      expect(told.firstCall.calledBefore(appInstaller[putsBack].firstCall), 'told after the new was made').to.equal(true);
+    });
+
+    it(`${title}: nothing when an image cannot be had`, async () => {
+      appInstaller.verifyAndPullImage.rejects(new Error('no such image'));
+      await run().catch(() => {});
+      sinon.assert.notCalled(appUninstaller[takesDown]);
+      sinon.assert.notCalled(told);
+    });
+
+    it(`${title}: nothing while the network policy is not held`, async () => {
+      globalState.policyReady = false;
+      await run();
+      sinon.assert.notCalled(told);
+    });
+
+    it(`${title}: nothing when the old could not be taken down`, async () => {
+      appUninstaller[takesDown].rejects(new Error('docker did not answer'));
+      await run().catch(() => {});
+      sinon.assert.notCalled(told);
+    });
+
+    it(`${title}: goes on when what is told fails`, async () => {
+      told.rejects(new Error('the database did not answer'));
+      await run();
+      sinon.assert.called(appInstaller[putsBack]);
+    });
+  });
+});
+
 describe('a hard redeploy keeps the app\'s hash and height', () => {
   afterEach(() => {
     sinon.restore();

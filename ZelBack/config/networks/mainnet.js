@@ -35,6 +35,12 @@ module.exports = {
   // versions) is sent once this floor reaches that release.
   minimumFluxOSAllowedVersion: '8.25.0',
   fluxTeamFluxID: '1hjy4bCYBJr4mny4zCE85J94RXa8W6q37',
+  // The height the network's session log starts at (sessionGrants/sessionLog.js):
+  // no revocation is recorded before it, and no grant or delegation issued before
+  // its block's time is valid. null: the log has not started and no grant is
+  // accepted. Set by the release that switches session grants on, to a height
+  // ahead of that release's rollout.
+  sessionRevocationsFromHeight: null,
   // A list, so support can be granted to (or revoked from) an identity without
   // touching every privilege check. A bare string is still read as a one entry
   // list, so a node carrying an older local override keeps working.
@@ -181,16 +187,22 @@ module.exports = {
     // can is asked whatever its uptime, because it answers for itself. Retires
     // with the last such build.
     appSyncMinPeerUptime: 7500,
-    // How long a node waits for a state sync before deciding that what it has
-    // is what it gets. Both roads to readiness, and to answering another node's
-    // sync request, so a node with a 0 here is authoritative from the moment it
-    // starts - which is how a fleet gets a peer that can answer at all.
+    // How long a node must hear each app-state stream, with its peer set up, to
+    // hold everything still alive in it without having synced that stream: the
+    // lifetime of the stream's messages. A node that has heard a stream this long,
+    // or synced it, answers other nodes' requests for it; 0 makes a node complete
+    // for that stream from the moment it starts, which is how a fleet gets a peer
+    // that can answer at all.
     //
-    // 125 minutes is locationTtlS, in minutes: one full lifetime of a
-    // running-app location record, so every holder has had to announce itself
-    // at least once. That is what makes waiting it out equivalent to a view,
-    // and it is why there is no shorter variant of it for anyone.
-    appSyncFallbackMinutes: 125,
+    // apprunning is locationTtlS (7500 s), appinstalling the 15 minutes an
+    // installing broadcast is kept, apptemp tempMsgTtlS (3600 s), apperrors the
+    // 24 hours an install-error broadcast is kept.
+    appSyncListenMinutes: {
+      apptemp: 60,
+      apprunning: 125,
+      appinstalling: 15,
+      apperrors: 1440,
+    },
     daemonPONFork: 2020000, // block height where PON (Proof of Node) fork activates - chain works 4x faster after this block
   },
   enterprisePublicKeys: [ // list of whitelisted nodes indentity public keys. Most trusted node operators that are publicly known, kyc. Eg Flux team members, Titan.

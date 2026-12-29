@@ -11,6 +11,7 @@ const {
 } = require('../../ZelBack/src/services/verificationHelper');
 const { Privilege, APP_SCOPED, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { sameKey } = require('./data/wifFixtures');
+const { NodeCaller } = require('../../ZelBack/src/services/nodeRequests/nodeCaller');
 
 // The verifiers are stubbed here - they are covered in verificationHelperUtils.test.
 // zelidauth is a string because a header value always is: node folds duplicates
@@ -32,6 +33,7 @@ describe('verificationHelper tests', () => {
       [Privilege.NODE_OPERATOR_OR_FLUX_TEAM, 'verifyNodeOperatorOrFluxTeamSession', false],
       [Privilege.APP_OWNER, 'verifyAppOwnerSession', true],
       [Privilege.APP_OWNER_OR_FLUX_TEAM, 'verifyAppOwnerOrFluxTeamSession', true],
+      [Privilege.INSTALLED_APP_OWNER, 'verifyInstalledAppOwnerSession', true],
     ];
 
     table.forEach(([privilege, verifier, scoped]) => {
@@ -48,9 +50,17 @@ describe('verificationHelper tests', () => {
       });
     });
 
-    // The table above is only exhaustive if it names every privilege there is.
+    // A Flux node is identified by the router from a request it signed; the check is
+    // only that the caller passed is the node caller the router made.
+    it(`${Privilege.FLUX_NODE} admits a node caller the router verified, and nothing else`, async () => {
+      expect(await verifyPrivilege(Privilege.FLUX_NODE, new NodeCaller({ pubKey: 'PUB' }))).to.equal(true);
+      expect(await verifyPrivilege(Privilege.FLUX_NODE, zelidauth)).to.equal(false);
+      expect(await verifyPrivilege(Privilege.FLUX_NODE, null)).to.equal(false);
+    });
+
+    // The tables above are only exhaustive if they name every privilege there is.
     it('covers every privilege, so none can be added without a home here', () => {
-      expect(table.map(([p]) => p).sort()).to.deep.equal(Object.values(Privilege).sort());
+      expect([...table.map(([p]) => p), Privilege.FLUX_NODE].sort()).to.deep.equal(Object.values(Privilege).sort());
       expect(table.filter(([, , scoped]) => scoped).map(([p]) => p).sort())
         .to.deep.equal([...APP_SCOPED].sort());
     });

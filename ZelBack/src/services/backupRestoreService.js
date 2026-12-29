@@ -1,14 +1,12 @@
 const log = require('../lib/log');
 const path = require('path');
 const messageHelper = require('./messageHelper');
-const verificationHelper = require('./verificationHelper');
 const { sendFile } = require('./utils/fileTransfer');
 const IOUtils = require('./IOUtils');
 const dockerService = require('./dockerService');
 const { appsFolder } = require('./utils/appConstants');
 const fs = require('fs').promises;
 const { sanitizePath, verifyRealPathOfExistingPath } = require('./utils/pathSecurity');
-const { Privilege, authOf } = require('./utils/privileges');
 const { requirePlainDirectories } = require('./utils/plainPaths');
 
 // ToDo: Fix all the string concatenation in this file and use path.join()
@@ -147,21 +145,14 @@ async function getVolumeDataOfComponent(req, res) {
     if (!appname || !component) {
       throw new Error('Both the appname and component parameters are required');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized === true) {
-      const { error, mounts } = await IOUtils.getVolumeInfo(appname, component, multiplier, decimal, fields);
-      // A mount table that could not be read and a volume that is not mounted
-      // are both "no data to report" to this endpoint.
-      if (error || !mounts.length) {
-        throw new Error('No matching mount found');
-      }
-      const response = messageHelper.createDataMessage(mounts[0]);
-      return res.json(response);
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errorResponse = messageHelper.errUnauthorizedMessage();
-      return res.json(errorResponse);
+    const { error, mounts } = await IOUtils.getVolumeInfo(appname, component, multiplier, decimal, fields);
+    // A mount table that could not be read and a volume that is not mounted
+    // are both "no data to report" to this endpoint.
+    if (error || !mounts.length) {
+      throw new Error('No matching mount found');
     }
+    const response = messageHelper.createDataMessage(mounts[0]);
+    return res.json(response);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -197,23 +188,16 @@ async function getLocalBackupList(req, res) {
     if (!vPath || !appname) {
       throw new Error('path and appname parameters are required');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized === true) {
-      if (!pathValidation(vPath, appname)) {
-        throw new Error('Path validation failed..');
-      }
-      await verifyRealPathOfExistingPath(vPath, appVolumeRoot(vPath));
-      const listData = await IOUtils.getPathFileList(vPath, multiplier, decimal, ['.tar.gz'], number);
-      if (listData.length === 0) {
-        throw new Error('No matching mount found');
-      }
-      const response = messageHelper.createDataMessage(listData);
-      return res.json(response);
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errorResponse = messageHelper.errUnauthorizedMessage();
-      return res.json(errorResponse);
+    if (!pathValidation(vPath, appname)) {
+      throw new Error('Path validation failed..');
     }
+    await verifyRealPathOfExistingPath(vPath, appVolumeRoot(vPath));
+    const listData = await IOUtils.getPathFileList(vPath, multiplier, decimal, ['.tar.gz'], number);
+    if (listData.length === 0) {
+      throw new Error('No matching mount found');
+    }
+    const response = messageHelper.createDataMessage(listData);
+    return res.json(response);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -248,19 +232,12 @@ async function getRemoteFileSize(req, res) {
     if (!fileurl || !appname) {
       throw new Error('fileurl and appname parameters are mandatory');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized === true) {
-      const fileSize = await IOUtils.getRemoteFileSize(fileurl, multiplier, decimal, number);
-      if (fileSize === false) {
-        throw new Error('Error fetching file size');
-      }
-      const response = messageHelper.createDataMessage(fileSize);
-      return res.json(response);
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errorResponse = messageHelper.errUnauthorizedMessage();
-      return res.json(errorResponse);
+    const fileSize = await IOUtils.getRemoteFileSize(fileurl, multiplier, decimal, number);
+    if (fileSize === false) {
+      throw new Error('Error fetching file size');
     }
+    const response = messageHelper.createDataMessage(fileSize);
+    return res.json(response);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -289,20 +266,13 @@ async function removeBackupFile(req, res) {
     if (!filepath || !appname) {
       throw new Error('filepath and appname parameters are mandatory');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized === true) {
-      if (!pathValidation(filepath, appname)) {
-        throw new Error('Path validation failed..');
-      }
-      await verifyRealPathOfExistingPath(filepath, appVolumeRoot(filepath));
-      const output = await IOUtils.removeFile(filepath);
-      const response = messageHelper.createSuccessMessage(output);
-      return res.json(response);
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
+    if (!pathValidation(filepath, appname)) {
+      throw new Error('Path validation failed..');
     }
+    await verifyRealPathOfExistingPath(filepath, appVolumeRoot(filepath));
+    const output = await IOUtils.removeFile(filepath);
+    const response = messageHelper.createSuccessMessage(output);
+    return res.json(response);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -331,20 +301,13 @@ async function downloadLocalFile(req, res) {
     if (!filepath || !appname) {
       throw new Error('filepath and appname parameters are mandatory');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized) {
-      if (!pathValidation(filepath, appname)) {
-        throw new Error('Path validation failed..');
-      }
-      await verifyRealPathOfExistingPath(filepath, appVolumeRoot(filepath));
-      const fileNameArray = filepath.split('/');
-      const fileName = fileNameArray[fileNameArray.length - 1];
-      return await sendFile(res, filepath, fileName, appVolumeRoot(filepath));
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
+    if (!pathValidation(filepath, appname)) {
+      throw new Error('Path validation failed..');
     }
+    await verifyRealPathOfExistingPath(filepath, appVolumeRoot(filepath));
+    const fileNameArray = filepath.split('/');
+    const fileName = fileNameArray[fileNameArray.length - 1];
+    return await sendFile(res, filepath, fileName, appVolumeRoot(filepath));
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(

@@ -230,9 +230,9 @@ describe('two holders that can reach each other never both seed', function () {
     // one that decided, whichever pass reaches the field first.
     const app = await placeSplitApp('gwithdraw', [[holder, ELECTION, `${name}_${name}`], [lowest, BEFORE_DECISION]], 'g');
     const team = (await authenticate(client(holder).url, fluxTeamKey())).zelidauth;
-    // The seed decisions a node publishes go to a node or the Flux team, on the POST
-    // form of the route; the open GET carries none.
-    const seeding = async () => (await client(holder).post('/apps/promotedfolders', {}, { zelidauth: team }))?.data?.seeding?.[app.folder];
+    // The seed decisions a node publishes go to a node or the Flux team, on the
+    // holdings route; the open answer carries none.
+    const seeding = async () => (await client(holder).post('/apps/promotedfolderholdings', {}, { zelidauth: team }))?.data?.seeding?.[app.folder];
     try {
       await heldAt(holder, ELECTION, { ...app, folder: identifier(app) });
       await waitFor(async () => (await seeding())?.stage === 'decided', {

@@ -38,12 +38,14 @@ const syncthingFolderWrites = require('./ZelBack/src/services/appMonitoring/sync
 const announcementWithdrawal = require('./ZelBack/src/services/appMessaging/announcementWithdrawal');
 const { AppSyncOrchestrator } = require('./ZelBack/src/services/appMessaging/appSyncOrchestrator');
 const { PM2_KILL_TIMEOUT_MS } = require('./ZelBack/src/services/fluxService');
+const { isArcane } = require('./ZelBack/src/services/utils/appConstants');
 
-// How long a stop may take, from the signal to the exit. pm2 kills FluxOS
-// PM2_KILL_TIMEOUT_MS after it signals, and Arcane's systemd 90 s after;
-// SHUTDOWN_EXIT_MS of pm2's timeout is left for what follows the drain.
+// Arcane's systemd kills FluxOS this long after it signals.
+const SYSTEMD_STOP_TIMEOUT_MS = 90000;
+// What is left of a stop's time for what follows the drain.
 const SHUTDOWN_EXIT_MS = 5000;
-const SHUTDOWN_BUDGET_MS = PM2_KILL_TIMEOUT_MS - SHUTDOWN_EXIT_MS;
+// What a container made without a stop time of its own has at a system shutdown.
+const SHUTDOWN_GRACE_SECONDS = 9;
 // How much of SHUTDOWN_EXIT_MS pausing the folders may take.
 const SHUTDOWN_PAUSE_MS = 3000;
 const verifyPool = require('./ZelBack/src/services/utils/verifyPool');
@@ -342,9 +344,39 @@ async function isSystemShuttingDown() {
 }
 
 /**
- * Stops every running Flux app container, each with a 9 s grace before a kill.
+ * How long a stop may take, from the signal until the folders have been drained: what stops
+ * FluxOS kills it a fixed time after it signals, pm2 on a legacy node and systemd on Arcane.
+ * @param {boolean} arcane
+ * @returns {number} ms
  */
-async function stopFluxAppContainers() {
+function shutdownBudgetMs(arcane) {
+  return (arcane ? SYSTEMD_STOP_TIMEOUT_MS : PM2_KILL_TIMEOUT_MS) - SHUTDOWN_EXIT_MS;
+}
+
+/**
+ * The seconds a container has between SIGTERM and SIGKILL at a system shutdown: those it was made
+ * with, or else SHUTDOWN_GRACE_SECONDS, and never more than are left before the deadline.
+ * @param {string} containerName
+ * @param {number} deadline On performance.now()'s clock.
+ * @returns {Promise<number>}
+ */
+async function shutdownGraceOf(containerName, deadline) {
+  const own = await dockerService.dockerContainerInspect(containerName)
+    .then((container) => container.Config?.StopTimeout)
+    .catch((error) => {
+      log.warn(`Could not read the stop time of ${containerName}: ${error.message}`);
+      return null;
+    });
+  const left = Math.floor((deadline - performance.now()) / 1000);
+  return Math.max(1, Math.min(own ?? SHUTDOWN_GRACE_SECONDS, left));
+}
+
+/**
+ * Stops every running Flux app container at once, each with its own time before a kill
+ * (shutdownGraceOf), and waits for the slowest, at most until the deadline.
+ * @param {number} deadline On performance.now()'s clock.
+ */
+async function stopFluxAppContainers(deadline) {
   try {
     let containers = await dockerService.dockerListContainers(false);
     containers = containers || [];
@@ -352,12 +384,10 @@ async function stopFluxAppContainers() {
 
     if (containers.length > 0) {
       log.info(`Gracefully stopping ${containers.length} Flux app containers...`);
-      // Fire all stop requests in parallel. Each sends SIGTERM and falls back
-      // to force-kill after 9 seconds. Promise.allSettled waits for every
-      // container to finish, so total shutdown time is ~9s (not N * 9s).
       const stopPromises = containers.map((container) => {
         const containerName = container.Names[0].slice(1);
-        return dockerService.appDockerStop(containerName, 9)
+        return shutdownGraceOf(containerName, deadline)
+          .then((seconds) => dockerService.appDockerStop(containerName, seconds))
           .then(() => {
             log.info(`Container ${containerName} stopped`);
           })
@@ -371,8 +401,12 @@ async function stopFluxAppContainers() {
             }
           });
       });
-      await Promise.allSettled(stopPromises);
-      log.info(`Shutdown stop completed for ${containers.length} Flux app containers`);
+      let timer;
+      const outOfTime = new Promise((resolve) => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now())); });
+      const settled = await Promise.race([Promise.allSettled(stopPromises), outOfTime]);
+      clearTimeout(timer);
+      if (settled) log.info(`Shutdown stop completed for ${containers.length} Flux app containers`);
+      else log.warn('Shutdown: the containers did not all stop within the time FluxOS has');
     } else {
       log.info('No running Flux app containers to stop');
     }
@@ -415,7 +449,7 @@ async function pauseFoldersForShutdown() {
  * service alone it exits at once.
  */
 async function shutDown() {
-  const deadline = performance.now() + SHUTDOWN_BUDGET_MS;
+  const deadline = performance.now() + shutdownBudgetMs(isArcane);
   log.info('SIGTERM received, checking if system is shutting down...');
   // First, so that every way out of this stop has removed it.
   portFile.removePortFile();
@@ -448,8 +482,8 @@ async function shutDown() {
 
   // A start already under way when the flag was set can land after the first
   // list is taken; the second pass stops it.
-  await stopFluxAppContainers();
-  await stopFluxAppContainers();
+  await stopFluxAppContainers(deadline);
+  await stopFluxAppContainers(deadline);
 
   // The peers can only take over from what they hold, and syncthing is stopped
   // right after this process exits. The drain has what is left of the budget
@@ -510,4 +544,5 @@ module.exports = {
   handleSigterm,
   initiate,
   isSystemShuttingDown,
+  shutdownBudgetMs,
 };

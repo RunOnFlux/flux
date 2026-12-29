@@ -32,7 +32,7 @@ const subnet = getSubnetConfig();
 const STARTING = 1; // daemon still warming, network state never starts
 const READY = 0; // the control, to show the refusal is this node's state and not the route
 
-const holdingsUrl = (index) => `http://${subnet.nodeIp(index + 1)}:16127/apps/promotedfolders`;
+const holdingsUrl = (index) => `http://${subnet.nodeIp(index + 1)}:16127/apps/promotedfolderholdings`;
 
 // The body is unsigned on purpose. The readiness refusal is owed to any caller, before
 // the node looks at who is asking - which is the whole point, since working out who is

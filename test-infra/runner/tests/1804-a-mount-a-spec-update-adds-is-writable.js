@@ -39,7 +39,7 @@ import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { execInContainer, getAppContainerId } from '../framework/container.js';
-import { waitFor } from '../framework/wait.js';
+import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -126,7 +126,7 @@ describe('a mount directory a specification update adds is writable by the app\'
     await env?.teardown();
   });
 
-  it('reinstalls the component on the volume it already had', async function () {
+  it('reinstalls the component on the volume it already had, and does not restart it', async function () {
     // Budgeted in blocks, as suite 85 is: 108 covers three firings of the pass
     // at its longest period.
     this.timeout(1500000);
@@ -142,12 +142,13 @@ describe('a mount directory a specification update adds is writable by the app\'
       const containerAfter = await getAppContainerId(holder.container, appName, appName);
       return Boolean(containerAfter) && containerAfter !== containerBefore;
     }, { timeout: 120000, interval: 2000, label: 'the component is replaced at the new specification' });
-    // The redeploy ends by asking for the app to be restarted, which the reconciler
-    // carries out on its next pass: until then the container is about to stop.
-    await holder.waitForEvent(
+    await holder.waitForEvent('app:updated', (d) => d.name === appName && d.hash === updated.hash, 120000, { afterId: mark });
+    // The component is the app's only one, and its container has just been made.
+    await assertNoEvent(
+      holder,
       'reconciler:actuated',
       (d) => d.identifier === `${appName}_${appName}` && d.action === 'restarted',
-      120000,
+      15000,
       { afterId: mark },
     );
 

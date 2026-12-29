@@ -137,6 +137,41 @@ export async function unblockPeerAccess(container, peerIps, apiPort) {
   }
 }
 
+/**
+ * Refuse the new connections a node opens to named peers' API port, leaving every connection
+ * already open, and every connection the peers open to it, as it is: a node whose own sends fail
+ * while it still answers.
+ * @param {object} container The node's container.
+ * @param {string[]} peerIps Bare addresses it can no longer open a connection to.
+ * @param {number} apiPort The peers' API port.
+ * @param {{heal?: boolean}} [options] heal: remove the rules again; a rule already gone is no fault.
+ * @returns {Promise<void>}
+ */
+export async function refuseNewConnectionsTo(container, peerIps, apiPort, { heal = false } = {}) {
+  for (const peerIp of peerIps) {
+    const rule = `OUTPUT -p tcp --syn -d ${peerIp} --dport ${apiPort} -j REJECT --reject-with tcp-reset`;
+    // eslint-disable-next-line no-await-in-loop
+    const r = await execInContainer(container, `iptables ${heal ? '-D' : '-I'} ${rule}`);
+    if (!heal && r.exitCode !== 0) throw new Error(`refuseNewConnectionsTo: could not refuse -> ${peerIp}:${apiPort}: ${r.output}`);
+  }
+}
+
+/**
+ * Cut one node of a fleet off from every other, both ways, or heal the cut: neither side
+ * can open a connection to the other.
+ * @param {object} env
+ * @param {number} index - the node cut off
+ * @param {{heal?: boolean}} [options]
+ * @returns {Promise<void>}
+ */
+export async function isolateNode(env, index, { heal = false } = {}) {
+  const others = env.clients.filter((_, i) => i !== index);
+  const node = env.clients[index];
+  const apply = heal ? unblockPeerAccess : blockPeerAccess;
+  await apply(node.container, others.map((o) => o.ip), node.port);
+  await Promise.all(others.map((o) => apply(o.container, [node.ip], o.port)));
+}
+
 // A router that forwards by port alone, as seen from the node behind it: every
 // call this node makes to `ports` on one of `toIps` arrives at `landsOn` instead,
 // port for port. A DNAT in the node's own nat OUTPUT chain, so it moves only
@@ -252,6 +287,16 @@ export async function containerStartedAt(container, dockerName) {
 
 function appContainerName(appName, componentName) {
   return `flux${componentName ?? appName}_${appName}`;
+}
+
+// A component's Docker health: 'healthy', 'starting' or 'unhealthy' while it runs with a
+// HEALTHCHECK, 'none' while it runs without one, 'down' when it is not running.
+export async function appContainerHealth(container, appName, componentName) {
+  const r = await execInContainer(container,
+    `docker inspect -f '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${appContainerName(appName, componentName)}`);
+  if (r.exitCode !== 0) return 'down';
+  const [running, health] = r.output.trim().split(' ');
+  return running === 'true' ? health : 'down';
 }
 
 // graceful stop -> the container exits 0 and stays present (not removed). Use to

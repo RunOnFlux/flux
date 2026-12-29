@@ -29,6 +29,7 @@ describe('coupled harness knobs track production', () => {
     expect(knobs.PRODUCTION.handbackTurnMs).to.equal(fluxapps.handbackTurnMs);
     expect(knobs.PRODUCTION.peerSetDipWindowMinutes).to.equal(fluxapps.peerSetDipWindowMinutes);
     expect(knobs.PRODUCTION.peerSetDipEvaluateMs).to.equal(fluxapps.peerSetDipEvaluateMs);
+    expect(knobs.PRODUCTION.appSyncListenMinutes).to.deep.equal(fluxapps.appSyncListenMinutes);
   });
 
   it('gives a partitioning suite production\'s miss count, not the compressed one', () => {

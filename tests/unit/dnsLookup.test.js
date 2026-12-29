@@ -873,7 +873,13 @@ describe('dnsLookup tests', () => {
     });
 
     it('should not resolve the same request without it', async () => {
-      // Canary for the test above: the hostname resolves only through the stubbed sources.
+      // Canary for the test above: without install() the request goes to the
+      // system's own lookup - here answering as a resolver answers an .invalid
+      // name - and none of the stubbed sources is asked.
+      const system = sinon.stub(dns, 'lookup').callsFake((host, options, callback) => {
+        const error = Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' });
+        (typeof options === 'function' ? options : callback)(error);
+      });
       let caught = null;
       try {
         await get();
@@ -881,7 +887,8 @@ describe('dnsLookup tests', () => {
         caught = error;
       }
 
-      expect(caught).to.not.equal(null);
+      expect(caught?.code).to.equal('ENOTFOUND');
+      sinon.assert.calledWith(system, HOSTNAME);
       expect(asked).to.deep.equal([]);
     });
   });

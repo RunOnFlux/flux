@@ -193,13 +193,13 @@ describe('tempMessageHold', () => {
     await hold.hold([{ message: message('a') }]);
     const restarted = loadHold();
     await restarted.start(relay);
-    expect(restarted.isEmpty()).to.equal(false);
     globalState.appDatabase.open('test');
     await until(() => store.called);
   });
 
-  it('is empty on a start with nothing held', () => {
-    expect(hold.isEmpty()).to.equal(true);
+  it('is drained at once with nothing held, the registry not built', async () => {
+    await hold.drained();
+    expect(globalState.appDatabase.ready).to.equal(false);
   });
 
   it('relays only what passed its checks and came with something to relay', async () => {

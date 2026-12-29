@@ -29,9 +29,11 @@ describe('appsRuntimeState tests', () => {
       // wrong projection answers [] to an election in production while every
       // test stays green.
       findInDatabase: async (_db, _coll, query = {}, options = {}) => {
-        // $or, $ne and $exists as mongo reads them: $ne matches a field that is absent.
+        // $or, $ne, $exists and $regex as mongo reads them: $ne matches a field that is
+        // absent, and $regex matches only a string.
         const matches = (doc, clause) => Object.entries(clause).every(([field, value]) => {
           if (field === '$or') return value.some((alternative) => matches(doc, alternative));
+          if (value && typeof value === 'object' && '$regex' in value) return typeof doc[field] === 'string' && new RegExp(value.$regex).test(doc[field]);
           if (value && typeof value === 'object' && '$ne' in value) return doc[field] !== value.$ne;
           if (value && typeof value === 'object' && '$exists' in value) return (field in doc) === value.$exists;
           return doc[field] === value;
@@ -253,6 +255,25 @@ describe('appsRuntimeState tests', () => {
 
     // The set, not one component at a time. This is what a peer is told this node
     // owns, so it is read on an unauthenticated route at election cadence.
+    describe('operatorLocksOf', () => {
+      it('gives each component of the app its lock and when it last changed, and no other app\'s', async () => {
+        await appsRuntimeState.setOperatorStopped('www_App', true, { at: 2000 });
+        await appsRuntimeState.setOperatorStopped('db_App', false, { at: 3000 });
+        await appsRuntimeState.recordRestart('api_App');
+        await appsRuntimeState.setOperatorStopped('www_AppTwo', true, { at: 4000 });
+        await appsRuntimeState.setOperatorStopped('App', true);
+
+        const locks = await appsRuntimeState.operatorLocksOf('App');
+
+        expect(locks.sort((a, b) => (a.component < b.component ? -1 : 1))).to.deep.equal([
+          { component: 'App', stopped: true, changedAt: null },
+          { component: 'api', stopped: false, changedAt: null },
+          { component: 'db', stopped: false, changedAt: 3000 },
+          { component: 'www', stopped: true, changedAt: 2000 },
+        ]);
+      });
+    });
+
     describe('operatorHeldIdentifiers', () => {
       it('lists only the components carrying the lock', async () => {
         await appsRuntimeState.setOperatorStopped('www_App', true, { asPrimary: true });
@@ -328,6 +349,25 @@ describe('appsRuntimeState tests', () => {
   // the election has decided: the lock is what holds the component on this node
   // while it is stopped, and lifted at the start it would be held by nothing
   // until the election next ran.
+  describe('when the owner last changed the lock', () => {
+    it('is kept from the time a change gives, and left as it is by a write that gives none', async () => {
+      await appsRuntimeState.setOperatorStopped('www_App', true, { at: 100 });
+      expect(store.get('www_App').operatorChangedAt).to.equal(100);
+      await appsRuntimeState.setOperatorStopped('www_App', false);
+      expect(store.get('www_App')).to.include({ operatorStopped: false, operatorChangedAt: 100 });
+      await appsRuntimeState.setOperatorStopped('www_App', true, { at: 300 });
+      expect(store.get('www_App').operatorChangedAt).to.equal(300);
+    });
+
+    it('is the time the owner asked for a start the election decides, which the election\'s lift keeps', async () => {
+      await appsRuntimeState.setOperatorStopped('www_App', true, { at: 100 });
+      await appsRuntimeState.requestOperatorStart('www_App', { at: 200 });
+      expect(store.get('www_App').operatorChangedAt).to.equal(200);
+      await appsRuntimeState.releaseOperatorStart('www_App');
+      expect(store.get('www_App')).to.include({ operatorStopped: false, operatorChangedAt: 200 });
+    });
+  });
+
   describe('an operator start the election decides', () => {
     it('records the start on a locked component and keeps the lock, still held on the node that was its primary', async () => {
       await appsRuntimeState.setOperatorStopped('www_App', true, { asPrimary: true });
