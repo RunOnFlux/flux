@@ -10,7 +10,7 @@ const { appsFolder } = require('../utils/appConstants');
 const { OWNED_FOLDER_SETTINGS } = require('./syncthingMonitorHelpers');
 const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const { DataHold } = require('../appManagement/dataHolds');
+const { HOLDS } = require('../appManagement/dataHolds');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
 
 // Every write FluxOS makes to an app folder's syncthing config goes through this
@@ -374,10 +374,7 @@ function volumeMounted(folderId) {
 // A component whose data is held (appsRuntimeState.dataHold) has a directory that is
 // not the app's data: a restore stopped part way through replacing it, or its volume
 // lost it. Until the hold is released, no write makes its folder send.
-const DATA_HELD_REFUSALS = Object.freeze({
-  [DataHold.RESTORE_UNFINISHED]: Object.freeze({ status: 'error', data: { message: 'a restore of its data did not finish: the folder does not send' } }),
-  [DataHold.VOLUME_LOST_ITS_DATA]: Object.freeze({ status: 'error', data: { message: 'its volume lost its data: the folder does not send' } }),
-});
+const dataHeldRefusal = (reason) => ({ status: 'error', data: { message: `${HOLDS[reason].told}: the folder does not send` } });
 const DATA_HOLD_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'whether its data is held could not be read: the folder does not send' } });
 
 /**
@@ -423,7 +420,7 @@ async function sendRefusal(folderId) {
   if (!(await volumeMounted(folderId))) return UNMOUNTED_REFUSAL;
   const held = await dataHoldReason(folderId);
   if (held === null) return DATA_HOLD_UNREAD_REFUSAL;
-  return held ? DATA_HELD_REFUSALS[held] : null;
+  return held ? dataHeldRefusal(held) : null;
 }
 
 async function patchNow(folderId, fields) {

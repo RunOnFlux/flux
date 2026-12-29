@@ -803,7 +803,7 @@ describe('a folder whose volume is not mounted', () => {
 });
 
 [['an unfinished restore holds', 'restoreUnfinished', 'a restore of its data did not finish'],
-  ['whose volume lost its data holds it', 'volumeLostItsData', 'its volume lost its data']].forEach(([which, reason, told]) => {
+  ['whose volume lost its data holds it', 'volumeLostItsData', 'its volume holds none of its data']].forEach(([which, reason, told]) => {
   describe(`a folder whose component ${which}`, () => {
     beforeEach(mountEveryVolume);
 

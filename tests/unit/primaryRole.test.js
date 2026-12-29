@@ -176,7 +176,7 @@ describe('primaryRole', () => {
     });
 
     [['an unfinished restore holds the component', RunRequest.RESTORE_UNFINISHED, 'a restore of its data did not finish'],
-      ['its volume lost its data', RunRequest.VOLUME_LOST_ITS_DATA, 'its volume lost its data']].forEach(([which, heldFor, reason]) => {
+      ['its volume holds none of its data', RunRequest.VOLUME_LOST_ITS_DATA, 'its volume holds none of its data']].forEach(([which, heldFor, reason]) => {
       it(`makes the folder receive again when ${which}`, async () => {
         const t = loadRole({ heldFor });
 

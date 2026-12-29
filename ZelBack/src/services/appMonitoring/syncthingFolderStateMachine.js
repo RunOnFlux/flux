@@ -32,7 +32,7 @@ const syncthingFolderWrites = require('./syncthingFolderWrites');
 const messageHelper = require('../messageHelper');
 const fileMounts = require('../appSystem/fileMounts');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const { DataHold } = require('../appManagement/dataHolds');
+const { DataHold, HOLDS } = require('../appManagement/dataHolds');
 const operationRegistry = require('../utils/operationRegistry');
 const {
   isSyncedRootName, isSyncthingTemporaryName, SYNCTHING_TEMPORARY_PREFIXES, FILE_MOUNTS_FOLDER,
@@ -1408,12 +1408,6 @@ const HELD_SCAN_TIMEOUT_MS = 10 * 60 * 1000;
 // folder id -> the hold time a scan asked for that folder is running for
 const heldScans = new Map();
 
-// The counter each hold's heal passes are counted under.
-const HOLD_COUNTERS = Object.freeze({
-  [DataHold.RESTORE_UNFINISHED]: 'syncthing:restoreUnfinished',
-  [DataHold.VOLUME_LOST_ITS_DATA]: 'syncthing:volumeLostItsData',
-});
-
 /**
  * Syncthing's status of a held folder once it describes the disk as the hold found
  * it, else null. Syncthing counts local changes only in a receiving folder and only
@@ -1496,6 +1490,63 @@ async function releaseHeld(appId, counter, outcome, why) {
 }
 
 /**
+ * The heal every hold ends in: the folder's own changes reverted to the copy a
+ * connected peer holds, and the hold released once the folder is synced, a peer holds
+ * the data and no change of its own is left. With no such peer nothing is reverted
+ * and nothing released.
+ * @param {string} appId Folder id.
+ * @param {object} syncStatus statusScannedSinceHold's answer.
+ * @param {string} counter The hold's counter.
+ * @returns {Promise<boolean>} true once the hold is released
+ */
+async function healFromAPeer(appId, syncStatus, counter) {
+  const localChanges = receiveOnlyChanges(syncStatus);
+  const aPeerHasData = Boolean(await findSyncedPeer(appId));
+  if (aPeerHasData === true && localChanges > 0) {
+    await revertHeld(appId, syncStatus, `holds ${localChanges} local changes that are not the app's data; reverting to the copy its peers hold`);
+  }
+  if (!(syncStatus?.isSynced && aPeerHasData === true && localChanges === 0)) {
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
+  return releaseHeld(appId, counter, 'healed', 'has synced from a peer that holds the data');
+}
+
+/**
+ * The heal of a volume that lost its data. In a cluster whose index lists nothing no
+ * holder has the data to heal from, and nothing is left for a send to delete. What
+ * this copy wrote since may be the only data there is, so a copy that holds bytes is
+ * released as it is, for the election to decide; one that holds none sheds its changes
+ * first, so no deletion goes to a holder that later brings the data back. Otherwise
+ * it heals from a peer.
+ * @param {string} appId Folder id.
+ * @param {object} syncStatus statusScannedSinceHold's answer.
+ * @param {string} counter The hold's counter.
+ * @returns {Promise<boolean>} true once the hold is released
+ */
+async function healLostVolume(appId, syncStatus, counter) {
+  if (!(syncStatus.globalBytes === 0 && syncStatus.ownedEmptyFiles === 0)) return healFromAPeer(appId, syncStatus, counter);
+  const localChanges = receiveOnlyChanges(syncStatus);
+  const holdings = await localHoldings(appId);
+  if (!holdings) {
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
+  if (holdings.bytes === 0 && localChanges > 0) {
+    await revertHeld(appId, syncStatus, `holds ${localChanges} local changes and no data, in a cluster that lists none; reverting them`);
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
+  return releaseHeld(appId, counter, 'nothingListed', 'holds none of the data it had and no holder lists any');
+}
+
+// How each hold heals, given a status that describes the disk as the hold found it.
+const HEALS = Object.freeze({
+  [DataHold.RESTORE_UNFINISHED]: healFromAPeer,
+  [DataHold.VOLUME_LOST_ITS_DATA]: healLostVolume,
+});
+
+/**
  * healHeldFolder's pass, run holding the app.
  * @param {string} appId Folder id.
  * @returns {Promise<boolean>} true once the hold is released
@@ -1509,40 +1560,13 @@ async function healHolding(appId) {
     return false;
   }
   if (!hold) return false;
-  const counter = HOLD_COUNTERS[hold.reason];
+  const { counter } = HOLDS[hold.reason];
   const syncStatus = await statusScannedSinceHold(appId, hold);
   if (!syncStatus) {
     fluxEventBus.count(counter, appId, 'held');
     return false;
   }
-  const localChanges = receiveOnlyChanges(syncStatus);
-  // A volume that lost its data, in a cluster whose index lists nothing: no holder
-  // has the data to heal from, and nothing is left for a send to delete. What this
-  // copy wrote since may be the only data there is, so a copy that holds bytes is
-  // released as it is, for the election to decide; one that holds none sheds its
-  // changes first, so no deletion goes to a holder that later brings the data back.
-  if (hold.reason === DataHold.VOLUME_LOST_ITS_DATA && syncStatus.globalBytes === 0 && syncStatus.ownedEmptyFiles === 0) {
-    const holdings = await localHoldings(appId);
-    if (!holdings) {
-      fluxEventBus.count(counter, appId, 'held');
-      return false;
-    }
-    if (holdings.bytes === 0 && localChanges > 0) {
-      await revertHeld(appId, syncStatus, `holds ${localChanges} local changes and no data, in a cluster that lists none; reverting them`);
-      fluxEventBus.count(counter, appId, 'held');
-      return false;
-    }
-    return releaseHeld(appId, counter, 'nothingListed', 'lost its data and no holder lists any');
-  }
-  const aPeerHasData = Boolean(await findSyncedPeer(appId));
-  if (aPeerHasData === true && localChanges > 0) {
-    await revertHeld(appId, syncStatus, `holds ${localChanges} local changes that are not the app's data; reverting to the copy its peers hold`);
-  }
-  if (!(syncStatus?.isSynced && aPeerHasData === true && localChanges === 0)) {
-    fluxEventBus.count(counter, appId, 'held');
-    return false;
-  }
-  return releaseHeld(appId, counter, 'healed', 'has synced from a peer that holds the data');
+  return HEALS[hold.reason](appId, syncStatus, counter);
 }
 
 /**
@@ -1570,7 +1594,7 @@ async function healHeldFolder(appId) {
   const lease = operationRegistry.acquire(appName, 'heal', 'healHeldFolder');
   if (!lease) {
     const reason = (await appsRuntimeState.dataHold(appId).catch(() => null))?.reason;
-    if (reason) fluxEventBus.count(HOLD_COUNTERS[reason], appId, 'held');
+    if (reason) fluxEventBus.count(HOLDS[reason].counter, appId, 'held');
     return false;
   }
   try {

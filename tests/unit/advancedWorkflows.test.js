@@ -6026,7 +6026,7 @@ describe('advancedWorkflows tests', () => {
     // The app was stopped for the archive; a backup that fails after that must
     // not leave it held down until FluxOS restarts.
     [['an unfinished restore holds', 'restoreUnfinished', 'Refused: a restore of palworld did not finish'],
-      ['whose volume lost its data', 'volumeLostItsData', 'Refused: the volume of palworld lost its data']].forEach(([which, reason, told]) => {
+      ['whose volume lost its data', 'volumeLostItsData', 'Refused: the volume of palworld holds none of its data']].forEach(([which, reason, told]) => {
       it(`refuses a component ${which}, before it stops anything or touches the archive`, async () => {
         appsRuntimeState.dataHold.withArgs(folderId).resolves({ reason, at: 1, scanned: false });
         const res = makeRes();

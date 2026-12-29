@@ -351,7 +351,7 @@ export function dbClient(nodeNum) {
       const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
       if (!state) return null;
       if (state.restoreUnfinished === true) return 'restoreUnfinished';
-      return state.volumeLostItsData === true ? 'volumeLostItsData' : false;
+      return state.dataHoldReason || false;
     },
 
     // This node's app state event log, filtered.

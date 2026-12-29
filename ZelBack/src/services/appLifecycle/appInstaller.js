@@ -45,7 +45,7 @@ const globalState = require('../utils/globalState');
 const fluxosTrial = require('../utils/fluxosTrial');
 const folderStates = require('../appMonitoring/folderStates');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const { DataHold } = require('../appManagement/dataHolds');
+const { HOLDS } = require('../appManagement/dataHolds');
 const { checkAndDecryptAppSpecs } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const { specificationFormatter } = require('../utils/appSpecHelpers');
@@ -66,12 +66,6 @@ const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
 const { Privilege, authOf } = require('../utils/privileges');
 const appSwapPoolService = require('./appSwapPoolService');
-
-// What a component not started for a hold on its data is told.
-const DATA_HELD_REASONS = Object.freeze({
-  [DataHold.RESTORE_UNFINISHED]: 'a restore of its data did not finish',
-  [DataHold.VOLUME_LOST_ITS_DATA]: 'its volume lost its data',
-});
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -1007,7 +1001,7 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   // hold is released. An unread hold holds it too.
   const dataHold = await appsRuntimeState.dataHold(componentId).catch(() => ({ reason: null }));
   if (dataHold) {
-    const held = { status: `${componentId} is not started: ${DATA_HELD_REASONS[dataHold.reason] ?? 'whether its data is held could not be read'}` };
+    const held = { status: `${componentId} is not started: ${HOLDS[dataHold.reason]?.told ?? 'whether its data is held could not be read'}` };
     log.warn(held);
     if (res) {
       res.write(serviceHelper.ensureString(held));

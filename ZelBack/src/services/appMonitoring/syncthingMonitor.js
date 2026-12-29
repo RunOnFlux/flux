@@ -740,7 +740,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // Taken before anything the pass decides from is read: an app an operation
     // holds, or has taken since, is left for the next pass wherever this one acts.
     const readAt = operationRegistry.mark();
-    await appsRuntimeState.storeLossesNotStored();
+    await appsRuntimeState.storeHoldsNotStored();
     const readStands = (appName) => operationRegistry.freeSince(appName, readAt);
     // Get list of all installed apps
     const appsInstalled = await installedAppsFn();

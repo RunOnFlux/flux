@@ -1848,9 +1848,8 @@ const RunRequest = Object.freeze({
   WRITTEN: 'written',
   // the operator has it stopped, and the lock holds it
   OPERATOR_STOPPED: 'operatorStopped',
-  // its data is held, and the record holds it: one per DataHold
-  RESTORE_UNFINISHED: DataHold.RESTORE_UNFINISHED,
-  VOLUME_LOST_ITS_DATA: DataHold.VOLUME_LOST_ITS_DATA,
+  // its data is held, and the record holds it: the request comes to the hold's reason
+  ...DataHold,
   // the caller's `unless` answered true
   STOOD_DOWN: 'stoodDown',
   // another writer decided while this awaited

@@ -465,7 +465,7 @@ describe('appInstaller tests', () => {
       });
 
       [['an unfinished restore holds', 'restoreUnfinished', 'a restore of its data did not finish'],
-        ['whose volume lost its data', 'volumeLostItsData', 'its volume lost its data']].forEach(([which, reason, told]) => {
+        ['whose volume lost its data', 'volumeLostItsData', 'its volume holds none of its data']].forEach(([which, reason, told]) => {
         it(`holds a component ${which}, and says only that`, async () => {
           const { started, said } = await install('s:/data', { start: true }, sinon.stub().resolves({ reason, at: 1, scanned: false }));
           expect(started).to.equal(false);
@@ -492,7 +492,7 @@ describe('appInstaller tests', () => {
 
     // A soft install keeps the volume, and with it a hold on its data.
     [['an unfinished restore holds', sinon.stub().resolves({ reason: 'restoreUnfinished', at: 1, scanned: false }), 'a restore of its data did not finish'],
-      ['whose volume lost its data', sinon.stub().resolves({ reason: 'volumeLostItsData', at: 1, scanned: false }), 'its volume lost its data'],
+      ['whose volume lost its data', sinon.stub().resolves({ reason: 'volumeLostItsData', at: 1, scanned: false }), 'its volume holds none of its data'],
       ['whose hold cannot be read', sinon.stub().rejects(new Error('database unavailable')), 'could not be read']].forEach(([which, dataHold, told]) => {
       it(`does not start a component ${which}, and says why`, async () => {
         const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, dataHold);

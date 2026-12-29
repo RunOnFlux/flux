@@ -148,7 +148,7 @@ const syncthingDroppedDevicesMock = {
 const appsRuntimeStateMock = {
   dataHold: sinon.stub().resolves(null),
   recordVolumeLostItsData: sinon.stub().resolves(true),
-  storeLossesNotStored: sinon.stub().resolves(),
+  storeHoldsNotStored: sinon.stub().resolves(),
 };
 const syncthingFolderWrites = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderWrites', {
   '../appManagement/appsRuntimeState': appsRuntimeStateMock,
@@ -195,8 +195,8 @@ describe('syncthingMonitor tests', () => {
     appsRuntimeStateMock.dataHold.resolves(null);
     appsRuntimeStateMock.recordVolumeLostItsData.reset();
     appsRuntimeStateMock.recordVolumeLostItsData.resolves(true);
-    appsRuntimeStateMock.storeLossesNotStored.reset();
-    appsRuntimeStateMock.storeLossesNotStored.resolves();
+    appsRuntimeStateMock.storeHoldsNotStored.reset();
+    appsRuntimeStateMock.storeHoldsNotStored.resolves();
     syncthingFolderStateMachineMock.ownCopyIsWhole.reset();
     syncthingFolderStateMachineMock.ownCopyIsWhole.resolves(false);
     syncthingFolderStateMachineMock.volumeHoldsItsData.reset();

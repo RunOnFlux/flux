@@ -236,7 +236,7 @@ describe('appsRuntimeState tests', () => {
       expect(hold.reason).to.equal('volumeLostItsData');
       expect(hold.at).to.be.within(before, Date.now());
       expect(hold.scanned).to.equal(false);
-      expect(store.get('www_App').volumeLostItsData).to.equal(true);
+      expect(store.get('www_App').dataHoldReason).to.equal('volumeLostItsData');
       expect(await appsRuntimeState.isRestoreUnfinished('www_App'), 'it is no unfinished restore').to.equal(false);
     });
 
@@ -255,7 +255,7 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
 
       expect(await appsRuntimeState.dataHold('www_App')).to.deep.equal({ reason: 'volumeLostItsData', at, scanned: true });
-      expect(publish.args.filter(([name]) => name === 'volume:lostItsData')).to.deep.equal([['volume:lostItsData', { identifier: 'www_App', lost: true }]]);
+      expect(publish.args.filter(([name]) => name === 'dataHold:set')).to.deep.equal([['dataHold:set', { identifier: 'www_App', reason: 'volumeLostItsData' }]]);
     });
 
     it('holds from memory while the finding cannot be stored, and says it is not stored', async () => {
@@ -272,14 +272,14 @@ describe('appsRuntimeState tests', () => {
       writeFails = true;
       await appsRuntimeState.recordVolumeLostItsData('www_App');
       const { at } = await appsRuntimeState.dataHold('www_App');
-      await appsRuntimeState.storeLossesNotStored();
+      await appsRuntimeState.storeHoldsNotStored();
       expect(store.has('www_App'), 'a store that failed again wrote something').to.equal(false);
       expect(await lost()).to.equal('volumeLostItsData');
 
       writeFails = false;
-      await appsRuntimeState.storeLossesNotStored();
+      await appsRuntimeState.storeHoldsNotStored();
 
-      expect(store.get('www_App')).to.include({ volumeLostItsData: true, volumeLostItsDataAt: at, volumeLostItsDataScanned: false });
+      expect(store.get('www_App')).to.include({ dataHoldReason: 'volumeLostItsData', dataHoldAt: at, dataHoldScanned: false });
       expect(await appsRuntimeState.recordVolumeLostItsData('www_App'), 'stored now').to.equal(true);
     });
 
@@ -288,7 +288,7 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(false);
       writeFails = false;
       expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
-      expect(store.get('www_App').volumeLostItsData).to.equal(true);
+      expect(store.get('www_App').dataHoldReason).to.equal('volumeLostItsData');
     });
 
     it('marks the hold it was asked for scanned, says so, and leaves any other as it is', async () => {
@@ -303,7 +303,7 @@ describe('appsRuntimeState tests', () => {
       expect((await appsRuntimeState.dataHold('www_App')).scanned).to.equal(false);
 
       await appsRuntimeState.setHoldScanned('www_App', { reason: 'volumeLostItsData', at });
-      sinon.assert.calledOnceWithExactly(publish, 'volume:scanned', { identifier: 'www_App' });
+      sinon.assert.calledOnceWithExactly(publish, 'dataHold:scanned', { identifier: 'www_App', reason: 'volumeLostItsData' });
       expect((await appsRuntimeState.dataHold('www_App')).scanned).to.equal(true);
     });
 
@@ -317,7 +317,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordVolumeLostItsData('www_App');
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
       expect(await lost()).to.equal('restoreUnfinished');
-      expect(store.get('www_App').volumeLostItsData).to.equal(false);
+      expect(store.get('www_App').dataHoldReason).to.equal(null);
 
       await appsRuntimeState.setRestoreUnfinished('www_App', false);
       expect(await lost()).to.equal(null);
@@ -336,7 +336,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
       expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
       expect(await lost()).to.equal('restoreUnfinished');
-      expect(store.get('www_App').volumeLostItsData).to.not.equal(true);
+      expect(store.get('www_App').dataHoldReason ?? null).to.equal(null);
     });
 
     it('rejects when the hold cannot be read, rather than reading as none', async () => {
@@ -384,7 +384,7 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.releaseDataHold('www_App')).to.equal('volumeLostItsData');
 
       expect(await appsRuntimeState.dataHold('www_App')).to.equal(null);
-      sinon.assert.calledOnceWithExactly(publish, 'volume:lostItsData', { identifier: 'www_App', lost: false });
+      sinon.assert.calledOnceWithExactly(publish, 'dataHold:released', { identifier: 'www_App', reason: 'volumeLostItsData' });
     });
 
     it('releases an unfinished restore, and says so as the restore\'s record does', async () => {
@@ -1485,27 +1485,27 @@ describe('appsRuntimeState tests', () => {
     it('keeps a volume found without its data that any twin holds, with that twin\'s time and scan state', async () => {
       docs = [
         {
-          _id: 'older', identifier: 'www_App', volumeLostItsData: true, volumeLostItsDataAt: 5000, volumeLostItsDataScanned: true, updatedAt: 1000,
+          _id: 'older', identifier: 'www_App', dataHoldReason: 'volumeLostItsData', dataHoldAt: 5000, dataHoldScanned: true, updatedAt: 1000,
         },
         {
-          _id: 'newer', identifier: 'www_App', volumeLostItsData: false, volumeLostItsDataAt: null, volumeLostItsDataScanned: false, updatedAt: 9000,
+          _id: 'newer', identifier: 'www_App', dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, updatedAt: 9000,
         },
       ];
 
       await prepState.prepareCollection();
 
-      expect(upserts[0].set).to.include({ volumeLostItsData: true, volumeLostItsDataAt: 5000, volumeLostItsDataScanned: true });
+      expect(upserts[0].set).to.include({ dataHoldReason: 'volumeLostItsData', dataHoldAt: 5000, dataHoldScanned: true });
     });
 
     it('merges twins none of which holds a lost volume to none', async () => {
       docs = [
         { _id: 'older', identifier: 'www_App', restartHistory: [1], updatedAt: 1000 },
-        { _id: 'newer', identifier: 'www_App', volumeLostItsData: false, updatedAt: 9000 },
+        { _id: 'newer', identifier: 'www_App', dataHoldReason: null, updatedAt: 9000 },
       ];
 
       await prepState.prepareCollection();
 
-      expect(upserts[0].set.volumeLostItsData).to.equal(false);
+      expect(upserts[0].set.dataHoldReason).to.equal(null);
     });
 
     it('writes the merge onto the newest twin before removing the others, and removes nothing when that write fails', async () => {

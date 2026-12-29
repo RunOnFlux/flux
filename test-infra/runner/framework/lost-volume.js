@@ -90,9 +90,9 @@ export function lostVolumes(getEnv, syncMs) {
     return stop().data.reason;
   }
 
-  /** Whether FluxOS has recorded, since `mark`, that the volume lost its data (true) or released that (false). */
+  /** Whether FluxOS has, since `mark`, held the component's data for a lost volume (true) or released that hold (false). */
   const recorded = (a, node, mark, lost) => since(a, node, mark)
-    .some((e) => e.event === 'volume:lostItsData' && e.data?.identifier === a.identifier && e.data.lost === lost);
+    .some((e) => e.event === (lost ? 'dataHold:set' : 'dataHold:released') && e.data?.identifier === a.identifier && e.data.reason === LOST);
 
   const heldPasses = (a, node) => client(node).getDecisionCount('syncthing:volumeLostItsData', a.folderId, 'held');
   const outcome = (a, node, which) => client(node).getDecisionCount('syncthing:volumeLostItsData', a.folderId, which);

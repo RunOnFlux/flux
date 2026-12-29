@@ -5,6 +5,7 @@ const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
 const appsRuntimeState = require('./appsRuntimeState');
+const { HOLDS } = require('./dataHolds');
 const appReconciler = require('../appMonitoring/appReconciler');
 const primaryRoleChanges = require('../appLifecycle/primaryRoleChanges');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
@@ -408,8 +409,7 @@ const PENDING_REASONS = {
   policy: 'its restart policy does not allow it to run',
   invalidSpec: 'its specification cannot be actuated',
   notInstalled: 'it is not installed on this node',
-  restoreUnfinished: 'a restore of its data did not finish: restore it again, or start it to keep its data as it is',
-  volumeLostItsData: 'its volume lost its data: it starts once the data is back from another instance, or restore it',
+  ...Object.fromEntries(Object.entries(HOLDS).map(([reason, hold]) => [reason, hold.ownerTold])),
   operationHold: 'a backup or restore holds it',
   awaitsSharedVolume: 'a volume it shares with another component is still syncing to this node',
 };

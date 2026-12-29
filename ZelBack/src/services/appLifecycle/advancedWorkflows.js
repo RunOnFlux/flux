@@ -71,7 +71,7 @@ const syncthingServiceModule = require('../syncthingService');
 const registryManagerModule = require('../appDatabase/registryManager');
 const { getContainerDataFlags, requiresSyncing } = require('../appMonitoring/syncthingMonitorHelpers');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const { DataHold } = require('../appManagement/dataHolds');
+const { HOLDS } = require('../appManagement/dataHolds');
 const { stopAppMonitoring } = require('../appManagement/appInspector');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const globalState = require('../utils/globalState');
@@ -2459,20 +2459,16 @@ async function appendBackupTask(req, res) {
       const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
       // A component whose data is held is not the app's data, and its archive
       // would replace the last good one: no backup of it, forced or not.
-      const unfinished = [];
-      const lost = [];
+      const held = new Map();
       // eslint-disable-next-line no-restricted-syntax
       for (const component of requested) {
         // eslint-disable-next-line no-await-in-loop
-        const held = await appsRuntimeState.dataHold(syncthingFolderIdForComponent(appname, component));
-        if (held?.reason === DataHold.RESTORE_UNFINISHED) unfinished.push(component);
-        else if (held) lost.push(component);
+        const reason = (await appsRuntimeState.dataHold(syncthingFolderIdForComponent(appname, component)))?.reason;
+        if (reason) held.set(reason, [...(held.get(reason) ?? []), component]);
       }
-      if (unfinished.length > 0) {
-        throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
-      }
-      if (lost.length > 0) {
-        throw new Error(`Refused: the volume of ${lost.join(', ')} lost its data, so what it holds is not the app's. It can be backed up once the data is back from another instance.`);
+      if (held.size > 0) {
+        const [reason, components] = [...held][0];
+        throw new Error(HOLDS[reason].backup(components.join(', ')));
       }
       const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
       const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));

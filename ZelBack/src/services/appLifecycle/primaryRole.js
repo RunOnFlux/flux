@@ -4,6 +4,7 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const changes = require('./primaryRoleChanges');
 const globalState = require('../utils/globalState');
+const { HOLDS } = require('../appManagement/dataHolds');
 const { PeerComponent } = require('../appMonitoring/peerComponent');
 
 // A single-writer (g:) component's primary role on this node, and the only writer
@@ -116,10 +117,10 @@ async function sendThenRun(identifier, appId, change) {
     // decides an operator start.
     return { to: Role.STANDBY, reason: 'its operator stopped it' };
   }
-  if (outcome === RunRequest.RESTORE_UNFINISHED || outcome === RunRequest.VOLUME_LOST_ITS_DATA) {
+  // its data is held: the outcome is the hold's reason
+  if (HOLDS[outcome]) {
     await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly');
-    const why = outcome === RunRequest.RESTORE_UNFINISHED ? 'a restore of its data did not finish' : 'its volume lost its data';
-    return { to: Role.STANDBY, reason: why };
+    return { to: Role.STANDBY, reason: HOLDS[outcome].told };
   }
   // Stood down, or another decision was made while it waited: nothing runs it
   // here, so its folder stops sending, and the next election pass decides again.

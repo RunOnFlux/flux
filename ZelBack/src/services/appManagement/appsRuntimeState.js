@@ -4,7 +4,7 @@ const dbHelper = require('../dbHelper');
 const dockerService = require('../dockerService');
 const fluxEventBus = require('../utils/fluxEventBus');
 const folderStates = require('../appMonitoring/folderStates');
-const { DataHold } = require('./dataHolds');
+const { DataHold, HOLDS, outranks } = require('./dataHolds');
 
 // Node-local, per-component controller state. Sits between the app spec
 // (desired config, in appsInformation) and Docker (actual state). Holds the
@@ -298,9 +298,9 @@ async function recordRestartGeneration(identifier, generation) {
   await setFields(identifier, { actuatedRestartGeneration: generation });
 }
 
-// identifier -> when its volume was found without its data, for a finding whose
-// stored write has not landed. Read as the hold until it has.
-const lossesNotStored = new Map();
+// identifier -> { reason, at } of a hold whose stored write has not landed. Read as
+// the hold until it has.
+const holdsNotStored = new Map();
 
 /**
  * Whether a restore began replacing this component's data and did not finish.
@@ -315,9 +315,9 @@ async function isRestoreUnfinished(identifier) {
 
 /**
  * The hold on a component's data: why it is held, when the hold was set, and whether
- * a scan of its folder asked for since has finished. An unfinished restore is named
- * before a lost volume: the restore replaces whatever the volume held. Rejects when
- * the read fails: an unread hold is not an absent one.
+ * a scan of its folder asked for since has finished. One hold stands at a time: an
+ * unfinished restore's, kept in the restore's own fields, or the one recorded under
+ * dataHoldReason. Rejects when the read fails: an unread hold is not an absent one.
  * @param {string} rawIdentifier
  * @returns {Promise<{reason: string, at: (number|null), scanned: boolean}|null>} null
  *   when nothing holds it; `at` is null for a record that carries no time
@@ -332,24 +332,22 @@ async function dataHold(rawIdentifier) {
       scanned: state.restoreScanned === true,
     };
   }
-  if (state?.volumeLostItsData === true) {
-    return {
-      reason: DataHold.VOLUME_LOST_ITS_DATA,
-      at: Number.isFinite(state.volumeLostItsDataAt) ? state.volumeLostItsDataAt : null,
-      scanned: state.volumeLostItsDataScanned === true,
-    };
-  }
-  if (lossesNotStored.has(identifier)) {
-    return { reason: DataHold.VOLUME_LOST_ITS_DATA, at: lossesNotStored.get(identifier), scanned: false };
-  }
-  return null;
+  const notStored = holdsNotStored.get(identifier);
+  const stored = HOLDS[state?.dataHoldReason] ? state.dataHoldReason : null;
+  if (notStored && outranks(notStored.reason, stored)) return { reason: notStored.reason, at: notStored.at, scanned: false };
+  if (!stored) return null;
+  return {
+    reason: stored,
+    at: Number.isFinite(state.dataHoldAt) ? state.dataHoldAt : null,
+    scanned: state.dataHoldScanned === true,
+  };
 }
 
 /**
  * Records that syncthing finished a scan of the folder asked for while the hold set
  * at `at` held it, and publishes `restore:scanned` for an unfinished restore and
- * `volume:scanned` for a lost volume. A hold released or set again since is left as
- * it is, and nothing is published. Rejects when the write fails.
+ * `dataHold:scanned` for any other. A hold released or set again since is left as it
+ * is, and nothing is published. Rejects when the write fails.
  * @param {string} identifier
  * @param {{reason: string, at: number}} hold The hold, as dataHold read it
  * @returns {Promise<void>}
@@ -358,14 +356,17 @@ async function setHoldScanned(identifier, hold) {
   const restore = hold.reason === DataHold.RESTORE_UNFINISHED;
   const held = restore
     ? { restoreUnfinished: true, restoreUnfinishedAt: hold.at }
-    : { volumeLostItsData: true, volumeLostItsDataAt: hold.at };
+    : { dataHoldReason: hold.reason, dataHoldAt: hold.at };
   const result = await dbHelper.updateOneInDatabase(
     collection(),
     appsRuntimeState,
     { identifier: canonical(identifier), ...held },
-    { $set: { [restore ? 'restoreScanned' : 'volumeLostItsDataScanned']: true, updatedAt: Date.now() } },
+    { $set: { [restore ? 'restoreScanned' : 'dataHoldScanned']: true, updatedAt: Date.now() } },
   );
-  if (result?.matchedCount > 0) fluxEventBus.publish(restore ? 'restore:scanned' : 'volume:scanned', { identifier: canonical(identifier) });
+  if (result?.matchedCount > 0) {
+    if (restore) fluxEventBus.publish('restore:scanned', { identifier: canonical(identifier) });
+    else fluxEventBus.publish('dataHold:scanned', { identifier: canonical(identifier), reason: hold.reason });
+  }
 }
 
 /**
@@ -377,13 +378,16 @@ async function followHold(identifier) {
   folderStates.dataHeld(dockerService.getAppIdentifier(identifier), (await dataHold(identifier)) !== null);
 }
 
+// What a document carries when no hold but a restore's stands.
+const NO_DATA_HOLD = Object.freeze({ dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false });
+
 /**
  * Records that a restore has begun replacing this component's data (true, set
  * before anything is deleted, in every sync mode) or that its data is whole
  * again or accepted as it is (false: the unpack finished, or its owner started it).
- * A restore that begins takes over a hold for a lost volume: what it unpacks replaces
- * what the volume held. No catch: a mark that did not persist must stop the restore
- * before it deletes.
+ * A restore that begins takes over any other hold: what it unpacks replaces what the
+ * volume held. No catch: a mark that did not persist must stop the restore before it
+ * deletes.
  * @param {string} rawIdentifier
  * @param {boolean} unfinished
  * @returns {Promise<void>}
@@ -394,50 +398,62 @@ async function setRestoreUnfinished(rawIdentifier, unfinished) {
     restoreUnfinished: unfinished,
     restoreUnfinishedAt: unfinished ? Date.now() : null,
     restoreScanned: false,
-    ...(unfinished ? { volumeLostItsData: false, volumeLostItsDataAt: null, volumeLostItsDataScanned: false } : {}),
+    ...(unfinished ? NO_DATA_HOLD : {}),
   });
-  if (unfinished) lossesNotStored.delete(identifier);
+  if (unfinished) holdsNotStored.delete(identifier);
   await followHold(identifier);
   fluxEventBus.publish('restore:record', { identifier, unfinished });
 }
 
 /**
- * Stores every finding of a lost volume whose write has not landed. One that still
- * fails stays read as the hold, and is tried again on the next call.
+ * Stores every hold whose write has not landed. One that still fails stays read as
+ * the hold, and is tried again on the next call.
  * @returns {Promise<void>}
  */
-async function storeLossesNotStored() {
+async function storeHoldsNotStored() {
   // eslint-disable-next-line no-restricted-syntax
-  for (const [identifier, at] of [...lossesNotStored]) {
+  for (const [identifier, hold] of [...holdsNotStored]) {
     try {
       // eslint-disable-next-line no-await-in-loop
-      await setFields(identifier, { volumeLostItsData: true, volumeLostItsDataAt: at, volumeLostItsDataScanned: false });
-      if (lossesNotStored.get(identifier) === at) lossesNotStored.delete(identifier);
+      await setFields(identifier, { dataHoldReason: hold.reason, dataHoldAt: hold.at, dataHoldScanned: false });
+      if (holdsNotStored.get(identifier) === hold) holdsNotStored.delete(identifier);
     } catch (error) {
-      log.error(`appsRuntimeState - ${identifier}: that its volume lost its data could not be stored (${error.message}); held from memory until it is`);
+      log.error(`appsRuntimeState - ${identifier}: that its data is held (${hold.reason}) could not be stored (${error.message}); held from memory until it is`);
     }
   }
 }
 
 /**
- * Records that a component's volume was found without the data syncthing's index
- * lists for it. The component is held from this call on, whether or not the stored
- * write lands: a finding that could not be stored is held in memory and stored by a
- * later call. A component already held, for either reason, is left as it is.
+ * Holds a component's data for a reason other than a restore's. The component is held
+ * from this call on, whether or not the stored write lands: a hold that could not be
+ * stored is held in memory and stored by a later call. A component already held for
+ * that reason, or for one that outranks it (dataHolds.js), is left as it is; a hold
+ * that outranks the one in place takes it over.
  * @param {string} rawIdentifier
+ * @param {string} reason A DataHold other than RESTORE_UNFINISHED.
  * @returns {Promise<boolean>} Whether the hold is stored: false while it is held from
  *   memory alone, which a FluxOS restart would lose
  */
-async function recordVolumeLostItsData(rawIdentifier) {
+async function holdData(rawIdentifier, reason) {
   const identifier = canonical(rawIdentifier);
   const held = await dataHold(identifier).catch(() => null);
-  if (!held) {
-    lossesNotStored.set(identifier, Date.now());
+  if (outranks(reason, held?.reason)) {
+    holdsNotStored.set(identifier, { reason, at: Date.now() });
     folderStates.dataHeld(dockerService.getAppIdentifier(identifier), true);
-    fluxEventBus.publish('volume:lostItsData', { identifier, lost: true });
+    fluxEventBus.publish('dataHold:set', { identifier, reason });
   }
-  if (lossesNotStored.has(identifier)) await storeLossesNotStored();
-  return !lossesNotStored.has(identifier);
+  if (holdsNotStored.has(identifier)) await storeHoldsNotStored();
+  return !holdsNotStored.has(identifier);
+}
+
+/**
+ * Records that a component's volume was found without its data (holdData,
+ * DataHold.VOLUME_LOST_ITS_DATA).
+ * @param {string} rawIdentifier
+ * @returns {Promise<boolean>} Whether the hold is stored.
+ */
+function recordVolumeLostItsData(rawIdentifier) {
+  return holdData(rawIdentifier, DataHold.VOLUME_LOST_ITS_DATA);
 }
 
 /**
@@ -452,17 +468,12 @@ async function releaseDataHold(rawIdentifier) {
   const held = await dataHold(identifier);
   if (!held) return null;
   await setFields(identifier, {
-    restoreUnfinished: false,
-    restoreUnfinishedAt: null,
-    restoreScanned: false,
-    volumeLostItsData: false,
-    volumeLostItsDataAt: null,
-    volumeLostItsDataScanned: false,
+    restoreUnfinished: false, restoreUnfinishedAt: null, restoreScanned: false, ...NO_DATA_HOLD,
   });
-  lossesNotStored.delete(identifier);
+  holdsNotStored.delete(identifier);
   await followHold(identifier);
   if (held.reason === DataHold.RESTORE_UNFINISHED) fluxEventBus.publish('restore:record', { identifier, unfinished: false });
-  else fluxEventBus.publish('volume:lostItsData', { identifier, lost: false });
+  else fluxEventBus.publish('dataHold:released', { identifier, reason: held.reason });
   return held.reason;
 }
 
@@ -870,7 +881,7 @@ async function remove(rawIdentifier) {
   const identifier = canonical(rawIdentifier);
   const database = collection();
   await dbHelper.removeDocumentsFromCollection(database, appsRuntimeState, { identifier });
-  lossesNotStored.delete(identifier);
+  holdsNotStored.delete(identifier);
 }
 
 /**
@@ -1181,8 +1192,10 @@ async function prepareCollection() {
       // twin that holds it, or a held record could lose the time a heal needs.
       const withRestore = oldestFirst.filter((t) => t.restoreUnfinished === true);
       const restore = withRestore.length ? withRestore[withRestore.length - 1] : null;
-      const withLoss = oldestFirst.filter((t) => t.volumeLostItsData === true);
-      const lost = withLoss.length ? withLoss[withLoss.length - 1] : null;
+      // Any other hold is one claim as well: its reason, since when, and its scan. The
+      // one that outranks the rest stands, the newest among equals.
+      const held = oldestFirst.filter((t) => HOLDS[t.dataHoldReason])
+        .reduce((strongest, t) => (!strongest || !outranks(strongest.dataHoldReason, t.dataHoldReason) ? t : strongest), null);
       const merged = {
         ...Object.assign({}, ...oldestFirst),
         ...(image ? {
@@ -1208,13 +1221,12 @@ async function prepareCollection() {
           restoreUnfinishedAt: restore.restoreUnfinishedAt ?? null,
           restoreScanned: restore.restoreScanned === true,
         } : { restoreUnfinished: false }),
-        // a volume found without its data anywhere holds the component: sending
-        // from it is the harm
-        ...(lost ? {
-          volumeLostItsData: true,
-          volumeLostItsDataAt: lost.volumeLostItsDataAt ?? null,
-          volumeLostItsDataScanned: lost.volumeLostItsDataScanned === true,
-        } : { volumeLostItsData: false }),
+        // a hold on its data anywhere holds the component: sending from it is the harm
+        ...(held ? {
+          dataHoldReason: held.dataHoldReason,
+          dataHoldAt: held.dataHoldAt ?? null,
+          dataHoldScanned: held.dataHoldScanned === true,
+        } : NO_DATA_HOLD),
         // a start waits on the election only if no locked twin withholds it: a
         // stop without one is the operator's later word
         operatorStartRequested: twins.some((t) => t.operatorStopped === true)
@@ -1266,8 +1278,9 @@ module.exports = {
   dataHold,
   setHoldScanned,
   setRestoreUnfinished,
+  holdData,
   recordVolumeLostItsData,
-  storeLossesNotStored,
+  storeHoldsNotStored,
   releaseDataHold,
   operatorHeldIdentifiers,
   recordRestart,
