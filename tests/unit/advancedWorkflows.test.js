@@ -5870,6 +5870,20 @@ describe('advancedWorkflows tests', () => {
       expect(said, 'and does not claim anything about the data').to.not.include('never synced');
     });
 
+    it('refuses a component whose folder is paused, and says so', async () => {
+      sinon.stub(stateMachine, 'probeFolderSyncCompletion').resolves({ status: null, reason: 'paused' });
+      const res = makeRes();
+
+      const result = await advancedWorkflows.appendBackupTask(backupReq(), res);
+
+      expect(result).to.equal(false);
+      sinon.assert.notCalled(volumeArchive.pack);
+      sinon.assert.notCalled(appReconciler.holdStopped);
+      const said = res.write.getCalls().map((c) => c.args[0]).join(' ');
+      expect(said).to.include('its syncthing folder is paused');
+      expect(said, 'and does not say syncthing failed to answer').to.not.include('did not answer');
+    });
+
     it('does not call an empty index "100% synced" while refusing it', async () => {
       // Nothing in the global index means nothing to take a fraction of, so the
       // percentage falls back to 100. Printing it says the copy is complete in

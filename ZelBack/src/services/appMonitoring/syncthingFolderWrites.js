@@ -12,6 +12,8 @@ const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { HOLDS } = require('../appManagement/dataHolds');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
+const dockerService = require('../dockerService');
+const volumeContents = require('./volumeContents');
 
 // Every write FluxOS makes to an app folder's syncthing config goes through this
 // module, one at a time per folder.
@@ -46,6 +48,21 @@ const lastWrite = new Map();
 // folder id -> { seq, type } of the last type syncthing accepted for it here
 const recordedTypes = new Map();
 let recordSeq = 0;
+
+// The folders this process paused and has not unpaused since. Every pause FluxOS makes
+// is written here, so a paused folder that is not among them was paused before this
+// process started: by a planned shutdown, or by a syncthing started paused.
+const pausedHere = new Set();
+
+/**
+ * Records a pause or an unpause syncthing accepted for a folder.
+ * @param {string} folderId
+ * @param {boolean|undefined} paused As written; undefined when the write said neither.
+ */
+function recordPause(folderId, paused) {
+  if (paused === true) pausedHere.add(folderId);
+  else if (paused === false) pausedHere.delete(folderId);
+}
 
 /**
  * Runs `write` once every write already queued for any of `folderIds` has ended,
@@ -402,6 +419,86 @@ async function dataMayBeHeld(folderId) {
   return (await dataHoldReason(folderId)) !== false;
 }
 
+// What a folder found paused may be unpaused as (judgePausedVolume).
+const Unpause = Object.freeze({
+  // as the write says
+  AS_WRITTEN: 'asWritten',
+  // its component's data is held: only as a folder that receives
+  AS_RECEIVER: 'asReceiver',
+  // not yet: it stays paused, and is asked again
+  WAIT: 'wait',
+});
+const NOT_JUDGED_REFUSAL = Object.freeze({ status: 'error', data: { message: 'what its volume holds is not established: the folder stays paused' } });
+
+/**
+ * @param {string} folderId Which is the component's docker name.
+ * @returns {Promise<boolean|null>} Whether the component's container runs; false when
+ *   it has none; null when docker does not say
+ */
+async function containerRuns(folderId) {
+  try {
+    return (await dockerService.dockerContainerInspect(folderId))?.State?.Running === true;
+  } catch (error) {
+    if (error.statusCode === 404) return false;
+    log.warn(`Syncthing folder ${folderId}: whether its container runs could not be read (${error.message})`);
+    return null;
+  }
+}
+
+/**
+ * What a paused folder may be unpaused as, asked before the write that unpauses it.
+ *
+ * Nothing reads a paused folder's index, so whether its volume lost its data cannot be
+ * asked of syncthing, and once the folder is unpaused syncthing writes to the volume:
+ * a look at the disk after that finds a file and takes the volume for whole. So the
+ * volume is looked at first, and a hold is stored before the unpause:
+ *
+ *   its data is already held                  | as a receiver
+ *   this process paused it                    | as the write says: its index was read
+ *                                             | until the pause, and what its volume holds
+ *                                             | since is the doing of the operation that
+ *                                             | paused it (a restore's archive, a resize's
+ *                                             | copy). Not asked of a volume looked at
+ *                                             | before it is mounted in place: that
+ *                                             | volume was away, whoever paused its folder
+ *   its container runs                        | as the write says: a container that runs
+ *                                             | has had its volume all along, and what the
+ *                                             | volume lacks is the app's doing
+ *   its volume holds data, is not mounted,    | as the write says
+ *   or cannot be read                         |
+ *   its volume holds no data                  | the component's data is held
+ *                                             | (appsRuntimeState.recordVolumeLostItsData),
+ *                                             | then as a receiver; the hold's heal reads
+ *                                             | the index and brings the data back, or
+ *                                             | releases an app that never had any
+ *   the hold, docker, or the store of the     | not yet
+ *   hold does not answer                      |
+ *
+ * @param {string} folderId
+ * @param {object} [options]
+ * @param {string} [options.at] Where the volume is mounted, when that is not the
+ *   folder's own path: a volume looked at before it is mounted in place.
+ * @returns {Promise<string>} An Unpause.
+ */
+async function judgePausedVolume(folderId, { at } = {}) {
+  const volume = at ?? `${appsFolder}${folderId}`;
+  const verdict = await (async () => {
+    const held = await dataHoldReason(folderId);
+    if (held === null) return Unpause.WAIT;
+    if (held) return Unpause.AS_RECEIVER;
+    if (at === undefined && pausedHere.has(folderId)) return Unpause.AS_WRITTEN;
+    const runs = await containerRuns(folderId);
+    if (runs === null) return Unpause.WAIT;
+    if (runs) return Unpause.AS_WRITTEN;
+    if (!(await volumeService.isPathMounted(volume))) return Unpause.AS_WRITTEN;
+    if ((await volumeContents.volumeHoldsData(volume)) !== false) return Unpause.AS_WRITTEN;
+    log.error(`Syncthing folder ${folderId} is paused and its volume holds no data; its data is held until its index has been read`);
+    return (await appsRuntimeState.recordVolumeLostItsData(folderId)) ? Unpause.AS_RECEIVER : Unpause.WAIT;
+  })();
+  fluxEventBus.count('syncthing:pausedFolder', folderId, verdict);
+  return verdict;
+}
+
 /**
  * @param {string} folderId
  * @returns {Promise<boolean>} whether the folder sends once unpaused: it is set to
@@ -425,6 +522,9 @@ async function sendRefusal(folderId) {
 
 async function patchNow(folderId, fields) {
   if (globalState.shutdownInProgress && fields.paused === false) return SHUTDOWN_REFUSAL;
+  // an unpause of a folder that is paused, or whose config cannot be read, is judged first
+  if (fields.paused === false && (await folderConfig(folderId))?.paused !== false
+    && (await judgePausedVolume(folderId)) === Unpause.WAIT) return NOT_JUDGED_REFUSAL;
   // an unpause sends from a folder that is set to send as surely as setting it to send
   if (fields.type === 'sendreceive'
     || (fields.type === undefined && fields.paused === false && await sendsOnceUnpaused(folderId))) {
@@ -435,6 +535,7 @@ async function patchNow(folderId, fields) {
   if (fields.devices) await syncthingDroppedDevices.dropped(devicesRemoved(before, [{ id: folderId, devices: fields.devices }]));
   const response = await syncthingService.adjustConfigFolders('patch', fields, folderId);
   if (response.status === 'success' && fields.type) recordType(folderId, fields.type);
+  if (response.status === 'success') recordPause(folderId, fields.paused);
   if (response.status === 'success') await reconnectAddedDevices(devicesAdded(before, [{ id: folderId, devices: fields.devices }]));
   return response;
 }
@@ -449,6 +550,17 @@ async function putFolders(folders) {
   const untyped = folders.filter((folder) => !folder.type).map((folder) => folder.id);
   if (untyped.length) {
     return Promise.reject(new Error(`folder config without a type would be written as syncthing's default: ${untyped.join(', ')}`));
+  }
+  const held = await syncthingService.getConfigFolders().catch(() => null);
+  const pausedNow = (folder) => !Array.isArray(held) || held.find((known) => known.id === folder.id)?.paused === true;
+  const notJudged = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const folder of folders.filter((candidate) => candidate.paused === false && pausedNow(candidate))) {
+    // eslint-disable-next-line no-await-in-loop
+    if ((await judgePausedVolume(folder.id)) === Unpause.WAIT) notJudged.push(folder.id);
+  }
+  if (notJudged.length) {
+    return Promise.reject(new Error(`folder config would unpause what is not yet judged: ${notJudged.join(', ')}`));
   }
   const sending = folders.filter((folder) => folder.type === 'sendreceive');
   const refused = (await Promise.all(sending.map(async (folder) => {
@@ -465,6 +577,8 @@ async function putFolders(folders) {
     const put = await syncthingService.adjustConfigFolders('put', folders);
     if (put.status === 'success') {
       folders.forEach((folder) => recordType(folder.id, folder.type));
+      // a field a whole folder leaves out is written as syncthing's default: not paused
+      folders.forEach((folder) => recordPause(folder.id, folder.paused === true));
       await reconnectAddedDevices(devicesAdded(before, folders));
     }
     return put;
@@ -497,6 +611,7 @@ function deleteFolder(folderId) {
     if (response.status === 'success') {
       globalState.promotedFolderIds?.delete(folderId);
       recordedTypes.delete(folderId);
+      pausedHere.delete(folderId);
       syncthingIgnorePolicy.forgetLines(folderId);
       await syncthingDroppedDevices.folderRemoved(folderId);
     }
@@ -694,6 +809,7 @@ async function changeSyncthingFolderType(folderId, folderType, {
         if (await folderTypeSettles(folderPath, folderType, settleMs)) {
           log.info(`Syncthing folder ${folderId} is in ${folderType} mode`);
           recordType(folderId, folderType);
+          recordPause(folderId, patchData.paused);
           covered = leavesSending(folderId, patchData);
           return true;
         }
@@ -719,6 +835,8 @@ module.exports = {
   patchFolder,
   dataMayBeHeld,
   dataHoldReason,
+  judgePausedVolume,
+  Unpause,
   refetchDeviceIndex,
   deleteFolder,
   mark,

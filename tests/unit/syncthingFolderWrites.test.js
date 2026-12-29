@@ -15,6 +15,8 @@ const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const sharedVolumes = require('../../ZelBack/src/services/appLifecycle/sharedVolumes');
+const dockerService = require('../../ZelBack/src/services/dockerService');
+const volumeContents = require('../../ZelBack/src/services/appMonitoring/volumeContents');
 
 // syncthing's folder config, one stub per test: a test sets what syncthing holds on it.
 const configFolders = () => (syncthingService.getConfigFolders.restore
@@ -34,11 +36,13 @@ const recordCollection = {
   },
 };
 
-// Every app directory here has its volume mounted, syncthing holds no folder, and
-// no device has been taken out of a folder, unless a test says otherwise.
+// Every app directory here has its volume mounted, every component's container runs,
+// syncthing holds no folder, and no device has been taken out of a folder, unless a
+// test says otherwise.
 const mountEveryVolume = () => {
   sinon.stub(volumeService, 'isPathMounted').resolves(true);
   sinon.stub(appsRuntimeState, 'dataHold').resolves(null);
+  sinon.stub(dockerService, 'dockerContainerInspect').resolves({ State: { Running: true } });
   configFolders().resolves([]);
   records = new Map();
   asked = [];
@@ -896,6 +900,383 @@ describe('a folder whose volume is not mounted', () => {
 
       expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(true);
       sinon.assert.calledWithMatch(adjust, 'patch', { type: 'sendreceive' }, folder);
+    });
+  });
+});
+
+describe('a folder found paused', () => {
+  beforeEach(mountEveryVolume);
+
+  const folder = 'fluxjudged_app';
+  const path = `${appsFolder}${folder}`;
+  const NOT_FOUND = Object.assign(new Error('no such container'), { statusCode: 404 });
+  let adjust;
+  let holdsData;
+  let record;
+  let counted;
+
+  // syncthing holds the folder paused, and this process did not pause it
+  const foundPaused = (type) => syncthingService.getConfigFolders.resolves([{ id: folder, path, type, paused: true }]);
+  const stopped = () => dockerService.dockerContainerInspect.withArgs(folder).resolves({ State: { Running: false } });
+  // as the record does once the finding is written
+  const storesTheHold = () => record.callsFake(async (id) => {
+    appsRuntimeState.dataHold.withArgs(id).resolves({ reason: 'volumeLostItsData', at: 1, scanned: false });
+    return true;
+  });
+  const verdicts = () => counted.getCalls().filter((call) => call.args[0] === 'syncthing:pausedFolder').map((call) => call.args[2]);
+
+  beforeEach(async () => {
+    adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+    holdsData = sinon.stub(volumeContents, 'volumeHoldsData').resolves(true);
+    record = sinon.stub(appsRuntimeState, 'recordVolumeLostItsData').resolves(true);
+    // an unpause accepted here ends what an earlier test's pause left of the folder
+    configFolders().resolves([{ id: folder, path, type: 'receiveonly', paused: false }]);
+    await syncthingFolderWrites.patchFolder(folder, { paused: false });
+    adjust.resetHistory();
+    counted = sinon.stub(fluxEventBus, 'count');
+    foundPaused('receiveonly');
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('is unpaused as the write says while its container runs, its volume not looked at', async () => {
+    foundPaused('sendreceive');
+    holdsData.resolves(false);
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
+    sinon.assert.notCalled(holdsData);
+    sinon.assert.notCalled(record);
+    expect(verdicts()).to.deep.equal(['asWritten']);
+  });
+
+  it('is unpaused as the write says when its container is stopped and its volume holds data', async () => {
+    foundPaused('sendreceive');
+    stopped();
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.calledOnceWithExactly(holdsData, path);
+    sinon.assert.notCalled(record);
+    sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
+  });
+
+  it('takes a component with no container for one that is stopped', async () => {
+    dockerService.dockerContainerInspect.withArgs(folder).rejects(NOT_FOUND);
+    holdsData.resolves(false);
+    storesTheHold();
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.calledOnceWithExactly(record, folder);
+    expect(verdicts()).to.deep.equal(['asReceiver']);
+  });
+
+  it('whose volume holds no data, its container stopped, has its data held before it is unpaused, and is unpaused where it receives', async () => {
+    stopped();
+    holdsData.resolves(false);
+    storesTheHold();
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.calledOnceWithExactly(record, folder);
+    sinon.assert.callOrder(record, adjust);
+    sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
+  });
+
+  it('whose volume holds no data is not unpaused where it sends, and its data is held all the same', async () => {
+    foundPaused('sendreceive');
+    stopped();
+    holdsData.resolves(false);
+    storesTheHold();
+
+    const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+    expect(response.status).to.equal('error');
+    expect(response.data.message).to.include('its volume holds none of its data');
+    sinon.assert.calledOnceWithExactly(record, folder);
+    sinon.assert.notCalled(adjust);
+  });
+
+  it('whose volume holds no data is set to receive and unpaused in one write', async () => {
+    foundPaused('sendreceive');
+    stopped();
+    holdsData.resolves(false);
+    storesTheHold();
+
+    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'receiveonly', { unpause: true })).to.equal(true);
+
+    sinon.assert.callOrder(record, adjust);
+    sinon.assert.calledOnceWithExactly(adjust, 'patch', { type: 'receiveonly', ...OWNED_FOLDER_SETTINGS, paused: false }, folder);
+  });
+
+  it('stays paused while the hold on its data could not be stored', async () => {
+    stopped();
+    holdsData.resolves(false);
+    record.resolves(false);
+
+    const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+    expect(response.status).to.equal('error');
+    expect(response.data.message).to.include('stays paused');
+    sinon.assert.notCalled(adjust);
+    expect(verdicts()).to.deep.equal(['wait']);
+  });
+
+  it('stays paused while docker does not say whether its container runs', async () => {
+    dockerService.dockerContainerInspect.withArgs(folder).rejects(new Error('socket hang up'));
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+
+    sinon.assert.notCalled(holdsData);
+    sinon.assert.notCalled(record);
+    sinon.assert.notCalled(adjust);
+  });
+
+  it('stays paused while whether its data is held cannot be read', async () => {
+    appsRuntimeState.dataHold.withArgs(folder).rejects(new Error('database unavailable'));
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+
+    sinon.assert.notCalled(dockerService.dockerContainerInspect);
+    sinon.assert.notCalled(adjust);
+  });
+
+  it('whose data is already held is unpaused where it receives and not where it sends, with nothing looked at', async () => {
+    appsRuntimeState.dataHold.withArgs(folder).resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+    foundPaused('sendreceive');
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+
+    sinon.assert.notCalled(dockerService.dockerContainerInspect);
+    sinon.assert.notCalled(holdsData);
+    sinon.assert.notCalled(record);
+    sinon.assert.calledOnce(adjust);
+    expect(verdicts()).to.deep.equal(['asReceiver', 'asReceiver']);
+  });
+
+  it('is unpaused as the write says when its volume is not mounted, which is not looked into', async () => {
+    stopped();
+    volumeService.isPathMounted.withArgs(path).resolves(false);
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.notCalled(holdsData);
+    sinon.assert.notCalled(record);
+  });
+
+  it('is unpaused as the write says when its volume cannot be read', async () => {
+    stopped();
+    holdsData.resolves(null);
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.notCalled(record);
+  });
+
+  it('is judged when syncthing does not say whether it is paused', async () => {
+    syncthingService.getConfigFolders.rejects(new Error('no answer'));
+    stopped();
+    holdsData.resolves(false);
+    record.resolves(false);
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+
+    sinon.assert.calledOnceWithExactly(record, folder);
+    sinon.assert.notCalled(adjust);
+  });
+
+  it('is not judged by a write that leaves its pause alone, nor is a folder that is not paused', async () => {
+    stopped();
+    holdsData.resolves(false);
+
+    await syncthingFolderWrites.patchFolder(folder, { devices: [] });
+    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: false }]);
+    await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+    sinon.assert.notCalled(holdsData);
+    sinon.assert.notCalled(record);
+    expect(verdicts()).to.deep.equal([]);
+  });
+
+  describe('that this process paused', () => {
+    // syncthing holds the folder unpaused until the pause written here lands
+    beforeEach(async () => {
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive', paused: false }]);
+      await syncthingFolderWrites.patchFolder(folder, { paused: true });
+      adjust.resetHistory();
+      foundPaused('sendreceive');
+      stopped();
+      holdsData.resolves(false);
+      storesTheHold();
+    });
+
+    it('is unpaused as the write says whatever its volume holds, with nothing looked at', async () => {
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+      sinon.assert.notCalled(dockerService.dockerContainerInspect);
+      sinon.assert.notCalled(holdsData);
+      sinon.assert.notCalled(record);
+      sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
+      expect(verdicts()).to.deep.equal(['asWritten']);
+    });
+
+    it('is still unpaused only where it receives once its data is held', async () => {
+      appsRuntimeState.dataHold.withArgs(folder).resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
+
+      expect(await syncthingFolderWrites.judgePausedVolume(folder)).to.equal(syncthingFolderWrites.Unpause.AS_RECEIVER);
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+      sinon.assert.notCalled(adjust);
+    });
+
+    it('is judged again when found paused after an unpause written here', async () => {
+      await syncthingFolderWrites.patchFolder(folder, { paused: false });
+      adjust.resetHistory();
+
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+      sinon.assert.calledOnceWithExactly(record, folder);
+      sinon.assert.notCalled(adjust);
+    });
+
+    it('is judged again when found paused after a whole-folder write that unpaused it', async () => {
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'sendreceive', paused: false }]);
+      await syncthingFolderWrites.putFolders([{ id: folder, path, type: 'sendreceive', paused: false }]);
+      adjust.resetHistory();
+      foundPaused('sendreceive');
+
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+      sinon.assert.calledOnceWithExactly(record, folder);
+    });
+
+    it('is judged again when found paused after an unpause syncthing did not answer and applied', async () => {
+      sinon.stub(serviceHelper, 'delay').resolves();
+      adjust.resolves({ status: 'error', data: { code: 'ECONNABORTED', httpStatus: null } });
+      syncthingService.getConfigFolders.callsFake(async () => (adjust.called
+        ? [{ id: folder, path, type: 'receiveonly', paused: false }]
+        : [{ id: folder, path, type: 'sendreceive', paused: true }]));
+      expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'receiveonly', { unpause: true, settleMs: 1000 })).to.equal(true);
+      adjust.resetHistory();
+      adjust.resolves({ status: 'success' });
+      foundPaused('receiveonly');
+
+      await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+      sinon.assert.calledOnceWithExactly(record, folder);
+    });
+
+    it('is judged again when found paused after the folder was deleted', async () => {
+      await syncthingFolderWrites.deleteFolder(folder);
+      adjust.resetHistory();
+
+      expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('error');
+      sinon.assert.calledOnceWithExactly(record, folder);
+    });
+
+    it('is judged on its volume all the same when the volume is looked at before it is mounted in place', async () => {
+      const at = '/mnt/look/fluxjudged_app';
+
+      expect(await syncthingFolderWrites.judgePausedVolume(folder, { at })).to.equal(syncthingFolderWrites.Unpause.AS_RECEIVER);
+
+      sinon.assert.calledOnceWithExactly(holdsData, at);
+      sinon.assert.calledOnceWithExactly(record, folder);
+    });
+  });
+
+  describe('asked of a volume before it is mounted in place', () => {
+    const at = '/mnt/look/fluxjudged_app';
+
+    it('looks at the volume where it is mounted', async () => {
+      stopped();
+      holdsData.withArgs(at).resolves(false);
+      storesTheHold();
+
+      expect(await syncthingFolderWrites.judgePausedVolume(folder, { at })).to.equal(syncthingFolderWrites.Unpause.AS_RECEIVER);
+
+      sinon.assert.calledWithExactly(volumeService.isPathMounted, at);
+      sinon.assert.calledOnceWithExactly(holdsData, at);
+    });
+
+    it('answers as the write says for a volume that holds data there', async () => {
+      stopped();
+      holdsData.withArgs(path).resolves(false);
+      holdsData.withArgs(at).resolves(true);
+
+      expect(await syncthingFolderWrites.judgePausedVolume(folder, { at })).to.equal(syncthingFolderWrites.Unpause.AS_WRITTEN);
+      sinon.assert.notCalled(record);
+    });
+  });
+
+  describe('in a whole-folder write', () => {
+    const whole = (type) => [{ id: folder, path, type, paused: false }];
+
+    it('is written as the write says when its volume holds data', async () => {
+      foundPaused('sendreceive');
+      stopped();
+
+      expect((await syncthingFolderWrites.putFolders(whole('sendreceive'))).status).to.equal('success');
+      sinon.assert.calledOnce(adjust);
+    });
+
+    it('whose volume holds no data has its data held and is written where the write has it receive', async () => {
+      foundPaused('sendreceive');
+      stopped();
+      holdsData.resolves(false);
+      storesTheHold();
+
+      expect((await syncthingFolderWrites.putFolders(whole('receiveonly'))).status).to.equal('success');
+
+      sinon.assert.callOrder(record, adjust);
+    });
+
+    it('whose volume holds no data fails the write that would have it send, writing nothing', async () => {
+      foundPaused('sendreceive');
+      stopped();
+      holdsData.resolves(false);
+      storesTheHold();
+      let error = null;
+
+      await syncthingFolderWrites.putFolders(whole('sendreceive')).catch((err) => { error = err; });
+
+      expect(error?.message).to.include('would send what may not be sent').and.to.include(folder);
+      sinon.assert.calledOnceWithExactly(record, folder);
+      sinon.assert.notCalled(adjust);
+    });
+
+    it('that is not judged fails the write, writing nothing', async () => {
+      dockerService.dockerContainerInspect.withArgs(folder).rejects(new Error('socket hang up'));
+      let error = null;
+
+      await syncthingFolderWrites.putFolders(whole('receiveonly')).catch((err) => { error = err; });
+
+      expect(error?.message).to.include('not yet judged').and.to.include(folder);
+      sinon.assert.notCalled(adjust);
+    });
+
+    it('is judged when syncthing does not say which folders are paused', async () => {
+      syncthingService.getConfigFolders.rejects(new Error('no answer'));
+      dockerService.dockerContainerInspect.withArgs(folder).rejects(new Error('socket hang up'));
+      let error = null;
+
+      await syncthingFolderWrites.putFolders(whole('receiveonly')).catch((err) => { error = err; });
+
+      expect(error?.message).to.include('not yet judged');
+    });
+
+    it('is not judged when syncthing does not hold the folder, or holds it unpaused', async () => {
+      stopped();
+      holdsData.resolves(false);
+      syncthingService.getConfigFolders.resolves([]);
+      await syncthingFolderWrites.putFolders(whole('receiveonly'));
+      syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: false }]);
+      await syncthingFolderWrites.putFolders(whole('receiveonly'));
+
+      sinon.assert.notCalled(holdsData);
+      sinon.assert.notCalled(record);
+      sinon.assert.calledTwice(adjust);
     });
   });
 });

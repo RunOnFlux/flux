@@ -44,6 +44,7 @@ const { DataHold } = require('../appManagement/dataHolds');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
+const volumeContents = require('./volumeContents');
 const folderStates = require('./folderStates');
 const mountCheckOwed = require('./mountCheckOwed');
 const primaryRole = require('../appLifecycle/primaryRole');
@@ -132,18 +133,21 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
  * whose files were deleted: with it back, a folder that sends publishes the loss, and
  * one that receives pulls into the volume, after which nothing tells it from a copy
  * that never lost anything. A folder that sends is such a folder wherever its marker
- * went. One that receives is while its volume is mounted (an unmounted one is the
- * mount check's) and its component's data is not held: a held folder's loss is on
- * record, and it needs its marker to take the data back.
- * @param {{id: string, type: string}} folder As syncthing holds it.
+ * went, but for one that is paused with its component's data held: paused it sends
+ * nothing, no write unpauses it as a folder that sends while the hold stands, and the
+ * pass that makes its marker writes it receiving. One that receives is while its volume
+ * is mounted (an unmounted one is the mount check's) and its component's data is not
+ * held: a held folder's loss is on record, and it needs its marker to take the data back.
+ * @param {{id: string, type: string, paused?: boolean}} folder As syncthing holds it.
  * @param {string|false|null} [heldFor] syncthingFolderWrites.dataHoldReason's answer for
  *   the folder, when the caller has read it; read here when not given.
  * @returns {Promise<boolean>}
  */
 async function markerWaitsForData(folder, heldFor) {
-  if (folder.type === 'sendreceive') return true;
+  const held = async () => (heldFor === undefined ? syncthingFolderWrites.dataHoldReason(folder.id) : heldFor);
+  if (folder.type === 'sendreceive') return !(folder.paused === true && await held());
   if (!(await volumeService.isPathMounted(`${appsFolder}${folder.id}`))) return false;
-  return (heldFor === undefined ? await syncthingFolderWrites.dataHoldReason(folder.id) : heldFor) === false;
+  return (await held()) === false;
 }
 
 /**
@@ -414,14 +418,50 @@ async function processContainerData(params) {
   }
   let heldFor = holdRead;
 
+  // What a paused folder's volume holds, walked at most once in the pass.
+  let pausedWalk;
+  const pausedVolumeHoldsData = async () => {
+    if (pausedWalk === undefined) pausedWalk = await volumeContents.volumeHoldsData(folder);
+    return pausedWalk;
+  };
+
+  // Nothing reads a paused folder's index, so what its volume holds is asked of the
+  // volume before any write of this pass unpauses the folder
+  // (syncthingFolderWrites.judgePausedVolume). A volume found without data has the
+  // component's data held from here, and the folder is written receiving and unpaused
+  // by this pass; one not judged stays paused, held out of the pass.
+  if (syncFolder?.paused && !heldFor) {
+    const verdict = await syncthingFolderWrites.judgePausedVolume(appId);
+    if (verdict === syncthingFolderWrites.Unpause.AS_RECEIVER) {
+      heldFor = await syncthingFolderWrites.dataHoldReason(appId);
+      appReconciler.enqueue(appId);
+    }
+    if (verdict === syncthingFolderWrites.Unpause.WAIT || heldFor === null) {
+      fluxEventBus.count('syncthing:folderPass', appId, 'pausedNotJudged');
+      unsafeFolderIds.add(appId);
+      return false;
+    }
+  }
+
   // A folder that has lost its marker is given it back only by a pass that found its
   // data (markerWaitsForData); without that it is left in error, and held out of this
-  // pass, for the next to check.
-  if (syncFolder && !dataFoundIds.has(appId) && !(await hasStfolder(folder)) && await markerWaitsForData(syncFolder, heldFor)) {
+  // pass, for the next to check. A paused folder's data is found on its volume, where
+  // the mount check finds any folder's whose index lists data, and the folder goes on
+  // paused. A volume that holds none has nothing its folder has yet to scan, and the
+  // folder is unpaused without its marker: syncthing halts a folder that has none,
+  // which then sends and pulls nothing, and the next pass reads what its index lists.
+  // A volume that cannot be read leaves its folder paused.
+  const markerWaits = syncFolder && !dataFoundIds.has(appId) && !(await hasStfolder(folder)) && await markerWaitsForData(syncFolder, heldFor);
+  const markerlessPausedHoldsData = markerWaits && syncFolder.paused ? await pausedVolumeHoldsData() : null;
+  if (markerWaits && markerlessPausedHoldsData !== true) {
     if (!markerNotMade.has(appId)) log.warn(`processContainerData - ${appId} has lost syncthing's marker and its data is not shown to be there; leaving the folder in error until it is`);
     markerNotMade.add(appId);
     fluxEventBus.count('syncthing:folderPass', appId, 'markerNotMade');
     unsafeFolderIds.add(appId);
+    if (markerlessPausedHoldsData === false) {
+      const unpaused = await syncthingFolderWrites.patchFolder(appId, { paused: false }).catch((error) => ({ status: 'error', data: { message: error.message } }));
+      if (unpaused?.status !== 'success') log.warn(`processContainerData - ${appId} is paused without its marker and was not unpaused: ${unpaused?.data?.message}`);
+    }
     return false;
   }
   markerNotMade.delete(appId);
@@ -438,8 +478,8 @@ async function processContainerData(params) {
 
   // A folder syncthing holds and found without its marker is in error until it next
   // scans, which it does on its rescan interval: the scan is asked for now that the
-  // marker is made, and not waited for.
-  if (markerReady === 'made' && syncFolder) {
+  // marker is made, and not waited for. A paused folder scans when it is unpaused.
+  if (markerReady === 'made' && syncFolder && !syncFolder.paused) {
     syncthingService.scanFolder(id).catch((error) => log.warn(`processContainerData - ${appId}: syncthing was not asked to scan after its marker was made: ${error.message}`));
   }
 
@@ -492,9 +532,15 @@ async function processContainerData(params) {
   // again: at once when nothing recorded it as coming back, and what the app changed
   // meanwhile goes out with the rest; as soon as its own copy is whole when something
   // did. While neither is established it is left as it stands.
+  //
+  // A paused one has no index to ask. The judge above has already held a volume without
+  // data under a stopped container, so what reaches here paused is a volume that holds
+  // data, or one whose container runs, and what that volume lacks is its app's doing:
+  // either sends again. One that cannot be read is not established.
   let comesBackAsReceiving = false;
   if (primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !heldFor) {
-    const holdsItsData = await volumeHoldsItsData(appId, folder);
+    const pausedVolumeIsRead = async () => ((await pausedVolumeHoldsData()) !== null ? true : null);
+    const holdsItsData = syncFolder.paused ? await pausedVolumeIsRead() : await volumeHoldsItsData(appId, folder);
     const progress = state.receiveOnlySyncthingAppsCache.get(appId);
     if (holdsItsData === false) {
       log.error(`processContainerData - ${appId} receives and its volume does not hold its data; its data is held until it is back from a peer`);

@@ -225,8 +225,15 @@ const linesHeld = (unsyncedSubdirs = [], replicated = null) => syncthingIgnorePo
 // How many of the files the index lists are a file mount's own empty ones: none unless a test says otherwise.
 const fileMountsMock = { emptyFilesIndexed: sinon.stub() };
 
+// The walk of a volume's directory, on the same disk the state machine is given.
+const volumeContents = proxyquire('../../ZelBack/src/services/appMonitoring/volumeContents', {
+  '../serviceHelper': serviceHelperMock,
+  'node:fs': fsMock,
+});
+
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
   './localChangeCheck': localChangeCheck,
+  './volumeContents': volumeContents,
   '../appSystem/fileMounts': fileMountsMock,
   '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
   './syncthingFolderWrites': syncthingFolderWritesMock,
@@ -484,6 +491,29 @@ describe('syncthingFolderStateMachine tests', () => {
       const result = await stateMachine.probeFolderSyncCompletion('test-folder');
 
       expect(result.reason).to.equal('unknown');
+    });
+
+    // Syncthing 2.1.7 answers so for a paused folder whatever it holds.
+    const PAUSED = {
+      globalBytes: 0, globalFiles: 0, inSyncBytes: 0, localBytes: 0, localFiles: 0, needBytes: 0, needFiles: 0, state: '',
+    };
+
+    it('calls a paused folder paused, and reads nothing from the zeros syncthing answers for it', async () => {
+      syncthingServiceMock.getDbStatus.resolves(PAUSED);
+
+      expect(await stateMachine.probeFolderSyncCompletion('test-folder')).to.deep.equal({ status: null, reason: 'paused' });
+      expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.equal(null);
+    });
+
+    it('leaves a paused folder over an emptied volume undecided: its zeros are not an index that lists nothing', async () => {
+      syncthingServiceMock.getDbStatus.resolves(PAUSED);
+      fsMock.promises.readdir.resolves([]);
+      fsMock.promises.readdir.withArgs('/apps/test-app').resolves([dirent('.stignore'), dirent('appdata', false)]);
+
+      expect(await stateMachine.verifySendReceiveFolderSafety('test-app', '/apps/test-app')).to.include({ isSafe: true, undecided: true });
+      expect(await stateMachine.volumeHoldsItsData('test-app', '/apps/test-app')).to.equal(null);
+      expect(await stateMachine.ownCopyIsWhole('test-app', '/apps/test-app')).to.equal(false);
+      expect(await stateMachine.folderHoldsNothing('test-app')).to.equal(false);
     });
 
     it('calls a thrown lookup unknown', async () => {

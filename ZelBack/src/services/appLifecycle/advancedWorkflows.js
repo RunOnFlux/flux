@@ -2496,6 +2496,8 @@ async function appendBackupTask(req, res) {
           // looks fine now and loses data when it is restored months later -
           // but the reason given has to be the one that actually happened.
           incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
+        } else if (reason === 'paused') {
+          incomplete.push(`${componentName}: its syncthing folder is paused - sync state cannot be read until it is resumed`);
         } else if (syncStatus.globalBytes === 0) {
           // With nothing in the global index there is nothing to be a fraction
           // of, and the percentage defaults to 100 - which would tell an operator
