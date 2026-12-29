@@ -322,6 +322,18 @@ export async function patchFolderConfig(client, folderId, fields) {
   if (r.exitCode !== 0) throw new Error(`syncthing-real: patch of ${folderId} with ${JSON.stringify(fields)} failed: ${r.stderr || r.output}`);
 }
 
+/**
+ * Turns off the daemon's own watch of a folder's files and returns once the folder has
+ * been scanned since: what then changes on disk is found only by a scan something asks
+ * for, or by the rescan interval. With the watch on, any earlier write brings a scan
+ * within ten seconds, whatever a suite has changed meanwhile.
+ */
+export async function stopWatching(client, folderId) {
+  await patchFolderConfig(client, folderId, { fsWatcherEnabled: false });
+  await scanFolder(client, folderId);
+  if ((await getFolderConfig(client, folderId)).fsWatcherEnabled !== false) throw new Error(`syncthing-real: the watch of ${folderId} is still on`);
+}
+
 // The daemon's own event log since `since`, optionally of named types - e.g.
 // StateChanged (a folder starting a scan) and ConfigSaved (a folder's type
 // changed). Event ids are ordered, so two events can be put in order, and

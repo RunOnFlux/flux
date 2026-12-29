@@ -5,9 +5,10 @@
  * Syncthing puts a folder without its `.stfolder` in error and leaves the error only at a
  * scan, which comes on its rescan interval: fifteen minutes, eleven at the soonest. A scan
  * of a folder that sends publishes as deletions whatever its volume no longer holds. A
- * `g:` app on two holders, the primary's folder sending and the standby's receiving. With
- * the monitor held, the marker goes from a holder's volume and syncthing finds it gone;
- * the monitor then makes it:
+ * `g:` app on two holders, the primary's folder sending and the standby's receiving.
+ * Syncthing's own watch of the folder's files is off, since a write it sees brings a scan
+ * too. With the monitor held, the marker goes from a holder's volume and syncthing finds
+ * it gone; the monitor then makes it:
  *   - on the standby: the folder is out of error within the next passes, and takes the
  *     primary's next save;
  *   - on the primary: the folder is still in error passes later, with the marker there;
@@ -26,7 +27,9 @@ import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { isDaemonUp, getFolderStatus, scanFolder } from '../framework/syncthing-real.js';
+import {
+  isDaemonUp, getFolderStatus, scanFolder, stopWatching,
+} from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries, MONITOR_BEFORE_FOLDERS } from '../framework/stray-entries.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -52,6 +55,7 @@ describe('a folder whose marker FluxOS makes again', function () {
 
   // The marker goes, and what `also` removes; syncthing finds it gone before the monitor may make it.
   async function loseMarker(node, also = '') {
+    await stopWatching(client(node), app.folderId);
     await client(node).holdCheckpoint(MONITOR_BEFORE_FOLDERS);
     await waitFor(async () => (await client(node).holdCheckpoint(MONITOR_BEFORE_FOLDERS)).parked.some((entry) => entry.name === MONITOR_BEFORE_FOLDERS), {
       timeout: 60000, interval: 500, label: `node ${node}: the monitor is held before it reads its folders`,
