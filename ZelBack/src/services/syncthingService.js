@@ -1044,7 +1044,7 @@ async function scanFolder(folderId, { timeoutMs } = {}) {
  * folder whose scan failed or ran out of time is still waited on, for what its
  * peers hold of everything written before. From around 350,000 files even a
  * scan that finds nothing changed outlasts the shutdown budget (apiServer.js
- * SHUTDOWN_BUDGET_MS) - see scanFolder.
+ * shutdownBudgetMs) - see scanFolder.
  * @param {number} timeoutMs How long the whole drain may take, its scans included
  * @returns {Promise<string[]>} Ids of the folders a connected peer had not completed at the deadline
  */
