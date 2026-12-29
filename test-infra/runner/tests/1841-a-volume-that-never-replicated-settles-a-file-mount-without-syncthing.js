@@ -2,7 +2,7 @@
 /*
  * A file mount whose two names have come apart is settled on a volume that never
  * replicated by the file in the file-mounts folder, and syncthing is not asked; on a
- * volume that replicates, a start waits until syncthing says which changed last.
+ * volume that replicates, a restart waits until syncthing says which changed last.
  *
  * One node holds an app that does not replicate and an `r:` app, each with a file mount,
  * installed on the release and running on through an upgrade: their containers bind the
@@ -13,8 +13,9 @@
  *     put in the folder;
  *   - with syncthing up it is the same: syncthing's having no record of a volume it does
  *     not replicate decides nothing;
- *   - with syncthing down, the `r:` app is not started and both its files are left as they
- *     are; once syncthing is back it runs, on the file put in the folder.
+ *   - with syncthing down, a restart of the `r:` app is refused, its container runs on as
+ *     it was and both its files are left as they are; once syncthing is back the restart is
+ *     carried out, on the file put in the folder.
  *
  * Real syncthing, whose being down and whose having no record are the subject.
  */
@@ -144,15 +145,17 @@ describe('a file mount whose two names have come apart', function () {
     await runsOn(local, 'put-while-up');
   });
 
-  it('does not start an app that replicates until syncthing can be asked, and leaves both its files', async function () {
+  it('does not restart an app that replicates until syncthing can be asked, and leaves its container and both its files', async function () {
     this.timeout(2 * SYNC_MS + 120000);
     const before = await replicated.read(HOLDER, FILE);
     await syncthingDown();
     await put(replicated, 'put-while-down');
+    const started = await replicated.startedAt(HOLDER);
+    const mark = client().getLastEventId();
     await askRestart(replicated);
-    await waitFor(async () => !(await isAppContainerRunning(client().container, replicated.name)), {
-      timeout: SYNC_MS, interval: 1000, label: 'the app is not running',
-    });
+    await client().waitForEvent('reconciler:actuated', (d) => d.identifier === replicated.identifier && d.action === 'restartRequestFailed'
+      && String(d.reason).includes('syncthing could not be asked which changed last'), SYNC_MS, { afterId: mark });
+    expect(await replicated.startedAt(HOLDER), 'its container').to.equal(started);
     expect(await isDaemonUp(client()), 'canary: syncthing is still down').to.equal(false);
     expect([await replicated.read(HOLDER, FILE), await replicated.read(HOLDER, IN_FOLDER)], 'its two files').to.deep.equal([before, 'put-while-down']);
 
