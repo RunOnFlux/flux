@@ -128,8 +128,12 @@ export function releaseVolume(getEnv, mode, contents) {
   }
 
   const gone = async (node) => expect((await Promise.all(files.map(([path]) => app.inode(node, path)))).join(''), `fixture: ${name}: its files on the holder that lost them`).to.equal('');
+  // The app's files go, and syncthing's temporary files stay: an empty one beside each file
+  // lost and beside the file mount under each of its names, as a pull can leave them.
+  const temporary = (path) => path.replace(/([^/]+)$/, '.syncthing.$1.tmp');
   const lose = async (node) => {
-    await app.sh(node, `cd ${volume} && rm -f ${files.map(([path]) => path).join(' ')}`);
+    const left = [FILE, `file-mounts/${FILE}`, ...files.map(([path]) => path)].map(temporary);
+    await app.sh(node, `cd ${volume} && rm -f ${files.map(([path]) => path).join(' ')} && for f in ${left.join(' ')}; do [ ! -d $(dirname $f) ] || touch $f; done`);
     await gone(node);
   };
   const stoppedOverPhantom = (node, mark) => client(node).getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:desiredChanged'
