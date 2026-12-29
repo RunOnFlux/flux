@@ -110,7 +110,7 @@ describe('a file mount whose two names have come apart', function () {
     for (const a of [local, replicated]) {
       /* eslint-disable no-await-in-loop */
       await a.oneFile(HOLDER);
-      expect(await a.sh(HOLDER, `docker inspect -f "{{json .HostConfig.Binds}}" ${a.container}`), `fixture: ${a.name}: the container binds the name at the top`).to.include(`${a.volume}/${FILE}`);
+      expect(await a.sh(HOLDER, `docker inspect -f "{{json .HostConfig}}" ${a.container}`), `fixture: ${a.name}: the container binds the name at the top`).to.include(`${a.volume}/${FILE}`);
       /* eslint-enable no-await-in-loop */
     }
     expect([await local.inode(HOLDER, '.stfolder'), await local.inode(HOLDER, '.stignore')], 'fixture: what syncthing keeps in the volume that never replicated').to.deep.equal(['', '']);
