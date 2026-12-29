@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const config = require('config');
 const log = require('../lib/log');
@@ -90,6 +91,16 @@ async function claimLoginPhrase(phrase) {
 
 
 /**
+ * A new login phrase: the time it is issued, in milliseconds, then 48 random
+ * hex characters. The 61 characters fit the 40 to 70 the session checks accept.
+ * @param {number} timestamp
+ * @returns {string}
+ */
+function createLoginPhrase(timestamp) {
+  return `${timestamp}${crypto.randomBytes(24).toString('hex')}`;
+}
+
+/**
  * To return a JSON response with the user's login phrase.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -109,7 +120,7 @@ async function loginPhrase(req, res) {
 
     const timestamp = Date.now();
     const validTill = timestamp + LOGIN_PHRASE_VALID_MS;
-    const phrase = timestamp + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+    const phrase = createLoginPhrase(timestamp);
 
     const newLoginPhrase = {
       loginPhrase: phrase,
@@ -137,7 +148,7 @@ async function emergencyPhrase(req, res) {
   try {
     const timestamp = Date.now();
     const validTill = timestamp + LOGIN_PHRASE_VALID_MS;
-    const phrase = timestamp + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+    const phrase = createLoginPhrase(timestamp);
 
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.local.database);

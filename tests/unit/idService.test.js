@@ -4,6 +4,7 @@ const sinon = require('sinon');
 
 const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const chaiAsPromised = require('chai-as-promised').default;
+const crypto = require('node:crypto');
 const os = require('os');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
 const proxyquire = require('proxyquire');
@@ -15,6 +16,7 @@ const { requireMongo, releaseMongo } = require('./dbTestHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const generalService = require('../../ZelBack/src/services/generalService');
+const nodeHealthService = require('../../ZelBack/src/services/nodeHealthService');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
@@ -347,6 +349,52 @@ describe('idService tests', () => {
 
       sinon.assert.calledOnce(insertintoDBStub);
       sinon.assert.calledOnceWithMatch(res.json, { status: 'success', data: sinon.match.string });
+    });
+  });
+
+  describe('what a login phrase is made of', () => {
+    const ISSUED_AT = 1798538666000;
+
+    beforeEach(() => {
+      sinon.stub(nodeHealthService, 'checkNodeFitness').resolves({ ok: true });
+      sinon.stub(dbHelper, 'insertOneToDatabase').resolves(true);
+      sinon.stub(Date, 'now').returns(ISSUED_AT);
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    ['loginPhrase', 'emergencyPhrase'].forEach((route) => {
+      it(`${route} answers the time then 48 characters from crypto.randomBytes`, async () => {
+        const bytes = Buffer.alloc(24, 0xab);
+        const randomBytesStub = sinon.stub(crypto, 'randomBytes').returns(bytes);
+        const res = generateResponse();
+
+        await idService[route](undefined, res);
+
+        sinon.assert.calledOnceWithExactly(randomBytesStub, 24);
+        const [answer] = res.json.firstCall.args;
+        expect(answer).to.deep.equal({ status: 'success', data: `${ISSUED_AT}${'ab'.repeat(24)}` });
+        const [, , stored] = dbHelper.insertOneToDatabase.firstCall.args;
+        expect(stored.loginPhrase).to.equal(answer.data);
+      });
+
+      it(`${route} answers a new phrase each time, of a length the session checks accept`, async () => {
+        const phrases = new Set();
+        for (let i = 0; i < 20; i += 1) {
+          const res = generateResponse();
+          // eslint-disable-next-line no-await-in-loop
+          await idService[route](undefined, res);
+          phrases.add(res.json.firstCall.args[0].data);
+        }
+
+        expect(phrases.size).to.equal(20);
+        phrases.forEach((phrase) => {
+          expect(phrase).to.match(/^\d{13}[0-9a-f]{48}$/);
+          expect(phrase.length).to.be.within(40, 70);
+        });
+      });
     });
   });
 
