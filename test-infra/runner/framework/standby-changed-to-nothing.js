@@ -196,8 +196,10 @@ export function standbyChangedToNothing(getEnv) {
    * @param {function(object): Promise<number>} refusals seedRefusals or promotionRefusals.
    */
   async function expectOtherHolderKeepsItsData(refusals) {
-    const counted = await Promise.all(apps.map(refusals));
-    await waitFor(async () => (await Promise.all(apps.map(refusals))).every((now, i) => now > counted[i]), {
+    // A folder refused over a stale index has its data held from then on, and is judged by the hold's heal.
+    const judgements = async (app) => (await refusals(app)) + (await client(A).getDecisionCount('syncthing:volumeLostItsData', app.folder, 'held'));
+    const counted = await Promise.all(apps.map(judgements));
+    await waitFor(async () => (await Promise.all(apps.map(judgements))).every((now, i) => now > counted[i]), {
       timeout: SYNC_MS, interval: 3000, label: 'the standby has judged every folder again',
     });
     // eslint-disable-next-line no-restricted-syntax
