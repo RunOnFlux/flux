@@ -1453,15 +1453,23 @@ async function statusScannedSinceHold(appId, hold) {
 }
 
 /**
- * Reverts a held folder's local changes to the copy the cluster holds.
+ * Reverts a held folder's local changes to the copy the cluster holds, and says so as
+ * every revert is said: `syncthing:localChangesReverted`, with what was counted of them.
  * @param {string} appId Folder id.
+ * @param {object} syncStatus The status the changes were counted in.
  * @param {string} why What the changes are, for the log.
  * @returns {Promise<void>}
  */
-async function revertHeld(appId, why) {
+async function revertHeld(appId, syncStatus, why) {
   log.warn(`healHeldFolder - ${appId} ${why}`);
   try {
     await syncthingFolderWrites.exclusive([appId], async () => messageHelper.dataOrThrow(await syncthingService.dbRevert(appId)));
+    fluxEventBus.publish('syncthing:localChangesReverted', {
+      folder: appId,
+      files: syncStatus.receiveOnlyChangedFiles || 0,
+      directories: syncStatus.receiveOnlyChangedDirectories || 0,
+      deletes: syncStatus.receiveOnlyChangedDeletes || 0,
+    });
   } catch (error) {
     log.error(`healHeldFolder - ${appId}: reverting what it holds of its own failed: ${error.message}`);
   }
@@ -1520,7 +1528,7 @@ async function healHolding(appId) {
       return false;
     }
     if (holdings.bytes === 0 && localChanges > 0) {
-      await revertHeld(appId, `holds ${localChanges} local changes and no data, in a cluster that lists none; reverting them`);
+      await revertHeld(appId, syncStatus, `holds ${localChanges} local changes and no data, in a cluster that lists none; reverting them`);
       fluxEventBus.count(counter, appId, 'held');
       return false;
     }
@@ -1528,7 +1536,7 @@ async function healHolding(appId) {
   }
   const aPeerHasData = Boolean(await findSyncedPeer(appId));
   if (aPeerHasData === true && localChanges > 0) {
-    await revertHeld(appId, `holds ${localChanges} local changes that are not the app's data; reverting to the copy its peers hold`);
+    await revertHeld(appId, syncStatus, `holds ${localChanges} local changes that are not the app's data; reverting to the copy its peers hold`);
   }
   if (!(syncStatus?.isSynced && aPeerHasData === true && localChanges === 0)) {
     fluxEventBus.count(counter, appId, 'held');
