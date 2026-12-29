@@ -47,6 +47,12 @@ describe('syncthingIgnorePolicy tests', () => {
       expect(onFile).to.deep.equal(['/appdata/world.sav', '/appdata/a b.txt', ...POLICY]);
     });
 
+    it('holds back more files beside those it holds back already', async () => {
+      await policy.holdBack(ID, ['appdata/world.sav']);
+      await policy.holdBack(ID, ['appdata/other.sav', 'appdata/world.sav']);
+      expect(onFile).to.deep.equal(['/appdata/world.sav', '/appdata/other.sav', ...POLICY]);
+    });
+
     it('covers a name that is a pattern as the name it is, and one a line cannot carry by any character there', async () => {
       await policy.holdBack(ID, ['appdata/slot[1]*.sav', 'appdata/{a}?\\', 'appdata/two\nlines', 'appdata/ends ']);
       expect(onFile.slice(0, 4)).to.deep.equal(['/appdata/slot\\[1\\]\\*.sav', '/appdata/\\{a\\}\\?\\\\', '/appdata/two?lines', '/appdata/ends?']);
@@ -72,8 +78,10 @@ describe('syncthingIgnorePolicy tests', () => {
 
     it('leaves the policy as it was when nothing is held back any more', async () => {
       await policy.holdBack(ID, ['appdata/world.sav']);
-      expect(await policy.holdBack(ID, [])).to.equal(true);
+      expect(policy.holdsBack(ID)).to.equal(true);
+      expect(await policy.letBack(ID)).to.equal(true);
       expect(onFile).to.deep.equal(POLICY);
+      expect(policy.holdsBack(ID)).to.equal(false);
     });
 
     it('goes with the folder', async () => {

@@ -133,27 +133,50 @@ async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated =
 }
 
 /**
- * Has syncthing ignore files of a folder, ahead of every other line, so that a revert leaves them as
- * they are; none has it ignore no more than the policy again. Each later converge keeps them so.
- * Syncthing scans the folder by itself after either.
+ * Sets the files held back in a folder, ahead of every line of the policy.
+ * @param {string} folderId
+ * @param {string[]} back Their ignore lines.
+ * @returns {Promise<boolean>} Whether syncthing holds the lines.
+ */
+async function setHeldBack(folderId, back) {
+  const read = await syncthingService.getFolderIgnores(folderId);
+  if (read.status !== 'success') return false;
+  const policy = policyLinesOf(folderId, read);
+  if (back.length) heldBack.set(folderId, back);
+  else heldBack.delete(folderId);
+  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, [...back, ...policy]));
+  if (written.status === 'success') return true;
+  log.error(`setHeldBack - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
+  return false;
+}
+
+/**
+ * Has syncthing ignore files of a folder, beside those it already holds back, so that a revert
+ * leaves them as they are. Each later converge keeps them so. A revert is safe only once a scan has
+ * finished since: until then syncthing may still count them.
  * @param {string} folderId
  * @param {string[]} names The files' paths in the folder, as syncthing names them.
  * @returns {Promise<boolean>} Whether syncthing holds the lines.
  */
-async function holdBack(folderId, names) {
-  const read = await syncthingService.getFolderIgnores(folderId);
-  if (read.status !== 'success') return false;
-  const before = new Set(heldBack.get(folderId) ?? []);
-  const policy = linesOf(read).filter((line) => !before.has(line));
-  const back = names.map(lineFor);
-  if (back.length) heldBack.set(folderId, back);
-  else heldBack.delete(folderId);
-  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, [...back, ...policy]));
-  if (written.status !== 'success') {
-    log.error(`holdBack - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
-    return false;
-  }
-  return true;
+function holdBack(folderId, names) {
+  return setHeldBack(folderId, [...new Set([...(heldBack.get(folderId) ?? []), ...names.map(lineFor)])]);
+}
+
+/**
+ * Has syncthing count every file held back in a folder again, once it has scanned it.
+ * @param {string} folderId
+ * @returns {Promise<boolean>} Whether syncthing holds the policy's lines alone.
+ */
+function letBack(folderId) {
+  return setHeldBack(folderId, []);
+}
+
+/**
+ * @param {string} folderId
+ * @returns {boolean} Whether files of the folder are held back.
+ */
+function holdsBack(folderId) {
+  return heldBack.has(folderId);
 }
 
 /**
@@ -202,6 +225,8 @@ function forgetLines(folderId) {
 module.exports = {
   ensureStignoreCovers,
   holdBack,
+  letBack,
+  holdsBack,
   heldLines,
   replicatedNames,
   forgetLines,

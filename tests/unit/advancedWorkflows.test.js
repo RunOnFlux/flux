@@ -85,6 +85,7 @@ describe('advancedWorkflows tests', () => {
     sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
     // nothing holds any component's data, unless a test says something does
     sinon.stub(appsRuntimeState, 'isRestoreUnfinished').resolves(false);
+    sinon.stub(appsRuntimeState, 'forgetRepair').resolves();
     sinon.stub(appsRuntimeState, 'dataHold').resolves(null);
     sinon.stub(appsRuntimeState, 'releaseDataHold').resolves(null);
     // the node has room for every app, unless a test says it does not

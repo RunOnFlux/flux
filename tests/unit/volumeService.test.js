@@ -2391,6 +2391,14 @@ describe('volumeService tests', () => {
         expect(steps.slice(0, 2)).to.deep.equal([`umount ${LOOK}`, `mount ${LOOK}`]);
       });
 
+      it('is left for that look after a shrink whose check corrected it', async () => {
+        mounted.add(IN_PLACE);
+        fsStub.promises.stat.resolves({ size: 20 * 1024 ** 3, isDirectory: () => true });
+        appsRuntimeStateStub.isFilesystemRepaired.resolves(true);
+        await volumeService.resizeVolume('fluxapp1', 10).catch(() => {});
+        expect(steps.filter((step) => step.includes(IN_PLACE))).to.deep.equal([`umount ${IN_PLACE}`]);
+      });
+
       it('is looked at after the repair of a filesystem that did not mount', async () => {
         let tries = 0;
         answers.mount = () => { tries += 1; return tries === 1 ? failed('structure needs cleaning') : ok; };

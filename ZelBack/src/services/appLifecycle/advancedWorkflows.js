@@ -835,6 +835,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
       await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
       // a hold on its data describes the volume this one replaces
       await appsRuntimeState.releaseDataHold(appId);
+      await appsRuntimeState.forgetRepair(appId);
 
       const makeDirectory = {
         status: 'Making directory...',
@@ -2972,6 +2973,7 @@ async function appendRestoreTask(req, res) {
       // A component is restored once its record is cleared: until then it fails as
       // any other component left mid-replacement does.
       // eslint-disable-next-line no-await-in-loop
+      await appsRuntimeState.forgetRepair(target.folderId);
       await appsRuntimeState.setRestoreUnfinished(target.folderId, false);
       swapInFlight = null;
       log.info(`appendRestoreTask - ${appname} ${target.name} restored ${target.archive.entries} entries, ${target.archive.bytes} bytes`);

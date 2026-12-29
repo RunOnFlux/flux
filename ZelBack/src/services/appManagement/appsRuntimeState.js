@@ -349,6 +349,7 @@ async function dataHold(rawIdentifier) {
     at: Number.isFinite(state.dataHoldAt) ? state.dataHoldAt : null,
     scanned: state.dataHoldScanned === true,
     indexUnread: state.dataHoldIndexUnread === true,
+    ...(stored === DataHold.VOLUME_REPAIRED && { keepsFiles: state.dataHoldKeepsFiles === true }),
   };
 }
 
@@ -379,6 +380,24 @@ async function setHoldScanned(identifier, hold) {
 }
 
 /**
+ * Has a hold wait for another scan of the folder before anything is read of it: what syncthing
+ * ignores there is about to change. Rejects when the write fails, and nothing may be changed then.
+ * @param {string} identifier
+ * @param {{reason: string, at: number}} hold The hold, as dataHold read it; not a restore's.
+ * @param {boolean} keepsFiles Whether files of the folder are held back from a revert from here on.
+ * @returns {Promise<boolean>} false when the hold is no longer the one that stands.
+ */
+async function setHoldUnscanned(identifier, hold, keepsFiles) {
+  const result = await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier: canonical(identifier), dataHoldReason: hold.reason, dataHoldAt: hold.at },
+    { $set: { dataHoldScanned: false, dataHoldKeepsFiles: keepsFiles, updatedAt: Date.now() } },
+  );
+  return result?.matchedCount > 0;
+}
+
+/**
  * Tells the folder's entry whether anything holds the component's data now.
  * @param {string} identifier Canonical identifier.
  * @returns {Promise<void>}
@@ -389,7 +408,7 @@ async function followHold(identifier) {
 
 // What a document carries when no hold but a restore's stands.
 const NO_DATA_HOLD = Object.freeze({
-  dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, dataHoldIndexUnread: false,
+  dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, dataHoldIndexUnread: false, dataHoldKeepsFiles: false,
 });
 
 /**
@@ -427,7 +446,12 @@ async function storeHoldsNotStored() {
     try {
       // eslint-disable-next-line no-await-in-loop
       await setFields(identifier, {
-        dataHoldReason: hold.reason, dataHoldAt: hold.at, dataHoldScanned: false, dataHoldIndexUnread: hold.indexUnread,
+        ...NO_DATA_HOLD,
+        dataHoldReason: hold.reason,
+        dataHoldAt: hold.at,
+        dataHoldIndexUnread: hold.indexUnread,
+        // of a volume without its data nothing is the app's
+        ...(hold.reason === DataHold.VOLUME_LOST_ITS_DATA ? { changesAreTheApps: false } : {}),
       });
       if (holdsNotStored.get(identifier) === hold) holdsNotStored.delete(identifier);
     } catch (error) {
@@ -1028,6 +1052,35 @@ async function isFilesystemRepaired(rawIdentifier) {
 }
 
 /**
+ * Records whether what a component's folder has changed of its own is its app's: its component ran
+ * until its volume was repaired, where a joining copy's has not run yet. Rejects when the write fails.
+ * @param {string} identifier
+ * @param {boolean} areTheApps
+ * @returns {Promise<void>}
+ */
+async function setChangesAreTheApps(identifier, areTheApps) {
+  await setFields(identifier, { changesAreTheApps: areTheApps });
+}
+
+/**
+ * @param {string} rawIdentifier
+ * @returns {Promise<boolean>} As setChangesAreTheApps recorded it. Rejects when the read fails.
+ */
+async function changesAreTheApps(rawIdentifier) {
+  return (await getState(rawIdentifier))?.changesAreTheApps === true;
+}
+
+/**
+ * Forgets what a repair left on record of a component's volume: its data has been replaced.
+ * Rejects when the write fails.
+ * @param {string} identifier
+ * @returns {Promise<void>}
+ */
+async function forgetRepair(identifier) {
+  await setFields(identifier, { filesystemRepaired: false, changesAreTheApps: false });
+}
+
+/**
  * Records where this node put a component's volume image, the filesystem
  * UUID it stamped that image with, and the UUID of the host filesystem that
  * holds it.
@@ -1499,6 +1552,7 @@ module.exports = {
   isRestoreUnfinished,
   dataHold,
   setHoldScanned,
+  setHoldUnscanned,
   setRestoreUnfinished,
   holdData,
   recordVolumeLostItsData,
@@ -1534,6 +1588,9 @@ module.exports = {
   setShrinkingInPlace,
   setFilesystemRepaired,
   isFilesystemRepaired,
+  setChangesAreTheApps,
+  changesAreTheApps,
+  forgetRepair,
   getShrinkingInPlace,
   setSwitchingFrom,
   switchesInProgress,

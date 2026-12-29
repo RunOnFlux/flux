@@ -17,9 +17,12 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appReconciler = require('./appReconciler');
 const syncthingFolderWrites = require('./syncthingFolderWrites');
 const { hasStfolder } = require('./syncthingMonitorHelpers');
+const { DataHold } = require('../appManagement/dataHolds');
+const globalState = require('../utils/globalState');
 const { checkDirectoryHasSyncScopedContent, getFolderSyncCompletion, indexedDataMissing } = require('./syncthingFolderStateMachine');
 
 const MOUNT = Object.freeze({});
+const HELD = Object.freeze({ held: true });
 const WAIT = Object.freeze({ wait: true });
 const MOUNT_WHILE_PAUSED = Object.freeze({ whilePaused: true });
 
@@ -60,7 +63,7 @@ async function linesOn(at) {
 }
 
 /**
- * Whether a volume may be mounted in place, asked with it mounted where syncthing has no folder.
+ * Whether a volume holds its data, asked with it mounted where syncthing has no folder.
  *
  *   it carries no marker                    | mounted: syncthing halts the folder itself
  *   it holds data, or cannot be read        | mounted: syncthing takes neither for a deletion
@@ -73,9 +76,9 @@ async function linesOn(at) {
  *
  * @param {string} appId Docker app identifier.
  * @param {string} at Where the volume is mounted.
- * @returns {Promise<{wait?: boolean, whilePaused?: boolean}>}
+ * @returns {Promise<{wait?: boolean, whilePaused?: boolean, held?: boolean}>}
  */
-async function judge(appId, at) {
+async function judgeData(appId, at) {
   if (!(await hasStfolder(at))) return MOUNT;
   const lines = await linesOn(at);
   if (!lines) return MOUNT;
@@ -101,11 +104,56 @@ async function judge(appId, at) {
   log.error(`volumeLook - the volume of ${appId} came back without its data; holding it until the data is back from a peer`);
   // Mounted before the finding is stored, a FluxOS restart would lose it with nothing left to make it again.
   if (!(await appsRuntimeState.recordVolumeLostItsData(appId))) return WAIT;
+  return receives(appId);
+}
+
+/**
+ * Has the reconciler look at a component whose data is now held, and its folder receive.
+ * @param {string} appId Docker app identifier.
+ * @returns {Promise<{wait?: boolean, held?: boolean}>}
+ */
+async function receives(appId) {
   appReconciler.enqueue(appId);
-  const receives = await primaryRole.demoteForSafety(appId);
-  if (receives.status === 'success' || receives.data?.httpStatus === 404) return MOUNT;
-  log.error(`volumeLook - the folder of ${appId} could not be set to receive (${receives.data?.message}); its volume is not mounted until it is`);
+  const answer = await primaryRole.demoteForSafety(appId);
+  if (answer.status === 'success' || answer.data?.httpStatus === 404) return HELD;
+  log.error(`volumeLook - the folder of ${appId} could not be set to receive (${answer.data?.message}); its volume is not mounted until it is`);
   return WAIT;
+}
+
+/**
+ * Holds the data of a component whose volume was repaired. What the copy holds of its own is its
+ * app's when its folder sends, or did until the volume went (receiveOnlySyncthingAppsCache).
+ * @param {string} appId Docker app identifier.
+ * @returns {Promise<{wait?: boolean, held?: boolean}>}
+ */
+async function holdRepaired(appId) {
+  const folder = await folderOf(appId);
+  if (folder === null) return WAIT;
+  if (!folder) return MOUNT;
+  const entry = globalState.receiveOnlySyncthingAppsCache.get(appId);
+  if (folder.type === 'sendreceive' || entry?.restarted === true || entry?.heldWhileSending === true) {
+    await appsRuntimeState.setChangesAreTheApps(appId, true);
+  }
+  log.warn(`volumeLook - the filesystem of ${appId} was repaired; holding it until no file another holder has is missing`);
+  if (!(await appsRuntimeState.holdData(appId, DataHold.VOLUME_REPAIRED))) return WAIT;
+  return receives(appId);
+}
+
+/**
+ * Whether a volume may be mounted in place, asked with it mounted where syncthing has no folder:
+ * once what it lacks, if anything, is on record and its folder can send none of it.
+ * @param {string} appId Docker app identifier.
+ * @param {string} at Where the volume is mounted.
+ * @returns {Promise<{wait?: boolean, whilePaused?: boolean, held?: boolean}>} Rejects when what is
+ *   recorded of a repair cannot be read or written.
+ */
+async function judge(appId, at) {
+  const repaired = await appsRuntimeState.isFilesystemRepaired(appId);
+  const judged = await judgeData(appId, at);
+  if (!repaired || judged.wait) return judged;
+  const held = judged.held ? judged : await holdRepaired(appId);
+  if (!held.wait) await appsRuntimeState.setFilesystemRepaired(appId, false);
+  return held.wait ? held : { ...held, ...(judged.whilePaused && { whilePaused: true }) };
 }
 
 /**

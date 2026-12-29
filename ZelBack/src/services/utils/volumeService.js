@@ -1343,7 +1343,8 @@ async function shrinkInPlace(appId, image, mountPoint, sizeGib, signal) {
       await appsRuntimeState.setShrinkingInPlace(appId, false).catch((failure) => {
         log.error(`resizeVolume - the end of the shrink of ${appId} could not be recorded, so it is checked before its next mount: ${failure.message}`);
       });
-      if (wasMounted) {
+      // One that a check corrected is looked at first, by the mount the reconciler makes.
+      if (wasMounted && !(await appsRuntimeState.isFilesystemRepaired(appId).catch(() => true))) {
         const error = await asRoot('mount', ['-o', APP_VOLUME_MOUNT_OPTIONS, image, mountPoint], { hostMountNamespace: true });
         if (error) log.error(`resizeVolume - the volume of ${appId} could not be mounted again: ${error.message}`);
         else await useDirectIo(mountPoint);

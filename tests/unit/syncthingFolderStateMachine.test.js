@@ -218,12 +218,17 @@ const appsRuntimeStateMock = {
   releaseDataHold: sinon.stub().resolves(),
   recordVolumeLostItsData: sinon.stub().resolves(true),
   holdData: sinon.stub().resolves(true),
+  setHoldUnscanned: sinon.stub().resolves(true),
+  changesAreTheApps: sinon.stub().resolves(false),
+  setChangesAreTheApps: sinon.stub().resolves(),
   getVolumeImage: sinon.stub().resolves(null),
   isVolumeOwed: sinon.stub().resolves(false),
 };
 
 // The ignore lines syncthing holds for a folder: a spec with no ml: mount unless a test says otherwise.
-const syncthingIgnorePolicyMock = { heldLines: sinon.stub() };
+const syncthingIgnorePolicyMock = {
+  heldLines: sinon.stub(), holdBack: sinon.stub().resolves(true), letBack: sinon.stub().resolves(true), holdsBack: sinon.stub().returns(false),
+};
 const linesHeld = (unsyncedSubdirs = [], replicated = null) => syncthingIgnorePolicyMock.heldLines.resolves(syncthingIgnoreLines(unsyncedSubdirs, replicated));
 
 // How many of the files the index lists are a file mount's own empty ones: none unless a test says otherwise.
@@ -283,6 +288,18 @@ describe('syncthingFolderStateMachine tests', () => {
     primaryRoleMock.dropOwnIndex.resolves(true);
     primaryRoleMock.owesIndexDrop.reset();
     primaryRoleMock.owesIndexDrop.returns(false);
+    appsRuntimeStateMock.setHoldUnscanned.reset();
+    appsRuntimeStateMock.setHoldUnscanned.resolves(true);
+    appsRuntimeStateMock.changesAreTheApps.reset();
+    appsRuntimeStateMock.changesAreTheApps.resolves(false);
+    appsRuntimeStateMock.setChangesAreTheApps.reset();
+    appsRuntimeStateMock.setChangesAreTheApps.resolves();
+    syncthingIgnorePolicyMock.holdBack.reset();
+    syncthingIgnorePolicyMock.holdBack.resolves(true);
+    syncthingIgnorePolicyMock.letBack.reset();
+    syncthingIgnorePolicyMock.letBack.resolves(true);
+    syncthingIgnorePolicyMock.holdsBack.reset();
+    syncthingIgnorePolicyMock.holdsBack.returns(false);
     appsRuntimeStateMock.getVolumeImage.reset();
     appsRuntimeStateMock.getVolumeImage.resolves(null);
     appsRuntimeStateMock.isVolumeOwed.reset();
@@ -4114,6 +4131,182 @@ describe('syncthingFolderStateMachine tests', () => {
           await checkedPass();
 
           sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+        });
+      });
+
+      // A repair leaves out files. The folder below answers as syncthing 2.1.7 does: a scan counts
+      // what is not ignored, a revert takes every change counted, and files let back are counted by
+      // the scan that follows, which a revert asked for meanwhile waits for.
+      describe('on a folder whose volume was repaired', () => {
+        const RECORD_AT = 1700000000000;
+        const DELETED = 'appdata/lost.sav';
+        const OWN = ['appdata/last.sav', 'appdata/made/new.sav'];
+        let volume;
+        let hold;
+        let ignored;
+        let counted;
+        let elsewhere;
+        let peer;
+        let released;
+
+        const scan = () => {
+          counted = [
+            ...volume.missing.map((name) => ({ name, deleted: true, type: 'FILE_INFO_TYPE_FILE' })),
+            ...volume.own.filter((name) => !ignored?.includes(name)).map((name) => ({ name, type: 'FILE_INFO_TYPE_FILE' })),
+            ...(volume.own.length ? [{ name: 'appdata/made', type: 'FILE_INFO_TYPE_DIRECTORY' }] : []),
+          ];
+        };
+
+        beforeEach(() => {
+          volume = { missing: [DELETED], own: [...OWN] };
+          hold = { reason: 'volumeRepaired', at: RECORD_AT, scanned: false, keepsFiles: false };
+          ignored = null;
+          counted = [];
+          elsewhere = true;
+          peer = true;
+          released = false;
+          mockParams.heldFor = 'volumeRepaired';
+          mockParams.containerDataFlags = 'r';
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: false, numberOfExecutions: 1 });
+          mockParams.appLocation.resolves([{ ip: '10.0.0.2:16127', runningSince: 1000, broadcastedAt: 1000 }]);
+          dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: false } });
+          syncthingServiceMock.getConfigFolders.withArgs('test-app').resolves({ id: 'test-app', type: 'receiveonly', paused: false, devices: [{ deviceID: 'PEER-DEVICE' }] });
+          syncthingServiceMock.getConfig.resolves({ folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'PEER-DEVICE' }] }] });
+          syncthingServiceMock.getDbCompletion.callsFake(async () => ({ completion: 100, remoteState: peer ? 'valid' : 'unknown' }));
+          syncthingServiceMock.getDbStatus.callsFake(async () => ({
+            globalBytes: 1024, inSyncBytes: 1024, state: 'idle', receiveOnlyChangedFiles: counted.filter((item) => !item.deleted).length, receiveOnlyChangedDeletes: counted.filter((item) => item.deleted).length,
+          }));
+          syncthingServiceMock.scanFolder.callsFake(async () => scan());
+          syncthingServiceMock.getDbLocalChanged.callsFake(async () => ({ files: [...counted] }));
+          syncthingServiceMock.getDbFile.callsFake(async () => ({ global: elsewhere ? { deleted: false, localFlags: 0 } : { deleted: true, localFlags: 8 } }));
+          syncthingServiceMock.dbRevert.callsFake(async () => {
+            if (!ignored) scan();
+            volume.missing = [];
+            volume.own = volume.own.filter((name) => !counted.some((item) => item.name === name));
+            counted = [];
+            return { status: 'success' };
+          });
+          appsRuntimeStateMock.dataHold.callsFake(async () => (released ? null : { ...hold }));
+          appsRuntimeStateMock.setHoldScanned.callsFake(async () => { hold.scanned = true; });
+          appsRuntimeStateMock.setHoldUnscanned.callsFake(async (id, held, keepsFiles) => { Object.assign(hold, { scanned: false, keepsFiles }); return true; });
+          appsRuntimeStateMock.releaseDataHold.callsFake(async () => { released = true; });
+          syncthingIgnorePolicyMock.holdsBack.callsFake(() => ignored !== null);
+          syncthingIgnorePolicyMock.holdBack.callsFake(async (id, names) => { ignored = [...(ignored ?? []), ...names]; return true; });
+          syncthingIgnorePolicyMock.letBack.callsFake(async () => { ignored = null; return true; });
+        });
+
+        const onePass = async () => {
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+          await checksSettled();
+          return result;
+        };
+        const passes = async (count) => {
+          for (let i = 0; i < count && !released; i += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await onePass();
+          }
+        };
+
+        it('takes back what another holder has, and keeps every file its app last wrote', async () => {
+          await passes(20);
+          expect(released, 'released').to.equal(true);
+          expect(volume).to.deep.equal({ missing: [], own: OWN });
+          expect(ignored, 'files still held back').to.equal(null);
+          sinon.assert.calledOnce(syncthingServiceMock.dbRevert);
+        });
+
+        // A FluxOS that starts again forgets what is held back, and the converge of its first pass
+        // takes the lines off, whatever syncthing has counted by then.
+        [1, 2, 3, 4, 5, 6, 7, 8].forEach((after) => {
+          it(`does so when FluxOS starts again after pass ${after}`, async () => {
+            await passes(after);
+            ignored = null;
+            await passes(25);
+            expect(released, 'released').to.equal(true);
+            expect(volume).to.deep.equal({ missing: [], own: OWN });
+          });
+        });
+
+        it('is released with nothing reverted or held back when no other holder has what is missing', async () => {
+          elsewhere = false;
+          await passes(5);
+          expect(released).to.equal(true);
+          expect(volume.own).to.deep.equal(OWN);
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingIgnorePolicyMock.holdBack);
+        });
+
+        it('is released on the pass after its scan when nothing is missing', async () => {
+          volume.missing = [];
+          await passes(2);
+          expect(released).to.equal(true);
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+        });
+
+        it('waits as it is while no peer that has everything is connected, and is filled once one is', async () => {
+          peer = false;
+          await passes(6);
+          expect(released).to.equal(false);
+          expect(volume).to.deep.equal({ missing: [DELETED], own: OWN });
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingIgnorePolicyMock.holdBack);
+
+          peer = true;
+          await passes(20);
+          expect(volume).to.deep.equal({ missing: [], own: OWN });
+        });
+
+        it('holds nothing back while that cannot be stored', async () => {
+          appsRuntimeStateMock.setHoldUnscanned.rejects(new Error('database down'));
+          await passes(6);
+          expect(released).to.equal(false);
+          sinon.assert.notCalled(syncthingIgnorePolicyMock.holdBack);
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+        });
+
+        it('stays held while what it changed, or who else has it, cannot be read', async () => {
+          syncthingServiceMock.getDbFile.rejects(new Error('no answer'));
+          await passes(4);
+          syncthingServiceMock.getDbLocalChanged.rejects(new Error('no answer'));
+          await passes(4);
+          expect(released).to.equal(false);
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+        });
+
+        it('is nudged when it cannot take the files, and never removed', async () => {
+          await onePass();
+          syncthingServiceMock.getDbStatus.resolves({ globalBytes: 4096, inSyncBytes: 1024, state: 'idle' });
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
+            restarted: false, numberOfExecutions: 1, lastProgressBytes: 1024, lastProgressAt: Date.now() - 200 * 60000, evidenceSince: Date.now() - 190 * 60000, nudgeCount: 9, lastNudgeAt: Date.now() - 180 * 60000,
+          });
+          const result = await onePass();
+          sinon.assert.called(syncthingServiceMock.systemPause);
+          expect(result.cannotSync).to.equal(undefined);
+        });
+      });
+
+      describe('on an r: folder whose changes are on record as its app\'s', () => {
+        beforeEach(() => {
+          pollutedCandidate();
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: false, numberOfExecutions: 1 });
+          status({ receiveOnlyChangedFiles: 1 });
+          changes({ name: 'appdata/written-here', version: ['LOCAL-D:9'] });
+          appsRuntimeStateMock.changesAreTheApps.resolves(true);
+        });
+
+        it('keeps them, sends them, and is on record so no more', async () => {
+          const result = await pass();
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          expect(result.syncthingFolder.type).to.equal('sendreceive');
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.setChangesAreTheApps, 'test-app', false);
+        });
+
+        it('is neither reverted nor promoted while that cannot be read', async () => {
+          appsRuntimeStateMock.changesAreTheApps.rejects(new Error('database down'));
+          const result = await checkedPass();
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          expect(result.syncthingFolder.type).to.equal('receiveonly');
+          expect(result.cache.restarted).to.equal(false);
         });
       });
 

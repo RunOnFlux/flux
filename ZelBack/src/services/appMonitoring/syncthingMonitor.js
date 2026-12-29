@@ -662,7 +662,8 @@ async function processContainerData(params) {
   // r: folder does: from a peer that has it, its component started then and not before,
   // and it is nudged, and in the end removed, when it cannot take it. One that is being
   // handed over is decided there too, where its hand-over ends.
-  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA || heldFor === DataHold.HANDING_OVER;
+  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA || heldFor === DataHold.VOLUME_REPAIRED
+    || heldFor === DataHold.HANDING_OVER;
   const syncFlags = receivesFirst && primaryContainerDataFlags.includes('s') ? 'r' : primaryContainerDataFlags;
 
   // Handle receive-only or global sync flags
