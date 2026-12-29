@@ -1026,6 +1026,14 @@ describe('appQueryService tests', () => {
         expect(await startable()).to.deep.equal({ fluxdb_App: false });
       });
 
+      // As syncthing 2.1.7 gives it once such a folder is scanned: idle, and in need of nothing.
+      it('leaves out a copy whose files are gone from its disk while it receives', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        copies.fluxweb_App = { globalBytes: 5000, localBytes: 0, receiveOnlyChangedDeletes: 1 };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+      });
+
       it('takes the owner\'s empty files for data, and leaves out a copy whose empty files cannot be told apart', async () => {
         containers(['fluxdb_App', 'fluxweb_App']);
         copies.fluxdb_App = { globalBytes: 0, ownedEmptyFiles: 2 };

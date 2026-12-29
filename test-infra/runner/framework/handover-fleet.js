@@ -148,6 +148,11 @@ export async function placeHandoverApp(env, appName, components, { writes = true
       if (wrote.exitCode !== 0) throw new Error(`write ${relative} on node ${i}: ${wrote.output}`);
     },
     read: (i, name, relative) => readPath(client(i), file(name, relative)),
+    /** Removes every file of a component's data on a node, its folders left. */
+    removeData: async (i, name) => {
+      const removed = await execInContainer(client(i).container, `find ${file(name, '')} -type f -delete && find ${file(name, '')} -type f | wc -l`);
+      if (removed.exitCode !== 0 || removed.stdout.trim() !== '0') throw new Error(`removeData ${name} on node ${i}: ${removed.output}`);
+    },
     folderType: async (i, name) => (await getFolderConfig(client(i), folderOf(name)))?.type,
     /** Removes a component's container on a node whose registry is closed, and returns once its rebuild has failed. */
     loseContainer: async (i, name) => {

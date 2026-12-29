@@ -7,6 +7,8 @@
  *   syncthing has no such folder            the same: the standby says itself that its copy is whole
  *   no such folder, and the standby is      nothing moves, and the healthy component runs on. The
  *   cut off                                 app goes once the two are joined again
+ *   no such folder, and the standby has     nothing moves: the standby's syncthing needs nothing, and
+ *   lost its files of it                    the standby does not take that for a whole copy
  *
  * The other holder's copies are watched throughout: what is missing here is deleted nowhere.
  */
@@ -15,7 +17,9 @@ import { expect } from 'chai';
 import {
   blockTraffic, crashFluxos, releaseFluxos, unblockTraffic,
 } from '../framework/container.js';
-import { dropConnections, getFolderConfig, removeFolderConfig } from '../framework/syncthing-real.js';
+import {
+  dropConnections, getFolderConfig, getFolderStatus, removeFolderConfig, scanFolder,
+} from '../framework/syncthing-real.js';
 import { resetFdm } from '../framework/fdm-control.js';
 import { waitFor } from '../framework/wait.js';
 import {
@@ -40,7 +44,7 @@ describe('a primary back from a restart over a volume that does not mount', func
     // Locations outlive every wait here, so none ends a role in place of what is tested.
     env = await createHandoverFleet({ hookCtx: this, fluxapps: { locationTtlS: LOCATION_TTL_S } });
     await bootHandoverFleet(env);
-    await Promise.all(['known', 'unknown', 'cut'].map(async (key) => {
+    await Promise.all(['known', 'unknown', 'cut', 'emptied'].map(async (key) => {
       apps[key] = await placeHandoverApp(env, `e2e${key}${stamp}`, COMPONENTS);
     }));
   });
@@ -111,5 +115,28 @@ describe('a primary back from a restart over a volume that does not mount', func
     }
     await app.waitForRunsAll(SECOND, 600000);
     expect(await Promise.all(COMPONENTS.map((name) => app.read(SECOND, name, `${name}.txt`)))).to.deep.equal(COMPONENTS);
+  });
+
+  it('nothing moves to a standby that has lost its files of it', async function () {
+    this.timeout(1500000);
+    const app = apps.emptied;
+    const mark = client(FIRST).getLastEventId();
+    // Only once the primary's copy is away: until then the standby could take the files again.
+    await loseFolderToo(app);
+    await app.removeData(SECOND, 'web');
+    await scanFolder(client(SECOND), app.folderOf('web'));
+    const lost = async () => {
+      const status = await getFolderStatus(client(SECOND), app.folderOf('web'));
+      return [status.state, status.needTotalItems, status.globalBytes > 0, status.receiveOnlyChangedDeletes > 0];
+    };
+    await waitFor(async () => { expect(await lost()).to.deep.equal(['idle', 0, true, true]); return true; }, {
+      timeout: 60000, interval: 1000, label: 'fixture: the standby has recorded its files as gone and needs nothing',
+    });
+    await releaseFluxos(client(FIRST).container);
+
+    await app.waitForStayed(FIRST, mark, async () => {
+      expect(await app.runningOn(FIRST), 'the healthy component runs on').to.include('db');
+    });
+    expect(await lost(), 'what the standby said to the end').to.deep.equal(['idle', 0, true, true]);
   });
 });

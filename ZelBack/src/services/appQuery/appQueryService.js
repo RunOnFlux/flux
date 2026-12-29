@@ -472,7 +472,9 @@ const wholeCopies = new Map();
 
 /**
  * Whether this node's copy of a folder holds data of the owner's, when it is whole: it has
- * everything its syncthing has heard of.
+ * everything its syncthing has heard of. A receiving folder whose files are gone from its disk
+ * needs nothing, as syncthing takes that for a change of this node's own: it counts them in
+ * receiveOnlyChangedDeletes alone.
  * @param {string} folderId
  * @param {number} now Monotonic ms.
  * @returns {Promise<boolean|null>} null for a copy that is not whole, or while syncthing cannot say.
@@ -483,7 +485,8 @@ async function wholeCopyHoldsData(folderId, now) {
   // eslint-disable-next-line global-require
   const { getFolderSyncCompletion } = require('../appMonitoring/syncthingFolderStateMachine');
   const status = await getFolderSyncCompletion(folderId);
-  const whole = status?.state === 'idle' && status.needTotalItems === 0 && status.ownedEmptyFiles !== null;
+  const whole = status?.state === 'idle' && status.needTotalItems === 0 && !status.receiveOnlyChangedDeletes
+    && status.ownedEmptyFiles !== null;
   const holdsData = whole ? status.globalBytes > 0 || status.ownedEmptyFiles > 0 : null;
   wholeCopies.set(folderId, { holdsData, at: now });
   return holdsData;
