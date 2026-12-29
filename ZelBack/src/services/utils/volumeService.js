@@ -743,8 +743,8 @@ const FilesystemCheck = Object.freeze({
   CLEAN: 'clean', REPAIRED: 'repaired', DAMAGED: 'damaged', FAILED: 'failed', UNANSWERED: 'unanswered',
 });
 
-// What e2fsck is asked to do. PREEN: the repairs that lose nothing. FULL: every repair, which can
-// lose files. READ: nothing but look.
+// What e2fsck is asked to do. PREEN: the repairs it makes unasked. FULL: every repair. Both can end
+// in a whole filesystem with files missing (checkAndRepair). READ: nothing but look.
 const FsckMode = Object.freeze({ PREEN: '-p', FULL: '-y', READ: '-n' });
 
 // e2fsck's exit status is a set of bits: 1 and 2 say errors were corrected, 4 that errors are
@@ -1133,6 +1133,35 @@ async function runE2fsck(mode, image, signal = null) {
 }
 
 /**
+ * Runs an e2fsck that can correct a component's volume, with that on record from before it starts:
+ * a repair leaves out the files it could not save, in either mode, and says so nowhere. The record
+ * goes only when this run found nothing to correct or was not made, and an earlier one stands.
+ * @param {string} appId
+ * @param {string} mode PREEN or FULL of FsckMode.
+ * @param {string} image
+ * @param {AbortSignal|null} [signal] Stops the run.
+ * @returns {Promise<string>} One of FilesystemCheck; UNANSWERED, and no run, when it could not be recorded.
+ */
+async function checkAndRepair(appId, mode, image, signal = null) {
+  let before;
+  try {
+    before = await appsRuntimeState.isFilesystemRepaired(appId);
+    if (!before) await appsRuntimeState.setFilesystemRepaired(appId, true);
+  } catch (error) {
+    log.error(`checkAndRepair - the filesystem of ${appId} is not checked, as a repair of it could not be recorded: ${error.message}`);
+    return FilesystemCheck.UNANSWERED;
+  }
+  const found = await runE2fsck(mode, image, signal);
+  const untouched = found === FilesystemCheck.CLEAN || (found === FilesystemCheck.UNANSWERED && !signal?.aborted);
+  if (!before && untouched) {
+    await appsRuntimeState.setFilesystemRepaired(appId, false).catch((error) => {
+      log.warn(`checkAndRepair - the filesystem of ${appId} stays recorded as repaired, which it is not: ${error.message}`);
+    });
+  }
+  return found;
+}
+
+/**
  * Where an image can hold its filesystem's superblock: the first, and the copies ext4 keeps at the
  * start of block groups 1 and the powers of 3, 5 and 7. The block size sets how large a group is,
  * and an image that has lost its superblock does not say it, so every one is covered.
@@ -1252,7 +1281,7 @@ async function resizeVolumeHeld(appId, sizeGib, signal) {
       // The kernel grows a mounted filesystem itself, in a request that nothing stops part way.
       if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true, timeout: 0 });
     } else {
-      const found = await runE2fsck(FsckMode.PREEN, image, signal);
+      const found = await checkAndRepair(appId, FsckMode.PREEN, image, signal);
       error = isWhole(found) ? await runResize2fs(image, [], signal) : new Error(`its check says ${found}`);
       signal?.throwIfAborted();
     }
@@ -1296,7 +1325,7 @@ async function shrinkInPlace(appId, image, mountPoint, sizeGib, signal) {
     // A filesystem something still holds (a container mounting it) is not shrunk under it.
     const holders = await loopDevicesInUse(image).catch((failure) => [failure.message]);
     if (holders.length) throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
-    const found = await runE2fsck(FsckMode.PREEN, image, signal);
+    const found = await checkAndRepair(appId, FsckMode.PREEN, image, signal);
     signal?.throwIfAborted();
     if (!isWhole(found)) throw new Error(`the filesystem of ${appId} does not check clean: ${found}`);
     whole = false;
@@ -1309,7 +1338,7 @@ async function shrinkInPlace(appId, image, mountPoint, sizeGib, signal) {
   } finally {
     // resize2fs refuses most shrinks before it changes anything; one it stopped part way leaves a
     // filesystem the check does not pass. A check the signal stops passes nothing.
-    if (!whole || signal?.aborted) whole = isWhole(await runE2fsck(FsckMode.PREEN, image, signal));
+    if (!whole || signal?.aborted) whole = isWhole(await checkAndRepair(appId, FsckMode.PREEN, image, signal));
     if (whole) {
       await appsRuntimeState.setShrinkingInPlace(appId, false).catch((failure) => {
         log.error(`resizeVolume - the end of the shrink of ${appId} could not be recorded, so it is checked before its next mount: ${failure.message}`);
@@ -1341,14 +1370,15 @@ async function isImageInUse(image) {
 }
 
 /**
- * Checks the filesystem of an unmounted volume and makes the repairs that lose nothing (e2fsck -p).
+ * Checks the filesystem of an unmounted volume and makes the repairs e2fsck makes unasked (e2fsck -p).
+ * @param {string} appId
  * @param {string} image
  * @param {AbortSignal} signal Stops the check.
  * @returns {Promise<string>} One of FilesystemCheck.
  */
-async function checkFilesystem(image, signal) {
+async function checkFilesystem(appId, image, signal) {
   if (await isImageInUse(image)) return FilesystemCheck.UNANSWERED;
-  return runE2fsck(FsckMode.PREEN, image, signal);
+  return checkAndRepair(appId, FsckMode.PREEN, image, signal);
 }
 
 /**
@@ -1385,7 +1415,7 @@ async function repairVolumeHeld(appId, signal) {
     return beyondRepair ? FilesystemCheck.DAMAGED : FilesystemCheck.FAILED;
   };
   lastFound.delete(appId);
-  const repair = await runE2fsck(FsckMode.FULL, image, signal);
+  const repair = await checkAndRepair(appId, FsckMode.FULL, image, signal);
   // The filesystem is not checked after a repair that did not finish: it reads as broken then,
   // whether or not it can be repaired.
   if (repair === FilesystemCheck.FAILED) return failed();
@@ -1412,7 +1442,7 @@ async function repairVolumeHeld(appId, signal) {
 async function checkUnmountedVolume(appId, image, turn) {
   if (lastFound.has(appId)) return lastFound.get(appId);
   turn.markBusy('volume_checking');
-  const found = await checkFilesystem(image, turn.signal);
+  const found = await checkFilesystem(appId, image, turn.signal);
   if (found === FilesystemCheck.CLEAN || found === FilesystemCheck.DAMAGED) lastFound.set(appId, found);
   if (found === FilesystemCheck.REPAIRED) {
     log.warn(`ensureAppVolumeMounted - the filesystem of ${appId} was damaged, and is repaired`);
@@ -1433,7 +1463,7 @@ async function checkUnmountedVolume(appId, image, turn) {
 async function settleCutShrink(appId, image, turn) {
   if (await isImageInUse(image)) return 'volume_reshaping';
   turn.markBusy('volume_checking');
-  const found = await runE2fsck(FsckMode.PREEN, image, turn.signal);
+  const found = await checkAndRepair(appId, FsckMode.PREEN, image, turn.signal);
   if (found === FilesystemCheck.UNANSWERED) return 'volume_reshaping';
   if (!isWhole(found)) {
     log.error(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, does not check clean: ${found}`);

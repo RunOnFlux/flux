@@ -108,6 +108,8 @@ describe('volumeService tests', () => {
       setShrinkIntent: sinon.stub().resolves(),
       getShrinkingInPlace: sinon.stub().resolves(false),
       setShrinkingInPlace: sinon.stub().resolves(),
+      isFilesystemRepaired: sinon.stub().resolves(false),
+      setFilesystemRepaired: sinon.stub().resolves(),
     };
     tamperStub = { recordEvent: sinon.stub().resolves() };
     logStub = {
@@ -2437,6 +2439,50 @@ describe('volumeService tests', () => {
           checks = [exits(code)];
           expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
           expect(ran('e2fsck'), 'only the repairs that lose nothing').to.deep.equal([['-f', '-p', LOOP]]);
+        });
+      });
+
+      describe('on record as repaired', () => {
+        const records = () => appsRuntimeStateStub.setFilesystemRepaired.getCalls().map((call) => call.args);
+        const mount = () => volumeService.ensureAppVolumeMounted('app1');
+
+        it('is so from before the run, and stays so when the run corrected something', async () => {
+          mounts = [exits(32), exits(0)];
+          checks = [exits(1)];
+          await mount();
+          expect(records()).to.deep.equal([['fluxapp1', true]]);
+          const run = serviceHelperStub.runCommand.getCalls().find((call) => call.args[0] === 'e2fsck');
+          expect(appsRuntimeStateStub.setFilesystemRepaired.firstCall.calledBefore(run)).to.equal(true);
+        });
+
+        it('stays so when the run left errors or did not finish', async () => {
+          checks = [exits(4)];
+          await mount();
+          expect(records()).to.deep.equal([['fluxapp1', true]]);
+        });
+
+        it('is so no more when the run found nothing to correct', async () => {
+          await mount();
+          expect(records()).to.deep.equal([['fluxapp1', true], ['fluxapp1', false]]);
+        });
+
+        it('keeps the record of an earlier repair, whatever this run finds', async () => {
+          appsRuntimeStateStub.isFilesystemRepaired.resolves(true);
+          await mount();
+          expect(records()).to.deep.equal([]);
+        });
+
+        it('is not checked while that cannot be recorded, and is not taken for damaged', async () => {
+          appsRuntimeStateStub.setFilesystemRepaired.rejects(new Error('database down'));
+          const { reason } = await mount();
+          expect(ran('e2fsck')).to.deep.equal([]);
+          expect(volumeService.isVolumeDamaged(reason) || volumeService.isVolumeLost(reason)).to.equal(false);
+        });
+
+        it('is so for a repair in full too', async () => {
+          checks = [exits(1), exits(0)];
+          await volumeService.repairVolume('app1');
+          expect(records()).to.deep.equal([['fluxapp1', true]]);
         });
       });
 

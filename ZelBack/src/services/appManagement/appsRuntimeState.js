@@ -1007,6 +1007,27 @@ async function remove(rawIdentifier) {
 }
 
 /**
+ * Records that e2fsck may have corrected the filesystem of a component's volume, so that files can
+ * be missing from it that nobody deleted (true, set before the run), or that it did not (false).
+ * Rejects when the write fails.
+ * @param {string} identifier
+ * @param {boolean} repaired
+ * @returns {Promise<void>}
+ */
+async function setFilesystemRepaired(identifier, repaired) {
+  await setFields(identifier, { filesystemRepaired: repaired });
+}
+
+/**
+ * @param {string} rawIdentifier
+ * @returns {Promise<boolean>} Whether files can be missing from the component's volume since a
+ *   repair of its filesystem. Rejects when the read fails.
+ */
+async function isFilesystemRepaired(rawIdentifier) {
+  return (await getState(rawIdentifier))?.filesystemRepaired === true;
+}
+
+/**
  * Records where this node put a component's volume image, the filesystem
  * UUID it stamped that image with, and the UUID of the host filesystem that
  * holds it.
@@ -1412,6 +1433,8 @@ async function prepareCollection() {
         removedByFluxOs: twins.some((t) => t.removedByFluxOs === true),
         // an unfinished shrink anywhere leaves the filesystem to be checked before it is mounted
         shrinkingInPlace: twins.some((t) => t.shrinkingInPlace === true),
+        // a repair anywhere can have left files out
+        filesystemRepaired: twins.some((t) => t.filesystemRepaired === true),
         // an unfinished restore anywhere holds the component: starting it on a
         // half-replaced folder is the harm, and the owner can start it
         ...(restore ? {
@@ -1509,6 +1532,8 @@ module.exports = {
   setShrinkIntent,
   getShrinkIntent,
   setShrinkingInPlace,
+  setFilesystemRepaired,
+  isFilesystemRepaired,
   getShrinkingInPlace,
   setSwitchingFrom,
   switchesInProgress,
