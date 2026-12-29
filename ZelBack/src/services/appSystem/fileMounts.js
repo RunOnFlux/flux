@@ -121,26 +121,26 @@ async function recordOf(folderId, relative) {
 }
 
 /**
- * How many empty files syncthing's indexes list under a file mount's names: in
- * the file-mounts folder and, while an earlier release can hold the app, under
- * each one's own name at the volume's top. The node makes a file mount as an
- * empty file, and syncthing counts an empty file as a file, once for each of its
- * names: these are the files of a volume that are there before the app or its
- * owner has written anything.
+ * How many empty files syncthing's indexes list under a volume's file mounts: each
+ * one's name in the file-mounts folder and its own name at the volume's top. Both
+ * whatever the network's floor: a volume an earlier release made has the name at the
+ * top alone, and one settled below the floor lists both until its ignore lines leave
+ * the top one out. The node makes a file mount as an empty file, and syncthing counts
+ * an empty file as a file, once for each of its names: these are the files of a volume
+ * that are there before the app or its owner has written anything.
  * @param {string} folderId The synced folder, named as the volume is.
+ * @param {string[]} names The volume's file mounts, by its app's specification.
  * @returns {Promise<{local: number, global: number}|null>} Those this node's own index lists, and those the cluster's does. Null when syncthing does not say.
  */
-async function emptyFilesIndexed(folderId) {
+async function emptyFilesIndexed(folderId, names) {
   // eslint-disable-next-line global-require
   const syncthingService = require('../syncthingService');
-  const isEmptyFile = (entry) => entry?.type === 'FILE_INFO_TYPE_FILE' && entry.deleted !== true && entry.size === 0;
+  // A name the ignore lines leave out keeps a record, marked invalid, that syncthing counts nowhere.
+  const isEmptyFile = (entry) => entry?.type === 'FILE_INFO_TYPE_FILE' && entry.deleted !== true && entry.invalid !== true && entry.size === 0;
+  const counted = { local: 0, global: 0 };
   try {
-    const names = (await syncthingService.getDbBrowse(folderId, FILE_MOUNTS_FOLDER))
-      .filter((entry) => entry?.type === 'FILE_INFO_TYPE_FILE').map((entry) => entry.name);
-    const paths = names.flatMap((name) => (keptInFolder() ? [folderRelative(name)] : [folderRelative(name), name]));
-    const counted = { local: 0, global: 0 };
     // eslint-disable-next-line no-restricted-syntax
-    for (const relative of paths) {
+    for (const relative of names.flatMap((name) => [folderRelative(name), name])) {
       // eslint-disable-next-line no-await-in-loop
       const record = await syncthingService.getDbFile(folderId, relative).catch((error) => {
         // no record of the path is an answer: no index lists it

@@ -91,7 +91,7 @@ const actualFromInspect = async (appId) => {
     return { reachable: false, exists: false, running: false };
   }
 };
-const appQueryServiceMock = { holdsComponent: sinon.stub() };
+const appQueryServiceMock = { holdsComponent: sinon.stub(), fileMountNames: sinon.stub() };
 // the pre-promotion peer probe (/apps/promotedfolders)
 const axiosMock = { get: sinon.stub(), post: sinon.stub() };
 // This node signs its holdings probe, so WHETHER IT CAN SIGN decides which request the
@@ -270,6 +270,9 @@ describe('syncthingFolderStateMachine tests', () => {
     // default: this node holds the component, so no test is about demotion by accident
     appQueryServiceMock.holdsComponent.reset();
     appQueryServiceMock.holdsComponent.resolves(true);
+    // default: the app has no file mounts
+    appQueryServiceMock.fileMountNames.reset();
+    appQueryServiceMock.fileMountNames.resolves([]);
     syncthingServiceMock.eachDbLocalChanged.reset();
     syncthingServiceMock.systemRestart.reset();
     syncthingServiceMock.systemRestart.resolves();
@@ -547,6 +550,22 @@ describe('syncthingFolderStateMachine tests', () => {
         fileMountsMock.emptyFilesIndexed.withArgs('test-folder').resolves(null);
 
         expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: null, isSynced: false });
+      });
+
+      it('counts the file mounts the specification of the folder\'s app names', async () => {
+        emptyFiles({});
+        appQueryServiceMock.fileMountNames.withArgs('test-folder').resolves(['server.json']);
+        fileMountsMock.emptyFilesIndexed.withArgs('test-folder', ['server.json']).resolves({ local: 2, global: 2 });
+
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: 1, isSynced: true });
+      });
+
+      it('is not synced when the specification cannot be read', async () => {
+        emptyFiles({});
+        appQueryServiceMock.fileMountNames.withArgs('test-folder').resolves(null);
+
+        expect(await stateMachine.getFolderSyncCompletion('test-folder')).to.deep.include({ ownedEmptyFiles: null, isSynced: false });
+        sinon.assert.notCalled(fileMountsMock.emptyFilesIndexed);
       });
 
       it('asks nothing of the file mounts for an index that lists no file, or one with bytes', async () => {
@@ -5023,6 +5042,47 @@ describe('syncthingFolderStateMachine tests', () => {
         it('is left as it stands when syncthing does not say which of its files are file mounts\'', async () => {
           fileMountsMock.emptyFilesIndexed.withArgs('test-app').resolves(null);
           expect((await verdict(emptyFiles)).isSafe).to.be.true;
+        });
+
+        it('is left as it stands when the specification cannot be read', async () => {
+          appQueryServiceMock.fileMountNames.withArgs('test-app').resolves(null);
+          expect((await verdict(emptyFiles)).isSafe).to.be.true;
+          sinon.assert.notCalled(fileMountsMock.emptyFilesIndexed);
+        });
+
+        describe('at the volume\'s top and in its file-mounts folder', () => {
+          // The specification names server.json; the index lists its two names and one more file.
+          const onDisk = (top, inFolder) => {
+            fsMock.promises.readdir.withArgs('/apps/test-app').resolves([
+              dirent('.stignore'), dirent('appdata', false), dirent('file-mounts', false), ...top.map((name) => dirent(name)),
+            ]);
+            fsMock.promises.readdir.withArgs('/apps/test-app/file-mounts').resolves(inFolder.map((name) => dirent(name)));
+            [...top.map((name) => `/apps/test-app/${name}`), ...inFolder.map((name) => `/apps/test-app/file-mounts/${name}`)].forEach((file) => {
+              fsMock.promises.stat.withArgs(file).resolves({ isDirectory: () => false, size: 0 });
+            });
+          };
+          beforeEach(() => {
+            appQueryServiceMock.fileMountNames.withArgs('test-app').resolves(['server.json']);
+            fileMountsMock.emptyFilesIndexed.withArgs('test-app', ['server.json']).resolves({ local: 2, global: 2 });
+          });
+
+          it('is safe when the disk holds the empty file the specification does not name', async () => {
+            onDisk(['server.json', 'notes.txt'], ['server.json']);
+            expect((await verdict(emptyFiles)).isSafe, 'at the top').to.be.true;
+            onDisk(['server.json'], ['server.json', 'old.json']);
+            expect((await verdict(emptyFiles)).isSafe, 'in the folder').to.be.true;
+          });
+
+          it('is unsafe when that file is gone and only the file mount\'s own are left', async () => {
+            onDisk(['server.json'], ['server.json']);
+            expect((await verdict(emptyFiles)).reason).to.equal('phantom_index_empty_disk');
+          });
+
+          it('is unsafe when the index holds bytes, or a deletion, and the disk only empty files there', async () => {
+            onDisk(['server.json', 'notes.txt'], ['server.json']);
+            expect((await verdict({ localBytes: 5000 })).reason, 'bytes').to.equal('phantom_index_empty_disk');
+            expect((await verdict({ ...emptyFiles, receiveOnlyChangedDeletes: 1 })).reason, 'a deletion').to.equal('phantom_index_empty_disk');
+          });
         });
 
         it('is safe, and asks nothing more, when the cluster\'s index lists no file at all', async () => {

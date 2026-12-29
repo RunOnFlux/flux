@@ -162,6 +162,29 @@ async function installedAppSpecs(query = {}) {
 }
 
 /**
+ * The names of the file mounts in a component's volume, as the installed
+ * specification of its app gives them: its own and the files other components
+ * mount from it.
+ * @param {string} identifier The component's container name, e.g. fluxcomp_app, which is its volume's and its synced folder's.
+ * @returns {Promise<string[]|null>} Null when the specification cannot be read, or none installed has the component.
+ */
+async function fileMountNames(identifier) {
+  try {
+    const bare = dockerService.getBaseAppName(identifier);
+    const names = [...new Set([identifier, bare].map((name) => name.slice(name.lastIndexOf('_') + 1)))];
+    const { readable } = await decryptEnterpriseApps(await installedAppSpecs({ name: { $in: names } }), { formatSpecs: false });
+    const owners = readable.flatMap((app) => (Array.isArray(app.compose)
+      ? app.compose.map((component) => ({ app, component, name: `${component.name}_${app.name}` }))
+      : [{ app, component: app, name: app.name }]));
+    const owner = owners.find(({ name }) => dockerService.getAppIdentifier(name) === identifier);
+    return (owner && mountParser.volumeMountsOf(owner.app, owner.component)?.files) ?? null;
+  } catch (error) {
+    log.warn(`fileMountNames - the file mounts of ${identifier} could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
  * The names of the apps installed on this node that the network lists at
  * `socketAddress`: what a node that held that address left there. Rejects
  * when either cannot be read.
@@ -1011,6 +1034,7 @@ async function promotedFolderHoldings(req, res) {
 module.exports = {
   holdingsAccount,
   installedAppSpecs,
+  fileMountNames,
   installedApps,
   installedAppsListedAt,
   decryptEnterpriseApps,

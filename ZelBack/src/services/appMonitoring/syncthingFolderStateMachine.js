@@ -112,15 +112,18 @@ function noteSafetyObservation(appId, observation, logFn, message) {
  * @param {string} dirPath - Directory to scan
  * @param {number} limit - Stop counting once this many entries are found
  * @param {{excludeNames?: string[], excludeDirs?: string[],
- *   excludeRoot?: (name: string) => boolean, countDirs?: boolean, bytesOnly?: boolean}} options
+ *   excludeRoot?: (name: string) => boolean, countDirs?: boolean, bytesOnly?: boolean,
+ *   fileMountNames?: string[]|null}} options
  *   Skips, whether a (non-excluded) directory counts as content in its own right rather
- *   than only as a subtree to descend into, and whether only a file with bytes counts,
- *   at any depth, with a file that cannot be stat'd counting as one.
+ *   than only as a subtree to descend into, whether only a file with bytes counts,
+ *   at any depth, with a file that cannot be stat'd counting as one, and which names are
+ *   file mounts': an empty file at the root or in its file-mounts folder is the node's
+ *   when it has one of these names, and whatever its name when they are null.
  * @returns {Promise<{count: number, unreadable: string[]}>} Entries found (capped at
  *   limit), and the absolute paths of the directories that could not be read
  */
 async function countFilesUpTo(dirPath, limit, {
-  excludeNames = [], excludeDirs = [], excludeRoot = null, countDirs = false, bytesOnly = false,
+  excludeNames = [], excludeDirs = [], excludeRoot = null, countDirs = false, bytesOnly = false, fileMountNames = null,
 } = {}) {
   // A file that cannot be stat'd is not shown to hold anything. It counts as empty
   // rather than as content, so a read this process is refused cannot be what keeps a
@@ -164,21 +167,20 @@ async function countFilesUpTo(dirPath, limit, {
         }
         pending.push({ dir: path.join(current.dir, entry.name), isRoot: false, holdsFileMounts: current.isRoot && entry.name === FILE_MOUNTS_FOLDER });
       } else if (entry.isFile() && !excludeNames.includes(entry.name)) {
-        // AT THE ROOT, AN EMPTY FILE IS NOT EVIDENCE OF BYTES. An f: mount is a single
-        // file bound into the container, and docker creates a DIRECTORY where a bind
-        // source is missing - so FluxOS touches the file itself when it builds the
-        // volume, at the root, zero-length, and a wipe leaves it there. The question
-        // this walk answers is whether the disk holds the bytes the index claims, and
-        // a file with none of them answers no.
-        //
-        // The same file is kept in the root's file-mounts folder, made there empty
-        // for the same reason, so there too it answers no.
+        // A FILE MOUNT'S EMPTY FILE IS THE NODE'S. An f: mount is a single file bound
+        // into the container, and docker creates a DIRECTORY where a bind source is
+        // missing - so FluxOS makes the file itself when it builds the volume,
+        // zero-length, at the root and in the root's file-mounts folder, and a wipe
+        // leaves it there. Which names those are is the specification's to say
+        // (fileMountNames). To a caller that names none, no empty file in those two
+        // places is evidence of the bytes an index claims.
         //
         // Those two places only, like every other exclusion here. Deeper down the entry
         // is inside the owner's own tree, where an empty file is theirs and a payload of
         // them is a payload; skipping those would read a volume of empty files as a wiped one.
+        const mayBeTheNodes = (current.isRoot || current.holdsFileMounts) && (!fileMountNames || fileMountNames.includes(entry.name));
         // eslint-disable-next-line no-await-in-loop
-        if ((current.isRoot || current.holdsFileMounts || bytesOnly) && !(await hasBytes(path.join(current.dir, entry.name)))) {
+        if ((mayBeTheNodes || bytesOnly) && !(await hasBytes(path.join(current.dir, entry.name)))) {
           // eslint-disable-next-line no-continue
           continue;
         }
@@ -303,19 +305,23 @@ function isSyncedPayloadName(name, lines) {
  * index over emptied data is never caught.
  * @param {string} dirPath - Directory path to check
  * @param {string[]} lines - the ignore lines syncthing holds for the folder
- * @param {{countDirs?: boolean, limit?: number, bytesOnly?: boolean}} options - whether a
- *   directory is content in its own right, which the caller decides from what the index
- *   claims, how many entries end the walk, and whether only a file with bytes is content
+ * @param {{countDirs?: boolean, limit?: number, bytesOnly?: boolean, fileMountNames?: string[]|null}} options -
+ *   whether a directory is content in its own right, which the caller decides from what the
+ *   index claims, how many entries end the walk, whether only a file with bytes is content,
+ *   and which empty files are the node's (countFilesUpTo)
  * @returns {Promise<{hasContent: boolean, fileCount: number, readable: boolean}>}
  *   whether the scope holds the owner's data, how many entries this process counted
  *   itself (a privileged probe answers the question, never with a number), and
  *   whether the answer was established at all
  */
-async function checkDirectoryHasSyncScopedContent(dirPath, lines, { countDirs = true, limit = 100, bytesOnly = false } = {}) {
+async function checkDirectoryHasSyncScopedContent(dirPath, lines, {
+  countDirs = true, limit = 100, bytesOnly = false, fileMountNames = null,
+} = {}) {
   const { count, unreadable } = await countFilesUpTo(dirPath, limit, {
     excludeRoot: (name) => !isSyncedPayloadName(name, lines),
     countDirs,
     bytesOnly,
+    fileMountNames,
   });
   if (count > 0 || unreadable.length === 0) {
     return { hasContent: count > 0, fileCount: count, readable: true };
@@ -537,42 +543,32 @@ async function verifyFolderMountSafety(appId, folderPath) {
 }
 
 /**
- * Whether syncthing's account of this node's own copy is of a copy that is empty and
- * whole: its index holds no file bytes and no file but a file mount's empty one,
- * differs from the cluster's in nothing (no file, directory, symlink or deletion
- * changed here), and needs nothing from the cluster.
+ * Whether syncthing's account of this node's own copy is of a whole copy with no bytes
+ * in it: its index holds no file bytes, differs from the cluster's in nothing (no file,
+ * directory, symlink or deletion changed here), and needs nothing from the cluster.
+ * What files it lists are empty ones.
  *
  * A sending folder tells the other holders to take only what this node's own index
  * holds that theirs does not: an entry the disk no longer has, or one changed or
  * deleted here. The cluster's index does not say which that is: it also counts
  * entries of other holders that this node's ignore lines leave out. A figure
  * syncthing did not give answers false.
- *
- * Syncthing counts an empty file as a file, so bytes alone do not say an index
- * lists nothing. The empty files a volume holds before its app has written
- * anything are its file mounts', which the node makes: those are left out
- * (fileMounts.emptyFilesIndexed), and any other is the owner's data.
- * @param {string} folderId
  * @param {object} syncStatus getFolderSyncCompletion's answer
- * @returns {Promise<boolean|null>} Null when syncthing does not say which of the files it lists are file mounts'.
+ * @returns {boolean}
  */
-async function ownCopyIsEmptyAndWhole(folderId, syncStatus) {
-  const unchangedAndOwedNothing = [
+function ownCopyIsWholeWithoutBytes(syncStatus) {
+  return Number.isInteger(syncStatus.localFiles) && [
     syncStatus.localBytes, syncStatus.needBytes, syncStatus.receiveOnlyChangedFiles, syncStatus.receiveOnlyChangedDirectories,
     syncStatus.receiveOnlyChangedSymlinks, syncStatus.receiveOnlyChangedDeletes,
   ].every((figure) => figure === 0);
-  if (!unchangedAndOwedNothing || !Number.isInteger(syncStatus.localFiles)) return false;
-  if (syncStatus.localFiles === 0) return true;
-  const fileMountsEmpty = await fileMounts.emptyFilesIndexed(folderId);
-  if (fileMountsEmpty === null) return null;
-  return syncStatus.localFiles <= fileMountsEmpty.local;
 }
 
 /**
  * Full safety check for a folder that is (or is about to be) sendreceive.
  * On top of the mount check, detects a stale ("phantom") index over an empty
  * volume: the cluster's index claims data, the disk holds none, and this node's
- * own index is not that of an empty, whole copy (ownCopyIsEmptyAndWhole).
+ * own index is not that of an empty, whole copy (ownCopyIsWholeWithoutBytes, listing
+ * no file but its file mounts' empty ones).
  * In sendreceive, syncthing treats those missing files as local deletions and
  * broadcasts them, gutting the healthy peers (the deletion-propagation
  * failure mode observed live 2026-07-01). A legitimately empty folder
@@ -597,19 +593,30 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
   const syncStatus = decidedOn === undefined ? await getFolderSyncCompletion(appId) : decidedOn;
   // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
   if (!syncStatus || (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0))) return result;
-  // Not known: the folder is left as it stands, as it is when its lines are not known.
-  if (await ownCopyIsEmptyAndWhole(appId, syncStatus) !== false) return result;
+  // Syncthing counts an empty file as a file, so a copy without bytes can still list
+  // files. The ones a volume holds before its app has written anything are its file
+  // mounts', which the node makes and the specification names; any other is the
+  // owner's data. Which they are is not known: the folder is left as it stands, as it
+  // is when its lines are not known.
+  let fileMountNames = null;
+  if (ownCopyIsWholeWithoutBytes(syncStatus)) {
+    if (syncStatus.localFiles === 0) return result;
+    fileMountNames = await appQueryService.fileMountNames(appId);
+    const nodesOwn = fileMountNames && await fileMounts.emptyFilesIndexed(appId, fileMountNames);
+    if (!nodesOwn || syncStatus.localFiles <= nodesOwn.local) return result;
+  }
 
   // The index claims files, so it is answered by files on disk, on the same terms:
-  // any file below a directory the app mounts, and where file mounts are kept only
-  // one with bytes. The directories and the file mounts' empty files that FluxOS
-  // builds the volume from survive a wipe, so counting them would answer every
-  // volume the same way and decide nothing.
+  // any file below a directory the app mounts, and where file mounts are kept one with
+  // bytes, or, of an index of empty files alone, one the specification does not name.
+  // The directories and the file mounts' empty files that FluxOS builds the volume from
+  // survive a wipe, so counting them would answer every volume the same way and decide
+  // nothing.
   // Which names the index counts is not known until syncthing has said which lines
   // it holds: the folder is left as it stands, as it is when the volume cannot be read.
   const lines = await heldLines(appId);
   if (!lines) return result;
-  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false });
+  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false, fileMountNames });
   // An empty reading is acted on only where it is an answer. A volume no process on
   // this node could read says nothing about what it holds, and demoting on it stops a
   // running app over the node's own blindness - so it is reported as the fault it is,
@@ -660,10 +667,11 @@ async function probeFolderSyncCompletion(folderId) {
     const syncPercentage = globalBytes > 0 ? (inSyncBytes / globalBytes) * 100 : 100;
     // An index with no bytes can still list files of the owner's: empty ones. The
     // empty files a file mount is made as are the node's own and are left out. Null
-    // when syncthing does not say which they are.
+    // when the specification or syncthing does not say which they are.
     let ownedEmptyFiles = 0;
     if (globalBytes === 0 && globalFiles > 0) {
-      const fileMountsEmpty = await fileMounts.emptyFilesIndexed(folderId);
+      const names = await appQueryService.fileMountNames(folderId);
+      const fileMountsEmpty = names && await fileMounts.emptyFilesIndexed(folderId, names);
       ownedEmptyFiles = fileMountsEmpty === null ? null : Math.max(0, globalFiles - fileMountsEmpty.global);
     }
     // What the cluster's index describes of the owner's: bytes, or empty files.

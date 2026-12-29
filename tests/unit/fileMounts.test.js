@@ -448,7 +448,7 @@ describe('fileMounts', () => {
 
   describe('emptyFilesIndexed', () => {
     const FILE = 'FILE_INFO_TYPE_FILE';
-    let listed;
+    const NAMES = ['settings.json', 'limits.conf'];
     let records;
     let globals;
     let failing;
@@ -456,12 +456,8 @@ describe('fileMounts', () => {
       config: { minimumFluxOSAllowedVersion: floor, fileMountsInFolderFrom: RELEASE },
       '../serviceHelper': { semverAtLeast: realServiceHelper.semverAtLeast },
       '../syncthingService': {
-        getDbBrowse: async (folder, prefix) => {
-          if (failing === 'browse') throw new Error('syncthing did not answer');
-          expect([folder, prefix]).to.deep.equal(['fluxweb_shop', 'file-mounts']);
-          return listed;
-        },
         getDbFile: async (folder, file) => {
+          expect(folder).to.equal('fluxweb_shop');
           if (failing === file) throw new Error('syncthing did not answer');
           if (!records[file]) throw Object.assign(new Error('No such object in the index'), { httpStatus: 404 });
           return { local: records[file], global: globals[file] ?? records[file], availability: [] };
@@ -469,50 +465,66 @@ describe('fileMounts', () => {
       },
     });
     const emptyFile = { type: FILE, size: 0, deleted: false };
+    const leftOut = { ...emptyFile, ignored: true, invalid: true };
 
     beforeEach(() => {
-      listed = [{ name: 'settings.json', type: FILE, size: 0 }, { name: 'limits.conf', type: FILE, size: 0 }];
       records = {};
       globals = {};
       failing = null;
     });
 
-    it('counts each empty file the index lists in the file-mounts folder, once every holder keeps them there', async () => {
-      records = { 'file-mounts/settings.json': emptyFile, 'file-mounts/limits.conf': emptyFile, 'settings.json': emptyFile };
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 2, global: 2 });
+    [['while an earlier release can hold the app', '8.25.0'], ['once every holder keeps them in the folder', RELEASE]].forEach(([when, floor]) => {
+      describe(when, () => {
+        const counted = (names = NAMES) => withIndex(floor).emptyFilesIndexed('fluxweb_shop', names);
+
+        it('counts each under its name at the top alone, as an earlier release makes it', async () => {
+          records = { 'settings.json': emptyFile, 'limits.conf': emptyFile };
+          expect(await counted()).to.deep.equal({ local: 2, global: 2 });
+        });
+
+        it('counts each under both of its names', async () => {
+          records = { 'file-mounts/settings.json': emptyFile, 'file-mounts/limits.conf': emptyFile, 'settings.json': emptyFile };
+          expect(await counted()).to.deep.equal({ local: 3, global: 3 });
+        });
+
+        it('leaves out a name the ignore lines leave out, in the index that marks it so', async () => {
+          records = { 'file-mounts/settings.json': emptyFile, 'settings.json': leftOut };
+          globals = { 'settings.json': emptyFile };
+          expect(await counted()).to.deep.equal({ local: 1, global: 2 });
+          globals = {};
+          expect(await counted()).to.deep.equal({ local: 1, global: 1 });
+        });
+
+        it('leaves out an empty file the specification does not name', async () => {
+          records = { 'notes.txt': emptyFile, 'file-mounts/old.conf': emptyFile, 'settings.json': emptyFile };
+          expect(await counted()).to.deep.equal({ local: 1, global: 1 });
+        });
+      });
     });
 
-    it('counts each under its name at the top as well, while an earlier release can hold the app', async () => {
-      records = { 'file-mounts/settings.json': emptyFile, 'file-mounts/limits.conf': emptyFile, 'settings.json': emptyFile };
-      expect(await withIndex('8.25.0').emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 3, global: 3 });
-    });
-
-    it('leaves out a file with bytes, a deleted one, one this node\'s index does not list, and what is not a file', async () => {
-      listed.push({ name: 'sub', type: 'FILE_INFO_TYPE_DIRECTORY', size: 0 });
+    it('leaves out a file with bytes, a deleted one and what is not a file', async () => {
       records = {
         'file-mounts/settings.json': { type: FILE, size: 12, deleted: false },
         'file-mounts/limits.conf': { type: FILE, size: 0, deleted: true },
-        'file-mounts/sub': emptyFile,
+        'limits.conf': { type: 'FILE_INFO_TYPE_DIRECTORY', size: 0, deleted: false },
       };
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 0, global: 0 });
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop', NAMES)).to.deep.equal({ local: 0, global: 0 });
     });
 
     it('counts this node\'s index and the cluster\'s apart', async () => {
       records = { 'file-mounts/settings.json': { type: FILE, size: 12, deleted: false }, 'file-mounts/limits.conf': emptyFile };
       globals = { 'file-mounts/settings.json': emptyFile };
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 1, global: 2 });
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop', NAMES)).to.deep.equal({ local: 1, global: 2 });
     });
 
-    it('counts none when the index lists nothing in the folder', async () => {
-      listed = [];
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.deep.equal({ local: 0, global: 0 });
+    it('counts none for a volume without file mounts', async () => {
+      records = { 'settings.json': emptyFile };
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop', [])).to.deep.equal({ local: 0, global: 0 });
     });
 
-    it('answers null when syncthing does not say, of the folder or of one file', async () => {
-      failing = 'browse';
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.equal(null);
-      failing = 'file-mounts/limits.conf';
-      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop')).to.equal(null);
+    it('answers null when syncthing does not say of one file', async () => {
+      failing = 'limits.conf';
+      expect(await withIndex(RELEASE).emptyFilesIndexed('fluxweb_shop', NAMES)).to.equal(null);
     });
   });
 

@@ -92,6 +92,7 @@ describe('appQueryService tests', () => {
       // docker name by the peer that reads it, so an identity stub would hide a
       // missing prefix and pass on an answer no caller could match.
       getAppIdentifier: (appName) => (appName.startsWith('zel') || appName.startsWith('flux') ? appName : `flux${appName}`),
+      getBaseAppName: (id) => id.replace(/^(flux|zel)/, ''),
     };
 
     registryManagerStub = {
@@ -273,6 +274,59 @@ describe('appQueryService tests', () => {
         expect(again.unreadable, 'the spec is still reported unreadable').to.deep.equal([enterpriseApp]);
         expect(enterpriseHelperStub.checkAndDecryptAppSpecs.callCount, 'the cached failure answers without re-hitting benchd').to.equal(1);
       });
+    });
+  });
+
+  describe('fileMountNames', () => {
+    const component = (name, containerData) => ({ name, containerData });
+    // The table, read as the filter asks.
+    const installed = (...apps) => {
+      dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('appsDatabase') });
+      dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => apps.filter((app) => query.name.$in.includes(app.name)));
+    };
+
+    it('names a component\'s own file mounts and the files other components mount from it', async () => {
+      installed({
+        name: 'shop',
+        version: 8,
+        compose: [
+          component('db', 'r:/data|f:my.cnf:/etc/my.cnf|m:logs:/logs'),
+          component('web', '/www|f:nginx.conf:/etc/nginx.conf|cf:0:shared.key:/run/key'),
+          component('job', '/job'),
+        ],
+      });
+
+      expect(await appQueryService.fileMountNames('fluxdb_shop')).to.have.members(['my.cnf', 'shared.key']);
+      expect(await appQueryService.fileMountNames('fluxweb_shop')).to.deep.equal(['nginx.conf']);
+      expect(await appQueryService.fileMountNames('fluxjob_shop')).to.deep.equal([]);
+    });
+
+    it('names the file mounts of an app without components', async () => {
+      installed({ name: 'old', version: 3, containerData: 'r:/data|f:a.conf:/a' });
+      expect(await appQueryService.fileMountNames('fluxold')).to.deep.equal(['a.conf']);
+    });
+
+    it('names the file mounts of an app whose own name begins as the prefix does', async () => {
+      installed({ name: 'fluxold', version: 8, compose: [component('web', '/www|f:a.conf:/a')] }, { name: 'zelold', version: 3, containerData: '/data|f:b.conf:/b' });
+      expect(await appQueryService.fileMountNames('fluxweb_fluxold')).to.deep.equal(['a.conf']);
+      expect(await appQueryService.fileMountNames('zelold')).to.deep.equal(['b.conf']);
+    });
+
+    it('answers null for a component none installed has', async () => {
+      installed({ name: 'shop', version: 8, compose: [component('web', '/www')] });
+
+      expect(await appQueryService.fileMountNames('fluxdb_shop')).to.equal(null);
+      expect(await appQueryService.fileMountNames('fluxweb_other')).to.equal(null);
+    });
+
+    it('answers null when the specification does not decrypt, or the table cannot be read', async () => {
+      installed({ name: 'shop', version: 8, enterprise: 'CIPHERTEXT', hash: 'names1', compose: [] });
+      enterpriseHelperStub.checkAndDecryptAppSpecs.resetBehavior();
+      enterpriseHelperStub.checkAndDecryptAppSpecs.rejects(new Error('fluxbenchd did not answer'));
+      expect(await appQueryService.fileMountNames('fluxweb_shop')).to.equal(null);
+
+      dbHelperStub.findInDatabase.rejects(new Error('db down'));
+      expect(await appQueryService.fileMountNames('fluxweb_shop')).to.equal(null);
     });
   });
 
