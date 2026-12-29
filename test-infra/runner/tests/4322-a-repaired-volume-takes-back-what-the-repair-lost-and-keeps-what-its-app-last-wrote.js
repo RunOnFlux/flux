@@ -1,0 +1,243 @@
+// weight: heavy
+/*
+ * A volume whose filesystem FluxOS repaired has the other holder delete nothing: what the repair
+ * left out comes back from it, and what the app last wrote here is kept and sent.
+ *
+ * Two nodes hold an s:, an r: and a g: app on real syncthing. On one of them the app rewrites a
+ * file, writes another, and writes one into a folder it makes, none of it read by syncthing; then
+ * its volume goes. The filesystem is damaged while it is away: it does not mount, and the check
+ * FluxOS makes by itself (e2fsck -p) ends in a whole filesystem with one file missing, its exit
+ * status and lost+found saying nothing of it. The other holder has that file.
+ *
+ * The rest of the cases are the same volume come back where
+ *   - the repair left out nothing: the copy is released after one scan, nothing reverted;
+ *   - the other holder is cut off: the copy waits, stopped, everything on it as it was;
+ *   - FluxOS starts again while the app's files are held back from the revert.
+ */
+import {
+  describe, it, before, afterEach,
+} from 'mocha';
+import { expect } from 'chai';
+import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
+import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
+import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
+import { electMaster, resetFdm } from '../framework/fdm-control.js';
+import { isAppContainerRunning, restartFluxos } from '../framework/container.js';
+import { waitFor, waitForUp, waitForDown } from '../framework/wait.js';
+import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import {
+  isDaemonUp, holdsEveryFile, scanFolder, stopWatching, dropConnections, getConnectedDevices, getDeviceId,
+} from '../framework/syncthing-real.js';
+import { hideFolderVolume, showFolderVolume, damageHiddenVolume } from '../framework/volume-fixture.js';
+import { fileMountHolders } from '../framework/file-mount-replication.js';
+import { strayEntries } from '../framework/stray-entries.js';
+import { lostVolumes } from '../framework/lost-volume.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { afterTeardown } from '../framework/teardown-hook.js';
+
+const HOLDER = 1; // its volume is damaged
+const OTHER = 2;
+const HOLDERS = [HOLDER, OTHER];
+const SYNC_MS = 240000;
+const REPAIRED = 'volumeRepaired';
+const COUNTER = 'syncthing:volumeRepaired';
+const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
+// Locations outlive the time the component is stopped, as they do in production.
+const LOCATION_TTL_S = 30 * 60;
+const PASSES = 3;
+
+describe('a volume whose filesystem was repaired', function () {
+  let env;
+  let cut = false;
+  let round = 0;
+  dumpLogsOnFailure(() => env);
+
+  const stamp = Date.now();
+  const client = (node) => env.clients[node];
+  const volumes = lostVolumes(() => env, SYNC_MS);
+  const app = (mode) => {
+    const name = `e2efix${mode}${stamp}`;
+    const holders = fileMountHolders(() => env, { appName: name, file: 'settings.conf', syncMs: SYNC_MS });
+    return {
+      mode, name, files: { 'appdata/world.sav': 'world-0', 'appdata/players.sav': 'players-0' }, ...holders, strays: strayEntries(() => env, holders, SYNC_MS),
+    };
+  };
+  const [shared, running, elected] = ['s', 'r', 'g'].map(app);
+  const APPS = [shared, running, elected];
+
+  const holds = async (a, node, files = a.files) => Object.fromEntries(
+    await Promise.all(Object.keys(files).map(async (file) => [file, await a.read(node, file)])),
+  );
+  // Whatever the other holder had, it has: its own version, or the one the repaired copy sent.
+  const until = (a, had, condition, label, timeout = SYNC_MS) => waitFor(async () => {
+    const now = await holds(a, OTHER, had);
+    Object.keys(had).forEach((file) => expect([had[file], a.files[file]], `${a.name}: ${file} on the other holder`).to.include(now[file]));
+    return condition();
+  }, { timeout, interval: 1000, label: `${a.name}: ${label}` });
+  const stored = async (a) => dbClient(HOLDER + 1).dataHold(a.identifier);
+  const up = (a) => isAppContainerRunning(client(HOLDER).container, a.name);
+  const counted = (a, which) => client(HOLDER).getDecisionCount(COUNTER, a.folderId, which);
+
+  // The app's last writes, unread by syncthing; then its volume goes and is damaged. `a.files` becomes what every holder is to have.
+  async function damaged(a, lost) {
+    round += 1;
+    const had = { ...a.files };
+    await stopWatching(client(HOLDER), a.folderId);
+    await a.inApp(HOLDER, `sh -c "echo world-${round} > /appdata/world.sav; echo last-${round} > /appdata/last-${round}.sav"`);
+    await a.inApp(HOLDER, `mkdir -p /appdata/made-${round}`);
+    await a.inApp(HOLDER, `sh -c "echo new-${round} > /appdata/made-${round}/new.sav"`);
+    a.files = {
+      ...a.files,
+      'appdata/world.sav': `world-${round}`,
+      [`appdata/last-${round}.sav`]: `last-${round}`,
+      [`appdata/made-${round}/new.sav`]: `new-${round}`,
+    };
+    await hideFolderVolume(client(HOLDER).container, a.folderId);
+    await a.strays.types([HOLDER], ['receiveonly'], `${a.name}: its folder receives while its volume is away`);
+    await waitForDown(client(HOLDER), a.name, 'the app is stopped', { timeout: 120000 });
+    await damageHiddenVolume(client(HOLDER).container, a.folderId, lost);
+    return had;
+  }
+
+  async function comesBack(a, had) {
+    const mark = client(HOLDER).getLastEventId();
+    await showFolderVolume(client(HOLDER).container, a.folderId);
+    await until(a, had, async () => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted', 'its volume is mounted again');
+    const events = client(HOLDER).getEventBuffer().filter((e) => e.id > mark);
+    expect(events.some((e) => e.event === 'volume:repaired' && e.data?.identifier === a.folderId), 'canary: FluxOS repaired the volume').to.equal(true);
+    expect(events.some((e) => e.event === 'dataHold:set' && e.data?.identifier === a.identifier && e.data.reason === REPAIRED), `${a.name}: held since its repair`).to.equal(true);
+    return mark;
+  }
+
+  // Both holders have everything, and the copy runs and sends as before.
+  async function whole(a, had) {
+    await until(a, had, async () => (await stored(a)) === false, 'nothing holds its data any more', 2 * SYNC_MS);
+    await until(a, had, () => up(a), 'its component runs again');
+    await a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`);
+    expect(await holds(a, HOLDER), `${a.name}: what the repaired copy has`).to.deep.equal(a.files);
+    await scanFolder(client(HOLDER), a.folderId);
+    await waitFor(async () => {
+      const now = await holds(a, OTHER);
+      return Object.entries(a.files).every(([file, content]) => now[file] === content);
+    }, { timeout: SYNC_MS, interval: 2000, label: `${a.name}: the other holder has everything, the app's last writes among it` });
+    expect((await a.ignores(HOLDER)).filter((line) => line.includes('.sav')), `${a.name}: files still held back`).to.deep.equal([]);
+    expect(await a.sh(HOLDER, `find ${a.volume} -name "*sync-conflict*" | wc -l`), `${a.name}: conflict copies`).to.equal('0');
+  }
+
+  before(async function () {
+    this.timeout(1500000);
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: 3,
+      syncthing: 'binary',
+      tickerAutostart: false,
+      configOverrides: {
+        fluxapps: {
+          minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S, volumeOperations: { image: executorImageReference() },
+        },
+      },
+    });
+    await mirrorExecutorImage();
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
+    await Promise.all(HOLDERS.map((node) => waitFor(() => isDaemonUp(client(node)), {
+      timeout: 180000, interval: 3000, label: `syncthing daemon up on node ${node}`,
+    })));
+    await resetFdm();
+    await Promise.all(APPS.map((a) => pushBusybox(a.name, 'v1')));
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of APPS) {
+      /* eslint-disable no-await-in-loop */
+      const built = await buildSeedableSyncthingApp({
+        name: a.name, mode: a.mode, instances: HOLDERS.length, extraMounts: [FILE_MOUNT],
+      });
+      if (a.mode === 'g') await electMaster(a.name, client(HOLDER).ip);
+      await installOnNodes(env, built, [HOLDER]);
+      await waitForUp(client(HOLDER), a.name, `${a.name} runs on its first holder`, { timeout: SYNC_MS, interval: 3000 });
+      await installOnNodes(env, built, [OTHER]);
+      await a.strays.types(HOLDERS, ['sendreceive', a.mode === 'g' ? 'receiveonly' : 'sendreceive'], `${a.name}: its folders`);
+      await a.inApp(HOLDER, 'sh -c "echo world-0 > /appdata/world.sav; echo players-0 > /appdata/players.sav"');
+      await scanFolder(client(HOLDER), a.folderId);
+      await a.arrives(OTHER, 'appdata/world.sav', 'world-0', 'its world');
+      await a.arrives(OTHER, 'appdata/players.sav', 'players-0', 'its players');
+      await waitFor(() => holdsEveryFile(client(OTHER), a.folderId, 2), {
+        timeout: SYNC_MS, interval: 2000, label: `${a.name}: the other holder's index lists both`,
+      });
+      /* eslint-enable no-await-in-loop */
+    }
+  });
+
+  // A case that fails leaves no monitor held and no holders cut off for the next.
+  afterEach(async function () {
+    this.timeout(120000);
+    await Promise.all(HOLDERS.map((node) => client(node).releaseAllCheckpoints().catch(() => {})));
+    if (cut) {
+      await env.healPartition([HOLDER], [OTHER]).catch(() => {});
+      cut = false;
+    }
+  });
+
+  afterTeardown(async function () {
+    await resetFdm().catch(() => {});
+    await env?.teardown();
+  });
+
+  APPS.forEach((a) => {
+    it(`${a.mode}: takes back the file the repair left out, and keeps and sends what its app last wrote`, async function () {
+      this.timeout(6 * SYNC_MS);
+      const had = await damaged(a, ['appdata/players.sav']);
+      const mark = await comesBack(a, had);
+      await whole(a, had);
+      expect(a.strays.reverts(HOLDER, mark).length, 'canary: the missing file was taken back by a revert').to.be.at.least(1);
+    });
+  });
+
+  it('is released after one scan, nothing reverted, when the repair left out nothing', async function () {
+    this.timeout(5 * SYNC_MS);
+    const had = await damaged(running, []);
+    const mark = await comesBack(running, had);
+    await whole(running, had);
+    expect(running.strays.reverts(HOLDER, mark), 'reverts since the volume came back').to.deep.equal([]);
+  });
+
+  it('waits as it is, stopped, while the other holder is cut off, and is made whole once it is back', async function () {
+    this.timeout(7 * SYNC_MS);
+    const a = shared;
+    const had = await damaged(a, ['appdata/players.sav']);
+    await env.partitionGroups([HOLDER], [OTHER]);
+    cut = true;
+    await dropConnections(client(HOLDER), [client(OTHER)]);
+    const from = await counted(a, 'noSource');
+    await comesBack(a, had);
+    await until(a, had, async () => (await counted(a, 'noSource')) >= from + PASSES, 'passes that found no source for what is missing');
+    expect(await stored(a), 'the hold as the node has it stored').to.equal(REPAIRED);
+    expect(await volumes.folderType(a, HOLDER), 'its folder').to.equal('receiveonly');
+    expect(await up(a), 'its component runs').to.equal(false);
+    expect(await holds(a, HOLDER), 'what the copy has').to.deep.equal({ ...a.files, 'appdata/players.sav': '' });
+
+    await env.healPartition([HOLDER], [OTHER]);
+    cut = false;
+    const peer = await getDeviceId(client(OTHER));
+    await waitFor(async () => (await getConnectedDevices(client(HOLDER))).includes(peer), {
+      timeout: SYNC_MS, interval: 2000, label: 'the holders\' syncthing are connected again',
+    });
+    await whole(a, had);
+  });
+
+  it('loses nothing its app wrote when FluxOS starts again while those files are held back', async function () {
+    this.timeout(7 * SYNC_MS);
+    const a = running;
+    const had = await damaged(a, ['appdata/players.sav']);
+    await volumes.holdMonitor(HOLDER);
+    await comesBack(a, had);
+    await until(a, had, async () => {
+      if ((await a.ignores(HOLDER)).some((line) => line.includes(`last-${round}`))) return true;
+      await volumes.onePass(HOLDER);
+      return false;
+    }, 'its app\'s files are held back from the revert');
+    expect(await a.read(HOLDER, 'appdata/players.sav'), 'fixture: the missing file, before the restart').to.equal('');
+
+    await restartFluxos(client(HOLDER).container);
+    await whole(a, had);
+  });
+});

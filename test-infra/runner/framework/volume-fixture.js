@@ -223,6 +223,23 @@ export async function emptyHiddenVolume(container, folderId, { marker = true } =
 }
 
 /**
+ * Damages the filesystem of a volume hideFolderVolume moved aside so that it does not mount and the
+ * check FluxOS makes by itself repairs it, leaving out the files named: their inodes are cleared,
+ * and the journal's. Asserts both, the repair on a copy.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {string[]} files Paths on the volume.
+ */
+export async function damageHiddenVolume(container, folderId, files = []) {
+  const image = hiddenImage(folderId);
+  const clear = [...files.map((file) => `clri /${file}`), 'clri <8>'].map((request) => `debugfs -w -R ${sq(request)} "$1" >/dev/null 2>&1`).join('; ');
+  const check = 'd=$(mktemp -d); if mount -o loop "$1" "$d" 2>/dev/null; then umount "$d"; echo mounts; exit 1; fi; '
+    + 'cp --sparse=always "$1" "$1.trial"; e2fsck -f -p "$1.trial" >/dev/null 2>&1; echo "check=$?"; mount -o loop "$1.trial" "$d"; shift; '
+    + 'for f in "$@"; do test -e "$d/$f" && echo "kept $f"; done; umount "$d"; rmdir "$d"';
+  const seen = await run(container, `sh -c ${sq(`${clear}; ${check}`)} damage ${sq(image)} ${files.map(sq).join(' ')}; rm -f ${sq(`${image}.trial`)}`, `damage the volume of ${folderId}`);
+  if (seen.trim() !== 'check=1') throw new Error(`damageHiddenVolume: ${folderId}: ${seen}`);
+}
+
+/**
  * destroyFolderVolume for an app whose one component shares its name.
  */
 export async function destroyVolume(container, name) {
