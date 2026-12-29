@@ -62,10 +62,9 @@ describe('a file mount whose two names have come apart', function () {
     await stopDaemon(client());
     await waitFor(async () => !(await isDaemonUp(client())), { timeout: 30000, interval: 500, label: 'syncthing is down' });
   };
-  const askRestart = async (a) => {
-    const { zelidauth } = await authenticate(client().url, appOwnerKey());
-    return client().request('GET', `/apps/apprestart/${a.name}`, { headers: { zelidauth } });
-  };
+  // Logged in while syncthing is up: a node whose syncthing is down is out of service, and lets nobody log in.
+  let zelidauth;
+  const askRestart = (a) => client().appControl('apprestart', a.name, zelidauth);
   const runsOn = async (a, content) => {
     await waitFor(async () => (await isAppContainerRunning(client().container, a.name)) && (await a.inApp(HOLDER, `cat /etc/${FILE}`)) === content, {
       timeout: SYNC_MS, interval: 2000, label: `${a.name} runs on the file put in the folder`,
@@ -113,6 +112,7 @@ describe('a file mount whose two names have come apart', function () {
       expect(await a.sh(HOLDER, `docker inspect -f "{{json .HostConfig}}" ${a.container}`), `fixture: ${a.name}: the container binds the name at the top`).to.include(`${a.volume}/${FILE}`);
       /* eslint-enable no-await-in-loop */
     }
+    ({ zelidauth } = await authenticate(client().url, appOwnerKey()));
     expect([await local.inode(HOLDER, '.stfolder'), await local.inode(HOLDER, '.stignore')], 'fixture: what syncthing keeps in the volume that never replicated').to.deep.equal(['', '']);
   });
 
