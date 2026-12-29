@@ -53,6 +53,7 @@ const {
   verifyFolderMountSafety,
   verifySendReceiveFolderSafety,
   ownCopyIsWhole,
+  volumeHoldsItsData,
 } = require('./syncthingFolderStateMachine');
 const {
   monitorFolderHealth,
@@ -448,13 +449,33 @@ async function processContainerData(params) {
   let restoreHeld = recordRead;
   let cannotSync = false;
 
-  // An s: folder sends from every holder, so one found receiving was held from sending
-  // over a volume that was not mounted or lost its data. With its copy whole on its volume
-  // it sends again at once. Without, it comes back as an r: folder does, from a peer that
-  // has the data, its component started then and not before. A folder an unfinished restore
-  // holds is healed below.
-  const comesBackAsReceiving = primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !restoreHeld
-    && !(await ownCopyIsWhole(appId, folder));
+  // An s: folder sends from every holder. What set one to receive says nothing of its
+  // data, so one found receiving sends again once its volume is found to hold that data,
+  // and what the app changed meanwhile goes out with the rest. Found without it, the
+  // folder is held: it comes back as an r: folder does, from a peer that has the data,
+  // its component started then and not before, and sends as soon as its own copy is
+  // whole. While neither is established it is left as it stands. A folder an unfinished
+  // restore holds is healed below.
+  let comesBackAsReceiving = false;
+  if (primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !restoreHeld) {
+    const progress = state.receiveOnlySyncthingAppsCache.get(appId);
+    if (progress && !progress.restarted) {
+      comesBackAsReceiving = !(await ownCopyIsWhole(appId, folder));
+    } else {
+      const holdsItsData = await volumeHoldsItsData(appId, folder);
+      if (holdsItsData === null) {
+        fluxEventBus.count('syncthing:folderPass', appId, 'dataNotEstablished');
+        unsafeFolderIds.add(appId);
+        return false;
+      }
+      if (!holdsItsData) {
+        log.error(`processContainerData - ${appId} receives and its volume does not hold its data; holding its component until the data is back from a peer`);
+        state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
+        appReconciler.setControllerDesired(appId, 'stopped', 'syncthing: its volume does not hold its data');
+        comesBackAsReceiving = true;
+      }
+    }
+  }
   const syncFlags = comesBackAsReceiving ? 'r' : primaryContainerDataFlags;
 
   // Handle receive-only or global sync flags
@@ -479,6 +500,7 @@ async function processContainerData(params) {
       liveness,
       electedSiblings: electedFolderIds.includes(appId) ? electedFolderIds.filter((folderId) => folderId !== appId) : [],
       restoreHeld,
+      everyHolderWrites: comesBackAsReceiving,
     });
     // false once the pass healed it
     restoreHeld = heldAfterPass;
@@ -516,8 +538,10 @@ async function processContainerData(params) {
     }
   } else {
     // An s: folder sends from every holder, and its component runs on policy: what held
-    // it while the folder could not send is over.
+    // it while the folder could not send is over, and so is what was recorded of its
+    // coming back. A restore's record of the folder goes with the restore's hold.
     syncthingFolder.type = 'sendreceive';
+    if (!restoreHeld) state.receiveOnlySyncthingAppsCache.delete(appId);
     if (appReconciler.hasControllerOpinion(appId)) {
       appReconciler.clearControllerDesired(appId);
       appReconciler.enqueue(appId);

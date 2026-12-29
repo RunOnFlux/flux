@@ -3199,6 +3199,63 @@ describe('syncthingFolderStateMachine tests', () => {
         expect(result.cache.restarted).to.be.false;
       });
 
+      // Every holder of an s: folder writes to it: what this node changed is the app's
+      // data while its volume holds what the index lists, and its loss once it does not.
+      describe('on a folder every holder writes to, coming back as an r: folder does', () => {
+        const MADE_HERE = ['LOCAL-D:9'];
+        const sharedCandidate = () => {
+          pollutedCandidate();
+          mockParams.everyHolderWrites = true;
+          status({ receiveOnlyChangedFiles: 2, receiveOnlyChangedDeletes: 1 });
+          changes({ name: 'appdata/written-here', version: MADE_HERE }, { name: 'appdata/app.pid', version: FROM_PRIMARY, deleted: true });
+          heldElsewhere('appdata/app.pid');
+        };
+        const dataGone = () => fsMock.promises.readdir.resolves([]);
+
+        it('is kept while its volume holds its data, and goes out with the folder', async () => {
+          sharedCandidate();
+
+          const result = await pass();
+          await checksSettled();
+
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingServiceMock.getDbLocalChanged);
+          expect(result.syncthingFolder.type).to.equal('sendreceive');
+          expect(result.cache.restarted).to.be.true;
+        });
+
+        it('is reverted once its volume has lost its data', async () => {
+          sharedCandidate();
+          dataGone();
+
+          const result = await checkedPass();
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+          expect(result.cache.restarted).to.be.false;
+        });
+
+        it('is neither reverted nor promoted while whether its volume holds its data cannot be said', async () => {
+          sharedCandidate();
+          syncthingIgnorePolicyMock.heldLines.resolves(null);
+
+          const result = await checkedPass();
+
+          sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+          sinon.assert.notCalled(syncthingServiceMock.getDbLocalChanged);
+          expect(result.syncthingFolder.type).to.equal('receiveonly');
+          expect(result.cache.restarted).to.be.false;
+        });
+
+        it('is reverted on an r: folder whose volume holds its data', async () => {
+          sharedCandidate();
+          mockParams.everyHolderWrites = false;
+
+          await checkedPass();
+
+          sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+        });
+      });
+
       // A change only this node made, on a single-writer folder, is the app's data
       // while no other holder runs the app - its own writes as an earlier primary
       // included - and junk beside a holder that runs it.
@@ -4430,6 +4487,49 @@ describe('syncthingFolderStateMachine tests', () => {
       expect(result.cache.restarted).to.be.true;
     });
 
+    describe('an s: copy coming back, with sustained evidence it cannot take the data', () => {
+      const stalled = (changed) => {
+        setupIdleNoProgress({
+          lastProgressBytes: 500,
+          lastProgressAt: Date.now() - 30 * MIN,
+          nudgeCount: 3,
+          lastNudgeAt: Date.now() - 16 * MIN,
+          evidenceSince: Date.now() - 25 * MIN,
+        });
+        mockParams.everyHolderWrites = true;
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 1000, inSyncBytes: 500, state: 'idle', ...changed,
+        });
+      };
+
+      it('is not to be removed while it holds changes of its own and its volume holds its data, and is nudged on', async () => {
+        stalled({ receiveOnlyChangedFiles: 1 });
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the app is to be removed').to.equal(undefined);
+        sinon.assert.calledOnce(syncthingServiceMock.systemPause);
+        expect(result.cache.nudgeCount).to.equal(4);
+      });
+
+      it('is to be removed when its volume has lost its data', async () => {
+        stalled({ receiveOnlyChangedFiles: 1 });
+        fsMock.promises.readdir.resolves([]);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
+      });
+
+      it('is to be removed when it holds no change of its own', async () => {
+        stalled({});
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.cannotSync, 'the pass is told the app is to be removed').to.equal(true);
+      });
+    });
+
     it('should keep nudging instead of removing while the evidence window has not elapsed', async () => {
       setupIdleNoProgress({
         lastProgressBytes: 500,
@@ -5136,8 +5236,12 @@ describe('syncthingFolderStateMachine tests', () => {
           expect(await whole({})).to.equal(false);
         });
 
+        it('is true with the data on the disk, whatever syncthing counts as changed or deleted there', async () => {
+          dataOnDisk();
+          expect(await whole({ receiveOnlyChangedDeletes: 1, receiveOnlyChangedFiles: 2 })).to.equal(true);
+        });
+
         [
-          ['a deletion is recorded', { receiveOnlyChangedDeletes: 1 }],
           ['it still needs a file, though the rest is there', { needFiles: 1 }],
           ['it still needs bytes', { needBytes: 10 }],
           ['syncthing is not done with the folder', { state: 'scanning' }],
@@ -5154,6 +5258,41 @@ describe('syncthingFolderStateMachine tests', () => {
           expect(await whole({}), 'the lines').to.equal(false);
           syncthingServiceMock.getDbStatus.rejects(new Error('syncthing did not answer'));
           expect(await stateMachine.ownCopyIsWhole('test-app', '/apps/test-app'), 'the status').to.equal(false);
+        });
+      });
+
+      describe('volumeHoldsItsData', () => {
+        const holds = async (figures) => {
+          syncthingServiceMock.getDbStatus.resolves({
+            ...cluster, ...own, localBytes: 5000, localFiles: 1, ...figures,
+          });
+          return stateMachine.volumeHoldsItsData('test-app', '/apps/test-app');
+        };
+        const dataOnDisk = () => fsMock.promises.readdir.withArgs('/apps/test-app/appdata').resolves([dirent('world.sav')]);
+
+        it('is true with the data on the disk, with one of its files deleted there and others changed', async () => {
+          dataOnDisk();
+          expect(await holds({ receiveOnlyChangedDeletes: 1, receiveOnlyChangedFiles: 2 })).to.equal(true);
+        });
+
+        it('is false with the data gone, recorded as deleted or not', async () => {
+          expect(await holds({}), 'not yet scanned').to.equal(false);
+          expect(await holds({ localBytes: 0, localFiles: 0, receiveOnlyChangedDeletes: 1 }), 'scanned').to.equal(false);
+        });
+
+        it('is null while it cannot be established', async () => {
+          dataOnDisk();
+          syncthingIgnorePolicyMock.heldLines.resolves(null);
+          expect(await holds({}), 'the lines').to.equal(null);
+          linesHeld();
+          volumeServiceMock.isPathMounted.rejects(new Error('the mount table could not be read'));
+          expect(await holds({}), 'the mount').to.equal(null);
+        });
+
+        it('is judged on the status it is given', async () => {
+          syncthingServiceMock.getDbStatus.resetHistory();
+          expect(await stateMachine.volumeHoldsItsData('test-app', '/apps/test-app', { ...cluster, ...own, localBytes: 5000, localFiles: 1 })).to.equal(false);
+          sinon.assert.notCalled(syncthingServiceMock.getDbStatus);
         });
       });
 

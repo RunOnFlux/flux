@@ -62,6 +62,7 @@ const syncthingFolderStateMachineMock = {
   verifySendReceiveFolderSafety: sinon.stub().resolves({ isSafe: true, isMounted: true, fileCount: 1 }),
   healHeldSharedFolder: sinon.stub().resolves(false),
   ownCopyIsWhole: sinon.stub().resolves(false),
+  volumeHoldsItsData: sinon.stub().resolves(true),
 };
 
 const volumeServiceMock = {
@@ -188,6 +189,8 @@ describe('syncthingMonitor tests', () => {
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
     syncthingFolderStateMachineMock.ownCopyIsWhole.reset();
     syncthingFolderStateMachineMock.ownCopyIsWhole.resolves(false);
+    syncthingFolderStateMachineMock.volumeHoldsItsData.reset();
+    syncthingFolderStateMachineMock.volumeHoldsItsData.resolves(true);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();
     syncthingFolderStateMachineMock.healHeldSharedFolder.resolves(false);
   });
@@ -1935,8 +1938,18 @@ describe('syncthingMonitor tests', () => {
         monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
         await clock.tickAsync(100);
       };
-      const asked = () => syncthingFolderStateMachineMock.manageFolderSyncState.getCalls().map((call) => [call.args[0].appId, call.args[0].containerDataFlags]);
+      const asked = () => syncthingFolderStateMachineMock.manageFolderSyncState.getCalls()
+        .map((call) => [call.args[0].appId, call.args[0].containerDataFlags, call.args[0].everyHolderWrites]);
+      const decidedAsReceiving = () => syncthingFolderStateMachineMock.manageFolderSyncState.callsFake(async ({ syncthingFolder }) => ({
+        syncthingFolder: { ...syncthingFolder, type: 'receiveonly' }, cache: { restarted: false }, restoreHeld: false,
+      }));
+      const comingBack = () => mockState.receiveOnlySyncthingAppsCache.set('otherapp', { numberOfExecutions: 0 });
       beforeEach(() => syncthingFolderStateMachineMock.manageFolderSyncState.resetHistory());
+      afterEach(() => {
+        syncthingFolderStateMachineMock.manageFolderSyncState.resetBehavior();
+        syncthingFolderStateMachineMock.manageFolderSyncState.resolves({ syncthingFolder: { type: 'sendreceive' }, cache: null });
+        mockState.receiveOnlySyncthingAppsCache.delete('otherapp');
+      });
 
       it('that sends goes on sending, with no decider asked', async () => {
         await pass('sendreceive');
@@ -1946,29 +1959,58 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.notCalled(appReconcilerMock.clearControllerDesired);
       });
 
-      it('found receiving sends again at once when its own copy is whole, with no peer asked, and its component is let go', async () => {
+      it('found receiving sends again at once when its volume holds its data, with no decider asked', async () => {
+        await pass('receiveonly');
+
+        sinon.assert.calledOnce(syncthingFolderStateMachineMock.volumeHoldsItsData);
+        expect(syncthingFolderStateMachineMock.volumeHoldsItsData.firstCall.args[0]).to.equal('otherapp');
+        sinon.assert.notCalled(syncthingFolderStateMachineMock.ownCopyIsWhole);
+        expect(asked()).to.deep.equal([]);
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'sendreceive' });
+        sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'otherapp', 'stopped');
+      });
+
+      it('found receiving without its data is held, and decided as an r: folder that reverts only a volume without its data', async () => {
+        syncthingFolderStateMachineMock.volumeHoldsItsData.withArgs('otherapp').resolves(false);
+        decidedAsReceiving();
+        await pass('receiveonly');
+
+        sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'otherapp', 'stopped');
+        expect(asked()).to.deep.equal([['otherapp', 'r', true]]);
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
+      });
+
+      it('found receiving is left as it stands while whether its volume holds its data cannot be said', async () => {
+        syncthingFolderStateMachineMock.volumeHoldsItsData.withArgs('otherapp').resolves(null);
+        await pass('receiveonly');
+
+        expect(asked()).to.deep.equal([]);
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive' });
+        sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'otherapp', 'stopped');
+        expect(mockState.receiveOnlySyncthingAppsCache.has('otherapp')).to.equal(false);
+      });
+
+      it('coming back sends again at once when its own copy is whole, its component let go and nothing left of its coming back', async () => {
+        comingBack();
         syncthingFolderStateMachineMock.ownCopyIsWhole.withArgs('otherapp').resolves(true);
         appReconcilerMock.hasControllerOpinion.withArgs('otherapp').returns(true);
         await pass('receiveonly');
 
+        sinon.assert.notCalled(syncthingFolderStateMachineMock.volumeHoldsItsData);
         expect(asked()).to.deep.equal([]);
         expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'sendreceive' });
         sinon.assert.calledWithExactly(appReconcilerMock.clearControllerDesired, 'otherapp');
+        expect(mockState.receiveOnlySyncthingAppsCache.has('otherapp')).to.equal(false);
       });
 
-      it('found receiving without its data stays so until it is decided as an r: folder is', async () => {
-        syncthingFolderStateMachineMock.manageFolderSyncState.callsFake(async ({ syncthingFolder }) => ({
-          syncthingFolder: { ...syncthingFolder, type: 'receiveonly' }, cache: { restarted: false }, restoreHeld: false,
-        }));
-        try {
-          await pass('receiveonly');
+      it('coming back stays so until its own copy is whole, decided as an r: folder meanwhile', async () => {
+        comingBack();
+        decidedAsReceiving();
+        await pass('receiveonly');
 
-          expect(asked()).to.deep.equal([['otherapp', 'r']]);
-          expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
-        } finally {
-          syncthingFolderStateMachineMock.manageFolderSyncState.resetBehavior();
-          syncthingFolderStateMachineMock.manageFolderSyncState.resolves({ syncthingFolder: { type: 'sendreceive' }, cache: null });
-        }
+        expect(asked()).to.deep.equal([['otherapp', 'r', true]]);
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
+        sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'otherapp', 'stopped');
       });
 
       it('that sends again has its component let go, once', async () => {

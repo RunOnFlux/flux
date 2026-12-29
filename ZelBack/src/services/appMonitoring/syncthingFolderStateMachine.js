@@ -645,18 +645,35 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
 }
 
 /**
+ * Whether a folder's volume holds the data syncthing's index lists for it, as
+ * verifySendReceiveFolderSafety finds it.
+ *
+ * What syncthing counts of a receiving folder's own changes does not answer this: a
+ * file the app deleted and a file lost with the volume are counted alike.
+ * @param {string} appId - App ID (also the syncthing folder id)
+ * @param {string} folderPath - Syncthing folder path
+ * @param {object} [syncStatus] The status the caller decided on; read here when not given.
+ * @returns {Promise<boolean|null>} false when the check found the data gone; null while
+ *   neither can be established
+ */
+async function volumeHoldsItsData(appId, folderPath, syncStatus) {
+  const safety = await verifySendReceiveFolderSafety(appId, folderPath, { syncStatus });
+  if (safety.isSafe) return safety.undecided ? null : true;
+  return safety.reason === 'check_failed' ? null : false;
+}
+
+/**
  * Whether a folder held from sending can send what it holds with no peer's help: its
- * data is found on its volume, syncthing has recorded nothing of it as deleted there,
- * and it needs nothing from the cluster. False while any of it cannot be established.
+ * data is found on its volume and it needs nothing from the cluster. False while any
+ * of it cannot be established.
  * @param {string} appId - App ID (also the syncthing folder id)
  * @param {string} folderPath - Syncthing folder path
  * @returns {Promise<boolean>}
  */
 async function ownCopyIsWhole(appId, folderPath) {
   const syncStatus = await getFolderSyncCompletion(appId);
-  if (syncStatus?.state !== 'idle' || syncStatus.receiveOnlyChangedDeletes || syncStatus.needBytes || syncStatus.needFiles) return false;
-  const safety = await verifySendReceiveFolderSafety(appId, folderPath, { syncStatus });
-  return safety.isSafe && !safety.undecided;
+  if (syncStatus?.state !== 'idle' || syncStatus.needBytes || syncStatus.needFiles) return false;
+  return (await volumeHoldsItsData(appId, folderPath, syncStatus)) === true;
 }
 
 /**
@@ -1520,6 +1537,9 @@ function receiveOnlyChanges(syncStatus) {
  *    earlier writes as primary included, and a revert has nothing to restore them
  *    from. Whether a holder runs it is asked on every pass that would revert, so a
  *    folder kept while none did is reverted once one does.
+ * A folder every holder writes to (s:) is reverted only when its volume has lost its
+ * data: while the volume holds it, a change made here is the app's, and until that
+ * can be said the folder is neither reverted nor promoted.
  * A kept folder's changes do not hold the node back from taking over: promoted, it
  * publishes them. Which changes the folder holds comes from localChangeCheck, and is
  * acted on only while the folder is still the one it was checked against. Until then,
@@ -1536,10 +1556,12 @@ function receiveOnlyChanges(syncStatus) {
  * @param {Function} options.isCurrent - Whether `folderCache` is still the folder's entry
  * @param {Function|null} options.othersRunTheApp - What the app's other holders are doing
  *   with it, as a PeerComponent state; null when every holder runs it
+ * @param {Function|null} [options.volumeHoldsItsData] - For a folder every holder
+ *   writes to, whether its volume holds its data (volumeHoldsItsData); null for any other
  * @returns {Promise<boolean>} True when the folder has local changes it does not
  *   keep: a revert was asked for, or whether to revert cannot be said yet
  */
-async function revertLocalChangesIfSynced(appId, syncStatus, folderCache, { isCurrent, othersRunTheApp }) {
+async function revertLocalChangesIfSynced(appId, syncStatus, folderCache, { isCurrent, othersRunTheApp, volumeHoldsItsData: holdsItsData = null }) {
   const cache = folderCache;
   if (!syncStatus?.isSynced) return false;
   // a receive-only folder whose only local changes are deletions reads as synced
@@ -1551,6 +1573,25 @@ async function revertLocalChangesIfSynced(appId, syncStatus, folderCache, { isCu
   const files = syncStatus.receiveOnlyChangedFiles || 0;
   const directories = syncStatus.receiveOnlyChangedDirectories || 0;
   const deletes = syncStatus.receiveOnlyChangedDeletes || 0;
+  const keep = (reason, why) => {
+    if (cache.keepingChanges === reason) return false;
+    cache.keepingChanges = reason;
+    log.warn(`revertLocalChangesIfSynced - ${appId} ${why} (${files} files, ${directories} directories changed, ${deletes} deleted); keeping its changes, a revert would delete them`);
+    fluxEventBus.publish('syncthing:localChangesKept', {
+      folder: appId, files, directories, deletes, reason,
+    });
+    return false;
+  };
+  if (holdsItsData) {
+    const held = await holdsItsData();
+    if (held === null) {
+      if (!cache.waitingOnData) log.info(`revertLocalChangesIfSynced - ${appId}: whether its volume holds its data cannot be said; neither reverting nor promoting until it can`);
+      cache.waitingOnData = true;
+      return true;
+    }
+    delete cache.waitingOnData;
+    if (held) return keep('volumeHoldsItsData', 'is written by every holder and its volume holds its data');
+  }
   const devices = (await syncthingService.getConfigFolders(appId).catch(() => null))?.devices;
   if (!Array.isArray(devices)) {
     log.warn(`revertLocalChangesIfSynced - ${appId}: could not read which devices share the folder; neither reverting nor promoting this pass`);
@@ -1562,15 +1603,6 @@ async function revertLocalChangesIfSynced(appId, syncStatus, folderCache, { isCu
     localChangeCheck.request(appId, cache, stamp, isCurrent);
     return true;
   }
-  const keep = (reason, why) => {
-    if (cache.keepingChanges === reason) return false;
-    cache.keepingChanges = reason;
-    log.warn(`revertLocalChangesIfSynced - ${appId} ${why} (${files} files, ${directories} directories changed, ${deletes} deleted); keeping its changes, a revert would delete them`);
-    fluxEventBus.publish('syncthing:localChangesKept', {
-      folder: appId, files, directories, deletes, reason,
-    });
-    return false;
-  };
   if (answer.onlyCopy) {
     delete cache.waitingOnHolders;
     return keep('onlyCopy', `holds a local change to data from another device that no other device holds (${answer.onlyCopy})`);
@@ -1650,6 +1682,8 @@ async function electedAppWriter(siblings, electionList, localSocketAddr, livenes
  * @param {boolean} params.restoreHeld Whether an unfinished restore holds the
  *   folder's component, as read for this pass.
  * @param {Function} [params.onHealed] Called once this pass clears that record.
+ * @param {boolean} [params.everyHolderWrites] Whether the folder is one every holder
+ *   writes to (s:), which is reverted only when its volume has lost its data.
  * @returns {Promise<Object>} Updated folder config and cache
  */
 async function handleReceiveOnlyTransition(params) {
@@ -1666,6 +1700,7 @@ async function handleReceiveOnlyTransition(params) {
     othersRunTheApp = null,
     restoreHeld,
     onHealed = () => {},
+    everyHolderWrites = false,
   } = params;
 
   const folderPath = syncthingFolder.path || `${appsFolder}${appId}/appdata`;
@@ -2073,7 +2108,9 @@ async function handleReceiveOnlyTransition(params) {
     // no other device holds are kept, and promoted with the rest of this node's data.
     // The leader path above is exempt by design - the leader's local data IS the seed.
     if (await revertLocalChangesIfSynced(appId, syncStatus, cache, {
-      isCurrent: () => receiveOnlySyncthingAppsCache.get(appId) === cache, othersRunTheApp,
+      isCurrent: () => receiveOnlySyncthingAppsCache.get(appId) === cache,
+      othersRunTheApp,
+      volumeHoldsItsData: everyHolderWrites ? () => volumeHoldsItsData(appId, folderPath, syncStatus) : null,
     })) {
       return { syncthingFolder, cache };
     }
@@ -2152,7 +2189,12 @@ async function handleReceiveOnlyTransition(params) {
       return { syncthingFolder, cache };
     }
 
-    if (nudgeCount >= STALL_REMOVE_MIN_NUDGES && now - cache.evidenceSince >= STALL_REMOVE_MIN_WINDOW_MS) {
+    // A removal keeps nothing of this copy. An s: folder's own changes are the app's data
+    // while its volume holds what the index lists: such a copy stays, and is nudged on.
+    const removalDue = nudgeCount >= STALL_REMOVE_MIN_NUDGES && now - cache.evidenceSince >= STALL_REMOVE_MIN_WINDOW_MS;
+    const keepsItsOwnChanges = removalDue && everyHolderWrites && receiveOnlyChanges(syncStatus) > 0
+      && (await volumeHoldsItsData(appId, folderPath, syncStatus)) !== false;
+    if (removalDue && !keepsItsOwnChanges) {
       log.error(`handleReceiveOnlyTransition - ${appId}: ${nudgeCount} nudges over ${Math.round((now - cache.evidenceSince) / 60000)}m with zero progress and a connected synced peer; this node cannot ingest the data - its app is to be removed locally (data preserved on peers)`);
       // The pass removes the whole app once its work on it has ended.
       cache.restarted = true;
@@ -2262,6 +2304,8 @@ async function ensureContainerRunning(appId, containerDataFlags) {
  * @param {Object} params - All required parameters
  * @param {boolean} params.restoreHeld Whether an unfinished restore holds the
  *   folder's component, as the caller read it for this pass.
+ * @param {boolean} [params.everyHolderWrites] Whether the folder is an s: folder
+ *   coming back as an r: folder does, its `containerDataFlags` given as r:.
  * @returns {Promise<Object>} Updated folder config and cache, and `restoreHeld`:
  *   whether the record still holds it once this pass is done
  */
@@ -2288,6 +2332,7 @@ async function decideFolderSyncState(params) {
     electedSiblings = [],
     restoreHeld,
     onHealed,
+    everyHolderWrites = false,
   } = params;
 
   // One per pass per folder, whatever the pass decides: a harness suite counts
@@ -2323,6 +2368,7 @@ async function decideFolderSyncState(params) {
       othersRunTheApp,
       restoreHeld,
       onHealed,
+      everyHolderWrites,
     });
   }
 
@@ -2407,6 +2453,7 @@ async function decideFolderSyncState(params) {
       othersRunTheApp,
       restoreHeld,
       onHealed,
+      everyHolderWrites,
     });
     return result;
   }
@@ -2468,6 +2515,7 @@ module.exports = {
   verifyFolderMountSafety,
   verifySendReceiveFolderSafety,
   ownCopyIsWhole,
+  volumeHoldsItsData,
   findSyncedPeer,
   folderHoldsNothing,
   isPathMounted,
