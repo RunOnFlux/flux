@@ -4,8 +4,13 @@ const { syncthingIgnoreLines, isSyncedRootName } = require('./volumeReservedName
 const volumeTopLevel = require('./volumeTopLevel');
 const { appsFolder } = require('../utils/appConstants');
 
-// The ignore lines syncthing is known to hold, by folder id.
+// The ignore lines syncthing is known to hold, by folder id. The files held back are not among
+// them: they are the app's, and are counted on disk as any other.
 const held = new Map();
+
+// The files of a folder a revert is to leave alone, by folder id, as ignore lines. In memory: a
+// FluxOS start forgets them, and the next converge takes their lines off.
+const heldBack = new Map();
 
 // Told a folder's id each time what it replicates has changed: its lines are others,
 // or syncthing no longer has it. serviceManager wires it to the reconciler, which
@@ -17,11 +22,28 @@ function setOnReplicationChanged(callback) {
 
 const linesOf = (read) => (Array.isArray(read.data?.ignore) ? read.data.ignore : []);
 
+/** The lines read of a folder, without those that hold files back. */
+const policyLinesOf = (folderId, read) => linesOf(read).filter((line) => !heldBack.get(folderId)?.includes(line));
+
 /** Whether two ignore sets are the same policy. Order is part of it: syncthing takes the
  * FIRST pattern that matches, so the same lines in another order are not the same rule. */
 const sameLines = (left, right) => left.length === right.length
   && left.every((line, index) => line === right[index]);
 
+
+/**
+ * One file of a folder as an ignore line that covers it. Syncthing reads a line as a pattern and
+ * trims it, so what a pattern gives a meaning is escaped, and what a line cannot carry stands as
+ * `?`, any one character.
+ * @param {string} name The file's path in the folder, as syncthing names it.
+ * @returns {string}
+ */
+function lineFor(name) {
+  return `/${name}`
+    .replace(/[\\*?[\]{}]/g, '\\$&')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F]|\s$/g, '?');
+}
 
 /**
  * Ensure a folder's syncthing ignores carry every FluxOS policy line.
@@ -85,17 +107,21 @@ const sameLines = (left, right) => left.length === right.length
  */
 async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated = null) {
   const read = await syncthingService.getFolderIgnores(folderId);
-  if (read.status === 'success') held.set(folderId, linesOf(read));
+  if (read.status === 'success') held.set(folderId, policyLinesOf(folderId, read));
   if (read.status !== 'success') {
     log.error(`ensureStignoreCovers - could not read ignores for ${folderId}: ${read.data?.message ?? 'unknown error'}`);
     return null;
   }
   const desired = syncthingIgnoreLines(unsyncedSubdirs, replicated);
+  const back = heldBack.get(folderId) ?? [];
   const current = linesOf(read);
-  if (sameLines(desired, current)) return desired;
+  if (sameLines([...back, ...desired], current)) {
+    held.set(folderId, desired);
+    return desired;
+  }
 
   // syncthing replaces the file, an entry of the volume's top folder
-  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, desired));
+  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, [...back, ...desired]));
   if (written.status !== 'success') {
     log.error(`ensureStignoreCovers - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
     return null;
@@ -104,6 +130,30 @@ async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated =
   log.info(`ensureStignoreCovers - ${folderId} ignores set to ${desired.join(', ')}`);
   onReplicationChanged?.(folderId);
   return desired;
+}
+
+/**
+ * Has syncthing ignore files of a folder, ahead of every other line, so that a revert leaves them as
+ * they are; none has it ignore no more than the policy again. Each later converge keeps them so.
+ * Syncthing scans the folder by itself after either.
+ * @param {string} folderId
+ * @param {string[]} names The files' paths in the folder, as syncthing names them.
+ * @returns {Promise<boolean>} Whether syncthing holds the lines.
+ */
+async function holdBack(folderId, names) {
+  const read = await syncthingService.getFolderIgnores(folderId);
+  if (read.status !== 'success') return false;
+  const before = new Set(heldBack.get(folderId) ?? []);
+  const policy = linesOf(read).filter((line) => !before.has(line));
+  const back = names.map(lineFor);
+  if (back.length) heldBack.set(folderId, back);
+  else heldBack.delete(folderId);
+  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, [...back, ...policy]));
+  if (written.status !== 'success') {
+    log.error(`holdBack - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -118,7 +168,7 @@ async function heldLines(folderId) {
   if (held.has(folderId)) return held.get(folderId);
   const read = await syncthingService.getFolderIgnores(folderId);
   if (read.status !== 'success') return null;
-  held.set(folderId, linesOf(read));
+  held.set(folderId, policyLinesOf(folderId, read));
   return held.get(folderId);
 }
 
@@ -145,11 +195,13 @@ async function replicatedNames(folderId) {
  */
 function forgetLines(folderId) {
   held.delete(folderId);
+  heldBack.delete(folderId);
   onReplicationChanged?.(folderId);
 }
 
 module.exports = {
   ensureStignoreCovers,
+  holdBack,
   heldLines,
   replicatedNames,
   forgetLines,

@@ -23,6 +23,72 @@ describe('syncthingIgnorePolicy tests', () => {
     sandbox.restore();
   });
 
+  describe('holdBack', () => {
+    const POLICY = syncthingIgnoreLines([], ['appdata', 'file-mounts']);
+    let ID;
+    let counter = 0;
+    let onFile;
+    let answer;
+
+    beforeEach(() => {
+      counter += 1;
+      ID = `fluxheld_app_${counter}`;
+      onFile = [...POLICY];
+      answer = 'success';
+      sandbox.stub(syncthingService, 'getFolderIgnores').callsFake(async () => ({ status: 'success', data: { ignore: [...onFile] } }));
+      sandbox.stub(syncthingService, 'setFolderIgnores').callsFake(async (id, lines) => {
+        if (answer === 'success') onFile = [...lines];
+        return { status: answer, data: {} };
+      });
+    });
+
+    it('has syncthing ignore the files ahead of the lines that admit their folder', async () => {
+      expect(await policy.holdBack(ID, ['appdata/world.sav', 'appdata/a b.txt'])).to.equal(true);
+      expect(onFile).to.deep.equal(['/appdata/world.sav', '/appdata/a b.txt', ...POLICY]);
+    });
+
+    it('covers a name that is a pattern as the name it is, and one a line cannot carry by any character there', async () => {
+      await policy.holdBack(ID, ['appdata/slot[1]*.sav', 'appdata/{a}?\\', 'appdata/two\nlines', 'appdata/ends ']);
+      expect(onFile.slice(0, 4)).to.deep.equal(['/appdata/slot\\[1\\]\\*.sav', '/appdata/\\{a\\}\\?\\\\', '/appdata/two?lines', '/appdata/ends?']);
+    });
+
+    it('is kept by the converge of every pass, which still puts right the lines of the policy', async () => {
+      await policy.holdBack(ID, ['appdata/world.sav']);
+      syncthingService.setFolderIgnores.resetHistory();
+
+      expect(await policy.ensureStignoreCovers(ID, [], ['appdata', 'file-mounts'])).to.deep.equal(POLICY);
+      sinon.assert.notCalled(syncthingService.setFolderIgnores);
+
+      await policy.ensureStignoreCovers(ID, ['cache'], ['appdata', 'file-mounts']);
+      expect(onFile).to.deep.equal(['/appdata/world.sav', ...syncthingIgnoreLines(['cache'], ['appdata', 'file-mounts'])]);
+    });
+
+    it('is not among the lines a volume is counted under', async () => {
+      await policy.holdBack(ID, ['appdata/world.sav']);
+      expect(await policy.heldLines(ID)).to.deep.equal(POLICY);
+      await policy.ensureStignoreCovers(ID, [], ['appdata', 'file-mounts']);
+      expect(await policy.heldLines(ID)).to.deep.equal(POLICY);
+    });
+
+    it('leaves the policy as it was when nothing is held back any more', async () => {
+      await policy.holdBack(ID, ['appdata/world.sav']);
+      expect(await policy.holdBack(ID, [])).to.equal(true);
+      expect(onFile).to.deep.equal(POLICY);
+    });
+
+    it('goes with the folder', async () => {
+      await policy.holdBack(ID, ['appdata/world.sav']);
+      policy.forgetLines(ID);
+      await policy.ensureStignoreCovers(ID, [], ['appdata', 'file-mounts']);
+      expect(onFile).to.deep.equal(POLICY);
+    });
+
+    it('says when syncthing did not take the lines', async () => {
+      answer = 'error';
+      expect(await policy.holdBack(ID, ['appdata/world.sav'])).to.equal(false);
+    });
+  });
+
   describe('ensureStignoreCovers', () => {
   // One folder per test. A set that has been posted and does not come back is not
   // posted again, which is state about THAT folder - so tests sharing an id would be
