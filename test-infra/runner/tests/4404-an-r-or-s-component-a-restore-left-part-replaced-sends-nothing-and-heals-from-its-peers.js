@@ -6,7 +6,9 @@
  * redeploy does not start it, a FluxOS crash part way through its restore does not
  * make it send, and the restore another instance broadcasts leaves its record and its
  * owner's stop as they are. A copy whose demotion syncthing refused heals only once
- * syncthing has scanned it receiving.
+ * syncthing has scanned it receiving. An s: copy its owner starts sends as the restore
+ * left it, with what was written to it since: nothing of it is reverted, and every
+ * other holder takes it.
  *
  * Three holders on real syncthing daemons and a fourth node that keeps the ring whole.
  * Every copy sends once its holder is ready; the data is written on one and reaches the
@@ -17,7 +19,7 @@ import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  isAppContainerRunning, crashFluxos, releaseFluxos, blockTraffic,
+  isAppContainerRunning, crashFluxos, releaseFluxos, blockTraffic, unblockTraffic,
 } from '../framework/container.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
@@ -25,7 +27,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { waitFor, waitHolding } from '../framework/wait.js';
 import {
   isDaemonUp, isFolderSynced, getFolderConfig, getFolderStatus, dropConnections,
-  stopDaemon, startDaemon, getDeviceId, getConnectedDevices,
+  stopDaemon, startDaemon, getDeviceId, getConnectedDevices, scanFolder,
 } from '../framework/syncthing-real.js';
 import {
   ORIGINAL, DELETED_BY_CLEAR, writeAppdata, readAppdata, lockPart, unlockPart, stageLocalArchive,
@@ -40,6 +42,7 @@ import { loadSharedConfig } from '../framework/coupled-knobs.js';
 const API_PORT = 16127;
 const SYNCTHING_PORT = API_PORT + 2;
 const RESTORED = Object.freeze({ 'restored.txt': 'restored' });
+const WRITTEN_SINCE = Object.freeze({ 'since.txt': 'written-since' });
 const NO_CLAIM = Object.freeze({ unreadable: true });
 const AFTER_FOLDER_READ = 'syncthing:afterFolderRead';
 // A node asks its peers whether it is available this often, and sooner after a refusal.
@@ -279,6 +282,71 @@ describe('an r: or s: component a restore left part replaced sends nothing and h
     const cleared = events.find((e) => e.event === 'restore:record' && e.data.unfinished === false);
     expect(scanned, 'a scan asked for since the restore was recorded').to.not.equal(undefined);
     expect(scanned.id, 'the scan was recorded before the record was cleared').to.be.below(cleared.id);
+  });
+
+  // An owner's start accepts the copy as the restore left it. Its syncthing reaches no
+  // peer until the start has been decided on, so nothing heals it first and no peer's
+  // help is what lets it send.
+  it('sends an s: copy as its restore left it once its owner starts it, reverting nothing', async function () {
+    this.timeout(1500000);
+    const subject = HOLDERS[1];
+    const p = client(subject);
+    const others = HOLDERS.filter((i) => i !== subject);
+    const kept = { 'locked/kept.txt': ORIGINAL['locked/kept.txt'], ...WRITTEN_SINCE };
+    const paths = [...Object.keys(ORIGINAL), ...Object.keys(WRITTEN_SINCE)];
+    const asLeft = async (i) => {
+      const data = await readAppdata(client(i), S.appName, S.appName, paths);
+      return DELETED_BY_CLEAR.every((path) => data[path] === null) && Object.entries(kept).every(([path, content]) => data[path] === content);
+    };
+    const reverts = (afterId) => p.getEventBuffer().filter((e) => e.id > afterId && e.event === 'syncthing:localChangesReverted' && e.data?.folder === S.folder);
+    await Promise.all(HOLDERS.map((i) => waitFor(async () => (await sending(i, S)) && (await isFolderSynced(client(i), S.folder)) && holds(i, S), {
+      timeout: 300000, interval: 3000, label: `fixture: node ${i} sends the ${S.appName} folder and holds its data`,
+    })));
+    await Promise.all(HOLDERS.map((i) => waitFor(async () => (await client(i).getDOSState()).data.dosState === 0, {
+      timeout: AVAILABILITY_MS, interval: 2000, label: `node ${i} is in service`,
+    })));
+    // a node whose syncthing no peer reaches refuses logins, so the session comes first
+    const auth = await ownerAuth(subject);
+    const otherIps = others.map((i) => client(i).ip);
+    await blockTraffic(p.container, otherIps, SYNCTHING_PORT);
+    let started;
+    try {
+      await dropConnections(p, others.map(client));
+      await damageAndFail(subject, S, auth);
+      await unlockPart(p, S.appName);
+      await writeAppdata(p, S.appName, S.appName, WRITTEN_SINCE);
+      await scanFolder(p, S.folder);
+      const status = await getFolderStatus(p, S.folder);
+      expect(status.receiveOnlyChangedDeletes, `fixture: the deletions syncthing counts in the receiving folder: ${JSON.stringify(status)}`).to.be.at.least(DELETED_BY_CLEAR.length);
+      expect(status.receiveOnlyChangedFiles, `fixture: the files syncthing counts as changed there: ${JSON.stringify(status)}`).to.be.at.least(1);
+
+      started = p.getLastEventId();
+      await p.getAuthed(`/apps/appstart/${S.appName}`, auth);
+      await waitFor(() => recordWrites(p, S.identifier, started).includes(false), {
+        timeout: 120000, interval: 1000, label: 'the owner\'s start clears the record',
+      });
+      await waitFor(async () => reverts(started).length > 0 || sending(subject, S), {
+        timeout: 300000, interval: 2000, label: 'the monitor has decided the copy its owner started',
+      });
+      expect(reverts(started).map((e) => e.data), 'reverts of the copy its owner started').to.deep.equal([]);
+      expect(await asLeft(subject), 'the copy as the restore left it, with what was written since').to.equal(true);
+    } finally {
+      await unblockTraffic(p.container, otherIps, SYNCTHING_PORT);
+      await unlockPart(p, S.appName).catch(() => {});
+    }
+
+    await waitFor(() => isUp(subject, S), { timeout: 300000, interval: 3000, label: 'the started component runs' });
+    await Promise.all(others.map((i) => waitFor(() => asLeft(i), {
+      timeout: 300000, interval: 3000, label: `node ${i} takes the copy the owner started`,
+    })));
+    expect(reverts(started).map((e) => e.data), 'reverts of the copy its owner started').to.deep.equal([]);
+    expect(await asLeft(subject), 'the started copy once its peers have it').to.equal(true);
+
+    // what the cases after this one start from
+    await writeAppdata(client(HOLDERS[0]), S.appName, S.appName, ORIGINAL);
+    await Promise.all(HOLDERS.map((i) => waitFor(async () => (await isFolderSynced(client(i), S.folder)) && holds(i, S), {
+      timeout: 300000, interval: 3000, label: `node ${i} holds the ${S.appName} data again`,
+    })));
   });
 
   it('leaves another instance\'s record and its owner\'s stop as they are when a restore broadcasts its restart', async function () {
