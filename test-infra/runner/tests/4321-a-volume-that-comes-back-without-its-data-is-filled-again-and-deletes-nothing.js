@@ -11,7 +11,7 @@
  *     goes on by itself: a save of the other holder's is taken, and the volume holds a file. The
  *     monitor is held from before the volume is back until that has happened, so what is recorded
  *     of the volume by then was found before it was mounted in place;
- *   - without the marker. Syncthing halts the folder, and the monitor's pass finds the volume so;
+ *   - without the marker, which has syncthing halt the folder and is no reason to look later;
  *   - with syncthing down. Whether the volume lost anything cannot be told, and it is not mounted
  *     until syncthing answers. One that holds its data is mounted meanwhile;
  *   - with the other holder cut off. The copy stays held, receiving and stopped, until it is back.
@@ -218,18 +218,16 @@ describe('a volume that comes back without its data', function () {
   });
 
   [shared, running, elected].forEach((a) => {
-    it(`${a.mode}: without the marker, is mounted, found so by the monitor, and filled again`, async function () {
+    it(`${a.mode}: without the marker, is found so before it is mounted in place too, and is filled again`, async function () {
       this.timeout(8 * SYNC_MS);
       await volumeGoesAndLosesItsData(a, { marker: false, save: 'nomarker' });
       await volumes.holdMonitor(HOLDER);
       const mark = client(HOLDER).getLastEventId();
 
       await comesBack(a);
-      expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume before the monitor has looked`).to.equal(false);
-      expect(await volumes.state(a, HOLDER), `${a.name}: syncthing's state of the folder without its marker`).to.equal('error');
+      expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume once it is mounted, the monitor held`).to.equal(true);
+      expect(await volumes.state(a, HOLDER), `fixture: ${a.name}: syncthing's state of the folder without its marker`).to.equal('error');
 
-      await volumes.onePass(HOLDER);
-      await until(a, () => volumes.recorded(a, HOLDER, mark, true), 'the monitor has found the volume without its data');
       await volumes.letOn(HOLDER);
       await filledAgain(a);
     });

@@ -205,21 +205,40 @@ export async function showFolderVolume(container, folderId) {
 }
 
 /**
- * Deletes everything an app put on a volume hideFolderVolume moved aside, as a repair that lost
- * the app's directory leaves it: syncthing's marker and ignore file stay, unless `marker` is false.
+ * Deletes everything an app put on a volume that is not mounted, as a repair that lost the app's
+ * directory leaves it: syncthing's marker and ignore file stay, unless `marker` is false.
+ */
+async function emptyImage(container, folderId, image, marker) {
+  const left = await run(
+    container,
+    `d=$(mktemp -d) && mount -o loop ${sq(image)} "$d" && find "$d/appdata" -mindepth 1 -delete`
+      + `${marker ? '' : ' && chattr -i "$d" && rm -rf "$d/.stfolder"'}`
+      + ' && echo "files=$(find "$d/appdata" -mindepth 1 | wc -l) marker=$(test -d "$d/.stfolder" && echo yes || echo no)"; r=$?; umount "$d" && rmdir "$d"; exit $r',
+    `empty the volume of ${folderId}`,
+  );
+  if (left.trim() !== `files=0 marker=${marker ? 'yes' : 'no'}`) throw new Error(`emptyImage: ${folderId} was left as ${left}`);
+}
+
+/**
+ * emptyImage, of a volume hideFolderVolume moved aside.
  * @param {string} folderId The component's identifier, flux<component>_<app>.
  * @param {object} [options]
  * @param {boolean} [options.marker] Whether syncthing's marker stays.
  */
 export async function emptyHiddenVolume(container, folderId, { marker = true } = {}) {
-  const left = await run(
-    container,
-    `d=$(mktemp -d) && mount -o loop ${sq(hiddenImage(folderId))} "$d" && find "$d/appdata" -mindepth 1 -delete`
-      + `${marker ? '' : ' && chattr -i "$d" && rm -rf "$d/.stfolder"'}`
-      + ' && echo "files=$(find "$d/appdata" -mindepth 1 | wc -l) marker=$(test -d "$d/.stfolder" && echo yes || echo no)"; r=$?; umount "$d" && rmdir "$d"; exit $r',
-    `empty the volume of ${folderId}`,
-  );
-  if (left.trim() !== `files=0 marker=${marker ? 'yes' : 'no'}`) throw new Error(`emptyHiddenVolume: ${folderId} was left as ${left}`);
+  await emptyImage(container, folderId, hiddenImage(folderId), marker);
+}
+
+/**
+ * Unmounts a volume and empties it (emptyImage). The node's FluxOS must be down, or it mounts the
+ * volume again first, and its containers stopped.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {object} [options]
+ * @param {boolean} [options.marker] Whether syncthing's marker stays.
+ */
+export async function emptyUnmountedVolume(container, folderId, { marker = true } = {}) {
+  await unmountFolderVolume(container, folderId, folderImage(folderId));
+  await emptyImage(container, folderId, folderImage(folderId), marker);
 }
 
 /**
