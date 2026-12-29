@@ -2502,7 +2502,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     // build's per-node file and this run's overrides, by the script the entrypoint
     // runs at boot. Every migration runs at the first start of the new code.
     // Upgrade or downgrade alike.
-    async upgradeNode(index, { tag, readyTimeoutMs = 180000, startPatch = null } = {}) {
+    async upgradeNode(index, {
+      tag, readyTimeoutMs = 180000, startPatch = null, beforeStart = null,
+    } = {}) {
       const node = fluxNodes[index];
       if (!node?.container) throw new Error(`upgradeNode: node ${index} is not running`);
       if (!tag) throw new Error('upgradeNode: the image tag to run is required');
@@ -2548,6 +2550,8 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       // What the new code's first start reads beside its config (patchConfigAtNextStart);
       // the suite puts the config back with restoreStartConfig.
       if (startPatch) await patchConfigAtNextStart(node.container, startPatch);
+      // What the suite does to the node last, with nothing between it and the restart.
+      if (beforeStart) await beforeStart();
       await restartFluxos(node.container, { readyTimeoutMs });
       node.imageTag = tag;
     },

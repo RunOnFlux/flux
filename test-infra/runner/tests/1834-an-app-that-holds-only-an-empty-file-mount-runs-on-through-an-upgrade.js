@@ -1,115 +1,87 @@
 // upgrades-from: release
 /*
- * An app that holds nothing but an empty file mount goes on running on a holder that
- * takes this build.
+ * An app that holds nothing but an empty file mount goes on running through an upgrade
+ * of its holders, one at a time.
  *
  * An `r:` app and a `g:` app, each with a file mount nothing was ever written to and no
  * other file, installed on the release. The release makes the file mount as an empty
- * file at the volume's top and no file-mounts folder, so what the holder's index lists
- * is one empty file that is the node's own, under that name alone. The holder that runs
- * both takes this build: neither folder is held out as one whose data is gone, both go
- * on sending, and both components run.
+ * file at the volume's top and no file-mounts folder, so what each holder's index lists
+ * is one empty file that is the node's own, under that name alone. Then, in order:
+ *   - the holder that runs both takes this build: neither folder is held out as one whose
+ *     data is gone, both go on sending, and both components run;
+ *   - the other holder takes this build: the `r:` app comes to send and run there, the
+ *     `g:` app's folder receives, and neither is refused as one whose data is gone;
+ *   - the first holder goes: the other takes the `g:` app over.
  *
- * Real syncthing, because what the holder's index lists is the subject.
+ * Real syncthing, because what a holder's index lists is the subject.
  */
 import { fileURLToPath } from 'node:url';
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
-import { createTestEnv } from '../framework/test-env.js';
-import { isAppContainerRunning } from '../framework/container.js';
-import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
-import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
+import { crashFluxos, releaseFluxos } from '../framework/container.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
-import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { isDaemonUp, getFolders, getFolderStatus } from '../framework/syncthing-real.js';
-import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { upgradeBase } from '../framework/upgrade-base.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import {
+  bootReleaseHolders, releaseVolume, RING, OTHER, HOLDER, SYNC_MS,
+} from '../framework/release-volumes.js';
 
 const { tag: BASE_TAG } = upgradeBase(fileURLToPath(import.meta.url));
-
-const RING = 0;
-const OTHER = 1; // stays on the release
-const UPGRADED = 2; // runs both apps, and takes this build
-const FILE = 'settings.conf';
-const SYNC_MS = 300000;
 
 describe('an app that holds only an empty file mount, through an upgrade', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
-  const stamp = Date.now();
-  const app = (mode) => {
-    const name = `e2eonlymount${mode}${stamp}`;
-    return { mode, name, ...fileMountHolders(() => env, { appName: name, file: FILE, syncMs: SYNC_MS }) };
-  };
-  const apps = [app('r'), app('g')];
-  const client = (node) => env.clients[node];
-  const folderType = async (node, a) => (await getFolders(client(node))).find((folder) => folder.id === a.folderId)?.type;
-  const count = (a, name, decision) => client(UPGRADED).getDecisionCount(name, a.folderId, decision);
+  const apps = ['r', 'g'].map((mode) => releaseVolume(() => env, mode, 'nothing'));
+  const [r, g] = apps;
 
   before(async function () {
     this.timeout(1200000);
-    env = await createTestEnv({
-      hookCtx: this,
-      nodes: 3,
-      syncthing: 'binary',
-      tickerAutostart: false,
-      nodeImageTags: { [OTHER]: BASE_TAG, [UPGRADED]: BASE_TAG },
-      configOverrides: {
-        fluxapps: { minOutgoing: 1, minIncoming: 1, volumeOperations: { image: executorImageReference() } },
-      },
-    });
-    await mirrorExecutorImage();
-    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
-    await Promise.all([OTHER, UPGRADED].map((i) => waitFor(() => isDaemonUp(client(i)), {
-      timeout: 180000, interval: 3000, label: `syncthing daemon up on node ${i}`,
-    })));
-    await resetFdm();
+    env = await bootReleaseHolders(this, BASE_TAG);
     // eslint-disable-next-line no-restricted-syntax
-    for (const a of apps) {
-      /* eslint-disable no-await-in-loop */
-      await pushBusybox(a.name, 'v1');
-      const built = await buildSeedableSyncthingApp({
-        name: a.name, mode: a.mode, instances: 2, extraMounts: [`f:${FILE}:/etc/${FILE}`],
-      });
-      await electMaster(a.name, client(UPGRADED).ip);
-      await installOnNodes(env, built, [UPGRADED]);
-      await waitForUp(client(UPGRADED), a.name, `${a.mode}: runs on the holder to be upgraded`, { timeout: SYNC_MS, interval: 3000 });
-      await installOnNodes(env, built, [OTHER]);
-      await waitFor(async () => (await folderType(UPGRADED, a)) === 'sendreceive' && Boolean(await folderType(OTHER, a)), {
-        timeout: SYNC_MS, interval: 3000, label: `${a.mode}: the holder to be upgraded sends, and the other has the folder`,
-      });
-      await waitFor(async () => (await getFolderStatus(client(UPGRADED), a.folderId)).localFiles === 1, {
-        timeout: SYNC_MS, interval: 2000, label: `${a.mode}: the holder's index lists the file mount`,
-      });
-      const status = await getFolderStatus(client(UPGRADED), a.folderId);
-      expect({ localFiles: status.localFiles, globalFiles: status.globalFiles }, `fixture: ${a.mode}: files in the index`).to.deep.equal({ localFiles: 1, globalFiles: 1 });
-      expect(await a.inode(UPGRADED, FILE), `fixture: ${a.mode}: the file mount at the top`).to.match(/regular empty file$/);
-      expect(await a.inode(UPGRADED, `file-mounts/${FILE}`), `fixture: ${a.mode}: a file-mounts entry, on the release`).to.equal('');
-      /* eslint-enable no-await-in-loop */
+    for (const app of apps) {
+      // eslint-disable-next-line no-await-in-loop
+      await app.place();
     }
-    await env.upgradeNode(UPGRADED, { tag: env.nodeImageTag(RING) });
+    await env.upgradeNode(HOLDER, { tag: env.nodeImageTag(RING) });
   });
 
   afterTeardown(async function () {
+    if (env) await releaseFluxos(env.clients[HOLDER].container).catch(() => {});
     await resetFdm().catch(() => {});
     await env?.teardown();
   });
 
-  apps.forEach((a) => {
-    it(`${a.mode}: its folder goes on sending and its component runs`, async function () {
+  apps.forEach((app) => {
+    it(`${app.mode}: its folder goes on sending and its component runs`, async function () {
       this.timeout(SYNC_MS + 120000);
-      // The first pass after the start judges the folder: it holds it out as unsafe, or goes on to evaluate it.
-      await waitFor(async () => (await count(a, 'syncthing:folderPass', 'mountUnsafe')) > 0
-        || (await count(a, 'syncthing:folderPass', 'evaluated')) >= 3, {
-        timeout: SYNC_MS, interval: 2000, label: `${a.name}: the monitor has judged the folder since the start`,
-      });
-      expect(await count(a, 'syncthing:folderPass', 'mountUnsafe'), 'passes that held the folder out as one whose data is gone').to.equal(0);
-      expect(await folderType(UPGRADED, a), 'the folder').to.equal('sendreceive');
-      expect(await isAppContainerRunning(client(UPGRADED).container, a.name), 'the component runs').to.equal(true);
+      await app.runsOn(HOLDER);
     });
+  });
+
+  it('is refused nothing on the other holder once that takes this build, where the r: app runs and the g: app receives', async function () {
+    this.timeout(3 * SYNC_MS + 300000);
+    await env.upgradeNode(OTHER, { tag: env.nodeImageTag(RING) });
+    await waitFor(async () => (await r.refusals(OTHER)) > 0 || (await r.folderType(OTHER)) === 'sendreceive', {
+      timeout: SYNC_MS, interval: 2000, label: 'r: the other holder has decided whether its folder may send',
+    });
+    await waitForUp(env.clients[OTHER], r.name, 'r: the component runs on the other holder', { timeout: SYNC_MS, interval: 3000 });
+    expect(await g.judged(OTHER), 'g: passes that held the folder out as one whose data is gone').to.equal(0);
+    expect(await g.folderType(OTHER), 'g: the folder on the standby').to.equal('receiveonly');
+    expect([await r.refusals(OTHER), await g.refusals(OTHER)], 'times a folder was refused as one whose data is gone').to.deep.equal([0, 0]);
+    await Promise.all(apps.map((app) => app.runsOn(HOLDER)));
+  });
+
+  it('is taken over by the standby once its primary goes', async function () {
+    this.timeout(3 * SYNC_MS + 300000);
+    // The primary's FluxOS and its container go, with no announcement.
+    await crashFluxos(env.clients[HOLDER].container, { hold: true });
+    await g.sh(HOLDER, `docker kill ${g.container}`);
+    await electMaster(g.name, env.clients[OTHER].ip);
+    await waitForUp(env.clients[OTHER], g.name, 'the standby runs the app', { timeout: 2 * SYNC_MS, interval: 3000 });
+    expect(await g.folderType(OTHER), 'its folder').to.equal('sendreceive');
+    expect(await g.refusals(OTHER), 'times its folder was refused as one whose data is gone').to.equal(0);
   });
 });
