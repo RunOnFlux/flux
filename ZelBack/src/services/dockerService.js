@@ -816,9 +816,10 @@ function parseCidrSubnet(cidr) {
  * subnet range. It avoids allocated IPs and the gateway address.
  *
  * @param {string} appName - The name of the application.
+ * @param {string} [preferred] - an address to keep if no other container holds it
  * @returns {Promise<string|null>} - The next available IP address, or null if no IP is available.
  */
-async function getNextAvailableIPForApp(appName) {
+async function getNextAvailableIPForApp(appName, preferred) {
   try {
     const { IPAM, Containers } = await inspectNetwork(`fluxDockerNetwork_${appName}`);
     if (!IPAM?.Config?.length) throw new Error('No IPAM configuration found');
@@ -858,6 +859,8 @@ async function getNextAvailableIPForApp(appName) {
     if (allocatedIPs?.size) {
       log.info(`Allocated IPs: ${Array.from(allocatedIPs)}`);
     }
+
+    if (preferred && !allocatedIPs.has(preferred)) return preferred;
 
     const gatewayLong = ipToLong(Gateway);
 
@@ -1458,9 +1461,29 @@ async function requirePlainBindSources(containerInfo) {
   await requirePlainMountSources(sources);
 }
 
-// One address is picked and taken at a time per network: two containers picking
-// together get the same one, and only the first of them can then start.
-const networkRestores = new Map();
+// An address on an app's network is picked and taken one container at a time:
+// two containers picking together get the same one, and only one can then start.
+const networkConnects = new Map();
+
+/**
+ * Connects a container to its own app network, with the address it had if no
+ * other container holds it by now, or else a free one.
+ *
+ * @param {object} containerInfo - docker inspect of the container
+ * @param {string} networkName - fluxDockerNetwork_<app>
+ * @param {string} [previousIp] - the address the container had
+ * @returns {Promise<void>}
+ */
+function connectOwnNetwork(containerInfo, networkName, previousIp) {
+  const connect = async () => {
+    // null only when the network cannot be read: the old address is then the best guess
+    const ip = await getNextAvailableIPForApp(networkName.slice('fluxDockerNetwork_'.length), previousIp) || previousIp;
+    await appDockerNetworkConnect(containerInfo.Id, networkName, ip ? { IPAMConfig: { IPv4Address: ip } } : undefined);
+  };
+  const turn = (networkConnects.get(networkName) || Promise.resolve()).then(connect, connect);
+  networkConnects.set(networkName, turn);
+  return turn;
+}
 
 /**
  * Puts a stopped container that has already lost its own network back on it.
@@ -1471,8 +1494,8 @@ const networkRestores = new Map();
  * gives it back both the network and its published ports. A healthy stopped
  * container still lists its network, without an IP, and is left alone.
  *
- * The address it had went with the endpoint, so it gets one the way a new
- * container does.
+ * Only its own network is restored: which linked networks it had is no longer on
+ * the container. The boot sweep of app network links puts those back.
  *
  * @param {object} containerInfo - docker inspect of the container
  * @returns {Promise<boolean>} whether it was connected
@@ -1482,22 +1505,14 @@ async function restoreOwnNetwork(containerInfo) {
   const networks = containerInfo?.NetworkSettings?.Networks;
   if (!managed || running || !networks || Object.hasOwn(networks, networkMode)) return false;
 
-  const connect = async () => {
-    const ip = await getNextAvailableIPForApp(networkMode.slice('fluxDockerNetwork_'.length));
-    log.warn(`${containerInfo.Name} has lost its network ${networkMode}, connecting it again before the start`);
-    await appDockerNetworkConnect(containerInfo.Id, networkMode, ip ? { IPAMConfig: { IPv4Address: ip } } : undefined);
-  };
-  const turn = (networkRestores.get(networkMode) || Promise.resolve()).then(connect, connect);
-  networkRestores.set(networkMode, turn);
-  await turn;
+  log.warn(`${containerInfo.Name} has lost its network ${networkMode}, connecting it again before the start`);
+  await connectOwnNetwork(containerInfo, networkMode);
   return true;
 }
 
 /**
  * Runs a start or restart and, if it fails, reconnects whichever flux networks the
- * failure took from the container, with the addresses it had. Those include the
- * networks of linked apps, which nothing else would notice missing once the
- * container is back on its own.
+ * failure took from the container, including those of linked apps.
  *
  * @param {object} before - docker inspect of the container before the attempt
  * @param {Function} attempt - the start or restart
@@ -1511,9 +1526,12 @@ async function keepingNetworks(before, attempt) {
       .filter(([name]) => name.startsWith('fluxDockerNetwork_'));
     // eslint-disable-next-line no-restricted-syntax
     for (const [name, endpoint] of networks) {
-      const config = endpoint?.IPAMConfig ? { IPAMConfig: endpoint.IPAMConfig } : undefined;
+      const config = endpoint?.IPAMConfig;
+      const reconnect = name === before.HostConfig?.NetworkMode
+        ? connectOwnNetwork(before, name, config?.IPv4Address)
+        : appDockerNetworkConnect(before.Id, name, config ? { IPAMConfig: config } : undefined);
       // eslint-disable-next-line no-await-in-loop
-      await appDockerNetworkConnect(before.Id, name, config).catch((connectError) => {
+      await reconnect.catch((connectError) => {
         log.error(`Failed to reconnect ${before.Name} to ${name}: ${connectError.message}`);
       });
     }

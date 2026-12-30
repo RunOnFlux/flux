@@ -1683,6 +1683,91 @@ describe('dockerService tests', () => {
       });
     });
 
+    // docker, as far as these need it: one network, and whoever is connected to it
+    const fakeNetwork = ({ taken = [], connectError } = {}) => {
+      sinon.restore();
+      stubContainerListing();
+      const connect = sinon.spy(async (options) => {
+        if (connectError) throw connectError;
+        await new Promise((resolve) => { setImmediate(resolve); });
+        taken.push(options.EndpointConfig.IPAMConfig.IPv4Address);
+      });
+      sinon.stub(Object.getPrototypeOf(new Dockerode().modem), 'dial').callsFake((options, callback) => callback(null, {
+        IPAM: { Config: [{ Subnet: '172.23.1.0/24', Gateway: '172.23.1.1' }] },
+        Containers: Object.fromEntries(taken.map((ip) => [ip, { IPv4Address: `${ip}/24` }])),
+      }));
+      sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect });
+      return connect;
+    };
+
+    const failingStart = (before) => {
+      let attempted = false;
+      sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => (attempted ? stopped({}) : before));
+      sinon.stub(Dockerode.Container.prototype, 'start').callsFake(async () => {
+        attempted = true;
+        throw new Error('address already in use');
+      });
+    };
+
+    const had = (ip) => stopped({ [network]: { IPAMConfig: { IPv4Address: ip } } });
+
+    it('keeps the address after a failed start when it is still free', async () => {
+      const taken = [];
+      fakeNetwork({ taken });
+      failingStart(had('172.23.1.9'));
+
+      await expect(dockerService.appDockerStart('website')).to.eventually.be.rejectedWith('address already in use');
+
+      expect(taken).to.deep.equal(['172.23.1.9']);
+    });
+
+    it('picks another when a sibling took the address while the endpoint was gone', async () => {
+      const taken = ['172.23.1.2'];
+      fakeNetwork({ taken });
+      failingStart(had('172.23.1.2'));
+
+      await expect(dockerService.appDockerStart('website')).to.eventually.be.rejectedWith('address already in use');
+
+      expect(taken).to.deep.equal(['172.23.1.2', '172.23.1.3']);
+    });
+
+    it('reports why the start failed even when the reconnect fails too', async () => {
+      fakeNetwork({ connectError: new Error('no such network') });
+      failingStart(had('172.23.1.2'));
+
+      await expect(dockerService.appDockerStart('website')).to.eventually.be.rejectedWith('address already in use');
+    });
+
+    it('leaves a running container to the restart, whatever it lists', async () => {
+      const connect = fakeNetwork();
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves(stopped({}, { State: { Running: true } }));
+      sinon.stub(Dockerode.Container.prototype, 'restart').resolves();
+
+      await dockerService.appDockerRestart('website');
+
+      sinon.assert.notCalled(connect);
+    });
+
+    it('puts back a network lost by the very start that follows a restore', async () => {
+      const taken = [];
+      const connect = fakeNetwork({ taken });
+      let inspects = 0;
+      // first without the network, then with it once connected
+      sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => {
+        inspects += 1;
+        return inspects === 1 || taken.length === 0 ? stopped({}) : had(taken[0]);
+      });
+      sinon.stub(Dockerode.Container.prototype, 'start').callsFake(async () => {
+        taken.length = 0;
+        inspects = 0;
+        throw new Error('address already in use');
+      });
+
+      await expect(dockerService.appDockerStart('website')).to.eventually.be.rejectedWith('address already in use');
+
+      sinon.assert.calledTwice(connect);
+    });
+
     it('does not give two containers of one app the same address', async () => {
       const taken = [];
       sinon.restore();
