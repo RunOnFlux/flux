@@ -1248,10 +1248,21 @@ async function releaseHeld(appId, counter, outcome, why) {
  * its own volume as it is asked (askedFolders, appQueryService.promotedFolderHoldings).
  *
  * Each other device of the folder is answered for by the peer of the app's locations
- * whose device it is. A device no such peer answers for, a peer that does not answer
- * for the folder (its FluxOS is down, or it does not know the question), and a folder
- * paused or unread there are not heard. A peer whose volume is gone for good
- * (`volumeGone`) holds nothing, and is heard as that.
+ * whose device it is. A device no such peer answers for, a peer whose FluxOS gives no
+ * answer, one that answers for named folders and not for this one, and a folder paused
+ * or unread there are not heard. A peer whose volume is gone for good (`volumeGone`)
+ * holds nothing, and is heard as that.
+ *
+ * A peer on a release that does not answer for named folders (its answer carries no
+ * `asked`: peerFolderLiveness `answersNamedFolders`) is heard by what that release does
+ * say and by this node's own syncthing, once this node holds its whole list:
+ *   - it is a source when its answer has the folder as one it sends or holds, and so
+ *     not as one it holds out or has not looked at: its own check of its volume;
+ *   - what this copy needs of it, and whether it lists any data, is then in this node's
+ *     own index, which the heal reads.
+ * Its list is whole when the sequence this node holds of it (db/completion) is above
+ * zero and where it stood on the pass before, its device connected: syncthing's API
+ * does not say where a peer's list ends, and a list in transit moves.
  *
  *   notSources           - the devices that are no source of the data: every one but
  *                          those whose folder runs and whose node looked at its volume,
@@ -1267,8 +1278,8 @@ async function releaseHeld(appId, counter, outcome, why) {
  * list to a copy with a new index only once it has dropped the rows it held of the old
  * one, so an answer asked for after that is about the index this node has now; a
  * scanned folder lists at least its `appdata` directory, so every holder that has
- * looked at its folder since sends a part. Which devices' lists this node holds is
- * kept on the folder's entry. An index that lists nothing, and a volume that is gone,
+ * looked at its folder since sends a part. The sequence this node holds of each
+ * device's list is kept on the folder's entry. An index that lists nothing, and a volume that is gone,
  * need no such proof: a holder still on this node's old rows lists data, and says so.
  * @param {string} appId Folder id.
  * @param {Array<{ip: string}>} peers The app's locations.
@@ -1297,20 +1308,30 @@ async function otherHoldersOf(appId, peers, localSocketAddr, liveness, cache) {
     const holders = await Promise.all(devices.map(async (deviceID) => {
       const answer = peerOf.has(deviceID) ? await liveness.read(peerOf.get(deviceID)) : null;
       const read = await syncthingService.getDbCompletion({ folder: appId, device: deviceID }).catch(() => null);
-      listsHeld[deviceID] = read?.sequence > 0;
+      listsHeld[deviceID] = read?.sequence > 0 ? read.sequence : 0;
+      const onEarlierRelease = answer?.answerable === true && answer.ready === true && answer.answersNamedFolders === false;
       return {
         deviceID,
         gone: Boolean(answer?.volumeGone?.includes(appId)),
         said: answer?.asked?.[appId] ?? null,
         // on this pass and on the one before
-        listHeld: listsHeld[deviceID] && heldBefore[deviceID] === true,
+        listHeld: listsHeld[deviceID] > 0 && heldBefore[deviceID] > 0,
+        earlierRelease: onEarlierRelease ? {
+          listWhole: listsHeld[deviceID] > 0 && heldBefore[deviceID] === listsHeld[deviceID] && read.remoteState === 'valid',
+          holdsTheFolder: (answer.folders.includes(appId) || Object.hasOwn(answer.holding, appId))
+            && !answer.heldOut.includes(appId) && !answer.notLookedAt.includes(appId),
+        } : null,
       };
     }));
     entry.listsHeld = listsHeld;
-    const isSource = ({ said, listHeld }) => listHeld && said?.own?.running === true && said.own.diskHoldsItsData === true;
-    const needsNothing = ({ gone, said, listHeld }) => gone
+    const isSource = ({ said, listHeld, earlierRelease }) => (earlierRelease
+      ? earlierRelease.listWhole && earlierRelease.holdsTheFolder
+      : listHeld && said?.own?.running === true && said.own.diskHoldsItsData === true);
+    const needsNothing = ({
+      gone, said, listHeld, earlierRelease,
+    }) => gone || earlierRelease?.listWhole === true
       || (listHeld && said?.asker?.remoteState === 'valid' && said.asker.needItems === 0 && said.asker.needDeletes === 0);
-    const listsNothing = ({ gone, said }) => gone || said?.global?.listsData === false;
+    const listsNothing = ({ gone, said, earlierRelease }) => gone || earlierRelease?.listWhole === true || said?.global?.listsData === false;
     return {
       notSources: new Set(holders.filter((holder) => !isSource(holder)).map(({ deviceID }) => deviceID)),
       everyOneNeedsNothing: holders.every(needsNothing),

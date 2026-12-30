@@ -736,19 +736,23 @@ async function askedFolderAnswer(folderId, asker, since) {
  * What this node says of the folders a question names (askedFolderAnswer): of each it
  * holds whose app the asker holds too, and of no other. One question at a time per
  * asker, and of ASKED_FOLDERS_LIMIT folders at most.
+ *
+ * Always an object, with no folder in it when none is answered: an answer that
+ * carries no `asked` at all is that of a release that does not answer for named
+ * folders, and its asker reads it so (peerFolderLiveness `answersNamedFolders`).
  * @param {object} req Request.
  * @param {object} body The request body, whose `asked` names folders, each with since when.
- * @returns {Promise<object|undefined>} By folder id; undefined when nothing is answered.
+ * @returns {Promise<object>} By folder id.
  */
 async function askedFolderAnswers(req, body) {
   const asked = serviceHelper.ensureObject(body.asked);
   const names = asked && !Array.isArray(asked) ? Object.keys(asked).slice(0, ASKED_FOLDERS_LIMIT) : [];
-  if (!names.length) return undefined;
+  if (!names.length) return {};
   const held = await foldersHeldByCaller(req, body);
   const answered = names.filter((folderId) => held.has(folderId));
-  if (!answered.length) return undefined;
+  if (!answered.length) return {};
   const asker = normalizeSocketAddress(callerOf(body));
-  if (askedFoldersAnswering.has(asker)) return undefined;
+  if (askedFoldersAnswering.has(asker)) return {};
   askedFoldersAnswering.add(asker);
   try {
     const answers = {};
@@ -761,7 +765,7 @@ async function askedFolderAnswers(req, body) {
       });
       if (answer) answers[folderId] = answer;
     }
-    return Object.keys(answers).length ? answers : undefined;
+    return answers;
   } finally {
     askedFoldersAnswering.delete(asker);
   }

@@ -95,7 +95,7 @@ function namedFolders(localSocketAddr) {
 /**
  * A peer's answer as the callers read it.
  * @param {object} answer The `data` of the reply.
- * @returns {{reachable: boolean, answerable: boolean, ready: boolean, folders: string[], holding: object, seeding: object, notLookedAt: string[], heldOut: string[], volumeGone: string[]}}
+ * @returns {{reachable: boolean, answerable: boolean, ready: boolean, folders: string[], holding: object, seeding: object, notLookedAt: string[], heldOut: string[], volumeGone: string[], published: object, asked: object, answersNamedFolders: boolean}}
  */
 function readAnswer(answer) {
   // A peer that has not completed its first monitor pass cannot tell "I hold
@@ -124,8 +124,12 @@ function readAnswer(answer) {
   // by folder. Absent for a folder it does not answer for, and on a peer too old to
   // answer for any: nothing is known of that folder there.
   const asked = (answer && typeof answer.asked === 'object' && answer.asked) || {};
+  // Whether the peer answers for named folders at all. One that does says so to every
+  // node that asks, with no folder when it answers for none; one whose answer carries
+  // no `asked` is on a release that does not know the question.
+  const answersNamedFolders = Boolean(answer && typeof answer.asked === 'object' && answer.asked);
   return {
-    reachable: true, answerable: true, ready, folders, holding, seeding, notLookedAt, heldOut, volumeGone, published, asked,
+    reachable: true, answerable: true, ready, folders, holding, seeding, notLookedAt, heldOut, volumeGone, published, asked, answersNamedFolders,
   };
 }
 
