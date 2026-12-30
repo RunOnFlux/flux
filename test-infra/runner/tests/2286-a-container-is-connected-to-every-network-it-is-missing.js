@@ -13,7 +13,10 @@
  * network before it runs. The suite runs on every docker in test-infra/docker-versions.
  *
  * Containers are seen by who answers them: every component replies with its own name.
- * `pair` has two components and a link to `linked`, of the same owner.
+ * `plain` has two components, whose own network is all they reach each other over. `pair`
+ * has two and a link to `linked`, of the same owner: every component of an app is on a
+ * linked app's network, so `pair`'s still reach each other over that one, and keep their
+ * published ports, when only their own is lost.
  *
  * What a running container is missing is connected on docker's disconnect event. The
  * sweep of every component (`reconciler:swept`), the other pass that would find it,
@@ -55,12 +58,15 @@ describe('a container missing a network', function () {
   const gate = `e2enetgate${stamp}`;
   const pair = `e2enetpair${stamp}`;
   const linked = `e2enetlink${stamp}`;
+  const plain = `e2enetplain${stamp}`;
   const legacy = `e2enetold${stamp}`;
   const pruned = `e2enetprune${stamp}`;
   const GATE = appContainer(gate, 'gate');
   const WEB = appContainer(pair, 'web');
   const DB = appContainer(pair, 'db');
   const API = appContainer(linked, 'api');
+  const PLAIN_WEB = appContainer(plain, 'web');
+  const PLAIN_DB = appContainer(plain, 'db');
   const LEGACY = appContainer(legacy);
   const PRUNED = appContainer(pruned, 'web');
   const OWN = appNetwork(pair);
@@ -100,31 +106,34 @@ describe('a container missing a network', function () {
     return major === 29 && minor < 10;
   };
 
-  // Every way `pair` and `linked` reach each other, and web's published port.
-  const pairAnswers = async () => ({
-    'web to db': await answerByName(node(), WEB, 'db'),
-    'web to db, by its container': await answerByName(node(), WEB, DB),
-    'db to web': await answerByName(node(), DB, 'web'),
-    'web to linked': await answerByName(node(), WEB, API),
-    'linked to web': await answerByName(node(), API, WEB),
-    'web\'s port': await answerOnPort(node(), ports[pair]),
-  });
-  const WHOLE = {
-    'web to db': `db_${pair}`,
-    'web to db, by its container': `db_${pair}`,
-    'db to web': `web_${pair}`,
-    'web to linked': `api_${linked}`,
-    'linked to web': `web_${pair}`,
-    'web\'s port': `web_${pair}`,
+  // Every way an app's containers are reached, and who answers there when all is well.
+  const WAYS = {
+    [plain]: {
+      'web to db': [() => answerByName(node(), PLAIN_WEB, 'db'), `db_${plain}`],
+      'db to web': [() => answerByName(node(), PLAIN_DB, 'web'), `web_${plain}`],
+      'web\'s port': [() => answerOnPort(node(), ports[plain]), `web_${plain}`],
+    },
+    [pair]: {
+      'web to db': [() => answerByName(node(), WEB, 'db'), `db_${pair}`],
+      'web to db, by its container': [() => answerByName(node(), WEB, DB), `db_${pair}`],
+      'db to web': [() => answerByName(node(), DB, 'web'), `web_${pair}`],
+      'web to linked': [() => answerByName(node(), WEB, API), `api_${linked}`],
+      'linked to web': [() => answerByName(node(), API, WEB), `web_${pair}`],
+      'web\'s port': [() => answerOnPort(node(), ports[pair]), `web_${pair}`],
+    },
   };
-  const pairIsWhole = async (label) => {
+  const answers = async (appName) => Object.fromEntries(await Promise.all(Object.entries(WAYS[appName])
+    .map(async ([way, [ask]]) => [way, await ask()])));
+  const isWhole = async (appName, label) => {
+    const whole = Object.fromEntries(Object.entries(WAYS[appName]).map(([way, [, who]]) => [way, who]));
     let last;
     await eventually(async () => {
-      last = await pairAnswers();
-      return Object.entries(WHOLE).every(([way, who]) => last[way] === who);
+      last = await answers(appName);
+      return Object.entries(whole).every(([way, who]) => last[way] === who);
     }, label).catch(() => {});
-    expect(last, label).to.deep.equal(WHOLE);
+    expect(last, label).to.deep.equal(whole);
   };
+  const pairIsWhole = (label) => isWhole(pair, label);
   // Holds the start the reconciler makes of a container docker was asked to stop, which
   // owes no crash wait.
   const stoppedAndHeld = async (container) => {
@@ -153,11 +162,13 @@ describe('a container missing a network', function () {
     await install(await build(gate, [listenerComponent('gate', image, { needsNetwork: true })]));
     await install(await build(linked, [listenerComponent('api', image)]));
     await install(await build(pair, [listenerComponent('web', image), listenerComponent('db', image)], `networkWith:[${linked}]`));
+    await install(await build(plain, [listenerComponent('web', image), listenerComponent('db', image)]));
     await install(await build(pruned, [listenerComponent('web', image)]));
     await install(await buildSeedableLegacyApp({ env, name: legacy }));
 
-    await Promise.all([GATE, WEB, DB, API, PRUNED, LEGACY].map((container) => actuated(container, 'firstRunProven', from, 300000)));
-    await pairIsWhole('fixture: every container answers by name and on its port');
+    await Promise.all([GATE, WEB, DB, API, PLAIN_WEB, PLAIN_DB, PRUNED, LEGACY].map((container) => actuated(container, 'firstRunProven', from, 300000)));
+    await isWhole(plain, 'fixture: every container of plain answers by name and on its port');
+    await pairIsWhole('fixture: every container of pair answers by name and on its port');
     expect(await answerOnPort(node(), ports[gate]), 'fixture: gate answers').to.equal(`gate_${gate}`);
     expect(await answerOnPort(node(), ports[legacy]), 'fixture: the version 3 app answers').to.equal(legacy);
   });
@@ -220,36 +231,40 @@ describe('a container missing a network', function () {
   });
 
   [
-    { what: 'its own network', networks: [OWN], lost: ['web to db', 'web to db, by its container', 'db to web'] },
-    { what: 'a linked app\'s network', networks: [LINKED], lost: ['web to linked', 'linked to web'] },
-    { what: 'every network', networks: [OWN, LINKED], lost: Object.keys(WHOLE) },
-  ].forEach(({ what, networks, lost }) => {
+    { what: 'its own network, the only one it is on', app: plain, container: PLAIN_WEB, networks: [appNetwork(plain)], cut: Object.keys(WAYS[plain]) },
+    { what: 'its own network and still on a linked app\'s', app: pair, container: WEB, networks: [OWN], cut: [] },
+    { what: 'a linked app\'s network', app: pair, container: WEB, networks: [LINKED], cut: ['web to linked', 'linked to web'] },
+    { what: 'every network', app: pair, container: WEB, networks: [OWN, LINKED], cut: Object.keys(WAYS[pair]) },
+  ].forEach(({ what, app, container, networks, cut }) => {
     it(`connects a running container taken off ${what}, without stopping it`, async function () {
       this.timeout(300000);
-      const was = await containerState(node(), WEB);
+      const was = await containerState(node(), container);
       const from = await announcement();
-      await client().holdCheckpoint(BEFORE_CONNECT, WEB);
+      await client().holdCheckpoint(BEFORE_CONNECT, container);
       for (const network of networks) {
         // eslint-disable-next-line no-await-in-loop
-        await disconnectFrom(node(), network, WEB);
+        await disconnectFrom(node(), network, container);
       }
-      await isHeld(BEFORE_CONNECT, WEB, from);
-      const cut = await pairAnswers();
-      expect(lost.map((way) => cut[way]), 'canary: what goes over it is cut').to.deep.equal(lost.map(() => ''));
-      await client().releaseCheckpoint(BEFORE_CONNECT, WEB);
+      await isHeld(BEFORE_CONNECT, container, from);
+      expect(Object.keys((await containerState(node(), container)).networks), 'canary: it is off them')
+        .to.have.members(Object.keys(was.networks).filter((network) => !networks.includes(network)));
+      const left = await answers(app);
+      expect(cut.map((way) => left[way]), 'canary: what goes over them alone is cut').to.deep.equal(cut.map(() => ''));
+      await client().releaseCheckpoint(BEFORE_CONNECT, container);
 
       for (const network of networks) {
         // eslint-disable-next-line no-await-in-loop
-        beforeAnySweep(from, await connected(WEB, network, from));
+        beforeAnySweep(from, await connected(container, network, from));
       }
-      await pairIsWhole('everything answers again');
-      const now = await containerState(node(), WEB);
-      expect({ id: now.id, startedAt: now.startedAt }, 'the same run of the same container').to.deep.equal({ id: was.id, startedAt: was.startedAt });
+      await isWhole(app, 'everything answers again');
+      const now = await containerState(node(), container);
+      expect({ id: now.id, startedAt: now.startedAt, networks: Object.keys(now.networks).sort() }, 'the same run of the same container, on every network')
+        .to.deep.equal({ id: was.id, startedAt: was.startedAt, networks: Object.keys(was.networks).sort() });
     });
   });
 
   it('records a running container taken off its own network as tampering', async function () {
-    expect(await tampering(pair)).to.include('network_detached');
+    expect(await tampering(plain)).to.include('network_detached');
   });
 
   it('gives two components taken off their network together an address each', async function () {
@@ -270,22 +285,22 @@ describe('a container missing a network', function () {
 
   it('connects a running container once a host port that kept it off is free', async function () {
     this.timeout(300000);
-    const was = await containerState(node(), WEB);
+    const was = await containerState(node(), PLAIN_WEB);
     const from = mark();
-    await client().holdCheckpoint(BEFORE_CONNECT, WEB);
-    await disconnectFrom(node(), OWN, WEB);
-    await isHeld(BEFORE_CONNECT, WEB, from);
-    const free = await holdPort(ports[pair]);
-    await client().releaseCheckpoint(BEFORE_CONNECT, WEB);
+    await client().holdCheckpoint(BEFORE_CONNECT, PLAIN_WEB);
+    await disconnectFrom(node(), appNetwork(plain), PLAIN_WEB);
+    await isHeld(BEFORE_CONNECT, PLAIN_WEB, from);
+    const free = await holdPort(ports[plain]);
+    await client().releaseCheckpoint(BEFORE_CONNECT, PLAIN_WEB);
 
-    const refused = await client().waitForEvent('container:networkConnectFailed', (d) => d?.container === WEB, 60000, { afterId: from });
+    const refused = await client().waitForEvent('container:networkConnectFailed', (d) => d?.container === PLAIN_WEB, 60000, { afterId: from });
     expect(refused.data.reason).to.match(/address already in use/);
-    expect((await containerState(node(), WEB)).running, 'left running').to.equal(true);
+    expect((await containerState(node(), PLAIN_WEB)).running, 'left running').to.equal(true);
     await free();
 
-    await connected(WEB, OWN, refused.id, 120000);
-    await pairIsWhole('everything answers again');
-    const now = await containerState(node(), WEB);
+    await connected(PLAIN_WEB, appNetwork(plain), refused.id, 120000);
+    await isWhole(plain, 'everything answers again');
+    const now = await containerState(node(), PLAIN_WEB);
     expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
   });
 
@@ -334,7 +349,7 @@ describe('a container missing a network', function () {
     this.timeout(400000);
     const from = mark();
     await restartDockerd(node());
-    await Promise.all([GATE, WEB, DB, API].map((container) => actuated(container, 'started', from, 240000)));
+    await Promise.all([GATE, PLAIN_WEB, PLAIN_DB, WEB, DB, API].map((container) => actuated(container, 'started', from, 240000)));
     await pairIsWhole('canary: everything answers after the restart');
     await assertNoEvent(client(), 'container:networkConnected', () => true, 20000, { afterId: from });
   });
