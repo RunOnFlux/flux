@@ -67,6 +67,16 @@ export async function destroyFolderVolume(container, folderId) {
 }
 
 /**
+ * Unmounts a component's volume and leaves its image where it is, for the node to mount.
+ * @param {object} container node container
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ */
+export async function unmountForTheNodeToMount(container, folderId) {
+  const root = folderRoot(folderId);
+  await run(container, `umount -l ${sq(root)} && ! mountpoint -q ${sq(root)}`, `unmount the volume of ${folderId}`);
+}
+
+/**
  * A disk of the node's own, at `mountpoint`: an ext4 image on the node's volume,
  * mounted through a device-mapper device so it reads as a disk rather than a loop
  * mount. The image is made the first time and kept, so the same filesystem comes

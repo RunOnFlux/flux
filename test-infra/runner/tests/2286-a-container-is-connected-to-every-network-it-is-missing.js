@@ -24,8 +24,9 @@
  * take the other's.
  *
  * Docker removes a network only stopped containers are on, and then starts none of them
- * while their connection to it stands. `lone` is linked to `guest`, and its one container
- * is stopped while `guest`'s network goes: it starts all the same.
+ * while their connection to it stands. `lone` is linked to `guest` and `visitor`, and its
+ * one container is stopped while its own network or one of theirs goes: it starts all the
+ * same.
  *
  * What a running container is missing is connected on docker's disconnect event. The
  * sweep of every component (`reconciler:swept`), the other pass that would find it,
@@ -51,6 +52,7 @@ import {
   assertNoEvent, waitFor, waitForNetworkConnected, waitForReconcileActuated,
 } from '../framework/wait.js';
 import { dbClient } from '../framework/db-client.js';
+import { failCommands } from '../framework/mongo-control.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -72,6 +74,7 @@ describe('a container missing a network', function () {
   const pruned = `e2enetprune${stamp}`;
   const lone = `e2enetlone${stamp}`;
   const guest = `e2enetguest${stamp}`;
+  const visitor = `e2enetvisit${stamp}`;
   const GATE = appContainer(gate, 'gate');
   const WEB = appContainer(pair, 'web');
   const DB = appContainer(pair, 'db');
@@ -82,6 +85,7 @@ describe('a container missing a network', function () {
   const PRUNED = appContainer(pruned, 'web');
   const LONE = appContainer(lone, 'web');
   const GUEST = appContainer(guest, 'api');
+  const VISITOR = appContainer(visitor, 'api');
   const OWN = appNetwork(pair);
   const LINKED = appNetwork(linked);
   const ports = {};
@@ -178,10 +182,11 @@ describe('a container missing a network', function () {
     await install(await build(plain, [listenerComponent('web', image), listenerComponent('db', image)]));
     await install(await build(pruned, [listenerComponent('web', image)]));
     await install(await build(guest, [listenerComponent('api', image)]));
-    await install(await build(lone, [listenerComponent('web', image)], `networkWith:[${guest}]`));
+    await install(await build(visitor, [listenerComponent('api', image)]));
+    await install(await build(lone, [listenerComponent('web', image)], `networkWith:[${guest},${visitor}]`));
     await install(await buildSeedableLegacyApp({ env, name: legacy }));
 
-    await Promise.all([GATE, WEB, DB, API, PLAIN_WEB, PLAIN_DB, PRUNED, LEGACY, LONE, GUEST].map((container) => actuated(container, 'firstRunProven', from, 300000)));
+    await Promise.all([GATE, WEB, DB, API, PLAIN_WEB, PLAIN_DB, PRUNED, LEGACY, LONE, GUEST, VISITOR].map((container) => actuated(container, 'firstRunProven', from, 300000)));
     await isWhole(plain, 'fixture: every container of plain answers by name and on its port');
     await pairIsWhole('fixture: every container of pair answers by name and on its port');
     expect(await answerOnPort(node(), ports[gate]), 'fixture: gate answers').to.equal(`gate_${gate}`);
@@ -280,6 +285,25 @@ describe('a container missing a network', function () {
 
   it('records a running container taken off its own network as tampering', async function () {
     expect(await tampering(plain)).to.include('network_detached');
+  });
+
+  it('records it later when the database refuses the record', async function () {
+    this.timeout(300000);
+    const seen = async () => (await dbClient(SUBJECT + 1).tamperingEvents(plain))
+      .filter((e) => e.eventType === 'network_detached').reduce((sum, e) => sum + e.count, 0);
+    const before = await seen();
+    const release = await failCommands(SUBJECT + 1, 'zelfluxlocal', 'apptamperingevents', { commands: ['findAndModify'], times: 1 });
+    let refused;
+    try {
+      const from = mark();
+      await disconnectFrom(node(), appNetwork(plain), PLAIN_WEB);
+      await connected(PLAIN_WEB, appNetwork(plain), from);
+      expect(await seen(), 'canary: it was not recorded at once').to.equal(before);
+    } finally {
+      refused = await release();
+    }
+    expect(refused, 'canary: a record was refused').to.equal(1);
+    await eventually(async () => await seen() === before + 1, 'the refused record is written', 120000);
   });
 
   it('gives two components taken off their network together an address each', async function () {
@@ -423,40 +447,65 @@ describe('a container missing a network', function () {
 
   [
     {
-      what: 'made again by a hard redeploy',
-      act: async () => client().redeployApp(guest, await ownerAuth(), { force: true }),
-      left: [appNetwork(lone), appNetwork(guest)],
-      asks: [`api_${guest}`, `web_${lone}`],
+      what: 'its own network was pruned and made again',
+      network: appNetwork(lone),
+      act: async () => (await removeNetwork(node(), appNetwork(lone)))(),
+      left: [lone, guest, visitor],
     },
     {
-      what: 'removed with it',
-      act: async () => client().removeAppLocally(guest, client().zelidauth),
-      left: [appNetwork(lone)],
-      asks: ['', ''],
+      what: 'a linked app\'s network was made again by a hard redeploy',
+      network: appNetwork(guest),
+      act: async () => client().redeployApp(guest, await ownerAuth(), { force: true }),
+      left: [lone, guest, visitor],
     },
-  ].forEach(({ what, act, left, asks }) => {
-    it(`starts a container that was stopped while a linked app's network was ${what}`, async function () {
+    {
+      what: 'a linked app was removed',
+      network: appNetwork(guest),
+      act: async () => client().removeAppLocally(guest, client().zelidauth),
+      left: [lone, visitor],
+    },
+    {
+      what: 'a linked app was removed that it joined at no fixed address, as the release does it',
+      network: appNetwork(visitor),
+      join: async () => {
+        await disconnectFrom(node(), appNetwork(visitor), LONE);
+        await connectAnywhere(node(), appNetwork(visitor), LONE);
+      },
+      act: async () => client().removeAppLocally(visitor, client().zelidauth),
+      left: [lone],
+    },
+  ].forEach(({
+    what, network, join = async () => {}, act, left,
+  }) => {
+    it(`starts a container that was stopped while ${what}`, async function () {
       this.timeout(400000);
       const auth = await ownerAuth();
       const stopping = mark();
       expect((await client().appControl('appstop', lone, auth)).status).to.equal(200);
       await actuated(LONE, 'stopped', stopping);
       const was = await containerState(node(), LONE);
+      await join();
+      const id = await networkId(node(), network);
       await act();
-      const now = await networkId(node(), appNetwork(guest));
-      expect(now !== null, 'canary: docker has a network of that name').to.equal(left.includes(appNetwork(guest)));
-      const { networkIds } = await containerState(node(), LONE);
-      expect(networkIds[appNetwork(guest)], 'canary: it is still connected to the one that is gone').to.be.a('string').that.is.not.empty;
-      expect(networkIds[appNetwork(guest)]).to.not.equal(now);
+      const now = await networkId(node(), network);
+      expect(now, 'canary: the network is gone, or another has its name').to.not.equal(id);
+      expect(now !== null, 'canary: docker has a network of that name').to.equal(left.map(appNetwork).includes(network));
+      expect(Object.keys((await containerState(node(), LONE)).networks), 'canary: it is still connected to the one that is gone').to.include(network);
 
       const starting = mark();
       expect((await client().appControl('appstart', lone, auth)).status).to.equal(200);
       await actuated(LONE, 'started', starting);
       expect(events('reconciler:actuated', starting, (d) => d.identifier === identifierOf(LONE) && d.action === 'startFailed').map((e) => e.data.reason), 'no start of it failed').to.deep.equal([]);
       const state = await containerState(node(), LONE);
-      expect({ id: state.id, networks: Object.keys(state.networks).sort() }).to.deep.equal({ id: was.id, networks: [...left].sort() });
+      expect({ id: state.id, networks: Object.keys(state.networks).sort() }).to.deep.equal({ id: was.id, networks: left.map(appNetwork).sort() });
       await eventually(async () => await answerOnPort(node(), ports[lone]) === `web_${lone}`, 'it answers on its port');
-      expect([await answerByName(node(), LONE, GUEST), await answerByName(node(), GUEST, LONE)], 'who each reaches').to.deep.equal(asks);
+      const reached = {};
+      for (const [app, container] of [[guest, GUEST], [visitor, VISITOR]]) {
+        // eslint-disable-next-line no-await-in-loop
+        reached[app] = [await answerByName(node(), LONE, container), await answerByName(node(), container, LONE)];
+      }
+      const whom = (app) => (left.includes(app) ? [`api_${app}`, `web_${lone}`] : ['', '']);
+      expect(reached, 'who each reaches').to.deep.equal({ [guest]: whom(guest), [visitor]: whom(visitor) });
     });
   });
 

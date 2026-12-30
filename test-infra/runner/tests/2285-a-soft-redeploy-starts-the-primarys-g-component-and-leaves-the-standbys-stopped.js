@@ -5,12 +5,16 @@ import {
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
+import {
+  appNetwork, containerState, listenerComponent, networkId, pushListener,
+} from '../framework/app-networks.js';
+import { electMaster } from '../framework/fdm-control.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { waitFor, waitHolding } from '../framework/wait.js';
 import { isDaemonUp, isFolderSynced, getFolderConfig } from '../framework/syncthing-real.js';
 import { gComponent, watchGComponents } from '../framework/g-components.js';
-import { listAppContainers } from '../framework/container.js';
+import { blockPeerAccess, listAppContainers, unblockPeerAccess } from '../framework/container.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -34,14 +38,22 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // redeploy's own stop and queues nothing. That is the order a container that
 // takes its time over SIGTERM gives; the test image exits at once, and its die
 // otherwise arrives after the stop has settled and queues a pass of its own.
+//
+// The app is linked to `guest`, which both holders run. The app moves to the other
+// holder, and a hard redeploy of guest on the former primary makes guest's network again
+// while db is stopped there. Docker keeps a connection by the network's id once a start
+// has used it, so only a standby whose db has run holds the one that is gone. The app is
+// then removed from the other holder, and the former primary, elected, runs db again.
 
 const APP_UID = 1000;
+const API_PORT = 16127;
 
 describe('a soft redeploy starts the primary\'s g: component', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
   const appName = `e2egredeploy${Date.now()}`;
+  const guest = `e2egguest${Date.now()}`;
   const PRIMARY = 1;
   const STANDBY = 2;
   const HOLDERS = [PRIMARY, STANDBY];
@@ -50,7 +62,9 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
   const ANNOUNCING = 'apps:beforeAnnouncementSent';
 
   const client = (i) => env.clients[i];
-  const { folderOf, oneHolderAtMost, holdsFor } = watchGComponents(() => env, {
+  const {
+    folderOf, runningOn, oneHolderAtMost, holdsFor,
+  } = watchGComponents(() => env, {
     appName, components: ['db'], holders: HOLDERS,
   });
   const ownerAuth = async (i) => (await authenticate(client(i).url, appOwnerKey())).zelidauth;
@@ -73,9 +87,14 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
       timeout: 180000, interval: 3000, label: `syncthing daemon up on node ${i}`,
     })));
 
+    const guestApp = await buildSeedableApp({
+      env, name: guest, instances: HOLDERS.length, compose: [listenerComponent('api', await pushListener(guest))],
+    });
+    await installOnNodes(env, guestApp, HOLDERS);
+
     await pushTestApp(appName, 'v1', 'gredeploy', { user: APP_UID });
     const app = await buildSeedableApp({
-      env, name: appName, instances: HOLDERS.length, compose: [gComponent(appName, 'db')],
+      env, name: appName, instances: HOLDERS.length, compose: [gComponent(appName, 'db')], description: `networkWith:[${guest}]`,
     });
     const installed = client(PRIMARY).getLastEventId();
     await installOnNodes(env, app, [PRIMARY]);
@@ -143,5 +162,36 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
     await client(STANDBY).waitForEvent('reconciler:swept', () => true, 120000, { afterId: outcome.id });
     await holdsFor(30000, { [PRIMARY]: ['db'], [STANDBY]: [] });
     expect((await getFolderConfig(client(STANDBY), folderOf('db')))?.type, 'the standby\'s db folder').to.equal('receiveonly');
+  });
+
+  it('runs the g: component on a former primary elected again after its linked app\'s network was made again', async function () {
+    this.timeout(900000);
+    const former = client(PRIMARY).container;
+    // A standby that cannot reach the running primary takes over when FDM names it.
+    const cut = await blockPeerAccess(former, [client(STANDBY).ip], API_PORT);
+    try {
+      await electMaster(appName, client(STANDBY).ip);
+      await waitFor(async () => (await runningOn(STANDBY)).includes('db') && !(await runningOn(PRIMARY)).includes('db'), {
+        timeout: 300000, interval: 3000, label: 'the app runs on the other holder',
+      });
+    } finally {
+      await unblockPeerAccess(former, cut, API_PORT);
+    }
+
+    const id = await networkId(former, appNetwork(guest));
+    await client(PRIMARY).redeployApp(guest, await ownerAuth(PRIMARY), { force: true });
+    const made = await networkId(former, appNetwork(guest));
+    expect(made, 'canary: guest has a network').to.be.a('string');
+    expect(made, 'canary: guest\'s network was made again').to.not.equal(id);
+    expect((await containerState(former, folderOf('db'))).networkIds[appNetwork(guest)], 'canary: db is still connected to the one that is gone').to.equal(id);
+
+    const from = client(PRIMARY).getLastEventId();
+    await client(STANDBY).removeAppLocally(appName, client(STANDBY).zelidauth);
+    await electMaster(appName, client(PRIMARY).ip);
+    await waitHolding(async () => (await oneHolderAtMost())[PRIMARY].includes('db'), {
+      timeout: 300000, interval: 3000, label: 'the former primary runs db',
+    });
+    expect(after(PRIMARY, from).filter((e) => e.event === 'reconciler:actuated' && e.data.identifier === DB && e.data.action === 'startFailed').map((e) => e.data.reason), 'no start of it failed').to.deep.equal([]);
+    expect((await containerState(former, folderOf('db'))).networkIds[appNetwork(guest)], 'it is on the network guest has now').to.equal(made);
   });
 });
