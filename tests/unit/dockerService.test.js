@@ -1589,6 +1589,81 @@ describe('dockerService tests', () => {
     });
   });
 
+  describe('a start after docker dropped the container from its own network', () => {
+    const network = 'fluxDockerNetwork_website';
+    let startStub;
+    let inspectStub;
+    let connectStub;
+    let getNetworkStub;
+
+    const stopped = (networks, over = {}) => ({
+      Id: 'abc123',
+      Name: '/fluxwebsite',
+      Mounts: [],
+      Config: { Labels: {} },
+      State: { Running: false },
+      HostConfig: { NetworkMode: network },
+      NetworkSettings: { Networks: networks },
+      ...over,
+    });
+
+    beforeEach(() => {
+      stubContainerListing();
+      startStub = sinon.stub(Dockerode.Container.prototype, 'start').resolves();
+      inspectStub = sinon.stub(Dockerode.Container.prototype, 'inspect').resolves(stopped({}));
+      // the network inspect that picks the address goes straight to the socket
+      sinon.stub(Object.getPrototypeOf(new Dockerode().modem), 'dial').callsFake((options, callback) => callback(null, {
+        IPAM: { Config: [{ Subnet: '172.23.1.0/24', Gateway: '172.23.1.1' }] },
+        Containers: {},
+      }));
+      connectStub = sinon.stub().resolves();
+      getNetworkStub = sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect: connectStub });
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    [['appDockerStart'], ['appDockerRestart']].forEach(([start]) => {
+      it(`${start} connects it again, with a free address, before starting it`, async () => {
+        await dockerService[start]('website');
+
+        sinon.assert.calledWith(getNetworkStub, network);
+        sinon.assert.calledOnceWithExactly(connectStub, {
+          Container: 'abc123',
+          EndpointConfig: { IPAMConfig: { IPv4Address: '172.23.1.2' } },
+          abortSignal: sinon.match.instanceOf(AbortSignal),
+        });
+        sinon.assert.callOrder(connectStub, startStub);
+      });
+
+      it(`${start} leaves a stopped container that still lists its network alone`, async () => {
+        inspectStub.resolves(stopped({ [network]: { IPAddress: '' } }));
+
+        await dockerService[start]('website');
+
+        sinon.assert.notCalled(connectStub);
+        sinon.assert.calledOnce(startStub);
+      });
+
+      it(`${start} does not start it when it cannot be connected`, async () => {
+        connectStub.rejects(new Error('network fluxDockerNetwork_website not found'));
+
+        await expect(dockerService[start]('website')).to.eventually.be.rejectedWith('not found');
+
+        sinon.assert.notCalled(startStub);
+      });
+    });
+
+    it('touches no network docker manages itself', async () => {
+      inspectStub.resolves(stopped({}, { HostConfig: { NetworkMode: 'host' } }));
+
+      await dockerService.appDockerStart('website');
+
+      sinon.assert.notCalled(connectStub);
+    });
+  });
+
   describe('appDockerNetworkConnect tests', () => {
     afterEach(() => {
       sinon.restore();

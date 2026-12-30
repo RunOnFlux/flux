@@ -1459,6 +1459,32 @@ async function requirePlainBindSources(containerInfo) {
 }
 
 /**
+ * Puts a stopped container back on its own network when docker has dropped it.
+ *
+ * A start that fails while publishing ports (the host port is taken) can leave the
+ * container with no endpoint at all, as docker 29 does. The next start then succeeds
+ * with only a loopback interface. Connecting the container while it is still stopped
+ * gives it back both the network and its published ports. A healthy stopped
+ * container still lists its network, without an IP, and is left alone.
+ *
+ * The address it had is lost with the endpoint, so it gets one the way a new
+ * container does. A failed connect throws: starting it anyway would bring it up
+ * with no network.
+ *
+ * @param {object} containerInfo - docker inspect of the container
+ * @returns {Promise<void>}
+ */
+async function restoreOwnNetwork(containerInfo) {
+  const { managed, running, networkMode } = classifyContainerNetworkAttachment(containerInfo);
+  const networks = containerInfo?.NetworkSettings?.Networks;
+  if (!managed || running || !networks || Object.hasOwn(networks, networkMode)) return;
+
+  const ip = await getNextAvailableIPForApp(networkMode.slice('fluxDockerNetwork_'.length));
+  log.warn(`${containerInfo.Name} has lost its network ${networkMode}, connecting it again before the start`);
+  await appDockerNetworkConnect(containerInfo.Id, networkMode, ip ? { IPAMConfig: { IPv4Address: ip } } : undefined);
+}
+
+/**
  * Starts app's docker.
  *
  * @param {string} idOrName
@@ -1470,7 +1496,9 @@ async function appDockerStart(idOrName) {
     // container ID or name
     const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
-    await requirePlainBindSources(await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }));
+    const stoppedInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
+    await requirePlainBindSources(stoppedInfo);
+    await restoreOwnNetwork(stoppedInfo);
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
     await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }); // may throw
@@ -1556,6 +1584,7 @@ async function appDockerRestart(idOrName) {
   await requirePlainBindSources(containerInfo);
   if (!containerInfo.State.Running) {
     // If stopped, start it instead of restarting
+    await restoreOwnNetwork(containerInfo);
     globalState.stoppingContainers.delete(getDockerName(idOrName));
     await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) });
     return `Flux App ${idOrName} was stopped, successfully started.`;
@@ -2231,9 +2260,10 @@ async function forceRemoveFluxAppDockerNetwork(appname) {
  *
  * @param {string} containerIdOrName - container id or name
  * @param {string} networkName - target docker network name
+ * @param {object} [endpointConfig] - docker endpoint settings, such as a fixed IP
  * @returns {Promise<void>}
  */
-async function appDockerNetworkConnect(containerIdOrName, networkName) {
+async function appDockerNetworkConnect(containerIdOrName, networkName, endpointConfig) {
   try {
     const containerInfo = await docker.getContainer(containerIdOrName).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
     const attached = containerInfo && containerInfo.NetworkSettings && containerInfo.NetworkSettings.Networks;
@@ -2247,7 +2277,11 @@ async function appDockerNetworkConnect(containerIdOrName, networkName) {
 
   const network = docker.getNetwork(networkName);
   try {
-    await network.connect({ Container: containerIdOrName, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    await network.connect({
+      Container: containerIdOrName,
+      ...(endpointConfig && { EndpointConfig: endpointConfig }),
+      abortSignal: deadline(REQUEST_TIMEOUT_MS),
+    });
   } catch (error) {
     if (/already exists in network|already connected/i.test(error.message || '')) {
       return;
