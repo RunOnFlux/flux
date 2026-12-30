@@ -1655,6 +1655,56 @@ describe('dockerService tests', () => {
       });
     });
 
+    [['appDockerStart', false], ['appDockerRestart', false], ['appDockerRestart', true]].forEach(([start, running]) => {
+      it(`${start} of a ${running ? 'running' : 'stopped'} container puts every network back, with its address, when it fails`, async () => {
+        const before = stopped({
+          [network]: { IPAMConfig: { IPv4Address: '172.23.1.5' } },
+          fluxDockerNetwork_linked: { IPAMConfig: null },
+          bridge: {},
+        }, { State: { Running: running } });
+        // the other stubs go: docker answers differently once the attempt has failed
+        sinon.restore();
+        stubContainerListing();
+        let attempted = false;
+        sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => (attempted ? stopped({}) : before));
+        const fail = async () => { attempted = true; throw new Error('address already in use'); };
+        sinon.stub(Dockerode.Container.prototype, 'start').callsFake(fail);
+        sinon.stub(Dockerode.Container.prototype, 'restart').callsFake(fail);
+        const connect = sinon.stub().resolves();
+        sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect });
+
+        await expect(dockerService[start]('website')).to.eventually.be.rejectedWith('address already in use');
+
+        const calls = connect.getCalls().map((call) => [call.args[0].Container, call.args[0].EndpointConfig]);
+        expect(calls).to.deep.equal([
+          ['abc123', { IPAMConfig: { IPv4Address: '172.23.1.5' } }],
+          ['abc123', undefined],
+        ]);
+      });
+    });
+
+    it('does not give two containers of one app the same address', async () => {
+      const taken = [];
+      sinon.restore();
+      stubContainerListing();
+      sinon.stub(Dockerode.Container.prototype, 'start').resolves();
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves(stopped({}));
+      sinon.stub(Object.getPrototypeOf(new Dockerode().modem), 'dial').callsFake((options, callback) => callback(null, {
+        IPAM: { Config: [{ Subnet: '172.23.1.0/24', Gateway: '172.23.1.1' }] },
+        Containers: Object.fromEntries(taken.map((ip) => [ip, { IPv4Address: `${ip}/24` }])),
+      }));
+      sinon.stub(Dockerode.prototype, 'getNetwork').returns({
+        connect: async (options) => {
+          await new Promise((resolve) => { setImmediate(resolve); });
+          taken.push(options.EndpointConfig.IPAMConfig.IPv4Address);
+        },
+      });
+
+      await Promise.all([dockerService.appDockerStart('website'), dockerService.appDockerStart('website')]);
+
+      expect(taken).to.deep.equal(['172.23.1.2', '172.23.1.3']);
+    });
+
     it('touches no network docker manages itself', async () => {
       inspectStub.resolves(stopped({}, { HostConfig: { NetworkMode: 'host' } }));
 
