@@ -1476,6 +1476,10 @@ const networkConnects = new Map();
  */
 function connectOwnNetwork(containerInfo, networkName, previousIp) {
   const connect = async () => {
+    // a failed start that took nothing away needs no address looked up
+    const current = await docker.getContainer(containerInfo.Id)
+      .inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }).catch(() => null);
+    if (Object.hasOwn(current?.NetworkSettings?.Networks || {}, networkName)) return;
     // null when there is no answer (network unreadable or full): keep the old address
     const ip = await getNextAvailableIPForApp(networkName.slice('fluxDockerNetwork_'.length), previousIp) || previousIp;
     await appDockerNetworkConnect(containerInfo.Id, networkName, ip ? { IPAMConfig: { IPv4Address: ip } } : undefined);

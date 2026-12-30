@@ -1607,9 +1607,9 @@ describe('dockerService tests', () => {
     const had = (ip, others = {}, over = {}) => stopped({ [network]: { IPAMConfig: { IPv4Address: ip } }, ...others }, over);
 
     // docker, as far as these need it: one app network and whoever holds an address
-    // on it, and one container which loses every network when its start fails
+    // on it, and one container which, as on docker 29, loses every network when its start fails
     function fakeDocker({
-      container = stopped({}), taken = [], fails = false, connectError,
+      container = stopped({}), taken = [], fails = false, drops = true, connectError,
     } = {}) {
       let attempted = false;
       const attempt = async () => {
@@ -1623,7 +1623,7 @@ describe('dockerService tests', () => {
         if (ip) taken.push(ip);
       });
       stubContainerListing();
-      sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => (attempted && fails ? stopped({}) : container));
+      sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => (attempted && fails && drops ? stopped({}) : container));
       const start = sinon.stub(Dockerode.Container.prototype, 'start').callsFake(attempt);
       sinon.stub(Dockerode.Container.prototype, 'restart').callsFake(attempt);
       // the network inspect that picks an address goes straight to the socket
@@ -1633,8 +1633,9 @@ describe('dockerService tests', () => {
       }));
       sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect });
       const connected = () => connect.getCalls().map((call) => call.args[0].EndpointConfig?.IPAMConfig.IPv4Address);
+      const { dial } = Object.getPrototypeOf(new Dockerode().modem);
       return {
-        connect, start, connected, taken,
+        connect, start, connected, taken, dial,
       };
     }
 
@@ -1684,6 +1685,15 @@ describe('dockerService tests', () => {
         // its own with the address it had, the linked one as docker chooses, not bridge
         expect(docker.connected()).to.deep.equal(['172.23.1.5', undefined]);
       });
+    });
+
+    it('looks up no address when the failed start took no network away', async () => {
+      const docker = fakeDocker({ container: had('172.23.1.5'), fails: true, drops: false });
+
+      await expect(dockerService.appDockerStart('website')).to.eventually.be.rejectedWith(clash);
+
+      sinon.assert.notCalled(docker.connect);
+      sinon.assert.notCalled(docker.dial);
     });
 
     it('picks another address when a sibling took it while the endpoint was gone', async () => {
