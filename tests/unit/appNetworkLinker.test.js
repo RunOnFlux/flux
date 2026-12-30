@@ -139,6 +139,26 @@ describe('appNetworkLinker tests', () => {
     });
   });
 
+  describe('joinableApps', () => {
+    const appB = { name: 'appB', owner: 'owner1', description: 'networkWith:[appA,appC]' };
+
+    it('names the linked apps installed here that its owner holds', async () => {
+      dbHelperStub.findInDatabase.resolves([{ name: 'appA', owner: 'owner1' }, { name: 'appC', owner: 'owner2' }]);
+      expect(await appNetworkLinker.joinableApps(appB)).to.eql(['appA']);
+      expect(dbHelperStub.findInDatabase.firstCall.args[2]).to.eql({ name: { $in: ['appA', 'appC'] } });
+    });
+
+    it('reads nothing for an app with no links', async () => {
+      expect(await appNetworkLinker.joinableApps({ ...appB, description: 'plain' })).to.eql([]);
+      sinon.assert.notCalled(dbHelperStub.findInDatabase);
+    });
+
+    it('rejects when the installed apps cannot be read', async () => {
+      dbHelperStub.findInDatabase.rejects(new Error('db unavailable'));
+      await expect(appNetworkLinker.joinableApps(appB)).to.be.rejectedWith('db unavailable');
+    });
+  });
+
   describe('connectComponentToLinkedApps', () => {
     it('does nothing when the app declares no network links', async () => {
       await appNetworkLinker.connectComponentToLinkedApps('fluxweb_appB', { name: 'appB', description: 'plain text' });

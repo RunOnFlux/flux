@@ -1226,48 +1226,7 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
-  describe('networkHealRemoval (durable "I removed this container on purpose")', () => {
-    it('persists the flag and reads it back', async () => {
-      await appsRuntimeState.setNetworkHealRemoval('www_App', true);
-      expect(await appsRuntimeState.isNetworkHealRemoval('www_App')).to.be.true;
-    });
-
-    it('defaults to false for an unknown component', async () => {
-      expect(await appsRuntimeState.isNetworkHealRemoval('nope_App')).to.be.false;
-    });
-
-    it('clears the flag', async () => {
-      await appsRuntimeState.setNetworkHealRemoval('www_App', true);
-      await appsRuntimeState.clearNetworkHeal('www_App');
-      expect(await appsRuntimeState.isNetworkHealRemoval('www_App')).to.be.false;
-    });
-
-    it('a read failure throws rather than reporting "not a heal removal"', async () => {
-      // reading false on a DB blip is the DESTRUCTIVE guess: the reconciler would
-      // treat its own removal as a vanished container and can uninstall the app.
-      const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
-        '../../lib/log': logStub,
-        '../dbHelper': {
-          databaseConnection: () => ({ db: () => ({}) }),
-          findOneInDatabase: async () => { throw new Error('db unavailable'); },
-          updateOneInDatabase: async () => {},
-          removeDocumentsFromCollection: async () => {},
-        },
-        '../dockerService': { getBaseAppName: (id) => id },
-      });
-
-      let thrown = null;
-      await failing.isNetworkHealRemoval('www_App').catch((e) => { thrown = e; });
-
-      expect(thrown, 'must not silently answer false').to.be.an('error');
-    });
-
-    it('is dropped with the rest of the component state on uninstall', async () => {
-      await appsRuntimeState.setNetworkHealRemoval('www_App', true);
-      await appsRuntimeState.remove('www_App');
-      expect(await appsRuntimeState.isNetworkHealRemoval('www_App')).to.be.false;
-    });
-
+  describe('the image a volume was recorded on', () => {
     it('a read failure throws rather than reporting "no image recorded"', async () => {
       // null is "this node recorded no image", and a caller acts on that by
       // searching the disks and trusting what it finds. A database that would
@@ -1287,26 +1246,6 @@ describe('appsRuntimeState tests', () => {
       await failing.getVolumeImage('www_App').catch((e) => { thrown = e; });
 
       expect(thrown, 'must not silently answer "no image"').to.be.an('error');
-    });
-
-    it('survives a process restart: a fresh module instance reads the persisted flag', async () => {
-      // this is the whole point of the flag - an in-memory map would lose the fact
-      // that the reconciler removed the container itself, and the next process would
-      // read the absence as tampering
-      await appsRuntimeState.setNetworkHealRemoval('www_App', true);
-
-      const restarted = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
-        '../../lib/log': logStub,
-        '../dbHelper': {
-          databaseConnection: () => ({ db: () => ({}) }),
-          findOneInDatabase: async (_db, _coll, query) => store.get(query.identifier) || null,
-          updateOneInDatabase: async () => {},
-          removeDocumentsFromCollection: async () => {},
-        },
-        '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, '') },
-      });
-
-      expect(await restarted.isNetworkHealRemoval('www_App')).to.be.true;
     });
   });
 
@@ -1528,13 +1467,6 @@ describe('appsRuntimeState tests', () => {
       expect(await failures()).to.equal(1);
     });
 
-    it('counts a failure its caller paced', async () => {
-      await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
-      await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
-
-      expect(await failures()).to.equal(2);
-    });
-
     it('lists a component from its first failed rebuild until its container exists', async () => {
       await appsRuntimeState.recordContainerCreated('db_App');
       expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal([]);
@@ -1627,40 +1559,17 @@ describe('appsRuntimeState tests', () => {
       expect(await restarted.isRemovedByFluxOs('www_App')).to.be.true;
     });
 
+    it('is read from the record an earlier release makes of one it removed to rebuild, until the container is back', async () => {
+      store.set('www_App', { identifier: 'www_App', containerCreated: true, networkHealRemoval: true });
+      expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.true;
+      await appsRuntimeState.recordContainerCreated('www_App');
+      expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.false;
+    });
+
     it('is dropped with the rest of the component state on uninstall', async () => {
       await appsRuntimeState.setRemovedByFluxOs('www_App', true);
       await appsRuntimeState.remove('www_App');
       expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.false;
-    });
-  });
-
-  describe('network heal ladder (separate from the crash-restart ladder)', () => {
-    it('allows the first attempt immediately, then paces the next ones', async () => {
-      expect(await appsRuntimeState.networkHealWaitMs('www_App')).to.equal(0);
-
-      await appsRuntimeState.recordNetworkHealAttempt('www_App');
-      expect(await appsRuntimeState.networkHealWaitMs('www_App'), 'the second attempt waits').to.be.above(0);
-    });
-
-    it('does not touch the crash-restart backoff', async () => {
-      // sharing restartHistory would hold down the very container the heal just
-      // recreated (a g: component is created, not started, so the next pass reads the
-      // ladder the heal grew) - and would block a heal for a crash-looping container
-      await appsRuntimeState.recordNetworkHealAttempt('www_App');
-      await appsRuntimeState.recordNetworkHealAttempt('www_App');
-
-      expect(await appsRuntimeState.restartWaitMs('www_App'), 'the restart ladder is untouched').to.equal(0);
-      expect(store.get('www_App').restartHistory).to.equal(undefined);
-    });
-
-    it('is reset once the container is healthy, so a later episode starts from the bottom', async () => {
-      await appsRuntimeState.recordNetworkHealAttempt('www_App');
-      await appsRuntimeState.recordNetworkHealAttempt('www_App');
-      expect(await appsRuntimeState.networkHealWaitMs('www_App')).to.be.above(0);
-
-      await appsRuntimeState.clearNetworkHeal('www_App');
-
-      expect(await appsRuntimeState.networkHealWaitMs('www_App')).to.equal(0);
     });
   });
 

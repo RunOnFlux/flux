@@ -11,25 +11,16 @@ const { verifyAppVolumeMount } = require('../utils/volumeService');
 /**
  * Recreates the container(s) for an app/component from its local spec.
  *
- * softOnly: refuse the installApplicationHard fallback. A hard install runs
- * createAppVolume, which fallocates and mke2fs's the app's volume file - i.e. it
- * REFORMATS the app's data. That is acceptable when recreating a container whose
- * volume could not be verified and which is gone anyway, but it is catastrophic
- * for a caller that deliberately removed a live container whose data was intact
- * (the network-detach heal): a transient verifyAppVolumeMount failure would wipe
- * the user's data. Such callers pass softOnly and get a throw instead, so they
- * can retry rather than reformat.
- *
  * start: false creates a soft-installed container without starting it, for the
  * reconciler, whose next pass starts it against the component's desired state.
  *
  * signal: the operation's, which a removal aborts; the install stops at its next step.
  *
  * @param {string} componentIdentifier
- * @param {{softOnly?: boolean, start?: boolean, signal?: AbortSignal}} [options]
+ * @param {{start?: boolean, signal?: AbortSignal}} [options]
  */
 async function recreateMissingContainers(componentIdentifier, options = {}) {
-  const { softOnly = false, start = true, signal = null } = options;
+  const { start = true, signal = null } = options;
   const mainAppName = componentIdentifier.split('_')[1] || componentIdentifier;
   const dbopen = dbHelper.databaseConnection();
   const appsDatabase = dbopen.db(config.database.appslocal.database);
@@ -85,9 +76,6 @@ async function recreateMissingContainers(componentIdentifier, options = {}) {
     if (volumeMounted) {
       await appInstaller.installApplicationSoft(componentSpec, mainAppName, true, null, appSpec, { start, signal });
     } else {
-      if (softOnly) {
-        throw new Error(`Cannot recreate ${componentIdentifier} without reformatting its volume: the data volume for ${mainAppName} could not be verified as mounted`);
-      }
       await appInstaller.installApplicationHard(componentSpec, mainAppName, true, null, appSpec, { signal });
     }
   } else {
@@ -109,9 +97,6 @@ async function recreateMissingContainers(componentIdentifier, options = {}) {
         // eslint-disable-next-line no-await-in-loop
         await appInstaller.installApplicationSoft(componentSpec, mainAppName, true, null, appSpec, { start, signal });
       } else {
-        if (softOnly) {
-          throw new Error(`Cannot recreate ${componentIdentifier} without reformatting its volume: the data volume for ${mainAppName} could not be verified as mounted`);
-        }
         // eslint-disable-next-line no-await-in-loop
         await appInstaller.installApplicationHard(componentSpec, mainAppName, true, null, appSpec, { signal });
       }

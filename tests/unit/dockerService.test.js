@@ -493,74 +493,31 @@ describe('dockerService tests', () => {
     });
   });
 
-  describe('classifyContainerNetworkAttachment / isContainerDetachedFromNetwork tests', () => {
-    it('reports attached when the managed network carries an IP', () => {
-      const attachment = dockerService.classifyContainerNetworkAttachment({
-        HostConfig: { NetworkMode: 'fluxDockerNetwork_appx' },
-        State: { Running: true },
-        NetworkSettings: { Networks: { fluxDockerNetwork_appx: { IPAddress: '172.23.0.5' } } },
-      });
+  describe('containerNetworks and missingNetworks tests', () => {
+    const OWN = 'fluxDockerNetwork_appx';
+    const LINKED = 'fluxDockerNetwork_other';
+    const info = (networks, NetworkMode = OWN) => ({ HostConfig: { NetworkMode }, NetworkSettings: { Networks: networks } });
+    const missing = (containerInfo, linked) => dockerService.missingNetworks(dockerService.containerNetworks(containerInfo), linked);
 
-      expect(attachment).to.deep.equal({
-        managed: true, running: true, networkMode: 'fluxDockerNetwork_appx', attached: true,
-      });
-      expect(dockerService.isContainerDetachedFromNetwork(attachment)).to.equal(false);
+    it('names the app networks a container is on, whether or not it has an address there', () => {
+      expect(dockerService.containerNetworks(info({ [OWN]: { IPAddress: '' }, [LINKED]: { IPAddress: '172.23.2.3' }, bridge: {} })))
+        .to.deep.equal({ own: OWN, attached: [OWN, LINKED] });
     });
 
-    it('flags a running managed container with an empty Networks as detached', () => {
-      const attachment = dockerService.classifyContainerNetworkAttachment({
-        HostConfig: { NetworkMode: 'fluxDockerNetwork_appx' },
-        State: { Running: true },
-        NetworkSettings: { Networks: {} },
-      });
-
-      expect(attachment.managed).to.equal(true);
-      expect(attachment.attached).to.equal(false);
-      expect(dockerService.isContainerDetachedFromNetwork(attachment)).to.equal(true);
+    it('misses nothing on a container that is on all of them', () => {
+      expect(missing(info({ [OWN]: {}, [LINKED]: {} }), [LINKED])).to.deep.equal([]);
     });
 
-    it('flags detached when the endpoint exists but has no IP (half-programmed)', () => {
-      const attachment = dockerService.classifyContainerNetworkAttachment({
-        HostConfig: { NetworkMode: 'fluxDockerNetwork_appx' },
-        State: { Running: true },
-        NetworkSettings: { Networks: { fluxDockerNetwork_appx: { IPAddress: '' } } },
-      });
-
-      expect(dockerService.isContainerDetachedFromNetwork(attachment)).to.equal(true);
+    it('misses its own first, then those of linked apps', () => {
+      expect(missing(info({}), [LINKED])).to.deep.equal([OWN, LINKED]);
+      expect(missing(info({ [LINKED]: {} }), [LINKED])).to.deep.equal([OWN]);
+      expect(missing(info({ [OWN]: {} }), [LINKED])).to.deep.equal([LINKED]);
     });
 
-    it('does not flag a stopped container as detached', () => {
-      const attachment = dockerService.classifyContainerNetworkAttachment({
-        HostConfig: { NetworkMode: 'fluxDockerNetwork_appx' },
-        State: { Running: false },
-        NetworkSettings: { Networks: {} },
-      });
-
-      expect(attachment.running).to.equal(false);
-      expect(dockerService.isContainerDetachedFromNetwork(attachment)).to.equal(false);
-    });
-
-    it('never flags a non-managed (host-networked) container as detached', () => {
-      const attachment = dockerService.classifyContainerNetworkAttachment({
-        HostConfig: { NetworkMode: 'host' },
-        State: { Running: true },
-        NetworkSettings: { Networks: {} },
-      });
-
-      expect(attachment.managed).to.equal(false);
-      expect(dockerService.isContainerDetachedFromNetwork(attachment)).to.equal(false);
-    });
-
-    it('tolerates a partial/empty inspect object', () => {
-      const attachment = dockerService.classifyContainerNetworkAttachment({});
-      expect(attachment).to.deep.equal({
-        managed: false, running: false, networkMode: null, attached: false,
-      });
-    });
-
-    it('isContainerDetachedFromNetwork tolerates missing input', () => {
-      expect(dockerService.isContainerDetachedFromNetwork(undefined)).to.equal(false);
-      expect(dockerService.isContainerDetachedFromNetwork(null)).to.equal(false);
+    it('misses nothing on a container created on another kind of network', () => {
+      expect(missing(info({}, 'host'), [LINKED])).to.deep.equal([]);
+      expect(missing({}, [LINKED])).to.deep.equal([]);
+      expect(missing(undefined, [LINKED])).to.deep.equal([]);
     });
   });
 
@@ -1803,6 +1760,16 @@ describe('dockerService tests', () => {
       sinon.assert.calledOnceWithExactly(connectStub, { Container: 'fluxweb_myapp', abortSignal: sinon.match.instanceOf(AbortSignal) });
     });
 
+    it('names the address it is given', async () => {
+      stubInspectWithNetworks({});
+      const connectStub = sinon.stub().resolves();
+      sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect: connectStub });
+
+      await dockerService.appDockerNetworkConnect('fluxweb_myapp', 'fluxDockerNetwork_myapp', '172.23.1.7');
+
+      expect(connectStub.firstCall.args[0].EndpointConfig).to.deep.equal({ IPAMConfig: { IPv4Address: '172.23.1.7' } });
+    });
+
     it('skips the connect call when the container is already attached', async () => {
       stubInspectWithNetworks({ fluxDockerNetwork_dep: {} });
       const connectStub = sinon.stub().resolves();
@@ -1851,6 +1818,98 @@ describe('dockerService tests', () => {
       sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect: connectStub });
 
       await expect(dockerService.appDockerNetworkConnect('fluxweb_myapp', 'fluxDockerNetwork_dep')).to.be.rejectedWith('swarm-scoped');
+    });
+  });
+
+  describe('starting and connecting a container on its networks', () => {
+    const OWN = 'fluxDockerNetwork_myapp';
+    const LINKED = 'fluxDockerNetwork_dep';
+    let containers;
+    let calls;
+    let refuse;
+
+    // A docker holding containers by name, which keeps the networks they are connected to.
+    const container = (name, networks, { running = false } = {}) => {
+      containers[name] = {
+        Id: name, Name: `/${name}`, Mounts: [], Config: { Labels: {} }, State: { Running: running },
+        HostConfig: { NetworkMode: OWN }, NetworkSettings: { Networks: networks },
+      };
+    };
+    const at = (address) => ({ IPAMConfig: { IPv4Address: address } });
+    const networksOf = (name) => containers[name].NetworkSettings.Networks;
+
+    beforeEach(() => {
+      containers = {};
+      calls = [];
+      refuse = {};
+      sinon.stub(Dockerode.prototype, 'listContainers').callsFake(async () => Object.values(containers).map(({ Id, Name }) => ({ Id, Names: [Name] })));
+      sinon.stub(Dockerode.prototype, 'getContainer').callsFake((id) => ({
+        inspect: async () => structuredClone(containers[id]),
+        start: async () => { calls.push(`start ${id}`); containers[id].State.Running = true; },
+        restart: async () => { calls.push(`restart ${id}`); },
+      }));
+      sinon.stub(Dockerode.prototype, 'getNetwork').callsFake((network) => ({
+        id: network,
+        connect: async ({ Container, EndpointConfig }) => {
+          calls.push(`connect ${Container} ${network}`);
+          if (refuse[network]) throw new Error(refuse[network]);
+          networksOf(Container)[network] = EndpointConfig ?? {};
+        },
+      }));
+      // a network inspect goes through docker-modem
+      sinon.stub(new Dockerode().modem.constructor.prototype, 'dial').callsFake((request, callback) => {
+        callback(null, { IPAM: { Config: [{ Subnet: '172.23.1.0/24', Gateway: '172.23.1.1' }] }, Containers: {} });
+      });
+    });
+
+    afterEach(() => sinon.restore());
+
+    it('starts a container that is on its networks without connecting anything', async () => {
+      container('fluxweb_myapp', { [OWN]: at('172.23.1.2'), [LINKED]: {} });
+      await dockerService.appDockerStart('fluxweb_myapp', [LINKED]);
+      expect(calls).to.deep.equal(['start fluxweb_myapp']);
+    });
+
+    it('connects what a stopped container is missing before it starts it', async () => {
+      container('fluxweb_myapp', {});
+      container('fluxdb_myapp', { [OWN]: at('172.23.1.2') });
+      await dockerService.appDockerStart('fluxweb_myapp', [LINKED]);
+      expect(calls).to.deep.equal([`connect fluxweb_myapp ${OWN}`, `connect fluxweb_myapp ${LINKED}`, 'start fluxweb_myapp']);
+      expect(networksOf('fluxweb_myapp')[OWN], 'an address no other component holds').to.deep.equal(at('172.23.1.3'));
+    });
+
+    it('does not start a container it cannot put on its own network', async () => {
+      container('fluxweb_myapp', {});
+      refuse[OWN] = 'network not found';
+      await expect(dockerService.appDockerStart('fluxweb_myapp', [LINKED])).to.be.rejectedWith('network not found');
+      expect(calls).to.deep.equal([`connect fluxweb_myapp ${OWN}`]);
+    });
+
+    it('starts a container without a linked app\'s network it cannot connect', async () => {
+      container('fluxweb_myapp', { [OWN]: at('172.23.1.2') });
+      refuse[LINKED] = 'network not found';
+      await dockerService.appDockerStart('fluxweb_myapp', [LINKED]);
+      expect(calls).to.deep.equal([`connect fluxweb_myapp ${LINKED}`, 'start fluxweb_myapp']);
+    });
+
+    it('connects a stopped container a restart starts', async () => {
+      container('fluxweb_myapp', {});
+      await dockerService.appDockerRestart('fluxweb_myapp');
+      expect(calls).to.deep.equal([`connect fluxweb_myapp ${OWN}`, 'start fluxweb_myapp']);
+    });
+
+    it('connects a running container, and only connects it', async () => {
+      container('fluxweb_myapp', {}, { running: true });
+      await dockerService.appDockerConnectNetworks('fluxweb_myapp', [LINKED]);
+      expect(calls).to.deep.equal([`connect fluxweb_myapp ${OWN}`, `connect fluxweb_myapp ${LINKED}`]);
+    });
+
+    it('gives two components connected at once an address each', async () => {
+      container('fluxweb_myapp', {});
+      container('fluxdb_myapp', {});
+      await Promise.all(['fluxweb_myapp', 'fluxdb_myapp'].map((name) => dockerService.appDockerStart(name)));
+      const addresses = ['fluxweb_myapp', 'fluxdb_myapp'].map((name) => networksOf(name)[OWN].IPAMConfig.IPv4Address);
+      expect(addresses).to.have.members(['172.23.1.2', '172.23.1.3']);
     });
   });
 

@@ -11,7 +11,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 // stop the container, which is how the reconciler tells a run that was stopped
 // from one that died (both can exit 137). A network 'disconnect' of a container
 // that is still running is one that has lost a network while it runs, which the
-// reconciler heals. All restart decisions (restart policy,
+// reconciler connects again. All restart decisions (restart policy,
 // exit code, backoff, operator-stop, in-progress operations) live in
 // appReconciler. Once a new stream's Docker is checked every component is swept, to
 // catch containers orphaned while there was no stream (e.g. a dockerd restart

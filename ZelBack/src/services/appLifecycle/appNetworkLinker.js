@@ -125,6 +125,23 @@ async function checkAppNetworkRequirements(appSpecs) {
 }
 
 /**
+ * The apps an app is linked to whose network its containers belong on: those installed
+ * here and owned by its owner. A description-only update changes the link without
+ * installing anything, so the owner is read each time.
+ *
+ * @param {object} appSpecs - full app specification
+ * @returns {Promise<string[]>} linked app names
+ * @throws {Error} When the installed apps cannot be read.
+ */
+async function joinableApps(appSpecs) {
+  const linkedApps = getLinkedApps(appSpecs);
+  if (!linkedApps.length) return [];
+  const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const installedApps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, { name: { $in: linkedApps } }, { projection: { _id: 0, name: 1, owner: 1 } });
+  return installedApps.filter((installed) => installed.owner === appSpecs.owner).map((installed) => installed.name);
+}
+
+/**
  * Attaches a freshly created component container to the private docker network
  * of every app the parent app is linked to, so it can reach the linked apps'
  * components. Throws on a real connection failure so the install is rolled back.
@@ -320,6 +337,7 @@ async function findLinkedAppLogCollector(fullAppSpecs) {
 }
 
 module.exports = {
+  joinableApps,
   parseNetworkWith,
   getLinkedApps,
   checkAppNetworkRequirements,
