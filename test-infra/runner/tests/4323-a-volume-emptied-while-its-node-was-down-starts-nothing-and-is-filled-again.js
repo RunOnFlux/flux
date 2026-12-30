@@ -11,8 +11,10 @@
  * syncthing. On one of them FluxOS and syncthing go down and the containers stop; the volumes are
  * emptied, syncthing's marker left on them or not; the other holder saves; and syncthing comes back
  * paused, then FluxOS. In a second case the volumes stay mounted all along, as an old @reboot job
- * would have them. In the third only syncthing goes and comes back paused, under a running FluxOS:
- * an app that runs has had its volume all along, and is left running.
+ * would have them. In a third FluxOS alone goes down and syncthing runs on, so no folder is paused
+ * when FluxOS is back: the look pauses each itself before it judges the volume. In the last only
+ * syncthing goes and comes back paused, under a running FluxOS: an app that runs has had its volume
+ * all along, and is left running.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -21,7 +23,9 @@ import { dbClient } from '../framework/db-client.js';
 import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
-import { isAppContainerRunning, crashFluxos, releaseFluxos } from '../framework/container.js';
+import {
+  isAppContainerRunning, crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
+} from '../framework/container.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
@@ -29,7 +33,7 @@ import {
 } from '../framework/syncthing-real.js';
 import { emptyUnmountedVolume } from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
-import { strayEntries } from '../framework/stray-entries.js';
+import { strayEntries, MONITOR_BEFORE_FOLDERS } from '../framework/stray-entries.js';
 import { lostVolumes } from '../framework/lost-volume.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -84,12 +88,18 @@ describe('a volume emptied while its node was down', function () {
   const up = (a) => isAppContainerRunning(client(HOLDER).container, a.name);
   const since = (mark, event, matches) => client(HOLDER).getEventBuffer().filter((e) => e.id > mark && e.event === event && matches(e.data ?? {}));
 
+  // the node's last event before the FluxOS that nodeGoesAndComesBack starts
+  let lastEventBeforeStart = 0;
+  const pauses = () => Promise.all(APPS.map(async (a) => (await getFolderConfig(client(HOLDER), a.folderId)).paused));
+
   // FluxOS and syncthing are down and no container runs; `empty` takes the data; the other holder saves; and the node comes back.
-  async function nodeGoesAndComesBack(save, empty) {
+  // With `syncthingStays` syncthing runs on throughout, and no folder is paused when FluxOS is back.
+  // With `monitorHeld` the syncthing monitor of the FluxOS that starts is held before its first pass, until volumes.letOn.
+  async function nodeGoesAndComesBack(save, empty, { syncthingStays = false, monitorHeld = false } = {}) {
     const { container } = client(HOLDER);
     const mark = client(HOLDER).getLastEventId();
     await crashFluxos(container, { hold: true });
-    await stopDaemon(client(HOLDER));
+    if (!syncthingStays) await stopDaemon(client(HOLDER));
     await Promise.all(APPS.map((a) => a.sh(HOLDER, `docker stop -t 10 ${a.container}`)));
     expect(await Promise.all(APPS.map((a) => a.sh(HOLDER, `docker inspect -f "{{.State.Running}} {{.State.ExitCode}}" ${a.container}`))), 'fixture: each app ended by itself').to.deep.equal(APPS.map(() => 'false 0'));
     // eslint-disable-next-line no-restricted-syntax
@@ -102,8 +112,14 @@ describe('a volume emptied while its node was down', function () {
       await scanFolder(client(OTHER), a.folderId);
       a.files = { ...a.files, [`appdata/${save}.sav`]: save };
     }));
-    await startDaemon(client(HOLDER), { paused: true });
-    expect(await Promise.all(APPS.map(async (a) => (await getFolderConfig(client(HOLDER), a.folderId)).paused)), 'fixture: the folders are paused as syncthing comes back').to.deep.equal(APPS.map(() => true));
+    if (syncthingStays) {
+      expect(await pauses(), 'fixture: folders paused under the syncthing that ran on').to.deep.equal(APPS.map(() => false));
+    } else {
+      await startDaemon(client(HOLDER), { paused: true });
+      expect(await pauses(), 'fixture: the folders are paused as syncthing comes back').to.deep.equal(APPS.map(() => true));
+    }
+    if (monitorHeld) await patchConfigAtNextStart(container, { testCheckpointsHeldAtStart: [MONITOR_BEFORE_FOLDERS] });
+    lastEventBeforeStart = client(HOLDER).getLastEventId();
     await releaseFluxos(container);
     return mark;
   }
@@ -193,6 +209,30 @@ describe('a volume emptied while its node was down', function () {
       expect(await a.sh(HOLDER, `mountpoint -q ${a.volume} && find ${a.volume}/appdata -mindepth 1 | wc -l`), `fixture: ${a.name}: entries left on its mounted volume`).to.equal('0');
     });
     await startsNothingAndIsFilledAgain(mark);
+  });
+
+  it('under a syncthing that ran on, has its folder paused by the look that finds it, and starts nothing until its data is back', async function () {
+    this.timeout(10 * SYNC_MS);
+    const { container } = client(HOLDER);
+    let mark;
+    try {
+      mark = await nodeGoesAndComesBack('stays', (a) => emptyUnmountedVolume(container, a.folderId), { syncthingStays: true, monitorHeld: true });
+      // The monitor makes no pass, so the pause, the mount in place and the unpause as a receiver are the look's.
+      await Promise.all(WITH_DATA.map((a) => client(HOLDER).waitForEvent('syncthing:ownIndexDropped', (d) => d.folder === a.folderId, SYNC_MS, { afterId: mark })));
+      await until(async () => (await Promise.all(WITH_DATA.map(async (a) => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted'))).every(Boolean), 'every emptied volume is mounted in place, the monitor held');
+      // canary: the monitor reaches its first pass held, having made none
+      await volumes.holdMonitor(HOLDER);
+      expect(since(lastEventBeforeStart, 'syncthing:passComplete', () => true), 'passes the monitor has made since FluxOS started').to.deep.equal([]);
+    } finally {
+      await restoreStartConfig(container);
+      await volumes.letOn(HOLDER);
+    }
+    await startsNothingAndIsFilledAgain(mark);
+    // canary: each folder was judged as a paused one, which only a pause made since FluxOS started allows
+    expect(
+      await Promise.all(WITH_DATA.map((a) => client(HOLDER).getDecisionCount('syncthing:pausedFolder', a.folderId, 'asReceiver'))),
+      'times each folder was judged as a paused one whose volume lost its data',
+    ).to.satisfy((counts) => counts.every((count) => count >= 1));
   });
 
   it('is no such volume under an app that runs: syncthing back paused under a running FluxOS stops none', async function () {
