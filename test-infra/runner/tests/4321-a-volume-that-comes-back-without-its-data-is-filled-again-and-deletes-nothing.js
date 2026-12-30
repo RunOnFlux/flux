@@ -302,10 +302,11 @@ describe('a volume that comes back without its data', function () {
     unstored = await failCommands(HOLDER + 1, 'localzelapps', 'zelappsruntimestate', { commands: ['update'] });
 
     await showFolderVolume(client(HOLDER).container, a.folderId);
-    await client(HOLDER).waitForEvent(
-      'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'volumeUnavailable' && d.reason === NOT_ESTABLISHED, SYNC_MS, { afterId: mark },
-    );
+    const leftUnmounted = () => client(HOLDER).getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:actuated'
+      && e.data?.identifier === a.identifier && e.data.action === 'volumeUnavailable' && e.data.reason === NOT_ESTABLISHED);
+    await until(a, async () => leftUnmounted() || mounted(a), 'its volume is left unmounted for what cannot be stored, or is mounted');
     expect(await mounted(a), 'its volume is mounted').to.equal(false);
+    expect(leftUnmounted(), 'canary: the volume was left unmounted for what cannot be stored').to.equal(true);
     expect(await stored(a), 'the hold as the node has it stored').to.equal(false);
     expect(await up(a), 'its component runs').to.equal(false);
 

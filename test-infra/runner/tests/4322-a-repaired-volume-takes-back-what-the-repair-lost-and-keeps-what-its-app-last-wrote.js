@@ -108,9 +108,13 @@ describe('a volume whose filesystem was repaired', function () {
     const mark = client(HOLDER).getLastEventId();
     await showFolderVolume(client(HOLDER).container, a.folderId);
     await until(a, had, async () => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted', 'its volume is mounted again');
-    const events = client(HOLDER).getEventBuffer().filter((e) => e.id > mark);
-    expect(events.some((e) => e.event === 'volume:repaired' && e.data?.identifier === a.folderId), 'canary: FluxOS repaired the volume').to.equal(true);
-    expect(events.some((e) => e.event === 'dataHold:set' && e.data?.identifier === a.identifier && e.data.reason === REPAIRED), `${a.name}: held since its repair`).to.equal(true);
+    // After a FluxOS start the node's events reach the suite a moment after the mount is seen.
+    const since = (event, matches) => client(HOLDER).getEventBuffer().some((e) => e.id > mark && e.event === event && matches(e.data ?? {}));
+    const repaired = () => since('volume:repaired', (d) => d.identifier === a.folderId);
+    const held = () => since('dataHold:set', (d) => d.identifier === a.identifier && d.reason === REPAIRED);
+    await waitFor(() => repaired() && held(), { timeout: 60000, interval: 500, label: `${a.name}: the repair and the hold are told` }).catch(() => {});
+    expect(repaired(), 'canary: FluxOS repaired the volume').to.equal(true);
+    expect(held(), `${a.name}: held since its repair`).to.equal(true);
     return mark;
   }
 
