@@ -496,12 +496,18 @@ describe('dockerService tests', () => {
   describe('containerNetworks and missingNetworks tests', () => {
     const OWN = 'fluxDockerNetwork_appx';
     const LINKED = 'fluxDockerNetwork_other';
-    const info = (networks, NetworkMode = OWN) => ({ HostConfig: { NetworkMode }, NetworkSettings: { Networks: networks } });
+    const info = (networks, NetworkMode = OWN, Running = true) => ({ HostConfig: { NetworkMode }, State: { Running }, NetworkSettings: { Networks: networks } });
     const missing = (containerInfo, linked) => dockerService.missingNetworks(dockerService.containerNetworks(containerInfo), linked);
 
-    it('names the app networks a container is on, whether or not it has an address there', () => {
-      expect(dockerService.containerNetworks(info({ [OWN]: { IPAddress: '' }, [LINKED]: { IPAddress: '172.23.2.3' }, bridge: {} })))
+    it('names the app networks a running container is on', () => {
+      expect(dockerService.containerNetworks(info({ [OWN]: { IPAddress: '172.23.1.2' }, [LINKED]: { IPAddress: '172.23.2.3' }, bridge: {} })))
         .to.deep.equal({ own: OWN, attached: [OWN, LINKED] });
+    });
+
+    it('counts a stopped container on a network only where it has a fixed address', () => {
+      const stopped = info({ [OWN]: { IPAMConfig: { IPv4Address: '172.23.1.2' } }, [LINKED]: { IPAMConfig: {} } }, OWN, false);
+      expect(dockerService.containerNetworks(stopped).attached).to.deep.equal([OWN]);
+      expect(missing(stopped, [LINKED])).to.deep.equal([LINKED]);
     });
 
     it('misses nothing on a container that is on all of them', () => {
@@ -1842,7 +1848,11 @@ describe('dockerService tests', () => {
       containers = {};
       calls = [];
       refuse = {};
-      sinon.stub(Dockerode.prototype, 'listContainers').callsFake(async () => Object.values(containers).map(({ Id, Name }) => ({ Id, Names: [Name] })));
+      sinon.stub(Dockerode.prototype, 'listContainers').callsFake(async ({ filters }) => {
+        const { network } = JSON.parse(filters ?? '{}');
+        return Object.values(containers).filter((c) => !network || c.NetworkSettings.Networks[network[0]])
+          .map(({ Id, Name, NetworkSettings }) => ({ Id, Names: [Name], NetworkSettings }));
+      });
       sinon.stub(Dockerode.prototype, 'getContainer').callsFake((id) => ({
         inspect: async () => structuredClone(containers[id]),
         start: async () => { calls.push(`start ${id}`); containers[id].State.Running = true; },
@@ -1855,6 +1865,10 @@ describe('dockerService tests', () => {
           if (refuse[network]) throw new Error(refuse[network]);
           networksOf(Container)[network] = EndpointConfig ?? {};
         },
+        disconnect: async ({ Container }) => {
+          calls.push(`disconnect ${Container} ${network}`);
+          delete networksOf(Container)[network];
+        },
       }));
       // a network inspect goes through docker-modem
       sinon.stub(new Dockerode().modem.constructor.prototype, 'dial').callsFake((request, callback) => {
@@ -1865,7 +1879,7 @@ describe('dockerService tests', () => {
     afterEach(() => sinon.restore());
 
     it('starts a container that is on its networks without connecting anything', async () => {
-      container('fluxweb_myapp', { [OWN]: at('172.23.1.2'), [LINKED]: {} });
+      container('fluxweb_myapp', { [OWN]: at('172.23.1.2'), [LINKED]: at('172.23.1.3') });
       await dockerService.appDockerStart('fluxweb_myapp', [LINKED]);
       expect(calls).to.deep.equal(['start fluxweb_myapp']);
     });
@@ -1890,6 +1904,14 @@ describe('dockerService tests', () => {
       refuse[LINKED] = 'network not found';
       await dockerService.appDockerStart('fluxweb_myapp', [LINKED]);
       expect(calls).to.deep.equal([`connect fluxweb_myapp ${LINKED}`, 'start fluxweb_myapp']);
+    });
+
+    it('gives a container with no fixed address on a linked app\'s network one no stopped container there has', async () => {
+      container('fluxweb_myapp', { [OWN]: at('172.23.1.2'), [LINKED]: {} });
+      container('fluxapi_dep', { [LINKED]: at('172.23.1.2') });
+      await dockerService.appDockerStart('fluxweb_myapp', [LINKED]);
+      expect(calls).to.deep.equal([`disconnect fluxweb_myapp ${LINKED}`, `connect fluxweb_myapp ${LINKED}`, 'start fluxweb_myapp']);
+      expect(networksOf('fluxweb_myapp')[LINKED]).to.deep.equal(at('172.23.1.3'));
     });
 
     it('connects a stopped container a restart starts', async () => {

@@ -160,7 +160,7 @@ async function connectComponentToLinkedApps(componentContainerName, fullAppSpecs
   for (const linkedApp of linkedApps) {
     const networkName = `fluxDockerNetwork_${linkedApp}`;
     // eslint-disable-next-line no-await-in-loop
-    await dockerService.appDockerNetworkConnect(componentContainerName, networkName);
+    await dockerService.connectToAppNetwork(componentContainerName, networkName);
     log.info(`Connected ${componentContainerName} to linked app network ${networkName}`);
   }
 }
@@ -217,7 +217,7 @@ async function reconnectLinkedApps(appName, attempt = 0) {
       // eslint-disable-next-line no-restricted-syntax
       for (const containerName of containerNames) {
         // eslint-disable-next-line no-await-in-loop
-        await dockerService.appDockerNetworkConnect(containerName, networkName);
+        await dockerService.connectToAppNetwork(containerName, networkName);
         log.info(`Reconnected linked app ${containerName} to ${networkName}`);
       }
     } catch (error) {
@@ -270,7 +270,7 @@ async function reconcileAllAppNetworkLinks(attempt = 0) {
         // eslint-disable-next-line no-restricted-syntax
         for (const containerName of containerNames) {
           // eslint-disable-next-line no-await-in-loop
-          await dockerService.appDockerNetworkConnect(containerName, networkName).catch((error) => {
+          await dockerService.connectToAppNetwork(containerName, networkName).catch((error) => {
             log.error(`reconcileAllAppNetworkLinks: failed to connect ${containerName} to ${networkName}: ${error.message}`);
           });
         }

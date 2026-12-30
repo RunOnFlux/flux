@@ -31,7 +31,7 @@ describe('appNetworkLinker tests', () => {
       findInDatabase: sinon.stub(),
     };
     dockerServiceStub = {
-      appDockerNetworkConnect: sinon.stub().resolves(),
+      connectToAppNetwork: sinon.stub().resolves(),
       getAppContainerNames: sinon.stub().resolves([]),
     };
     registryManagerStub = {
@@ -162,17 +162,17 @@ describe('appNetworkLinker tests', () => {
   describe('connectComponentToLinkedApps', () => {
     it('does nothing when the app declares no network links', async () => {
       await appNetworkLinker.connectComponentToLinkedApps('fluxweb_appB', { name: 'appB', description: 'plain text' });
-      sinon.assert.notCalled(dockerServiceStub.appDockerNetworkConnect);
+      sinon.assert.notCalled(dockerServiceStub.connectToAppNetwork);
     });
 
     it('connects the container to every linked app network', async () => {
       await appNetworkLinker.connectComponentToLinkedApps('fluxweb_appB', { name: 'appB', description: 'networkWith:[appA,appC]' });
-      sinon.assert.calledWith(dockerServiceStub.appDockerNetworkConnect, 'fluxweb_appB', 'fluxDockerNetwork_appA');
-      sinon.assert.calledWith(dockerServiceStub.appDockerNetworkConnect, 'fluxweb_appB', 'fluxDockerNetwork_appC');
+      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
+      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appC');
     });
 
     it('propagates a connection failure so the install is rolled back', async () => {
-      dockerServiceStub.appDockerNetworkConnect.rejects(new Error('docker boom'));
+      dockerServiceStub.connectToAppNetwork.rejects(new Error('docker boom'));
       await expect(appNetworkLinker.connectComponentToLinkedApps('c', { name: 'appB', description: 'networkWith:[appA]' }))
         .to.be.rejectedWith('docker boom');
     });
@@ -190,9 +190,9 @@ describe('appNetworkLinker tests', () => {
 
       await appNetworkLinker.reconnectLinkedApps('appA');
 
-      sinon.assert.calledWith(dockerServiceStub.appDockerNetworkConnect, 'fluxweb_appB', 'fluxDockerNetwork_appA');
-      sinon.assert.calledWith(dockerServiceStub.appDockerNetworkConnect, 'fluxapi_appB', 'fluxDockerNetwork_appA');
-      expect(dockerServiceStub.appDockerNetworkConnect.calledWith('fluxweb_appC')).to.equal(false);
+      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
+      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxapi_appB', 'fluxDockerNetwork_appA');
+      expect(dockerServiceStub.connectToAppNetwork.calledWith('fluxweb_appC')).to.equal(false);
     });
 
     it('does not reconnect an app owned by someone other than the owner of the given app', async () => {
@@ -204,7 +204,7 @@ describe('appNetworkLinker tests', () => {
 
       await appNetworkLinker.reconnectLinkedApps('appA');
 
-      sinon.assert.notCalled(dockerServiceStub.appDockerNetworkConnect);
+      sinon.assert.notCalled(dockerServiceStub.connectToAppNetwork);
     });
 
     it('does not throw when the database read fails, and reconnects once a later read succeeds', async () => {
@@ -217,7 +217,7 @@ describe('appNetworkLinker tests', () => {
       dockerServiceStub.getAppContainerNames.withArgs('appB').resolves(['fluxweb_appB']);
       await clock.tickAsync(30 * 1000);
 
-      sinon.assert.calledOnceWithExactly(dockerServiceStub.appDockerNetworkConnect, 'fluxweb_appB', 'fluxDockerNetwork_appA');
+      sinon.assert.calledOnceWithExactly(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
     });
   });
 
@@ -331,7 +331,7 @@ describe('appNetworkLinker tests', () => {
 
       await appNetworkLinker.reconcileAllAppNetworkLinks();
 
-      sinon.assert.calledWith(dockerServiceStub.appDockerNetworkConnect, 'fluxweb_appB', 'fluxDockerNetwork_appA');
+      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
     });
 
     it('does not connect an app to the network of an app another owner holds', async () => {
@@ -343,7 +343,7 @@ describe('appNetworkLinker tests', () => {
 
       await appNetworkLinker.reconcileAllAppNetworkLinks();
 
-      sinon.assert.notCalled(dockerServiceStub.appDockerNetworkConnect);
+      sinon.assert.notCalled(dockerServiceStub.connectToAppNetwork);
     });
 
     it('does not connect an app to the network of an app that is not installed', async () => {
@@ -354,7 +354,7 @@ describe('appNetworkLinker tests', () => {
 
       await appNetworkLinker.reconcileAllAppNetworkLinks();
 
-      sinon.assert.notCalled(dockerServiceStub.appDockerNetworkConnect);
+      sinon.assert.notCalled(dockerServiceStub.connectToAppNetwork);
     });
 
     it('does not throw when the database read fails, and retries with a growing delay until a read succeeds', async () => {
@@ -371,7 +371,7 @@ describe('appNetworkLinker tests', () => {
       dockerServiceStub.getAppContainerNames.withArgs('appB').resolves(['fluxweb_appB']);
       await clock.tickAsync(30 * 1000);
 
-      sinon.assert.calledOnceWithExactly(dockerServiceStub.appDockerNetworkConnect, 'fluxweb_appB', 'fluxDockerNetwork_appA');
+      sinon.assert.calledOnceWithExactly(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
       await clock.tickAsync(60 * 60 * 1000);
       expect(dbHelperStub.findInDatabase.callCount, 'nothing runs after a read succeeds').to.equal(3);
     });

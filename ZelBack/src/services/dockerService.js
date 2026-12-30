@@ -817,14 +817,17 @@ function parseCidrSubnet(cidr) {
  *
  * This function inspects the Docker network associated with the app, retrieves
  * the subnet and gateway details, and determines the next free IP within the
- * subnet range. It avoids allocated IPs and the gateway address.
+ * subnet range. It avoids the gateway address and those of every container on the
+ * network, a linked app's too: one that runs, and the fixed one a stopped container
+ * takes at its next start.
  *
  * @param {string} appName - The name of the application.
  * @returns {Promise<string|null>} - The next available IP address, or null if no IP is available.
  */
 async function getNextAvailableIPForApp(appName) {
   try {
-    const { IPAM, Containers } = await inspectNetwork(`fluxDockerNetwork_${appName}`);
+    const networkName = `fluxDockerNetwork_${appName}`;
+    const { IPAM } = await inspectNetwork(networkName);
     if (!IPAM?.Config?.length) throw new Error('No IPAM configuration found');
 
     const { Subnet, Gateway } = IPAM.Config[0];
@@ -833,33 +836,17 @@ async function getNextAvailableIPForApp(appName) {
     const { firstAddress, lastAddress } = parseCidrSubnet(Subnet);
     log.info(`First usable IP: ${firstAddress}, Last usable IP: ${lastAddress}`);
 
-    const allocatedIPs = new Set();
-    if (Containers) {
-      Object.values(Containers).forEach((containerInfo) => {
-        const containerIP = containerInfo.IPv4Address.split('/')[0];
-        if (containerIP) {
-          allocatedIPs.add(containerIP);
-        }
-      });
-    }
+    const containers = await docker.listContainers({
+      all: true,
+      filters: JSON.stringify({ network: [networkName] }),
+      abortSignal: deadline(PROBE_TIMEOUT_MS),
+    });
+    const allocatedIPs = new Set(containers.flatMap((container) => {
+      const endpoint = container.NetworkSettings?.Networks?.[networkName];
+      return [endpoint?.IPAMConfig?.IPv4Address, endpoint?.IPAddress].filter(Boolean);
+    }));
 
-    const filteredContainers = await getAppContainerObjects(appName);
-
-    // eslint-disable-next-line no-restricted-syntax
-    for (const container of filteredContainers) {
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        const containerInfo = await docker.getContainer(container.Id).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-        const containerIP = containerInfo.NetworkSettings.Networks[`fluxDockerNetwork_${appName}`]?.IPAMConfig?.IPv4Address;
-        if (containerIP && !allocatedIPs.has(containerIP)) {
-          allocatedIPs.add(containerIP);
-        }
-      } catch (error) {
-        log.error(`Error inspecting container ${container.Id}: ${error.message}`);
-      }
-    }
-
-    if (allocatedIPs?.size) {
+    if (allocatedIPs.size) {
       log.info(`Allocated IPs: ${Array.from(allocatedIPs)}`);
     }
 
@@ -1976,9 +1963,12 @@ async function appDockerImageRemove(idOrName) {
 const APP_NETWORK_PREFIX = 'fluxDockerNetwork_';
 
 /**
- * The app networks a container is on, from docker's inspect of it. Docker keeps a
- * stopped container's networks and gives it an address on each at its start, so a
- * network is one it is on whether or not it has an address there.
+ * The app networks a container is on, from docker's inspect of it.
+ *
+ * Docker keeps a stopped container's networks, and holds nothing on them for it: at
+ * its start it is given its fixed address there or, with none, any that is free then,
+ * which may be the fixed address of another container that has not started yet and now
+ * cannot. So a stopped container is on a network once it has a fixed address there.
  *
  * On docker 29.0 to 29.9 a start that fails setting up the container's networking (a
  * host port another process holds) takes it off its own network, and a later start of
@@ -1991,9 +1981,12 @@ const APP_NETWORK_PREFIX = 'fluxDockerNetwork_';
  */
 function containerNetworks(containerInfo) {
   const networkMode = containerInfo?.HostConfig?.NetworkMode;
+  const running = containerInfo?.State?.Running === true;
   return {
     own: typeof networkMode === 'string' && networkMode.startsWith(APP_NETWORK_PREFIX) ? networkMode : null,
-    attached: Object.keys(containerInfo?.NetworkSettings?.Networks ?? {}).filter((name) => name.startsWith(APP_NETWORK_PREFIX)),
+    attached: Object.entries(containerInfo?.NetworkSettings?.Networks ?? {})
+      .filter(([name, endpoint]) => name.startsWith(APP_NETWORK_PREFIX) && (running || endpoint?.IPAMConfig?.IPv4Address))
+      .map(([name]) => name),
   };
 }
 
@@ -2422,14 +2415,13 @@ async function appDockerNetworkConnect(containerIdOrName, networkName, address =
 }
 
 /**
- * Connects a container to its app's network at an address of its own. The address is
- * named rather than left to docker, which does not hold one of its own choosing for a
- * container while it is stopped.
+ * Connects a container to an app's network, its own app's or a linked one's, at a fixed
+ * address no other container has there. Resolves when it is on it already.
  * @param {string} container - container name
  * @param {string} networkName - the app's network
  * @returns {Promise<void>}
  */
-async function connectToOwnNetwork(container, networkName) {
+async function connectToAppNetwork(container, networkName) {
   const appName = networkName.slice(APP_NETWORK_PREFIX.length);
   await takingAddress(appName, async () => {
     const address = await getNextAvailableIPForApp(appName);
@@ -2455,8 +2447,13 @@ async function connectMissingNetworks(containerInfo, linkedNetworks = []) {
     // eslint-disable-next-line no-await-in-loop
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_BEFORE_NETWORK_CONNECT, container);
     try {
+      // a stopped container's connection with no fixed address there is replaced
+      if (containerInfo.NetworkSettings.Networks?.[network]) {
+        // eslint-disable-next-line no-await-in-loop
+        await docker.getNetwork(network).disconnect({ Container: container, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+      }
       // eslint-disable-next-line no-await-in-loop
-      await (network === networks.own ? connectToOwnNetwork(container, network) : appDockerNetworkConnect(container, network));
+      await connectToAppNetwork(container, network);
       log.info(`Connected ${container} to ${network}, which it was missing`);
       fluxEventBus.publish('container:networkConnected', { container, network });
     } catch (error) {
@@ -2765,6 +2762,7 @@ module.exports = {
   containerNetworks,
   missingNetworks,
   appDockerConnectNetworks,
+  connectToAppNetwork,
   dockerNetworkState,
   waitForDocker,
 };
