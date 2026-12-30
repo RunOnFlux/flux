@@ -183,6 +183,9 @@ export function standbyChangedToNothing(getEnv) {
     });
     expect(turnedToSend(app, since), 'times the standby\'s folder turned to send').to.equal(0);
     expect(await refusals(app), 'times the folder was refused as a stale index').to.be.above(0);
+    // The refusal has the folder's own index dropped: syncthing does not hold the folder
+    // for the moment between its removal and its return.
+    await waitFor(async () => Boolean(await folderType(A, app)), { timeout: 60000, interval: 500, label: `${app.name}: syncthing holds the standby's folder` });
     expect(await folderType(A, app), 'the standby\'s folder').to.equal('receiveonly');
     expect(await isUp(A, app), 'the standby runs the app on what it holds').to.equal(false);
   }
