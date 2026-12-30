@@ -235,7 +235,11 @@ describe('a repaired copy whose missing file has not come back', function () {
     await volumes.letOn(HOLDER);
 
     await until(() => strays.reverts(HOLDER, mark).length >= 1, 'the missing file is taken back by a revert');
-    await until(async () => (await nudgesSince(daemonMark)) >= NUDGES_PAST_REMOVAL, 'the copy is nudged past the point where a removal would be due', 2 * SYNC_MS);
+    await until(
+      async () => (await nudgesSince(daemonMark)) >= NUDGES_PAST_REMOVAL || since().some((e) => e.data.reason === HANDING_OVER),
+      'the copy is nudged past the point where a removal would be due, or is handed over',
+      2 * SYNC_MS,
+    );
     expect(since().map((e) => e.data.reason), 'holds set since the volume came back').to.not.include(HANDING_OVER);
     expect(await stored(), 'the hold as the node has it stored').to.equal(REPAIRED);
     expect((await client(HOLDER).installedApps()).data.some((installed) => installed.name === name), 'the app is installed on the node').to.equal(true);
