@@ -1374,6 +1374,12 @@ async function healHolding(appId) {
   }
   if (!hold) return false;
   const { counter } = HOLDS[hold.reason];
+  // the hold is read from the store here, so an index still owed can go
+  if (hold.reason === DataHold.VOLUME_LOST_ITS_DATA && primaryRole.owesIndexDrop(appId)) {
+    await primaryRole.dropOwnIndex(appId);
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
   const syncStatus = await statusScannedSinceHold(appId, hold);
   if (!syncStatus) {
     fluxEventBus.count(counter, appId, 'held');
@@ -1418,15 +1424,19 @@ async function healHeldFolder(appId) {
   }
 }
 
+// Folders whose index a pass has just dropped: the pass leaves them there.
+const indexJustDropped = new Set();
+
 /**
- * Holds the data of a component whose volume was found without it, and has the
- * reconciler look at the component now.
+ * primaryRole.holdForLostVolume, for a folder this pass is deciding: one whose index
+ * is dropped is left out of the rest of the pass, which read it before the drop.
  * @param {string} appId Folder id.
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} Whether the index was dropped.
  */
 async function holdForLostVolume(appId) {
-  await appsRuntimeState.recordVolumeLostItsData(appId);
-  appReconciler.enqueue(appId);
+  const dropped = await primaryRole.holdForLostVolume(appId);
+  if (dropped) indexJustDropped.add(appId);
+  return dropped;
 }
 
 /**
@@ -2300,6 +2310,8 @@ async function ensureContainerRunning(appId, containerDataFlags) {
 async function manageFolderSyncState(params) {
   let heldFor = params.heldFor || false;
   const result = await decideFolderSyncState({ ...params, heldFor, onHealed: () => { heldFor = false; } });
+  // a folder whose index this pass dropped is left there: it was read before the drop
+  if (indexJustDropped.delete(params.appId)) return { ...result, heldFor, skipProcessing: true };
   return { ...result, heldFor };
 }
 

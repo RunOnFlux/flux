@@ -550,8 +550,12 @@ async function processContainerData(params) {
     const progress = state.receiveOnlySyncthingAppsCache.get(appId);
     if (holdsItsData === false) {
       log.error(`processContainerData - ${appId} receives and its volume does not hold its data; its data is held until it is back from a peer`);
-      await appsRuntimeState.recordVolumeLostItsData(appId);
-      appReconciler.enqueue(appId);
+      // a folder whose index is dropped is left to the next pass, which reads it afresh
+      if (await primaryRole.holdForLostVolume(appId)) {
+        fluxEventBus.count('syncthing:folderPass', appId, 'ownIndexDropped');
+        unsafeFolderIds.add(appId);
+        return false;
+      }
       heldFor = DataHold.VOLUME_LOST_ITS_DATA;
     } else if (progress && !progress.restarted) {
       comesBackAsReceiving = !(await ownCopyIsWhole(appId, folder));
@@ -1076,22 +1080,28 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
         // demotion, whatever the demotion does.
         const held = ownerIds.has(appId) || unreadableIds.has(appId);
         // A volume found without its data has the component's data held from here,
-        // before its folder is touched: once it receives, a file that arrives makes
-        // the volume look as if it held its data.
-        if (reason === VOLUME_WITHOUT_ITS_DATA) await appsRuntimeState.recordVolumeLostItsData(appId);
-        // The demotion abandons a promotion in progress as it is called, before
+        // before its folder is touched, and this node's index of it dropped: what the
+        // index lists is not on the volume. One whose index is not dropped is set to
+        // receive, and the heal drops it. A volume that is away has its folder paused
+        // as well as set to receive: what it holds cannot be looked at, and a paused
+        // folder is no source of its data to any peer.
+        const lostItsData = reason === VOLUME_WITHOUT_ITS_DATA;
+        const indexDropped = lostItsData && await primaryRole.holdForLostVolume(appId);
+        // Each of the three abandons a promotion in progress as it is called, before
         // the hold is written, so the promotion cannot ask to run it after.
-        const demoting = primaryRole.demoteForSafety(appId);
+        let demoting;
+        if (!lostItsData) demoting = primaryRole.pauseForVolumeAway(appId);
+        else if (indexDropped) demoting = Promise.resolve({ status: 'success' });
+        else demoting = primaryRole.demoteForSafety(appId);
         if (held) appReconciler.setControllerDesired(appId, 'stopped', `mount safety block: ${reason}`);
         const patchResponse = await demoting;
         if (patchResponse.status === 'success') {
-          log.error(`syncthingAppsCore - SAFETY BLOCK: ${appId} folder over an unsafe mount (${reason}); switched to receiveonly and holding the container`);
+          log.error(`syncthingAppsCore - SAFETY BLOCK: ${appId} folder over an unsafe mount (${reason}); ${lostItsData ? 'receiving' : 'paused'} and holding the container`);
           if (!held) appReconciler.setControllerDesired(appId, 'stopped', `mount safety block: ${reason}`);
-          // A demoted folder re-enters the promotion machinery from the start.
-          // Leaving the count where it stood would let a folder that was
-          // moments from promotion resume there once the mount returns, on a
-          // sync state established before the volume went away.
-          state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
+          // A folder held for a lost volume re-enters the promotion machinery from
+          // the start, as one paused for a volume that is away does
+          // (syncthingFolderWrites.pauseForVolumeAway).
+          if (lostItsData) state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
           mountCheckDone(appId);
         } else if (patchResponse.data?.code === 'ERR_BAD_REQUEST') {
           // 4xx: syncthing has no such folder. What that means turns entirely on

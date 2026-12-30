@@ -21,7 +21,7 @@ const FOLDER = 'fluxn8n_n8napp';
  */
 function loadRole({
   primary = false, changeType, folder = null, operatorStopped = false, superseded = false, heldFor = false,
-  inSlot = async () => {}, afterRun = () => {},
+  inSlot = async () => {}, afterRun = () => {}, holdStored = true, dropAnswers = { status: 'success' },
 } = {}) {
   const calls = [];
   const note = (name) => (...args) => { calls.push([name, ...args]); };
@@ -52,6 +52,10 @@ function loadRole({
     // Records a verdict where none is held; what it answers is the reconciler's.
     adoptControllerDesired: sinon.stub().resolves(true),
     hasControllerOpinion: sinon.stub().returns(false),
+    enqueue: sinon.spy((id) => { note('enqueue')(id); }),
+  };
+  const runtimeState = {
+    recordVolumeLostItsData: sinon.spy(async (id) => { note('hold')(id); return holdStored; }),
   };
   // Records each type change with the options that shape it; `changeType` decides
   // what the write answers.
@@ -63,6 +67,12 @@ function loadRole({
       return changeType ? changeType(id, type) : Promise.resolve(true);
     }),
     patchFolder: sinon.spy(async (id, fields) => { note('patch')(id, fields); return { status: 'success' }; }),
+    pauseForVolumeAway: sinon.spy(async (id) => { note('pauseForVolumeAway')(id); return { status: 'success' }; }),
+    dropOwnIndex: sinon.spy(async (id) => {
+      note('dropOwnIndex')(id);
+      if (dropAnswers instanceof Error) throw dropAnswers;
+      return typeof dropAnswers === 'function' ? dropAnswers() : dropAnswers;
+    }),
     folderConfig: sinon.stub().resolves(folder),
     dataHoldReason: sinon.stub().resolves(heldFor),
     FOLDER_TYPE_SETTLE_MS: 60000,
@@ -79,12 +89,13 @@ function loadRole({
     '../utils/fluxEventBus': bus,
     '../appMonitoring/appReconciler': reconciler,
     '../appMonitoring/syncthingFolderWrites': folderWrites,
+    '../appManagement/appsRuntimeState': runtimeState,
     './primaryRoleChanges': changes,
     '../appMonitoring/peerComponent': peerComponent,
   });
   const roleEvents = () => bus.publish.getCalls().filter((c) => c.args[0] === 'primaryRole:changed').map((c) => c.args[1]);
   return {
-    role, changes, calls, reconciler, folderWrites, bus, roleEvents,
+    role, changes, calls, reconciler, folderWrites, bus, roleEvents, runtimeState,
   };
 }
 
@@ -661,6 +672,83 @@ describe('primaryRole', () => {
       expect(t.roleEvents().at(-1)).to.deep.equal({
         identifier: APP, from: 'promoting', to: 'standby', reason: 'stood down before it ran',
       });
+    });
+  });
+
+  describe('a folder whose volume has gone away', () => {
+    it('is paused as one whose volume is away', async () => {
+      const t = loadRole();
+
+      const response = await t.role.pauseForVolumeAway(FOLDER);
+
+      expect(response.status).to.equal('success');
+      expect(t.calls).to.deep.equal([['pauseForVolumeAway', FOLDER]]);
+    });
+
+    it('abandons a promotion in progress, which then never runs the component', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      await t.role.pauseForVolumeAway(FOLDER);
+      held.answer(true);
+      await t.role.whenSettled(APP);
+
+      sinon.assert.notCalled(t.reconciler.setRunningUnlessOperatorStopped);
+    });
+  });
+
+  describe('a folder whose volume was found without its data', () => {
+    it('has its data held, the reconciler look, and then its own index dropped, in that order', async () => {
+      const t = loadRole();
+
+      expect(await t.role.holdForLostVolume(FOLDER)).to.equal(true);
+
+      expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER], ['dropOwnIndex', FOLDER]]);
+      expect(t.role.owesIndexDrop(FOLDER)).to.equal(false);
+    });
+
+    it('keeps its index while the hold is not stored, and owes the drop', async () => {
+      const t = loadRole({ holdStored: false });
+
+      expect(await t.role.holdForLostVolume(FOLDER)).to.equal(false);
+
+      expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER]]);
+      expect(t.role.owesIndexDrop(FOLDER)).to.equal(true);
+    });
+
+    [['syncthing refuses the drop', { status: 'error', data: { message: 'refused' } }],
+      ['the drop throws', new Error('socket hang up')]].forEach(([when, dropAnswers]) => {
+      it(`owes the drop when ${when}`, async () => {
+        const t = loadRole({ dropAnswers });
+
+        expect(await t.role.holdForLostVolume(FOLDER)).to.equal(false);
+        expect(t.role.owesIndexDrop(FOLDER)).to.equal(true);
+      });
+    });
+
+    it('owes nothing once a later drop lands', async () => {
+      let answer = { status: 'error', data: { message: 'refused' } };
+      const t = loadRole({ dropAnswers: () => answer });
+      await t.role.holdForLostVolume(FOLDER);
+      answer = { status: 'success' };
+
+      expect(await t.role.dropOwnIndex(FOLDER)).to.equal(true);
+      expect(t.role.owesIndexDrop(FOLDER)).to.equal(false);
+    });
+
+    it('abandons a promotion in progress as its index is dropped', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      await t.role.dropOwnIndex(FOLDER);
+      held.answer(true);
+      await t.role.whenSettled(APP);
+
+      sinon.assert.notCalled(t.reconciler.setRunningUnlessOperatorStopped);
     });
   });
 });

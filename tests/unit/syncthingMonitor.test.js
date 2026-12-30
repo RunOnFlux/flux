@@ -164,6 +164,7 @@ const syncthingFolderWrites = proxyquire('../../ZelBack/src/services/appMonitori
 const primaryRole = proxyquire('../../ZelBack/src/services/appLifecycle/primaryRole', {
   '../appMonitoring/appReconciler': appReconcilerMock,
   '../appMonitoring/syncthingFolderWrites': syncthingFolderWrites,
+  '../appManagement/appsRuntimeState': appsRuntimeStateMock,
 });
 
 const appUninstallerMock = { removeAppLocally: sinon.stub().resolves() };
@@ -223,12 +224,14 @@ describe('syncthingMonitor tests', () => {
   let clock;
 
   beforeEach(() => {
+    globalStateModule.receiveOnlySyncthingAppsCache.clear();
     mockState = {
       updateSyncthingRunning: false,
       // globalState's view of the operation registry
       get heldApps() { return operationRegistry.listHeld(); },
       syncthingDevicesIDCache: new Map(),
-      receiveOnlySyncthingAppsCache: new Map(),
+      // the one map: the write module records a copy as coming back in globalState's
+      receiveOnlySyncthingAppsCache: globalStateModule.receiveOnlySyncthingAppsCache,
       syncthingAppsFirstRun: false,
     };
     mockInstalledAppsFn = sinon.stub();
@@ -557,7 +560,9 @@ describe('syncthingMonitor tests', () => {
       );
       await clock.tickAsync(10000);
 
-      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'testapp');
+      // its volume holds none of its data: its own index is dropped, the folder put back a receiver
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'testapp');
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'put', [{ id: 'testapp', path: '/apps/testapp', type: 'receiveonly', paused: false }]);
       sinon.assert.notCalled(syncthingServiceMock.systemRestart);
     });
 
@@ -668,7 +673,7 @@ describe('syncthingMonitor tests', () => {
       syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
       // its folder syncs, so its container is held before the demotion
       syncthingMonitorHelpersMock.requiresSyncing.returns(true);
-      const demote = sinon.spy(primaryRole, 'demoteForSafety');
+      const demote = sinon.spy(primaryRole, 'pauseForVolumeAway');
 
       monitorControl = syncthingMonitor.syncthingApps(
         mockState,
@@ -695,7 +700,7 @@ describe('syncthingMonitor tests', () => {
       syncthingServiceMock.getConfigFolders.resolves([{ id: 'testapp', path: '/apps/testapp', type: 'sendreceive' }]);
       syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
       syncthingMonitorHelpersMock.requiresSyncing.returns(true);
-      const demote = sinon.spy(primaryRole, 'demoteForSafety');
+      const demote = sinon.spy(primaryRole, 'pauseForVolumeAway');
 
       monitorControl = syncthingMonitor.syncthingApps(
         mockState,
@@ -736,7 +741,7 @@ describe('syncthingMonitor tests', () => {
       );
       await clock.tickAsync(100);
 
-      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'testapp');
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly', paused: true }, 'testapp');
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
       // the action completed - only now is the flag resolved
       sinon.assert.calledWithExactly(syncthingEventsConsumerMock.resolveMountVerify, 'testapp');
@@ -768,7 +773,7 @@ describe('syncthingMonitor tests', () => {
       );
       await clock.tickAsync(100);
 
-      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'fluxcomp_secretapp');
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly', paused: true }, 'fluxcomp_secretapp');
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'fluxcomp_secretapp', 'stopped');
     });
 
@@ -1847,12 +1852,12 @@ describe('syncthingMonitor tests', () => {
 
       monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
       await clock.tickAsync(100);
-      sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'heldapp');
+      sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'heldapp');
 
       operationRegistry.release('heldapp', rebuild);
       await clock.tickAsync(30000);
 
-      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'heldapp');
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'heldapp');
       expect(mountCheckOwed.owedIds()).to.deep.equal([]);
     });
 
@@ -1902,6 +1907,9 @@ describe('syncthingMonitor tests', () => {
       mockInstalledAppsFn.resolves({ status: 'success', data: [held] });
       syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('heldapp')
         .resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });
+      // its index is not dropped, and the write that sets it to receive in its place does not land either
+      syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'heldapp')
+        .onFirstCall().resolves({ status: 'error', data: { message: 'socket hang up' } });
       syncthingServiceMock.adjustConfigFolders.withArgs('patch', { type: 'receiveonly' }, 'heldapp')
         .onFirstCall().resolves({ status: 'error', data: { message: 'socket hang up' } });
 
@@ -1911,7 +1919,7 @@ describe('syncthingMonitor tests', () => {
 
       await clock.tickAsync(30000);
 
-      sinon.assert.calledTwice(syncthingServiceMock.adjustConfigFolders.withArgs('patch', { type: 'receiveonly' }, 'heldapp'));
+      sinon.assert.calledTwice(syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'heldapp'));
       expect(mountCheckOwed.owedIds()).to.deep.equal([]);
     });
 
@@ -1992,14 +2000,29 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'otherapp', 'stopped');
       });
 
-      it('found receiving without its data has its data held from that pass, and takes it back as an r: folder none of whose changes is the app\'s', async () => {
+      it('found receiving without its data has its data held and its own index dropped, and is left to the next pass', async () => {
         syncthingFolderStateMachineMock.volumeHoldsItsData.withArgs('otherapp').resolves(false);
         stillHeld();
         await pass('receiveonly');
 
         sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
         sinon.assert.calledWith(appReconcilerMock.enqueue, 'otherapp');
+        sinon.assert.callOrder(appsRuntimeStateMock.recordVolumeLostItsData, syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'otherapp'));
         sinon.assert.notCalled(syncthingFolderStateMachineMock.ownCopyIsWhole);
+        expect(asked(), 'a folder read before its index was dropped is decided by no one that pass').to.deep.equal([]);
+        // put back by the drop; the pass's own batch has only the other folder
+        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
+        const batches = syncthingServiceMock.adjustConfigFolders.getCalls().filter((call) => call.args[0] === 'put').map((call) => call.args[1].map((folder) => folder.id));
+        expect(batches).to.deep.equal([['otherapp'], ['heldapp']]);
+      });
+
+      it('found receiving without its data, its index not dropped, takes it back as an r: folder none of whose changes is the app\'s', async () => {
+        syncthingFolderStateMachineMock.volumeHoldsItsData.withArgs('otherapp').resolves(false);
+        syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'otherapp').resolves({ status: 'error', data: { message: 'refused' } });
+        stillHeld();
+        await pass('receiveonly');
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
         expect(asked()).to.deep.equal([['otherapp', 'r', false]]);
         expect(askedHeldFor()).to.deep.equal(['volumeLostItsData']);
         expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
@@ -2015,8 +2038,8 @@ describe('syncthingMonitor tests', () => {
 
         sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
         sinon.assert.notCalled(syncthingFolderStateMachineMock.ownCopyIsWhole);
-        expect(asked()).to.deep.equal([['otherapp', 'r', false]]);
-        expect(putTypes()).to.deep.equal({ heldapp: 'sendreceive', otherapp: 'receiveonly' });
+        sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'otherapp');
+        expect(asked()).to.deep.equal([]);
       });
 
       it('held for a lost volume is asked nothing of its volume, and takes its data back through the decider on every pass', async () => {
@@ -2203,13 +2226,17 @@ describe('syncthingMonitor tests', () => {
         expect(heldFor()).to.deep.equal({});
       });
 
-      it('whose volume holds no data has its data held first, and is written receiving and unpaused by that pass', async () => {
+      it('whose volume holds no data has its data held first, and comes back receiving, without its own index, by that pass', async () => {
         volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
         heldOnceFound();
         await pass('sendreceive');
 
         sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
-        sinon.assert.callOrder(appsRuntimeStateMock.recordVolumeLostItsData, syncthingServiceMock.adjustConfigFolders.withArgs('put'));
+        sinon.assert.callOrder(
+          appsRuntimeStateMock.recordVolumeLostItsData,
+          syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'otherapp'),
+          syncthingServiceMock.adjustConfigFolders.withArgs('put'),
+        );
         expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
         expect(heldFor()).to.deep.equal({ otherapp: 'volumeLostItsData' });
         sinon.assert.calledWithExactly(appReconcilerMock.enqueue, 'otherapp');
@@ -2231,6 +2258,21 @@ describe('syncthingMonitor tests', () => {
         expect(Object.keys(puts())).to.deep.equal(['heldapp']);
         expect(unpausedAlone()).to.deep.equal([]);
         expect(heldFor()).to.deep.equal({});
+        expect(passesCounted('pausedNotJudged')).to.deep.equal(['otherapp']);
+        sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
+      });
+
+      it('stays paused, out of the pass, while its volume is not mounted', async () => {
+        volumeServiceMock.isPathMounted.callsFake(async (dir) => !dir.endsWith('otherapp'));
+        try {
+          await pass('sendreceive');
+        } finally {
+          volumeServiceMock.isPathMounted.resetBehavior();
+          volumeServiceMock.isPathMounted.resolves(true);
+        }
+
+        expect(Object.keys(puts())).to.deep.equal(['heldapp']);
+        expect(unpausedAlone()).to.deep.equal([]);
         expect(passesCounted('pausedNotJudged')).to.deep.equal(['otherapp']);
         sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
       });
@@ -2550,15 +2592,22 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'otherapp');
       });
 
-      it('is not given it back where it sends and its data is gone: its data is held, then it is made to receive', async () => {
+      it('is not given it back where it sends and its data is gone: its data is held, then its own index is dropped', async () => {
         await loses('sendreceive');
         heldOnceFound();
         syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').resolves(GONE);
+        syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
         await clock.tickAsync(30000);
 
         sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
-        sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'otherapp');
-        sinon.assert.callOrder(appsRuntimeStateMock.recordVolumeLostItsData, syncthingServiceMock.adjustConfigFolders.withArgs('patch', { type: 'receiveonly' }, 'otherapp'));
+        sinon.assert.callOrder(
+          appsRuntimeStateMock.recordVolumeLostItsData,
+          syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'otherapp'),
+          syncthingServiceMock.adjustConfigFolders.withArgs('put'),
+        );
+        expect(syncthingServiceMock.adjustConfigFolders.withArgs('put').firstCall.args[1]).to.deep.equal([{ id: 'otherapp', path: '/apps/otherapp', type: 'receiveonly', paused: false }]);
+        sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'patch', { type: 'receiveonly' }, 'otherapp');
+        sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'otherapp', 'stopped');
         expect(markersAsked().some((dir) => dir.endsWith('otherapp')), 'a marker asked for').to.equal(false);
         expect(scanned()).to.deep.equal([]);
 

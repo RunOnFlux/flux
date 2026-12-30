@@ -10,7 +10,7 @@ const { appsFolder } = require('../utils/appConstants');
 const { OWNED_FOLDER_SETTINGS } = require('./syncthingMonitorHelpers');
 const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const { HOLDS } = require('../appManagement/dataHolds');
+const { DataHold, HOLDS } = require('../appManagement/dataHolds');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
 const dockerService = require('../dockerService');
 const volumeContents = require('./volumeContents');
@@ -49,9 +49,11 @@ const lastWrite = new Map();
 const recordedTypes = new Map();
 let recordSeq = 0;
 
-// The folders this process paused and has not unpaused since. Every pause FluxOS makes
-// is written here, so a paused folder that is not among them was paused before this
-// process started: by a planned shutdown, or by a syncthing started paused.
+// The folders an operation of this process paused and has not unpaused since: a
+// backup's, a restore's or a resize's own pause, and a write's that names one. A paused
+// folder that is not among them is one whose volume is to be looked at before it is
+// unpaused: paused before this process started (a planned shutdown, a syncthing started
+// paused), or paused because its volume went away (pauseForVolumeAway).
 const pausedHere = new Set();
 
 /**
@@ -466,13 +468,17 @@ async function containerRuns(folderId) {
  *   its container runs                        | as the write says: a container that runs
  *                                             | has had its volume all along, and what the
  *                                             | volume lacks is the app's doing
- *   its volume holds data, is not mounted,    | as the write says
- *   or cannot be read                         |
+ *   its volume is not mounted                 | not yet: what it holds cannot be looked at,
+ *                                             | and a paused folder is no source of its
+ *                                             | data to any peer
+ *   its volume holds data, or cannot be read  | as the write says
  *   its volume holds no data                  | the component's data is held
  *                                             | (appsRuntimeState.recordVolumeLostItsData),
- *                                             | then as a receiver; the hold's heal reads
- *                                             | the index and brings the data back, or
- *                                             | releases an app that never had any
+ *                                             | then as a receiver, by the write that
+ *                                             | unpauses it, without its own index
+ *                                             | (dropOwnIndex): the data the others list is
+ *                                             | taken again, and an app that never had any
+ *                                             | is released
  *   the hold, docker, or the store of the     | not yet
  *   hold does not answer                      |
  *
@@ -492,7 +498,7 @@ async function judgePausedVolume(folderId, { at } = {}) {
     const runs = await containerRuns(folderId);
     if (runs === null) return Unpause.WAIT;
     if (runs) return Unpause.AS_WRITTEN;
-    if (!(await volumeService.isPathMounted(volume))) return Unpause.AS_WRITTEN;
+    if (!(await volumeService.isPathMounted(volume))) return Unpause.WAIT;
     if ((await volumeContents.volumeHoldsData(volume)) !== false) return Unpause.AS_WRITTEN;
     log.error(`Syncthing folder ${folderId} is paused and its volume holds no data; its data is held until its index has been read`);
     return (await appsRuntimeState.recordVolumeLostItsData(folderId)) ? Unpause.AS_RECEIVER : Unpause.WAIT;
@@ -522,17 +528,77 @@ async function sendRefusal(folderId) {
   return held && !HOLDS[held].sends ? dataHeldRefusal(held) : null;
 }
 
+/**
+ * Whether a paused folder is unpaused without its own index: its component's data is
+ * held for a volume that lost it, so what the index lists is not on the volume, and a
+ * folder unpaused with it shows that list to its peers until it has scanned.
+ * @param {string} folderId
+ * @returns {Promise<boolean>}
+ */
+async function comesBackWithoutItsIndex(folderId) {
+  return (await dataHoldReason(folderId)) === DataHold.VOLUME_LOST_ITS_DATA;
+}
+
+/**
+ * deleteFolder's write, for a caller that holds the folder.
+ * @param {string} folderId
+ * @returns {Promise<object>} syncthing's response
+ */
+async function removeNow(folderId) {
+  const response = await syncthingService.adjustConfigFolders('delete', undefined, folderId);
+  if (response?.status === 'success') {
+    globalState.promotedFolderIds?.delete(folderId);
+    recordedTypes.delete(folderId);
+    pausedHere.delete(folderId);
+    syncthingIgnorePolicy.forgetLines(folderId);
+    await syncthingDroppedDevices.folderRemoved(folderId);
+  }
+  return response;
+}
+
+// An index is not dropped over a volume that is not mounted.
+const INDEX_KEPT_UNMOUNTED_REFUSAL = Object.freeze({ status: 'error', data: { message: 'its volume is not mounted: its index is kept' } });
+const FOLDER_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'its folder could not be read from syncthing: its index is kept' } });
+
+/**
+ * dropOwnIndex's writes, for a caller that holds the folder.
+ * @param {string} folderId
+ * @param {object} [fields] What the caller's own write changes of the folder, put
+ *   back with it; never its type or its pause.
+ * @returns {Promise<object>} syncthing's response to the put, or the refusal
+ */
+async function dropOwnIndexNow(folderId, fields = {}) {
+  if (globalState.shutdownInProgress) return SHUTDOWN_REFUSAL;
+  if (!(await volumeMounted(folderId))) return INDEX_KEPT_UNMOUNTED_REFUSAL;
+  // by its id, which is what the removal names
+  const folders = await Promise.resolve().then(() => syncthingService.getConfigFolders()).catch(() => null);
+  const folder = Array.isArray(folders) ? folders.find((known) => known.id === folderId) : null;
+  if (!folder) return FOLDER_UNREAD_REFUSAL;
+  const removed = await removeNow(folderId);
+  if (removed?.status !== 'success') return removed ?? FOLDER_UNREAD_REFUSAL;
+  const put = await syncthingService.adjustConfigFolders('put', [{ ...folder, ...fields, type: 'receiveonly', paused: false }]);
+  if (put?.status === 'success') {
+    recordType(folderId, 'receiveonly');
+    fluxEventBus.publish('syncthing:ownIndexDropped', { folder: folderId });
+  } else {
+    log.error(`Syncthing folder ${folderId} was removed to drop its index and not put back: ${put?.data?.message}; the monitor's next pass adds it`);
+  }
+  return put ?? FOLDER_UNREAD_REFUSAL;
+}
+
 async function patchNow(folderId, fields) {
   if (globalState.shutdownInProgress && fields.paused === false) return SHUTDOWN_REFUSAL;
   // an unpause of a folder that is paused, or whose config cannot be read, is judged first
-  if (fields.paused === false && (await folderConfig(folderId))?.paused !== false
-    && (await judgePausedVolume(folderId)) === Unpause.WAIT) return NOT_JUDGED_REFUSAL;
+  const unpauses = fields.paused === false && (await folderConfig(folderId))?.paused !== false;
+  if (unpauses && (await judgePausedVolume(folderId)) === Unpause.WAIT) return NOT_JUDGED_REFUSAL;
   // an unpause sends from a folder that is set to send as surely as setting it to send
   if (fields.type === 'sendreceive'
     || (fields.type === undefined && fields.paused === false && await sendsOnceUnpaused(folderId))) {
     const refusal = await sendRefusal(folderId);
     if (refusal) return refusal;
   }
+  // a folder that receives, held for a lost volume, is unpaused without its own index
+  if (unpauses && await comesBackWithoutItsIndex(folderId)) return dropOwnIndexNow(folderId, fields);
   const before = fields.devices ? await sharedDevices() : null;
   if (fields.devices) await syncthingDroppedDevices.dropped(devicesRemoved(before, [{ id: folderId, devices: fields.devices }]));
   const response = await syncthingService.adjustConfigFolders('patch', fields, folderId);
@@ -576,8 +642,22 @@ async function putFolders(folders) {
     if (globalState.shutdownInProgress) return SHUTDOWN_REFUSAL;
     const before = await sharedDevices();
     await syncthingDroppedDevices.dropped(devicesRemoved(before, folders));
+    // a paused folder that comes back without its own index is removed first, so the
+    // put adds it as a folder syncthing has no records of
+    const dropped = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const folder of folders.filter((candidate) => candidate.paused === false && pausedNow(candidate))) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await comesBackWithoutItsIndex(folder.id)) {
+        // eslint-disable-next-line no-await-in-loop
+        const removed = await removeNow(folder.id);
+        if (removed?.status !== 'success') return removed ?? FOLDER_UNREAD_REFUSAL;
+        dropped.push(folder.id);
+      }
+    }
     const put = await syncthingService.adjustConfigFolders('put', folders);
     if (put.status === 'success') {
+      dropped.forEach((folderId) => fluxEventBus.publish('syncthing:ownIndexDropped', { folder: folderId }));
       folders.forEach((folder) => recordType(folder.id, folder.type));
       // a field a whole folder leaves out is written as syncthing's default: not paused
       folders.forEach((folder) => recordPause(folder.id, folder.paused === true));
@@ -608,17 +688,59 @@ async function patchFolder(folderId, fields) {
  * @returns {Promise<object>} syncthing's response
  */
 function deleteFolder(folderId) {
+  return exclusive([folderId], () => removeNow(folderId));
+}
+
+/**
+ * Pauses a folder whose volume has gone away, and sets it to receive. Paused, it is no
+ * source of its data to any peer, and its index is kept: what it lists may still be
+ * on the volume, and may be the only record that those files exist. The pause is not
+ * one of pausedHere, so the folder is unpaused only once its volume has been looked at
+ * (judgePausedVolume).
+ *
+ * The copy is recorded as coming back (receiveOnlySyncthingAppsCache), from the start:
+ * it sends only once its own copy is whole, and a count it had reached before its
+ * volume went is of a sync state that no longer stands. The record is made here and
+ * nowhere else for a volume that is away, from the folder's type as it was before this
+ * write and the record it had.
+ * @param {string} folderId
+ * @returns {Promise<object>} syncthing's response - 404 for a folder it does not know
+ */
+function pauseForVolumeAway(folderId) {
   return exclusive([folderId], async () => {
-    const response = await syncthingService.adjustConfigFolders('delete', undefined, folderId);
-    if (response.status === 'success') {
-      globalState.promotedFolderIds?.delete(folderId);
-      recordedTypes.delete(folderId);
-      pausedHere.delete(folderId);
-      syncthingIgnorePolicy.forgetLines(folderId);
-      await syncthingDroppedDevices.folderRemoved(folderId);
-    }
+    // read before the write; a folder that cannot be read is paused all the same
+    // eslint-disable-next-line no-unused-vars
+    const typeBefore = (await folderConfig(folderId))?.type ?? null;
+    // eslint-disable-next-line no-unused-vars
+    const recordBefore = globalState.receiveOnlySyncthingAppsCache.get(folderId) ?? null;
+    const response = await syncthingService.adjustConfigFolders('patch', { type: 'receiveonly', paused: true }, folderId);
+    if (response.status !== 'success') return response;
+    recordType(folderId, 'receiveonly');
+    globalState.receiveOnlySyncthingAppsCache.set(folderId, { numberOfExecutions: 0 });
+    fluxEventBus.count('syncthing:volumeAway', folderId, 'paused');
     return response;
   });
+}
+
+/**
+ * Drops this node's own index of a folder: the folder is removed from syncthing and
+ * put back as a receiver that is not paused, with the config it had.
+ *
+ * For a folder whose volume was found without the data its index lists. Syncthing
+ * drops a folder's database with the folder, and gives the folder a new index id when
+ * it is added again: every peer then drops what it knew of this node's copy, and reads
+ * it as holding nothing. With no record of the lost files the folder marks none as a
+ * deletion of its own, takes them again as any file it lacks, and can send none of the
+ * loss whatever type it is later given. The peers' indexes are sent to it afresh.
+ *
+ * Refused over a volume that is not mounted: an index dropped there takes with it what
+ * may be the only record of files that are still on the volume, and syncthing makes
+ * its marker for a folder it has no records of wherever it can write.
+ * @param {string} folderId
+ * @returns {Promise<object>} syncthing's response to the put, or the refusal
+ */
+function dropOwnIndex(folderId) {
+  return exclusive([folderId], () => dropOwnIndexNow(folderId));
 }
 
 /**
@@ -841,6 +963,8 @@ module.exports = {
   Unpause,
   refetchDeviceIndex,
   deleteFolder,
+  pauseForVolumeAway,
+  dropOwnIndex,
   mark,
   publishWritable,
   typesRecordedSince,

@@ -182,6 +182,9 @@ const { createPeerFolderLiveness } = peerFolderLivenessMock;
 // Load module with mocked dependencies
 const primaryRoleMock = {
   holdAsStandby: sinon.stub().resolves(),
+  holdForLostVolume: sinon.stub(),
+  dropOwnIndex: sinon.stub(),
+  owesIndexDrop: sinon.stub(),
 };
 const PeerComponent = Object.freeze({ RUNNING: 'running', NOT_RUNNING: 'notRunning', UNKNOWN: 'unknown' });
 const peerComponentMock = {
@@ -269,6 +272,17 @@ describe('syncthingFolderStateMachine tests', () => {
     appsRuntimeStateMock.holdData.resolves(true);
     appsRuntimeStateMock.recordVolumeLostItsData.reset();
     appsRuntimeStateMock.recordVolumeLostItsData.resolves(true);
+    // the hold and the reconciler's look as primaryRole makes them, the index not dropped
+    primaryRoleMock.holdForLostVolume.reset();
+    primaryRoleMock.holdForLostVolume.callsFake(async (id) => {
+      await appsRuntimeStateMock.recordVolumeLostItsData(id);
+      appReconcilerMock.enqueue(id);
+      return false;
+    });
+    primaryRoleMock.dropOwnIndex.reset();
+    primaryRoleMock.dropOwnIndex.resolves(true);
+    primaryRoleMock.owesIndexDrop.reset();
+    primaryRoleMock.owesIndexDrop.returns(false);
     appsRuntimeStateMock.getVolumeImage.reset();
     appsRuntimeStateMock.getVolumeImage.resolves(null);
     appsRuntimeStateMock.isVolumeOwed.reset();
@@ -1165,6 +1179,36 @@ describe('syncthingFolderStateMachine tests', () => {
 
         // No holder has the data to heal from, and nothing is left for a send to delete.
         if (reason === 'volumeLostItsData') {
+          describe('whose own index is still to be dropped', () => {
+            beforeEach(() => {
+              aPeerHoldsTheData();
+              mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+              syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedDeletes: 3 }));
+              primaryRoleMock.owesIndexDrop.withArgs('test-app').returns(true);
+            });
+
+            it('has it dropped by the heal, before anything is read or reverted, and stays held that pass', async () => {
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.calledOnceWithExactly(primaryRoleMock.dropOwnIndex, 'test-app');
+              sinon.assert.notCalled(syncthingServiceMock.scanFolder);
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            });
+
+            it('heals as any other once it is dropped', async () => {
+              await stateMachine.manageFolderSyncState(mockParams);
+              primaryRoleMock.owesIndexDrop.withArgs('test-app').returns(false);
+              primaryRoleMock.dropOwnIndex.resetHistory();
+
+              await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(primaryRoleMock.dropOwnIndex);
+              sinon.assert.calledOnce(syncthingServiceMock.dbRevert);
+            });
+          });
+
           describe('in a cluster whose index lists nothing', () => {
             const nothingListed = (changes = {}) => {
               noPeer();
@@ -2111,6 +2155,22 @@ describe('syncthingFolderStateMachine tests', () => {
           sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'test-app');
           sinon.assert.calledWith(appReconcilerMock.enqueue, 'test-app');
           expect(result.cache.restarted).to.not.equal(true);
+          expect(result.skipProcessing, 'a folder whose index was not dropped is written by the pass').to.not.equal(true);
+        });
+
+        it(`is left out of the rest of the pass once its index is dropped, as a ${mode}: folder`, async () => {
+          mockParams.containerDataFlags = mode;
+          syncedOver([]);
+          primaryRoleMock.holdForLostVolume.resolves(true);
+
+          const result = await stateMachine.manageFolderSyncState(mockParams);
+
+          sinon.assert.calledOnceWithExactly(primaryRoleMock.holdForLostVolume, 'test-app');
+          expect(result.skipProcessing).to.equal(true);
+          expect(result.cache.restarted).to.not.equal(true);
+          // the next pass is not left out for it
+          primaryRoleMock.holdForLostVolume.resolves(false);
+          expect((await stateMachine.manageFolderSyncState(mockParams)).skipProcessing).to.not.equal(true);
         });
       });
 
@@ -2708,6 +2768,20 @@ describe('syncthingFolderStateMachine tests', () => {
 
         sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'test-app');
         expect(result.syncthingFolder.type).to.equal('receiveonly');
+        expect(result.cache.restarted).to.not.equal(true);
+      });
+
+      it('is left out of the rest of the pass once the index of the volume it would seed from is dropped', async () => {
+        confirmedSeed();
+        rivalAnswers({});
+        syncthingServiceMock.getDbStatus.resolves({
+          globalBytes: 1000, globalFiles: 1, inSyncBytes: 1000, state: 'idle', receiveOnlyChangedFiles: 0,
+        });
+        primaryRoleMock.holdForLostVolume.resolves(true);
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.skipProcessing).to.equal(true);
         expect(result.cache.restarted).to.not.equal(true);
       });
 

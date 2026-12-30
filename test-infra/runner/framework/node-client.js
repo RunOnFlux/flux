@@ -413,6 +413,7 @@ export function nodeClient(nodeNum) {
         // asked for since has finished, released
         'dataHold:set',
         'dataHold:scanned',
+        'syncthing:ownIndexDropped',
         'dataHold:released',
         'shutdown:paused',
         'system:packages-checked',
