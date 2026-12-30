@@ -26,7 +26,7 @@ import { describe, it, before, beforeEach, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { execInContainer, restartDockerd, restartFluxos } from '../framework/container.js';
-import { pushBusybox } from '../framework/registry-helper.js';
+import { pushBusybox, pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, seedSpawnerApp } from '../framework/reconciler-suite.js';
 import { REGISTRY_REPO_HOST, REGISTRY_PORT, getSubnetConfig } from '../framework/subnet-config.js';
@@ -40,6 +40,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const NODE = 0;
 const OUTSIDE = 1;
 const IMAGE_REPO = 'e2enettools';
+const TEST_APP_REPO = 'e2eudpanswer';
 const APP_IMAGE_REPO = 'e2enetapp';
 const APP_NETWORK = { name: 'fluxDockerNetwork_e2eprobe', subnet: '172.23.250' };
 const OTHER_NETWORK = { name: 'fluxDockerNetwork_e2eother', subnet: '172.23.251' };
@@ -87,6 +88,8 @@ const ROUTER_SOURCE = '192.168.77.2';
 const API_PORT = 16127;
 const RULES_TIMEOUT_MS = 180000;
 const BUSYBOX = '/usr/local/bin/busybox';
+// The harness's test app on the node: what answers UDP (its ANSWER_UDP).
+const TEST_APP = '/usr/local/bin/test-app';
 
 const subnet = getSubnetConfig();
 
@@ -197,21 +200,20 @@ describe('2502 app containers are kept off private networks and off each other\'
   // What nc said, for an assertion message: its exit code and its error output.
   const ncSaid = ({ exitCode, stderr }) => `nc exit ${exitCode}: ${(stderr || '').trim()}`;
 
-  // A UDP responder: answers each datagram with "ok", one nc after another.
-  const udpResponder = (bb, port) => `${bb} sh -c "while true; do echo ok | ${bb} nc -u -l -p ${port} -w 1; done"`;
-
-  // An app container serving TCP 8080, 8100 and 53 and UDP 9001.
-  const serving = (name, network, extra = '') => `docker run -d --name ${name} --network ${network} ${extra} --entrypoint /bin/busybox ${image} sh -c '`
+  // An app container serving TCP 8080, 8100 and 53 and UDP 9001. UDP is answered by one socket
+  // bound for the container's life: an nc serves one sender and is gone, and a datagram that
+  // arrives before the next nc is up meets a closed port.
+  const serving = (name, network, extra = '') => `docker run -d --name ${name} --network ${network} ${extra} -v ${TEST_APP}:/bin/test-app:ro `
+    + `--entrypoint /bin/busybox ${image} sh -c '`
     + `/bin/busybox nc -lk -p ${TCP_PORT} -e /bin/busybox echo ok & /bin/busybox nc -lk -p ${UNPUBLISHED_PORT} -e /bin/busybox echo ok & `
-    + `/bin/busybox nc -lk -p 53 -e /bin/busybox echo ok & ${udpResponder('/bin/busybox', UDP_PORT)} & exec /bin/busybox sleep 2147483647' >/dev/null`;
+    + `/bin/busybox nc -lk -p 53 -e /bin/busybox echo ok & ANSWER_UDP=${UDP_PORT} /bin/test-app >/dev/null & exec /bin/busybox sleep 2147483647' >/dev/null`;
 
   // A host on one of the owner's LANs, in a namespace of its own, serving TCP 8080 and 53
   // and UDP 9001 and 53.
   const lanHost = (ns) => [
     `ip netns exec ${ns} setsid ${BUSYBOX} nc -lk -p ${TCP_PORT} -e ${BUSYBOX} echo ok >/dev/null 2>&1 &`,
     `ip netns exec ${ns} setsid ${BUSYBOX} nc -lk -p 53 -e ${BUSYBOX} echo ok >/dev/null 2>&1 &`,
-    `ip netns exec ${ns} setsid ${udpResponder(BUSYBOX, UDP_PORT)} >/dev/null 2>&1 &`,
-    `ip netns exec ${ns} setsid ${udpResponder(BUSYBOX, 53)} >/dev/null 2>&1 &`,
+    `ip netns exec ${ns} setsid env ANSWER_UDP=${UDP_PORT},53 ${TEST_APP} >/dev/null 2>&1 &`,
   ];
 
   before(async function hook() {
@@ -224,11 +226,13 @@ describe('2502 app containers are kept off private networks and off each other\'
     await bootAndPeer(env);
     await pushBusybox(IMAGE_REPO, 'v1');
     image = `${REGISTRY_REPO_HOST}/${IMAGE_REPO}:v1`;
+    await pushTestApp(TEST_APP_REPO, 'v1');
 
     const network = (n) => `docker network create --subnet ${n.subnet}.0/24 --gateway ${n.subnet}.1 ${n.name} >/dev/null`;
     const setup = await inNode([
       'set -e',
       `cid=$(docker create ${image}); docker cp "$cid:/bin/busybox" ${BUSYBOX}; docker rm "$cid" >/dev/null`,
+      `cid=$(docker create ${REGISTRY_REPO_HOST}/${TEST_APP_REPO}:v1); docker cp "$cid:/bin/test-app" ${TEST_APP}; docker rm "$cid" >/dev/null`,
       ...[APP_NETWORK, OTHER_NETWORK, OWNER_NETWORK, OWNER_PUBLIC_NETWORK].map(network),
       `docker network inspect ${SYSTEM_NETWORK.name} >/dev/null 2>&1 || ${network(SYSTEM_NETWORK)}`,
       `docker run -d --name fluxe2eprobe --network ${APP_NETWORK.name} --cap-add NET_ADMIN ${image} >/dev/null`,

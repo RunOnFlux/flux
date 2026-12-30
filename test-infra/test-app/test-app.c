@@ -102,11 +102,20 @@
  *                 the file lands, and the app exits, this many milliseconds
  *                 after the signal - an application slow to save.
  *
+ *   ANSWER_UDP    comma-separated UDP ports. Each is bound once, at start, and every
+ *                 datagram that reaches it is answered with `ok`, from the address
+ *                 it was sent to, for as long as the app lives: the socket is never
+ *                 closed between one sender and the next, so no datagram meets a
+ *                 closed port, and a host with two addresses answers from the one
+ *                 asked. It logs `answer udp ok: <port>`, or `answer udp failed:
+ *                 <port>: <reason>` and exits WRITE_PROBE_EXIT_CODE.
+ *
  * On SIGTERM/SIGINT (i.e. `docker stop`) it exits with EXIT_CODE, so a test can
  * deterministically produce a clean exit 0 or any non-zero code on demand.
  * Static + freestanding: it runs in an otherwise-empty rootfs (no libc loader,
  * no shell), exactly like the /bin/pause fixture.
  */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,8 +125,13 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/prctl.h>
+#include <netinet/in.h>
+#include <poll.h>
 
 #define WRITE_PROBE_EXIT_CODE 73
+#define ANSWER_UDP_MAX 16
 
 static int exit_code = 0;
 static char signal_file[4096];
@@ -209,6 +223,88 @@ static int file_probe(const char *list)
     return failed;
 }
 
+/* Answers one datagram with `ok`, from the address it was sent to. */
+static void answer_datagram(int fd)
+{
+    static char ok[] = "ok\n";
+    char data[2048];
+    char control[CMSG_SPACE(sizeof(struct in_pktinfo))];
+    struct sockaddr_in from;
+    struct iovec iov = { data, sizeof(data) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &from;
+    msg.msg_namelen = sizeof(from);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    if (recvmsg(fd, &msg, 0) < 0)
+        return;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo *sent_to = (struct in_pktinfo *)CMSG_DATA(c);
+            sent_to->ipi_spec_dst = sent_to->ipi_addr;
+            sent_to->ipi_ifindex = 0;
+        }
+    }
+    iov.iov_base = ok;
+    iov.iov_len = sizeof(ok) - 1;
+    (void)!sendmsg(fd, &msg, 0);
+}
+
+/* Binds every port of the list, then answers their datagrams in a child that ends with this process. */
+static int answer_udp(const char *list)
+{
+    struct pollfd ports[ANSWER_UDP_MAX];
+    int count = 0;
+    char *copy = strdup(list);
+    if (!copy)
+        return -1;
+    for (char *port = strtok(copy, ","); port != NULL; port = strtok(NULL, ",")) {
+        const int one = 1;
+        struct sockaddr_in any;
+        memset(&any, 0, sizeof(any));
+        any.sin_family = AF_INET;
+        any.sin_addr.s_addr = htonl(INADDR_ANY);
+        any.sin_port = htons((unsigned short)atoi(port));
+        int fd = count < ANSWER_UDP_MAX ? socket(AF_INET, SOCK_DGRAM, 0) : -1;
+        if (fd < 0 || setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) != 0
+            || bind(fd, (struct sockaddr *)&any, sizeof(any)) != 0) {
+            printf("answer udp failed: %s: %s\n", port, count < ANSWER_UDP_MAX ? strerror(errno) : "too many ports");
+            fflush(stdout);
+            free(copy);
+            return -1;
+        }
+        ports[count].fd = fd;
+        ports[count].events = POLLIN;
+        count += 1;
+        printf("answer udp ok: %s\n", port);
+    }
+    fflush(stdout);
+    free(copy);
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child < 0)
+        return -1;
+    if (child > 0) {
+        for (int i = 0; i < count; i += 1)
+            close(ports[i].fd);
+        return 0;
+    }
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent)
+        _exit(0);
+    for (;;) {
+        if (poll(ports, (nfds_t)count, -1) <= 0)
+            continue;
+        for (int i = 0; i < count; i += 1) {
+            if (ports[i].revents & POLLIN)
+                answer_datagram(ports[i].fd);
+        }
+    }
+}
+
 int main(void)
 {
     const char *probe = getenv("WRITE_PROBE");
@@ -226,6 +322,10 @@ int main(void)
                        mode ? (mode_t)strtoul(mode, NULL, 8) : 0644) != 0)
             return WRITE_PROBE_EXIT_CODE;
     }
+
+    const char *udp_ports = getenv("ANSWER_UDP");
+    if (udp_ports && *udp_ports && answer_udp(udp_ports) != 0)
+        return WRITE_PROBE_EXIT_CODE;
 
     const char *on_signal_file = getenv("WRITE_ON_SIGNAL");
     if (on_signal_file)
