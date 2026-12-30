@@ -45,6 +45,7 @@ const syncthingServiceMock = {
   systemResume: sinon.stub().resolves(),
   refetchesDroppedDevices: sinon.stub().resolves(true),
   getDbStatus: sinon.stub(),
+  getDbStatusInFileBytes: sinon.stub(),
   getDbCompletion: sinon.stub().resolves({ remoteState: 'notSharing' }),
   getDeviceStats: sinon.stub().resolves({}),
 };
@@ -151,8 +152,11 @@ const syncthingDroppedDevicesMock = {
 const appsRuntimeStateMock = {
   dataHold: sinon.stub().resolves(null),
   recordVolumeLostItsData: sinon.stub().resolves(true),
+  recordOwnIndexRead: sinon.stub().resolves(),
+  releaseDataHold: sinon.stub().resolves('volumeLostItsData'),
   storeHoldsNotStored: sinon.stub().resolves(),
   isComingBack: sinon.stub().resolves(false),
+  cameBackFromSending: sinon.stub().resolves(false),
   recordComingBack: sinon.stub().resolves(),
   clearComingBack: sinon.stub().resolves(),
 };
@@ -209,6 +213,15 @@ describe('syncthingMonitor tests', () => {
     appsRuntimeStateMock.dataHold.resolves(null);
     appsRuntimeStateMock.recordVolumeLostItsData.reset();
     appsRuntimeStateMock.recordVolumeLostItsData.resolves(true);
+    appsRuntimeStateMock.recordOwnIndexRead.reset();
+    appsRuntimeStateMock.recordOwnIndexRead.resolves();
+    appsRuntimeStateMock.releaseDataHold.reset();
+    appsRuntimeStateMock.releaseDataHold.resolves('volumeLostItsData');
+    // A folder brought up to have its own index read answers as halted, listing a file with bytes.
+    syncthingServiceMock.getDbStatusInFileBytes.reset();
+    syncthingServiceMock.getDbStatusInFileBytes.resolves({
+      state: 'error', localFileBytes: 30, localFiles: 1, receiveOnlyChangedFiles: 0, receiveOnlyChangedDirectories: 0, receiveOnlyChangedSymlinks: 0, receiveOnlyChangedDeletes: 0,
+    });
     appsRuntimeStateMock.storeHoldsNotStored.reset();
     appsRuntimeStateMock.storeHoldsNotStored.resolves();
     appsRuntimeStateMock.isComingBack.reset();
@@ -2528,9 +2541,9 @@ describe('syncthingMonitor tests', () => {
       const scanned = () => syncthingServiceMock.scanFolder.getCalls().filter((call) => call.args.length === 1).map((call) => call.args[0]);
       const heldFor = () => Object.fromEntries(syncthingFolderStateMachineMock.manageFolderSyncState.getCalls().map((call) => [call.args[0].appId, call.args[0].heldFor]));
       const passesCounted = (outcome) => counted.getCalls().filter((call) => call.args[0] === 'syncthing:folderPass' && call.args[2] === outcome).map((call) => call.args[1]);
-      // as the record does once the finding is written
+      // as the record does once the finding is written: held, its index still to be read
       const heldOnceFound = () => appsRuntimeStateMock.recordVolumeLostItsData.callsFake(async (id) => {
-        appsRuntimeStateMock.dataHold.withArgs(id).resolves(LOST);
+        appsRuntimeStateMock.dataHold.withArgs(id).resolves({ ...LOST, indexUnread: true });
         return true;
       });
       // otherapp is paused, as a planned shutdown or a syncthing started paused leaves it,
@@ -2577,29 +2590,81 @@ describe('syncthingMonitor tests', () => {
         expect(heldFor()).to.deep.equal({});
       });
 
-      it('whose volume holds no data has its data held first, and comes back receiving, without its own index, by that pass', async () => {
+      it('whose volume holds no data has its data held first, then its own index read: one that lists data comes back receiving, without that index, and is left to the next pass', async () => {
         volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
         heldOnceFound();
         await pass('sendreceive');
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp', { indexUnread: true });
         sinon.assert.callOrder(
           appsRuntimeStateMock.recordVolumeLostItsData,
           syncthingServiceMock.adjustConfigFolders.withArgs('delete', undefined, 'otherapp'),
           syncthingServiceMock.adjustConfigFolders.withArgs('put'),
         );
         expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
-        expect(heldFor()).to.deep.equal({ otherapp: 'volumeLostItsData' });
+        expect(passesCounted('ownIndexDropped')).to.deep.equal(['otherapp']);
+        expect(heldFor()).to.deep.equal({});
         sinon.assert.calledWithExactly(appReconcilerMock.enqueue, 'otherapp');
       });
 
-      it('whose volume holds no data is held and written receiving whichever way its app syncs', async () => {
+      it('whose own index is not read stays held, out of the pass', async () => {
+        volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
+        heldOnceFound();
+        syncthingServiceMock.getDbStatusInFileBytes.resolves({ state: 'idle' });
+        await pass('sendreceive');
+
+        expect(passesCounted('ownIndexUnread')).to.deep.equal(['otherapp']);
+        expect(heldFor()).to.deep.equal({});
+        sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+        sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'otherapp');
+      });
+
+      it('whose volume holds no data and whose own index lists nothing is released, and goes through that pass as the folder it was found as', async () => {
+        volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
+        heldOnceFound();
+        appsRuntimeStateMock.releaseDataHold.callsFake(async (id) => {
+          appsRuntimeStateMock.dataHold.withArgs(id).resolves(null);
+          return 'volumeLostItsData';
+        });
+        syncthingServiceMock.getDbStatusInFileBytes.resolves({
+          state: 'error', localFileBytes: 0, localFiles: 0, receiveOnlyChangedFiles: 0, receiveOnlyChangedDirectories: 0, receiveOnlyChangedSymlinks: 0, receiveOnlyChangedDeletes: 0,
+        });
+        await pass('sendreceive');
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'otherapp');
+        sinon.assert.neverCalledWith(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'otherapp');
+        sinon.assert.notCalled(appsRuntimeStateMock.recordOwnIndexRead);
+        sinon.assert.calledWith(syncthingServiceMock.adjustConfigFolders, 'patch', sinon.match({ type: 'sendreceive', paused: true, markerName: '.stfolder' }), 'otherapp');
+        expect(puts().otherapp).to.include({ type: 'sendreceive', paused: false });
+        expect(passesCounted('ownIndexDropped').concat(passesCounted('ownIndexUnread'))).to.deep.equal([]);
+      });
+
+      it('found shared with no other holder while its own index is read, and not paused, goes on in the write module and is held out of the pass', async () => {
+        syncthingMonitorHelpersMock.getContainerDataFlags.returns('s');
+        syncthingMonitorHelpersMock.folderNeedsUpdate.returns(true);
+        syncthingServiceMock.getConfigFolders.resolves([
+          { id: 'heldapp', path: '/apps/heldapp', type: 'sendreceive' },
+          {
+            id: 'otherapp', path: `${appsFolder}otherapp`, type: 'receiveonly', paused: false, markerName: '.stfolder/own-index-read/receiveonly',
+          },
+        ]);
+        appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves({ ...LOST, indexUnread: true });
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordOwnIndexRead, 'otherapp');
+        sinon.assert.calledWith(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'otherapp');
+        expect(passesCounted('ownIndexRead')).to.deep.equal(['otherapp']);
+        expect(heldFor()).to.deep.equal({});
+      });
+
+      it('whose volume holds no data, its index listing data, is held and comes back receiving whichever way its app syncs', async () => {
         volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
         heldOnceFound();
         await pass('sendreceive', 'g');
 
         expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
-        expect(heldFor().otherapp).to.equal('volumeLostItsData');
+        expect(passesCounted('ownIndexDropped')).to.deep.equal(['otherapp']);
       });
 
       it('stays paused, out of the pass, while docker does not say whether its container runs', async () => {
@@ -2669,9 +2734,9 @@ describe('syncthingMonitor tests', () => {
           heldOnceFound();
           await pass('sendreceive');
 
-          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp', { indexUnread: true });
           expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
-          expect(heldFor().otherapp).to.equal('volumeLostItsData');
+          expect(passesCounted('ownIndexDropped')).to.deep.equal(['otherapp']);
         });
 
         it('without syncthing\'s marker stays paused, and is given none, while its volume cannot be read', async () => {
@@ -2713,7 +2778,7 @@ describe('syncthingMonitor tests', () => {
           await pass('receiveonly');
 
           expect(indexAsked()).to.deep.equal([]);
-          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp', { indexUnread: true });
           expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
         });
 
@@ -2772,14 +2837,23 @@ describe('syncthingMonitor tests', () => {
           expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
         });
 
-        it('is given it in the pass that finds its volume without data, and written receiving and unpaused', async () => {
+        it('found with its volume without data comes back receiving and unpaused in that pass, and is given its marker by the next', async () => {
           volumeContentsMock.volumeHoldsData.withArgs(`${appsFolder}otherapp`).resolves(false);
           heldOnceFound();
           await pass('sendreceive');
 
-          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp');
-          expect(markerMade(), 'its marker made').to.equal(true);
+          sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.recordVolumeLostItsData, 'otherapp', { indexUnread: true });
           expect(puts().otherapp).to.include({ type: 'receiveonly', paused: false });
+          expect(markerMade(), 'its marker made by the pass that read its index').to.equal(false);
+
+          // as syncthing holds it once it has come back, its hold standing with its index read
+          syncthingServiceMock.getConfigFolders.resolves([
+            { id: 'heldapp', path: '/apps/heldapp', type: 'sendreceive' }, { id: 'otherapp', path: '/apps/otherapp', type: 'receiveonly', paused: false },
+          ]);
+          appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves(LOST);
+          await clock.tickAsync(60000);
+
+          expect(markerMade(), 'its marker made by the next pass').to.equal(true);
         });
 
         it('is not given it where it sends, is not paused, and its data is held', async () => {

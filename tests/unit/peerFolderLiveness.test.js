@@ -423,8 +423,16 @@ describe('peerFolderLiveness', () => {
       const answer = await liveness.read('10.0.0.2:16127');
 
       expect(answer).to.deep.equal({
-        reachable: true, answerable: true, ready: false, folders: [], holding: {}, seeding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {}, asked: {},
+        reachable: true, answerable: true, ready: false, folders: [], holding: {}, seeding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {}, asked: {}, answersNamedFolders: false,
       });
+    });
+
+    it('tells a peer that answers for named folders, with none answered, from one whose answer carries none at all', async () => {
+      answers({ data: { data: { ready: true, folders: [], asked: {} } } });
+      expect((await createPeerFolderLiveness().read('10.0.0.2:16127')).answersNamedFolders).to.equal(true);
+
+      answers({ data: { data: { ready: true, folders: ['fluxa_a'] } } });
+      expect((await createPeerFolderLiveness().read('10.0.0.2:16127')).answersNamedFolders).to.equal(false);
     });
 
     it('carries what the peer says of the folders this node named', async () => {

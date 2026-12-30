@@ -1374,7 +1374,7 @@ describe('appQueryService tests', () => {
 
           const result = await appQueryService.promotedFolderHoldings(request());
 
-          expect(result).to.not.have.property('asked');
+          expect(result.asked).to.deep.equal({});
         });
       });
 
@@ -1444,7 +1444,7 @@ describe('appQueryService tests', () => {
 
         const result = await appQueryService.promotedFolderHoldings(request());
 
-        expect(result).to.not.have.property('asked');
+        expect(result.asked).to.deep.equal({});
         sinon.assert.notCalled(stateMachineStub.probeFolderSyncCompletion);
       });
 
@@ -1453,7 +1453,7 @@ describe('appQueryService tests', () => {
 
         const result = await appQueryService.promotedFolderHoldings(request({}, '::ffff:10.0.0.66'));
 
-        expect(result).to.not.have.property('asked');
+        expect(result.asked).to.deep.equal({});
       });
 
       it('requires the signing key to own the node at the address the question names', async () => {
@@ -1516,17 +1516,17 @@ describe('appQueryService tests', () => {
         const second = await appQueryService.promotedFolderHoldings(request());
         answer({ status: status(), reason: 'ok' });
 
-        expect(second).to.not.have.property('asked');
+        expect(second.asked).to.deep.equal({});
         expect((await first).asked).to.have.property(FOLDER);
         expect((await appQueryService.promotedFolderHoldings(request())).asked).to.have.property(FOLDER);
       });
 
-      it('leaves a question that names no folder as it is', async () => {
+      it('answers a question that names no folder with none', async () => {
         holder();
 
         const result = await appQueryService.promotedFolderHoldings(request({ asked: undefined }));
 
-        expect(result).to.not.have.property('asked');
+        expect(result.asked).to.deep.equal({});
         sinon.assert.notCalled(registryManagerStub.appsListedAt);
       });
     });
@@ -1710,7 +1710,7 @@ describe('appQueryService tests', () => {
 
         // A version 1 request names no collateral for the answer to carry.
         sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'promoted', body, undefined);
-        expect(seal.firstCall.args[0]).to.have.keys('ready', 'folders', 'notLookedAt', 'heldOut', 'volumeGone', 'published', 'holding', 'seeding');
+        expect(seal.firstCall.args[0]).to.have.keys('ready', 'folders', 'notLookedAt', 'heldOut', 'volumeGone', 'published', 'holding', 'seeding', 'asked');
         expect(result.sealed).to.equal(true);
       });
 

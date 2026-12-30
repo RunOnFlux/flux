@@ -1299,7 +1299,7 @@ describe('syncthingFolderStateMachine tests', () => {
             });
 
             it('stays held, and reverts nothing, beside a holder that does not answer for the folder', async () => {
-              synced({});
+              synced({ asked: {} });
               syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedFiles: 1 }));
 
               staysHeld(await stateMachine.manageFolderSyncState(mockParams));
@@ -1403,7 +1403,7 @@ describe('syncthingFolderStateMachine tests', () => {
               });
 
               it('stays held beside one that does not answer for the folder', async () => {
-                third({});
+                third({ asked: {} });
 
                 staysHeld(await stateMachine.manageFolderSyncState(mockParams));
               });
@@ -1417,6 +1417,142 @@ describe('syncthingFolderStateMachine tests', () => {
             });
           });
 
+          // A holder on a release that does not answer for named folders: its answer carries
+          // no `asked`, and it is heard by what that release says and by this node's own
+          // syncthing, once this node holds its whole list.
+          describe('beside a holder on a release that does not answer for named folders', () => {
+            const beside = (answer = { folders: ['test-app'] }) => {
+              aPeerHoldsTheData();
+              thePeerAnswers(answer);
+              mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+              syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+            };
+            // the sequence this node held of that holder's list on the pass before: it holds 7 of it now
+            const heldItsListAt = (sequence) => { mockParams.receiveOnlySyncthingAppsCache.get('test-app').listsHeld = { 'PEER-DEVICE': sequence }; };
+            const staysHeld = (result) => {
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            };
+            const withAChangeOfItsOwn = () => syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedFiles: 1 }));
+
+            [['sends', { folders: ['test-app'] }], ['holds', { holding: { 'test-app': { unreadable: true } } }]].forEach(([how, answer]) => {
+              it(`is released once it holds the whole list of a holder that ${how} the folder, and needs nothing`, async () => {
+                beside(answer);
+                heldItsListAt(7);
+
+                const result = await stateMachine.manageFolderSyncState(mockParams);
+
+                sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+                expect(result.heldFor).to.equal(false);
+              });
+
+              it(`reverts its own changes to the copy of a holder that ${how} the folder`, async () => {
+                beside(answer);
+                heldItsListAt(7);
+                withAChangeOfItsOwn();
+
+                await stateMachine.manageFolderSyncState(mockParams);
+
+                sinon.assert.calledOnceWithExactly(syncthingServiceMock.dbRevert, 'test-app');
+              });
+            });
+
+            [['has moved since the pass before', 5], ['is first held', undefined]].forEach(([which, before]) => {
+              it(`stays held, nothing reverted, on the pass in which that holder's list ${which}, and is released on the next`, async () => {
+                beside();
+                if (before === undefined) delete mockParams.receiveOnlySyncthingAppsCache.get('test-app').listsHeld;
+                else heldItsListAt(before);
+                withAChangeOfItsOwn();
+
+                staysHeld(await stateMachine.manageFolderSyncState(mockParams));
+                sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+
+                syncthingServiceMock.getDbStatus.resolves(syncedStatus());
+                const result = await stateMachine.manageFolderSyncState(mockParams);
+
+                sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+                expect(result.heldFor).to.equal(false);
+              });
+            });
+
+            it('stays held while that holder\'s device is not connected, its list unmoved', async () => {
+              beside();
+              heldItsListAt(7);
+              syncthingServiceMock.getDbCompletion.resolves({
+                completion: 100, globalBytes: 4096, remoteState: 'unknown', needItems: 0, needDeletes: 0, sequence: 7,
+              });
+
+              staysHeld(await stateMachine.manageFolderSyncState(mockParams));
+            });
+
+            [['holds it out', { heldOut: ['test-app'], folders: ['test-app'] }],
+              ['has not looked at it', { notLookedAt: ['test-app'], holding: { 'test-app': { unreadable: true } } }],
+              ['names it nowhere in its answer', {}]].forEach(([why, answer]) => {
+              it(`takes for no source a holder that ${why}, and reverts nothing`, async () => {
+                beside(answer);
+                heldItsListAt(7);
+                withAChangeOfItsOwn();
+
+                staysHeld(await stateMachine.manageFolderSyncState(mockParams));
+                sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              });
+            });
+
+            it('does not hear a holder that is not ready', async () => {
+              beside({ ready: false, folders: ['test-app'] });
+              heldItsListAt(7);
+
+              staysHeld(await stateMachine.manageFolderSyncState(mockParams));
+            });
+
+            it('stays held beside one whose list has moved, though a holder that answers is a source and reads it as needing nothing', async () => {
+              const OLD = '10.0.0.3:16127';
+              beside();
+              syncthingServiceMock.getConfig.resolves({
+                folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'LOCAL-DEVICE' }, { deviceID: 'PEER-DEVICE' }, { deviceID: 'OLD-DEVICE' }] }],
+              });
+              mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }, { ip: OLD, runningSince: 1000, broadcastedAt: 1000 }]);
+              globalStateMock.syncthingDevicesIDCache.set(OLD, 'OLD-DEVICE');
+              axiosMock.get.callsFake(async (url) => ({
+                data: { data: { ready: true, folders: ['test-app'], ...(url.includes('10.0.0.3') ? {} : { asked: { 'test-app': wholeAndLookedAt() } }) } },
+              }));
+              mockParams.receiveOnlySyncthingAppsCache.get('test-app').listsHeld = { 'PEER-DEVICE': 7, 'OLD-DEVICE': 5 };
+
+              staysHeld(await stateMachine.manageFolderSyncState(mockParams));
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+              expect(result.heldFor).to.equal(false);
+            });
+
+            it('keeps the sequence it holds of each holder\'s list for the next pass', async () => {
+              beside();
+              heldItsListAt(5);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              expect(result.cache.listsHeld).to.deep.equal({ 'PEER-DEVICE': 7 });
+            });
+          });
+
+          describe('whose own index has not been read', () => {
+            it('is not healed, reverted or released, whatever the other holders say', async () => {
+              aPeerHoldsTheData();
+              mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
+              syncthingServiceMock.getDbStatus.resolves(syncedStatus({ receiveOnlyChangedFiles: 1 }));
+              appsRuntimeStateMock.dataHold.withArgs('test-app').resolves({
+                reason, at: RECORD_AT, scanned: true, indexUnread: true,
+              });
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              sinon.assert.notCalled(syncthingServiceMock.scanFolder);
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
+            });
+          });
+
           describe('in a cluster whose index lists nothing', () => {
             // another holder, connected, whose own index of the cluster lists none of the owner's data
             const besideAHolderThatLists = (listsData) => {
@@ -1425,7 +1561,7 @@ describe('syncthingFolderStateMachine tests', () => {
               });
               mockParams.appLocation.resolves([{ ip: PEER, runningSince: 1000, broadcastedAt: 1000 }]);
               syncthingServiceMock.getDbCompletion.resolves({ completion: 100, remoteState: 'valid', sequence: 0 });
-              thePeerAnswers(listsData === undefined ? {} : { asked: { 'test-app': { own: { running: true }, global: { listsData } } } });
+              thePeerAnswers({ asked: listsData === undefined ? {} : { 'test-app': { own: { running: true }, global: { listsData } } } });
             };
             const nothingListed = (changes = {}) => {
               noPeer();
@@ -1546,6 +1682,38 @@ describe('syncthingFolderStateMachine tests', () => {
                 sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
                 expect(result.heldFor).to.equal(reason);
               });
+            });
+
+            it('is released as it stands beside a holder on a release that does not answer for named folders, once it holds that holder\'s whole list', async () => {
+              nothingListed({ receiveOnlyChangedFiles: 1 });
+              holds([SAVED]);
+              besideAHolderThatLists(undefined);
+              syncthingServiceMock.getDbCompletion.resolves({ completion: 100, remoteState: 'valid', sequence: 3 });
+              thePeerAnswers({ folders: ['test-app'] });
+
+              const first = await stateMachine.manageFolderSyncState(mockParams);
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(first.heldFor).to.equal(reason);
+
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(syncthingServiceMock.dbRevert);
+              sinon.assert.calledOnceWithExactly(appsRuntimeStateMock.releaseDataHold, 'test-app');
+              expect(result.heldFor).to.equal(false);
+            });
+
+            it('stays held beside a holder on such a release whose device is not connected, its list unmoved', async () => {
+              nothingListed({ receiveOnlyChangedFiles: 1 });
+              holds([SAVED]);
+              besideAHolderThatLists(undefined);
+              syncthingServiceMock.getDbCompletion.resolves({ completion: 100, remoteState: 'unknown', sequence: 3 });
+              thePeerAnswers({ folders: ['test-app'] });
+
+              await stateMachine.manageFolderSyncState(mockParams);
+              const result = await stateMachine.manageFolderSyncState(mockParams);
+
+              sinon.assert.notCalled(appsRuntimeStateMock.releaseDataHold);
+              expect(result.heldFor).to.equal(reason);
             });
 
             it('is released as it stands beside a holder whose volume is gone', async () => {
