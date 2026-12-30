@@ -36,7 +36,7 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { installOnNodes, installSimpleAppOn } from '../framework/reconciler-suite.js';
 import {
-  getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder,
+  getFolderConfig, getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder,
 } from '../framework/syncthing-real.js';
 import {
   allowFullRepairs, appId, contentOf, damageFolderVolume, endFrozenRepair, FilesystemDamage, folderVolumeRoot, freezeRepair,
@@ -321,6 +321,41 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
         await waitFor(async () => (await getFolderStatus(client(B), folder)).needBytes > 0, { timeout: 60000, interval: 500, label: 'the other node knows of the large file' });
         const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
         await leftAsItIs(A, name, mark, 'while the other node lacks a file');
+        expect((await getFolderStatus(client(B), folder)).needBytes, 'fixture: the other node holds every file').to.be.above(0);
+        expect(removalsOf(A, name, mark), 'the app was removed').to.deep.equal([]);
+      } finally {
+        await limitSendRate(client(A), 0);
+      }
+    });
+  });
+
+  // An r: copy sends once it is whole, and receives until then: what it has taken is in the
+  // cluster's index, and none of it is a change of its own.
+  describe('a copy that sends, beside a copy that is still receiving', () => {
+    it('is left as it is while the other node holds only a part', async function () {
+      this.timeout(900000);
+      const name = `e2ereceivespart${stamp}`;
+      const folder = appId(name);
+      await pushImage(name, 'v1');
+      const built = await buildSeedableSyncthingApp({ name, mode: 'r', instances: 2 });
+      await installOnNodes(env, built, [A]);
+      await waitFor(async () => (await getFolderConfig(client(A), folder))?.type === 'sendreceive', {
+        timeout: 240000, interval: 3000, label: 'the first copy sends',
+      });
+      await seedFolderFile(client(A).container, folder, KEPT, name);
+      await scanFolder(client(A), folder);
+      await limitSendRate(client(A), 500);
+      try {
+        const wrote = await execInContainer(client(A).container, `head -c 200000000 /dev/urandom > ${folderVolumeRoot(folder)}/appdata/large`);
+        expect(wrote.exitCode, `fixture: ${wrote.output}`).to.equal(0);
+        await scanFolder(client(A), folder);
+        await installOnNodes(env, built, [B]);
+        await waitFor(async () => (await keptOn(B, folder)) === name && (await getFolderStatus(client(B), folder)).needBytes > 0, {
+          timeout: 240000, interval: 1000, label: 'the other node holds one file and lacks the large one',
+        });
+        expect((await getFolderConfig(client(B), folder)).type, 'fixture: the folder of the copy that holds a part').to.equal('receiveonly');
+        const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
+        await leftAsItIs(A, name, mark, 'while the other node holds a part');
         expect((await getFolderStatus(client(B), folder)).needBytes, 'fixture: the other node holds every file').to.be.above(0);
         expect(removalsOf(A, name, mark), 'the app was removed').to.deep.equal([]);
       } finally {
