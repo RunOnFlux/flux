@@ -997,6 +997,15 @@ describe('a folder found paused', () => {
     ]);
   });
 
+  it('whose data is held for a lost volume and which is not paused keeps its index when a write unpauses it again', async () => {
+    appsRuntimeState.dataHold.withArgs(folder).resolves({ reason: 'volumeLostItsData', at: 1, scanned: false });
+    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: false }]);
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    expect(adjust.args).to.deep.equal([['patch', { paused: false }, folder]]);
+  });
+
   it('whose volume holds no data is not unpaused where it sends, and its data is held all the same', async () => {
     foundPaused('sendreceive');
     stopped();
@@ -1513,6 +1522,13 @@ describe('dropping a folder\'s own index', () => {
 
     expect(response.status).to.equal('error');
     expect(response.data.message).to.include('its index is kept');
+    sinon.assert.notCalled(adjust);
+  });
+
+  it('is refused during a planned shutdown, and writes nothing', async () => {
+    sinon.stub(globalState, 'shutdownInProgress').get(() => true);
+
+    expect((await syncthingFolderWrites.dropOwnIndex(folder)).status).to.equal('error');
     sinon.assert.notCalled(adjust);
   });
 
