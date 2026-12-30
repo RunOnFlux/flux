@@ -1800,12 +1800,10 @@ const judged = new Set();
  * @param {object} look What a volume is judged by before syncthing can see it (appMonitoring/volumeLook).
  * @param {function(string): Promise<boolean>} look.needed Whether a component's volume is looked at.
  * @param {function(string, string): Promise<{wait?: boolean, whilePaused?: boolean}>} look.judge Given
- *   the docker app id and where the volume is mounted for the look: whether it may be mounted in place.
- * @param {function(string, string): Promise<{wait?: boolean}>} look.judgeMounted judge, for a volume
- *   this process finds mounted.
- * @param {function(string, function(): Promise<object>, object): Promise<object|null>} look.mountWhilePaused
- *   Runs a mount with the folder held paused, given what judge answered; null when the folder is
- *   not paused.
+ *   the docker app id and where the volume is mounted, for the look or in place when this process
+ *   finds it mounted: whether it may be mounted in place, or used where it is.
+ * @param {function(string, function(): Promise<object>): Promise<object|null>} look.mountWhilePaused
+ *   Runs a mount with the folder held paused; null when the folder is not paused.
  */
 function setVolumeLook(look) {
   volumeLook = look;
@@ -1861,7 +1859,7 @@ async function mountOnceLookedAt(appId, lookPoint, mountInPlace) {
   const notEnded = await endLook(lookPoint);
   if (notEnded) return { reason: notEnded };
   if (verdict.wait) return { reason: 'volume_data_not_established' };
-  const mountRes = verdict.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace, verdict) : await mountInPlace();
+  const mountRes = verdict.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace) : await mountInPlace();
   return mountRes ? { mountRes } : { reason: 'volume_data_not_established' };
 }
 
@@ -1919,7 +1917,7 @@ async function mountVolumeHeld(appId, turn) {
     }
     await useDirectIo(mountPoint);
     if (!judged.has(appId) && await volumeLook?.needed(appId)) {
-      const verdict = await volumeLook.judgeMounted(appId, mountPoint).catch(notJudged(appId));
+      const verdict = await volumeLook.judge(appId, mountPoint).catch(notJudged(appId));
       if (verdict.wait) return { mounted: false, reason: 'volume_data_not_established' };
     }
     judged.add(appId);

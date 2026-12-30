@@ -2321,7 +2321,6 @@ describe('volumeService tests', () => {
         look = {
           needed: sinon.stub().resolves(true),
           judge: sinon.stub().callsFake(async (appId, at) => { steps.push(`judge ${at}`); return {}; }),
-          judgeMounted: sinon.stub().callsFake(async (appId, at) => { steps.push(`judge mounted ${at}`); return {}; }),
           mountWhilePaused: sinon.stub().callsFake(async (appId, mount) => { steps.push('while paused'); return mount(); }),
         };
         volumeService.setVolumeLook(look);
@@ -2345,13 +2344,13 @@ describe('volumeService tests', () => {
         mounted.add(IN_PLACE);
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true, alreadyMounted: true });
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true, alreadyMounted: true });
-        expect(steps).to.deep.equal([`judge mounted ${IN_PLACE}`]);
+        expect(steps).to.deep.equal([`judge ${IN_PLACE}`]);
       });
 
       it('is not given to anything while that judge waits, and is judged again when asked again', async () => {
         mounted.add(IN_PLACE);
-        look.judgeMounted.onFirstCall().resolves({ wait: true });
-        look.judgeMounted.onSecondCall().rejects(new Error('unexpected'));
+        look.judge.onFirstCall().resolves({ wait: true });
+        look.judge.onSecondCall().rejects(new Error('unexpected'));
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
@@ -2360,14 +2359,14 @@ describe('volumeService tests', () => {
       it('is not judged again once this process has looked at it and mounted it', async () => {
         await volumeService.ensureAppVolumeMounted('app1');
         await volumeService.ensureAppVolumeMounted('app1');
-        expect(look.judgeMounted.called).to.equal(false);
+        expect(look.judge.args.map(([, at]) => at)).to.deep.equal([LOOK]);
       });
 
       it('is judged again as another volume once it was deleted', async () => {
         await volumeService.ensureAppVolumeMounted('app1');
         volumeService.forgetVolume('fluxapp1');
         await volumeService.ensureAppVolumeMounted('app1');
-        expect(look.judgeMounted.calledOnce).to.equal(true);
+        expect(look.judge.args.map(([, at]) => at)).to.deep.equal([LOOK, IN_PLACE]);
       });
 
       it('is not mounted in place while it has to wait, and is looked at again when asked again', async () => {
@@ -2390,12 +2389,10 @@ describe('volumeService tests', () => {
         expect(mounted.size).to.equal(0);
       });
 
-      it('is mounted holding its folder paused when it is judged so, and the mount is told what was judged', async () => {
-        const judged = { whilePaused: true, held: true };
-        look.judge.resolves(judged);
+      it('is mounted holding its folder paused when it is judged so', async () => {
+        look.judge.resolves({ whilePaused: true });
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
         expect(steps).to.deep.equal([`mount ${LOOK}`, `umount ${LOOK}`, 'while paused', `mount ${IN_PLACE}`]);
-        expect(look.mountWhilePaused.firstCall.args[2]).to.equal(judged);
       });
 
       it('waits when its folder is no longer paused', async () => {
