@@ -1519,10 +1519,9 @@ describe('dockerService tests', () => {
 
       const restartResult = await dockerService.appDockerRestart(appName);
 
-      sinon.assert.calledOnce(dockerInspectStub);
       sinon.assert.notCalled(dockerRestartStub);
       sinon.assert.calledOnce(dockerStartStub);
-      sinon.assert.calledOnceWithExactly(getContainerSpy, sinon.match.string);
+      sinon.assert.alwaysCalledWithExactly(getContainerSpy, sinon.match.string);
       expect(restartResult).to.equal('Flux App website was stopped, successfully started.');
     });
 
@@ -1531,7 +1530,6 @@ describe('dockerService tests', () => {
 
       const restartResult = await dockerService.appDockerRestart(appName);
 
-      sinon.assert.calledOnce(dockerInspectStub);
       sinon.assert.notCalled(dockerRestartStub);
       sinon.assert.calledOnce(dockerStartStub);
       expect(restartResult).to.equal('Flux App website was stopped, successfully started.');
@@ -1542,7 +1540,6 @@ describe('dockerService tests', () => {
 
       const restartResult = await dockerService.appDockerRestart(appName);
 
-      sinon.assert.calledOnce(dockerInspectStub);
       sinon.assert.notCalled(dockerRestartStub);
       sinon.assert.calledOnce(dockerStartStub);
       expect(restartResult).to.equal('Flux App website was stopped, successfully started.');
@@ -1950,6 +1947,13 @@ describe('dockerService tests', () => {
       container('fluxweb_myapp', {});
       await dockerService.appDockerRestart('fluxweb_myapp');
       expect(calls).to.deep.equal([`connect fluxweb_myapp ${OWN}`, 'start fluxweb_myapp']);
+    });
+
+    it('starts a stopped container a restart finds as a start does: off a network that is gone, and on its linked app\'s', async () => {
+      container('fluxweb_myapp', { [OWN]: at('172.23.1.2', 'own-1'), [LINKED]: at('172.23.1.3', 'dep-1') });
+      networkIds[LINKED] = 'dep-2';
+      await dockerService.appDockerRestart('fluxweb_myapp', [LINKED]);
+      expect(calls).to.deep.equal([`disconnect fluxweb_myapp ${LINKED}`, `connect fluxweb_myapp ${LINKED}`, 'start fluxweb_myapp']);
     });
 
     it('connects a running container, and only connects it', async () => {

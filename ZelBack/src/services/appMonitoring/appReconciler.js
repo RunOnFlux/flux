@@ -1208,7 +1208,7 @@ async function reconcile(rawIdentifier) {
       log.info(`appReconciler - ${identifier} restart requested (generation ${desiredGeneration}); restarting`);
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RESTART, identifier);
       try {
-        await dockerService.appDockerRestart(identifier);
+        await dockerService.appDockerRestart(identifier, linkedNetworks);
       } catch (err) {
         log.error(`appReconciler - failed to restart ${identifier} on request: ${err.message}; retrying`);
         fluxEventBus.publish('reconciler:actuated', { identifier, action: 'restartRequestFailed', reason: err.message });
@@ -1216,6 +1216,7 @@ async function reconcile(rawIdentifier) {
         return;
       }
       fluxEventBus.publish('reconciler:actuated', { identifier, action: 'restarted', reason: 'operatorRequested' });
+      await retryIfStillMissing(identifier, linkedNetworks);
       // Last, because it throws. The bounce above already happened, so a write
       // failure must not also cost the event a successful restart is owed - it is
       // the record that failed, not the restart.

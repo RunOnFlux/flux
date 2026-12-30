@@ -1704,25 +1704,21 @@ async function appDockerStop(idOrName, timeout) {
 }
 
 /**
- * Restarts app's docker.
- * If the container is stopped, it will be started instead of restarted.
+ * Restarts app's docker. A container that is stopped is started, as appDockerStart
+ * starts one.
  *
  * @param {string} idOrName
+ * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
  * @returns {string} message
  */
-async function appDockerRestart(idOrName) {
+async function appDockerRestart(idOrName, linkedNetworks = []) {
   if (globalState.shutdownInProgress) throw new Error(`Not restarting ${idOrName}: this node is shutting down`);
   // container ID or name
   const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
-  // Check if container is running
   const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
   if (!containerInfo.State.Running) {
-    // If stopped, start it instead of restarting
-    // eslint-disable-next-line no-use-before-define
-    await connectMissingNetworks(containerInfo);
-    globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
+    await appDockerStart(idOrName, linkedNetworks);
     return `Flux App ${idOrName} was stopped, successfully started.`;
   }
 

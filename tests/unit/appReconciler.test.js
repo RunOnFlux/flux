@@ -2820,6 +2820,27 @@ describe('appReconciler tests', () => {
       expect(stubs.dockerService.appDockerRestart.calledAfter(stubs.dockerService.appDockerConnectNetworks)).to.be.true;
     });
 
+    it('gives a restart the networks of the apps the container is linked to', async () => {
+      stubs.appNetworkLinker.joinableApps.resolves(['Other']);
+      on(OWN, 'fluxDockerNetwork_Other');
+      stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true, restartGeneration: 2, actuatedRestartGeneration: 1 });
+      await appReconciler.reconcile('www_App');
+      expect(stubs.dockerService.appDockerRestart.calledOnceWithExactly('www_App', ['fluxDockerNetwork_Other'])).to.be.true;
+      expect(clock.countTimers(), 'books no later look').to.equal(0);
+    });
+
+    it('looks again at a container a restart left off a linked app\'s network', async () => {
+      stubs.appNetworkLinker.joinableApps.resolves(['Other']);
+      on(OWN, 'fluxDockerNetwork_Other');
+      stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true, restartGeneration: 2, actuatedRestartGeneration: 1 });
+      stubs.dockerService.appDockerRestart.callsFake(async () => { on(OWN); });
+      stubs.dockerService.dockerNetworkState.withArgs('fluxDockerNetwork_Other').resolves('exists');
+      await appReconciler.reconcile('www_App');
+      expect(clock.countTimers()).to.equal(1);
+      clock.tick(30 * 1000);
+      expect(clock.countTimers()).to.equal(0);
+    });
+
     it('connects a running container that is off a linked app\'s network, which is not tampering with its own', async () => {
       stubs.appNetworkLinker.joinableApps.resolves(['Other']);
       await appReconciler.reconcile('www_App');
