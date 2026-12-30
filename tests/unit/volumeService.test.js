@@ -2390,10 +2390,12 @@ describe('volumeService tests', () => {
         expect(mounted.size).to.equal(0);
       });
 
-      it('is mounted holding its folder paused when it is judged so', async () => {
-        look.judge.resolves({ whilePaused: true });
+      it('is mounted holding its folder paused when it is judged so, and the mount is told what was judged', async () => {
+        const judged = { whilePaused: true, held: true };
+        look.judge.resolves(judged);
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
         expect(steps).to.deep.equal([`mount ${LOOK}`, `umount ${LOOK}`, 'while paused', `mount ${IN_PLACE}`]);
+        expect(look.mountWhilePaused.firstCall.args[2]).to.equal(judged);
       });
 
       it('waits when its folder is no longer paused', async () => {
