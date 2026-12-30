@@ -520,9 +520,9 @@ async function wholeCopyHoldsData(folderId, now) {
 
 /**
  * The g: components this node could start and does not hold: each has a container
- * here, no operator stop and a whole copy of its data, and nothing keeps any component
- * of its app from running here (runnableHere). What a node that cannot run an app asks
- * before it leaves it to this one.
+ * here, no operator stop, a whole copy of its data that nothing holds, and nothing keeps
+ * any component of its app from running here (runnableHere). What a node that cannot run an
+ * app asks before it leaves it to this one.
  * @param {{held: string[], apps: Array<{app: object, names: string[]}>}} account As holdingsAccount.
  * @param {number} now Monotonic ms.
  * @returns {Promise<Object<string, boolean>|undefined>} Whether each one's copy holds data, by
@@ -539,8 +539,11 @@ async function startableComponents({ held, apps }, now) {
     ]);
     const built = new Set(containers.flatMap((container) => (container.Names || []).map((name) => name.replace(/^\//, ''))));
     const unavailable = new Set([...held, ...stopped.map((identifier) => dockerService.getAppIdentifier(identifier))]);
-    const names = apps.filter(({ app }) => !cannotRunHere(app).length)
+    const candidates = apps.filter(({ app }) => !cannotRunHere(app).length)
       .flatMap((elected) => elected.names).filter((name) => built.has(name) && !unavailable.has(name));
+    // A folder whose index was dropped reads idle and in need of nothing until the other holders' lists arrive.
+    const holds = await Promise.all(candidates.map((name) => appsRuntimeState.dataHold(name)));
+    const names = candidates.filter((name, index) => !holds[index]);
     const holdsData = await Promise.all(names.map((name) => wholeCopyHoldsData(name, now)));
     return Object.fromEntries(names.map((name, index) => [name, holdsData[index]]).filter(([, holds]) => holds !== null));
   } catch (error) {

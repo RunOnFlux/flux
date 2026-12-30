@@ -1013,11 +1013,14 @@ describe('appQueryService tests', () => {
 
       // Each copy as syncthing gives it, whole unless a case says otherwise.
       let copies;
+      let held;
 
       beforeEach(() => {
         installedAppsAre([twoElected, oneElected]);
         nowNs += 10n ** 10n;
         copies = {};
+        held = {};
+        sinon.stub(appsRuntimeState, 'dataHold').callsFake(async (name) => held[name] ?? null);
         stateMachineStub.getFolderSyncCompletion = sinon.stub().callsFake(async (folder) => ({
           state: 'idle', needTotalItems: 0, globalBytes: 7, ownedEmptyFiles: 0, ...copies[folder],
         }));
@@ -1033,6 +1036,17 @@ describe('appQueryService tests', () => {
         containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo'], ['fluxgame_Solo']);
 
         expect(await startable()).to.deep.equal({ fluxdb_App: true, fluxweb_App: true });
+      });
+
+      it('leaves out one whose data is held, and says nothing of them while a hold cannot be read', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        held.fluxweb_App = { reason: 'volumeLostItsData', at: 1, scanned: false };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+
+        nowNs += 10n ** 10n;
+        appsRuntimeState.dataHold.rejects(new Error('database down'));
+        expect(await startable()).to.equal(undefined);
       });
 
       it('leaves out one its operator stopped', async () => {
