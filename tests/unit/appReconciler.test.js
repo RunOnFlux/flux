@@ -58,6 +58,8 @@ describe('appReconciler tests', () => {
       globalState: (() => {
         const state = resetGlobalState();
         state.bootContainerStateSettled = true;
+        // the syncthing monitor has passed once since FluxOS started
+        state.syncthingAppsFirstRun = false;
         return state;
       })(),
       appInspector: { startAppMonitoring: sinon.stub(), ensureAppMonitoring: sinon.stub(), stopAppMonitoring: sinon.stub() },
@@ -2527,6 +2529,8 @@ describe('appReconciler tests', () => {
     const exited = { State: { Running: false, Status: 'exited', ExitCode: 0 } };
     const shared = (opinion) => {
       localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 's:/data' }] };
+      // the syncthing monitor has passed once since FluxOS started
+      stubs.globalState.syncthingAppsFirstRun = false;
       stubs.appsRuntimeState.operatorStopState.resolves({ stopped: false, force: false });
       if (opinion) {
         stubs.globalState.bootContainerStateSettled = false;
@@ -2579,6 +2583,78 @@ describe('appReconciler tests', () => {
       await appReconciler.reconcile('db_App');
 
       sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+    });
+
+    it('is not started before the syncthing monitor has passed once since FluxOS started, and is once it has', async () => {
+      shared(null);
+      stubs.globalState.syncthingAppsFirstRun = true;
+      stubs.dockerService.dockerContainerInspect.resolves(exited);
+
+      await appReconciler.reconcile('db_App');
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+      expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: null, reason: 'awaitsItsFolderToBeRead' });
+
+      stubs.globalState.syncthingAppsFirstRun = false;
+      appReconciler.foldersRead();
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+    });
+
+    it('is left running through a FluxOS start when it runs already', async () => {
+      shared(null);
+      stubs.globalState.syncthingAppsFirstRun = true;
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+      await appReconciler.reconcile('db_App');
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+      expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: true });
+    });
+
+    describe('whose own folder receives', () => {
+      beforeEach(() => {
+        shared(null);
+        stubs.globalState.receivingFolderIds.add('fluxdb_App');
+      });
+      afterEach(() => stubs.globalState.receivingFolderIds.clear());
+
+      it('is not started, on no word of anyone\'s, and waits for its folder to send', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(exited);
+
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+        expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: null, reason: 'awaitsItsFolderToSend' });
+      });
+
+      it('is started once its folder is no longer among those that receive', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(exited);
+        await appReconciler.reconcile('db_App');
+
+        stubs.globalState.receivingFolderIds.delete('fluxdb_App');
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+      });
+
+      it('is left running when it runs already', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+        expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: true });
+      });
+
+      it('is started all the same when another component\'s folder is the one that receives', async () => {
+        stubs.globalState.receivingFolderIds.clear();
+        stubs.globalState.receivingFolderIds.add('fluxother_App');
+        stubs.dockerService.dockerContainerInspect.resolves(exited);
+
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+      });
     });
   });
 
@@ -2792,6 +2868,21 @@ describe('appReconciler tests', () => {
 
     // The state a FluxOS restart leaves: the primary still running, no opinion in
     // this process, and an operator's restart waiting on one.
+    it('says what a decider last declared, and nothing once it is cleared', async () => {
+      expect(appReconciler.controllerOpinion('db_App')).to.equal(null);
+
+      appReconciler.setControllerDesired('db_App', 'stopped', 'a decider');
+      expect(appReconciler.controllerOpinion('db_App')).to.equal('stopped');
+      expect(appReconciler.controllerOpinion('fluxdb_App'), 'asked by its folder').to.equal('stopped');
+
+      appReconciler.setControllerDesired('db_App', 'running', 'a decider');
+      expect(appReconciler.controllerOpinion('db_App')).to.equal('running');
+
+      appReconciler.clearControllerDesired('db_App');
+      await settle();
+      expect(appReconciler.controllerOpinion('db_App')).to.equal(null);
+    });
+
     it('carries out a restart that was held for want of an opinion', async () => {
       stubs.dockerService.dockerContainerInspect.resolves(running);
       stubs.appsRuntimeState.getState.resolves({ restartGeneration: 2, actuatedRestartGeneration: 1 });

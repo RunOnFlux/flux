@@ -39,9 +39,17 @@ const recordCollection = {
 // Every app directory here has its volume mounted, every component's container runs,
 // syncthing holds no folder, and no device has been taken out of a folder, unless a
 // test says otherwise.
+// The reconciler is asked to look at a folder's own component when the folder turns
+// writable: no test here runs a reconcile.
+beforeEach(() => {
+  if (!sharedVolumes.recheck.restore) sinon.stub(sharedVolumes, 'recheck');
+  if (!appsRuntimeState.clearComingBack.restore) sinon.stub(appsRuntimeState, 'clearComingBack').resolves();
+});
+
 const mountEveryVolume = () => {
   sinon.stub(volumeService, 'isPathMounted').resolves(true);
   sinon.stub(appsRuntimeState, 'dataHold').resolves(null);
+  sinon.stub(appsRuntimeState, 'recordComingBack').resolves();
   sinon.stub(dockerService, 'dockerContainerInspect').resolves({ State: { Running: true } });
   configFolders().resolves([]);
   records = new Map();
@@ -1392,6 +1400,62 @@ describe('a folder whose volume has gone away', () => {
     expect((await syncthingFolderWrites.pauseForVolumeAway(folder)).status).to.equal('success');
 
     expect(adjust.args).to.deep.equal([['patch', { type: 'receiveonly', paused: true }, folder]]);
+  });
+
+  it('has its coming back stored with the component\'s state', async () => {
+    await syncthingFolderWrites.pauseForVolumeAway(folder);
+
+    sinon.assert.calledOnceWithExactly(appsRuntimeState.recordComingBack, folder);
+  });
+
+  it('is paused and recorded all the same when its coming back cannot be stored', async () => {
+    appsRuntimeState.recordComingBack.rejects(new Error('connection pool closed'));
+
+    expect((await syncthingFolderWrites.pauseForVolumeAway(folder)).status).to.equal('success');
+    expect(globalState.receiveOnlySyncthingAppsCache.get(folder)).to.deep.equal({ numberOfExecutions: 0 });
+  });
+
+  it('stores nothing of a pause syncthing refused', async () => {
+    adjust.resolves({ status: 'error', data: { message: 'refused' } });
+
+    await syncthingFolderWrites.pauseForVolumeAway(folder);
+
+    sinon.assert.notCalled(appsRuntimeState.recordComingBack);
+  });
+
+  it('is no longer stored as coming back once its folder is written to send', async () => {
+    await syncthingFolderWrites.pauseForVolumeAway(folder);
+    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: false }]);
+    sinon.assert.notCalled(appsRuntimeState.clearComingBack);
+
+    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(true);
+
+    sinon.assert.calledOnceWithExactly(appsRuntimeState.clearComingBack, folder);
+  });
+
+  it('is among the folders that receive until it is written to send, and its own component is then looked at again', async () => {
+    await syncthingFolderWrites.pauseForVolumeAway(folder);
+    expect(globalState.receivingFolderIds.has(folder)).to.equal(true);
+    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: false }]);
+    sharedVolumes.recheck.resetHistory();
+
+    expect(await syncthingFolderWrites.changeSyncthingFolderType(folder, 'sendreceive')).to.equal(true);
+
+    expect(globalState.receivingFolderIds.has(folder)).to.equal(false);
+    sinon.assert.calledWith(sharedVolumes.recheck, folder);
+  });
+
+  it('is no longer among the folders that receive once syncthing has had it removed', async () => {
+    await syncthingFolderWrites.pauseForVolumeAway(folder);
+    syncthingService.getConfigFolders.resolves([{ id: folder, path, type: 'receiveonly', paused: true }]);
+
+    expect((await syncthingFolderWrites.dropOwnIndex(folder)).status).to.equal('success');
+    // put back a receiver by the drop: recorded again by that write
+    expect(globalState.receivingFolderIds.has(folder)).to.equal(true);
+
+    adjust.withArgs('put').resolves({ status: 'error', data: { message: 'refused' } });
+    await syncthingFolderWrites.dropOwnIndex(folder);
+    expect(globalState.receivingFolderIds.has(folder), 'removed, and not put back').to.equal(false);
   });
 
   it('is recorded as coming back from the start, whatever it had reached', async () => {

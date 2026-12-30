@@ -99,9 +99,25 @@ async function exclusive(folderIds, write) {
  * @param {string} folderId
  */
 function turnedWritable(folderId) {
+  globalState.receivingFolderIds.delete(folderId);
   fluxEventBus.publish('syncthing:folderWritable', { folder: folderId });
   // never rejects, and reads the set only after docker has answered
   sharedVolumes.recheckContainersSharing(folderId);
+  // its own component too: an s: one is not started while its folder receives
+  sharedVolumes.recheck(folderId);
+  // a copy that sends is no longer coming back
+  appsRuntimeState.clearComingBack(folderId)
+    .catch((error) => log.warn(`Syncthing folder ${folderId} sends, and that its copy was coming back could not be cleared: ${error.message}`));
+}
+
+/**
+ * Says a folder was found receiving, by a pass that read it so from syncthing: from
+ * then until it is written or found sending, an `s:` component of it is not started
+ * (globalState.receivingFolderIds).
+ * @param {string} folderId
+ */
+function foundReceiving(folderId) {
+  globalState.receivingFolderIds.add(folderId);
 }
 
 /**
@@ -118,6 +134,7 @@ function recordType(folderId, type) {
     const turns = !writable?.has(folderId);
     writable?.add(folderId);
     if (turns) turnedWritable(folderId);
+    else globalState.receivingFolderIds.delete(folderId);
     // What a folder holds that the cluster's index does not is a receive-only
     // question, and promotion answers it: everything this node holds is now
     // published.
@@ -126,6 +143,7 @@ function recordType(folderId, type) {
     globalState.seedMarks.delete(folderId);
   } else {
     writable?.delete(folderId);
+    if (type === 'receiveonly') globalState.receivingFolderIds.add(folderId);
   }
 }
 
@@ -572,6 +590,7 @@ async function removeNow(folderId) {
   if (response?.status === 'success') {
     indexDropOwed.delete(folderId);
     globalState.promotedFolderIds?.delete(folderId);
+    globalState.receivingFolderIds.delete(folderId);
     recordedTypes.delete(folderId);
     pausedHere.delete(folderId);
     syncthingIgnorePolicy.forgetLines(folderId);
@@ -726,7 +745,8 @@ function deleteFolder(folderId) {
  * it sends only once its own copy is whole, and a count it had reached before its
  * volume went is of a sync state that no longer stands. The record is made here and
  * nowhere else for a volume that is away, from the folder's type as it was before this
- * write and the record it had.
+ * write and the record it had. It is stored with the component's state too
+ * (appsRuntimeState.recordComingBack), for a FluxOS that starts before the copy sends.
  * @param {string} folderId
  * @returns {Promise<object>} syncthing's response - 404 for a folder it does not know
  */
@@ -741,6 +761,9 @@ function pauseForVolumeAway(folderId) {
     if (response.status !== 'success') return response;
     recordType(folderId, 'receiveonly');
     globalState.receiveOnlySyncthingAppsCache.set(folderId, { numberOfExecutions: 0 });
+    // stored as well: a FluxOS started before the copy sends again reads it there
+    await appsRuntimeState.recordComingBack(folderId)
+      .catch((error) => log.error(`Syncthing folder ${folderId} is paused for a volume that is away, and that its copy is coming back could not be stored: ${error.message}`));
     fluxEventBus.count('syncthing:volumeAway', folderId, 'paused');
     return response;
   });
@@ -992,6 +1015,7 @@ module.exports = {
   refetchDeviceIndex,
   deleteFolder,
   pauseForVolumeAway,
+  foundReceiving,
   dropOwnIndex,
   oweIndexDrop,
   owesIndexDrop,

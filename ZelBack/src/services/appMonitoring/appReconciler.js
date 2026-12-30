@@ -71,6 +71,10 @@ const controllerDesired = {
 // memory, as the attempt is: a FluxOS restart forgets both, and the copy runs.
 const leavingCopies = new Set();
 
+// The s: components left unstarted until the syncthing monitor has passed once since
+// FluxOS started (effectiveDesiredRunning).
+const awaitingFirstFolderRead = new Set();
+
 // id -> 'stopped'. A backup or restore that needs the container down while it
 // works on the volume, set by holdStopped and cleared by releaseHold. In memory, as the
 // operation is: a FluxOS restart ends both, and the component goes back to what
@@ -514,9 +518,22 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
     if (cd !== 'running') return { desired: false, reason: 'controllerDesired', force: false };
   }
   // An s: component runs on policy. The one opinion that stops it is the monitor's, for
-  // as long as its folder is held from sending over a volume that lost its data.
+  // as long as its folder may not send: over a volume that is away or lost its data, or
+  // one whose data is not established.
   if (spec.isS && controllerDesired.get(identifier) === 'stopped') return { desired: false, reason: 'controllerDesired', force: false };
   const desired = policyAllowsRun(getRestartPolicy(spec), actual.exitCode);
+  // Nor is it started before the syncthing monitor has read its folder, or while that
+  // folder receives: what its volume holds is the monitor's to decide before its app
+  // writes there. One that runs is left as it is. The monitor's first pass since
+  // FluxOS started, and the write that sets the folder to send, each have it looked at
+  // again.
+  if (spec.isS && desired && actual.exists && !actual.running) {
+    if (globalState.syncthingAppsFirstRun) {
+      awaitingFirstFolderRead.add(identifier);
+      return { desired: null, reason: 'awaitsItsFolderToBeRead', force: false };
+    }
+    if (globalState.receivingFolderIds.has(dockerService.getAppIdentifier(identifier))) return { desired: null, reason: 'awaitsItsFolderToSend', force: false };
+  }
   // A start alone waits: one that runs keeps the volume it was started on, and one
   // with no container is created. The syncthing monitor has the component looked at
   // again once the volume has caught up.
@@ -1934,8 +1951,28 @@ function clearControllerDesired(rawIdentifier) {
  * "unknown": no decider has spoken since this process started, or an operator
  * stop retracted what one said.
  */
+/**
+ * Has every component that waited for the syncthing monitor's first pass since FluxOS
+ * started looked at again: called by the monitor once that pass has ended.
+ */
+function foldersRead() {
+  const waited = [...awaitingFirstFolderRead];
+  awaitingFirstFolderRead.clear();
+  // eslint-disable-next-line no-use-before-define
+  waited.forEach((identifier) => enqueue(identifier));
+}
+
 function hasControllerOpinion(rawIdentifier) {
   return controllerDesired.has(canonical(rawIdentifier));
+}
+
+/**
+ * @param {string} rawIdentifier Component identifier.
+ * @returns {'running'|'stopped'|null} What a decider last declared for the component;
+ *   null when none has, or it was cleared.
+ */
+function controllerOpinion(rawIdentifier) {
+  return controllerDesired.get(canonical(rawIdentifier)) ?? null;
 }
 
 /**
@@ -2106,6 +2143,8 @@ module.exports = {
   setControllerDesired,
   clearControllerDesired,
   hasControllerOpinion,
+  controllerOpinion,
+  foldersRead,
   adoptControllerDesired,
   forgetDesiredState,
   setControllerDesiredAndWait,

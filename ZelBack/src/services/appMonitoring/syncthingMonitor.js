@@ -563,17 +563,43 @@ async function processContainerData(params) {
   // Without its data, the component's data is held from here. With it, the folder sends
   // again: at once when nothing recorded it as coming back, and what the app changed
   // meanwhile goes out with the rest; as soon as its own copy is whole when something
-  // did. While neither is established it is left as it stands.
+  // did, in this process or in one before it (appsRuntimeState.isComingBack). While
+  // neither is established the folder is left as it stands and its
+  // component is not run: a file its app wrote meanwhile is data on the volume to the
+  // next look, whatever the volume had lost. The pass that sets the folder to send
+  // lets the component run again.
   //
   // A paused one has no index to ask. The judge above has already held a volume without
   // data under a stopped container, so what reaches here paused is a volume that holds
   // data, or one whose container runs, and what that volume lacks is its app's doing:
   // either sends again. One that cannot be read is not established.
   let comesBackAsReceiving = false;
+  if (primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly') syncthingFolderWrites.foundReceiving(appId);
   if (primaryContainerDataFlags.includes('s') && syncFolder?.type === 'receiveonly' && !heldFor) {
     const pausedVolumeIsRead = async () => ((await pausedVolumeHoldsData()) !== null ? true : null);
     const holdsItsData = syncFolder.paused ? await pausedVolumeIsRead() : await volumeHoldsItsData(appId, folder);
-    const progress = state.receiveOnlySyncthingAppsCache.get(appId);
+    let progress = state.receiveOnlySyncthingAppsCache.get(appId);
+    // A copy recorded as coming back by a FluxOS that ran before this one is coming
+    // back still: what that process knew of it is read from the component's state.
+    if (!progress) {
+      let comingBack;
+      try {
+        comingBack = await appsRuntimeState.isComingBack(appId);
+      } catch (error) {
+        log.warn(`processContainerData - ${appId} receives, and whether its copy is coming back could not be read (${error.message}); leaving the folder as it is this cycle`);
+        fluxEventBus.count('syncthing:folderPass', appId, 'comingBackUnread');
+        unsafeFolderIds.add(appId);
+        return false;
+      }
+      if (comingBack) {
+        progress = { numberOfExecutions: 0 };
+        state.receiveOnlySyncthingAppsCache.set(appId, progress);
+        // and its component is kept stopped, as the pause that recorded it had it
+        if (appReconciler.controllerOpinion(appId) !== 'stopped') {
+          appReconciler.setControllerDesired(appId, 'stopped', 'its copy is coming back');
+        }
+      }
+    }
     if (holdsItsData === false) {
       log.error(`processContainerData - ${appId} receives and its volume does not hold its data; its data is held until it is back from a peer`);
       // a folder whose index is dropped is left to the next pass, which reads it afresh
@@ -586,6 +612,10 @@ async function processContainerData(params) {
     } else if (progress && !progress.restarted) {
       comesBackAsReceiving = !(await ownCopyIsWhole(appId, folder));
     } else if (holdsItsData === null) {
+      // said once: every call has the reconciler look at the component again
+      if (appReconciler.controllerOpinion(appId) !== 'stopped') {
+        appReconciler.setControllerDesired(appId, 'stopped', 'what its volume holds is not established');
+      }
       fluxEventBus.count('syncthing:folderPass', appId, 'dataNotEstablished');
       unsafeFolderIds.add(appId);
       return false;
@@ -955,6 +985,12 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
       else writable.delete(folderId);
     });
     syncthingFolderWrites.publishWritable(writable);
+    // Every folder the first pass reads as receiving is among those that receive from
+    // here on, before any component of it can be started (appReconciler).
+    if (state.syncthingAppsFirstRun) {
+      allFolders.filter((folder) => folder.type === 'receiveonly' && !writable.has(folder.id))
+        .forEach((folder) => syncthingFolderWrites.foundReceiving(folder.id));
+    }
 
     let allDevices;
     try {
@@ -1464,7 +1500,10 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // Only clear first run flag if Syncthing was successfully initialized
     // This ensures we don't proceed with app processing until Syncthing is fully ready
     if (syncthingInitializedSuccessfully) {
+      // An s: component waits for this before it is started (appReconciler).
+      const first = state.syncthingAppsFirstRun;
       state.syncthingAppsFirstRun = false;
+      if (first) appReconciler.foldersRead();
     }
   }
 }

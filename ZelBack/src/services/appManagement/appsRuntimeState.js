@@ -899,8 +899,42 @@ async function remove(rawIdentifier) {
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null,
+    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null, comingBackSince: null,
   });
+}
+
+/**
+ * Records that a component's copy is coming back: its folder was set to receive for a
+ * volume that was away, and has not been written to send since. Its `s:` folder sends
+ * again only once the copy is whole (syncthingMonitor), and this is what a FluxOS
+ * started meanwhile knows of it. Cleared when the folder is next written to send
+ * (clearComingBack), by a new volume's record, and with the component's state.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ */
+async function recordComingBack(rawIdentifier) {
+  await setFields(rawIdentifier, { comingBackSince: Date.now() });
+}
+
+/**
+ * Whether a component's copy is coming back (recordComingBack). Rejects when the
+ * record cannot be read: an unread record is not an absent one.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<boolean>}
+ */
+async function isComingBack(rawIdentifier) {
+  const state = await getState(rawIdentifier);
+  return Number.isFinite(state?.comingBackSince);
+}
+
+/**
+ * Clears what recordComingBack recorded. A component with no record gets none.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ */
+async function clearComingBack(rawIdentifier) {
+  await dbHelper.updateOneInDatabase(collection(), appsRuntimeState, { identifier: canonical(rawIdentifier) }, { $set: { comingBackSince: null } });
 }
 
 /**
@@ -1316,6 +1350,9 @@ module.exports = {
   getResizeOwed,
   resizesOwed,
   isVolumeOwed,
+  recordComingBack,
+  isComingBack,
+  clearComingBack,
   getVolumeImage,
   remove,
   BACKOFF_DELAYS_MS,

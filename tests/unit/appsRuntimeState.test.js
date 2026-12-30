@@ -1236,6 +1236,53 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('a copy that is coming back', () => {
+    it('is coming back once recorded, by the component or by its folder, and not before', async () => {
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(false);
+
+      await appsRuntimeState.recordComingBack('fluxwww_App');
+
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(true);
+      expect(await appsRuntimeState.isComingBack('fluxwww_App')).to.equal(true);
+    });
+
+    it('is no longer coming back once cleared', async () => {
+      await appsRuntimeState.recordComingBack('www_App');
+
+      await appsRuntimeState.clearComingBack('fluxwww_App');
+
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(false);
+    });
+
+    it('is no longer coming back once an image is recorded for the component', async () => {
+      await appsRuntimeState.recordComingBack('www_App');
+
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(false);
+    });
+
+    it('clearing makes no record for a component that has none', async () => {
+      await appsRuntimeState.clearComingBack('www_App');
+
+      expect(store.has('www_App')).to.equal(false);
+    });
+
+    it('leaves a hold on the component\'s data as it is', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      await appsRuntimeState.recordComingBack('www_App');
+      await appsRuntimeState.clearComingBack('www_App');
+
+      expect((await appsRuntimeState.dataHold('www_App')).reason).to.equal('volumeLostItsData');
+    });
+
+    it('a read failure rejects rather than answering "not coming back"', async () => {
+      readFails = true;
+      const outcome = await appsRuntimeState.isComingBack('www_App').then(() => null, (error) => error);
+      expect(outcome, 'an unread record answered false').to.be.an('error');
+    });
+  });
+
   describe('a volume FluxOS owes a component', () => {
     it('is owed once recorded, and not before', async () => {
       expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
