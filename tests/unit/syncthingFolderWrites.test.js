@@ -1554,6 +1554,82 @@ describe('dropping a folder\'s own index', () => {
 
     expect(order).to.deep.equal(['first', 'drop']);
   });
+
+  // What is owed outlives a test, so each case has a folder of its own.
+  describe('and what is owed of it', () => {
+    const lost = (name) => {
+      const id = `fluxowed${name}_app`;
+      const config = { ...held, id, path: `${appsFolder}${id}` };
+      syncthingService.getConfigFolders.resolves([config]);
+      return config;
+    };
+
+    it('is owed while the drop is refused, and no longer once a later one lands', async () => {
+      const { id, path: volume } = lost('refused');
+      volumeService.isPathMounted.withArgs(volume).resolves(false);
+
+      await syncthingFolderWrites.dropOwnIndex(id);
+      expect(syncthingFolderWrites.owesIndexDrop(id), 'after the refusal').to.equal(true);
+
+      volumeService.isPathMounted.withArgs(volume).resolves(true);
+      await syncthingFolderWrites.dropOwnIndex(id);
+      expect(syncthingFolderWrites.owesIndexDrop(id), 'after the drop').to.equal(false);
+    });
+
+    it('is owed while syncthing refuses the removal', async () => {
+      const { id } = lost('notremoved');
+      adjust.withArgs('delete').resolves({ status: 'error', data: { message: 'refused' } });
+
+      await syncthingFolderWrites.dropOwnIndex(id);
+
+      expect(syncthingFolderWrites.owesIndexDrop(id)).to.equal(true);
+    });
+
+    it('is not owed once syncthing removed the folder, put back or not', async () => {
+      const { id } = lost('notputback');
+      adjust.withArgs('put').resolves({ status: 'error', data: { message: 'refused' } });
+
+      expect((await syncthingFolderWrites.dropOwnIndex(id)).status).to.equal('error');
+
+      expect(syncthingFolderWrites.owesIndexDrop(id)).to.equal(false);
+    });
+
+    it('is owed to a caller that says so, until the folder is removed', async () => {
+      const { id } = lost('said');
+      expect(syncthingFolderWrites.owesIndexDrop(id), 'before').to.equal(false);
+
+      syncthingFolderWrites.oweIndexDrop(id);
+      expect(syncthingFolderWrites.owesIndexDrop(id), 'once said').to.equal(true);
+
+      await syncthingFolderWrites.deleteFolder(id);
+      expect(syncthingFolderWrites.owesIndexDrop(id), 'once removed').to.equal(false);
+    });
+
+    it('is not owed once the write that unpauses the held folder has dropped it', async () => {
+      const config = lost('unpaused');
+      syncthingService.getConfigFolders.resolves([{ ...config, type: 'receiveonly', paused: true }]);
+      appsRuntimeState.dataHold.withArgs(config.id).resolves({ reason: 'volumeLostItsData', at: 1, scanned: false });
+      syncthingFolderWrites.oweIndexDrop(config.id);
+
+      expect((await syncthingFolderWrites.patchFolder(config.id, { paused: false })).status).to.equal('success');
+
+      expect(adjust.args.map(([method]) => method)).to.deep.equal(['delete', 'put']);
+      expect(syncthingFolderWrites.owesIndexDrop(config.id)).to.equal(false);
+    });
+
+    it('is not owed once a whole-folder write that unpauses the held folder has dropped it', async () => {
+      const config = lost('written');
+      syncthingService.getConfigFolders.resolves([{ ...config, type: 'receiveonly', paused: true }]);
+      appsRuntimeState.dataHold.withArgs(config.id).resolves({ reason: 'volumeLostItsData', at: 1, scanned: false });
+      syncthingFolderWrites.oweIndexDrop(config.id);
+
+      const written = { ...config, type: 'receiveonly', paused: false };
+      expect((await syncthingFolderWrites.putFolders([written])).status).to.equal('success');
+
+      expect(adjust.args.map(([method]) => method)).to.deep.equal(['delete', 'put']);
+      expect(syncthingFolderWrites.owesIndexDrop(config.id)).to.equal(false);
+    });
+  });
 });
 
 describe('a folder whose component is being handed over', () => {

@@ -73,6 +73,8 @@ function loadRole({
       if (dropAnswers instanceof Error) throw dropAnswers;
       return typeof dropAnswers === 'function' ? dropAnswers() : dropAnswers;
     }),
+    oweIndexDrop: sinon.spy((id) => { note('oweIndexDrop')(id); }),
+    owesIndexDrop: sinon.stub().returns(false),
     folderConfig: sinon.stub().resolves(folder),
     dataHoldReason: sinon.stub().resolves(heldFor),
     FOLDER_TYPE_SETTLE_MS: 60000,
@@ -706,36 +708,31 @@ describe('primaryRole', () => {
       expect(await t.role.holdForLostVolume(FOLDER)).to.equal(true);
 
       expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER], ['dropOwnIndex', FOLDER]]);
-      expect(t.role.owesIndexDrop(FOLDER)).to.equal(false);
     });
 
-    it('keeps its index while the hold is not stored, and owes the drop', async () => {
+    it('keeps its index while the hold is not stored, and says the drop is owed', async () => {
       const t = loadRole({ holdStored: false });
 
       expect(await t.role.holdForLostVolume(FOLDER)).to.equal(false);
 
-      expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER]]);
-      expect(t.role.owesIndexDrop(FOLDER)).to.equal(true);
+      expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER], ['oweIndexDrop', FOLDER]]);
     });
 
     [['syncthing refuses the drop', { status: 'error', data: { message: 'refused' } }],
       ['the drop throws', new Error('socket hang up')]].forEach(([when, dropAnswers]) => {
-      it(`owes the drop when ${when}`, async () => {
+      it(`answers that the index was not dropped when ${when}`, async () => {
         const t = loadRole({ dropAnswers });
 
         expect(await t.role.holdForLostVolume(FOLDER)).to.equal(false);
-        expect(t.role.owesIndexDrop(FOLDER)).to.equal(true);
       });
     });
 
-    it('owes nothing once a later drop lands', async () => {
-      let answer = { status: 'error', data: { message: 'refused' } };
-      const t = loadRole({ dropAnswers: () => answer });
-      await t.role.holdForLostVolume(FOLDER);
-      answer = { status: 'success' };
+    it('owes the drop for as long as the folder\'s writes say it is owed', () => {
+      const t = loadRole();
+      t.folderWrites.owesIndexDrop.withArgs(FOLDER).returns(true);
 
-      expect(await t.role.dropOwnIndex(FOLDER)).to.equal(true);
-      expect(t.role.owesIndexDrop(FOLDER)).to.equal(false);
+      expect(t.role.owesIndexDrop(FOLDER)).to.equal(true);
+      expect(t.role.owesIndexDrop('fluxother_app')).to.equal(false);
     });
 
     it('abandons a promotion in progress as its index is dropped', async () => {

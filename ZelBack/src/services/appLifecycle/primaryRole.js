@@ -370,16 +370,13 @@ function pauseForVolumeAway(appId) {
   return syncthingFolderWrites.pauseForVolumeAway(appId);
 }
 
-// Folders held for a lost volume whose own index is still to be dropped: the hold was
-// not stored when the volume was found so, or the drop did not land.
-const indexDropOwed = new Set();
-
 /**
  * @param {string} appId Syncthing folder id
- * @returns {boolean} Whether the folder's own index is still to be dropped.
+ * @returns {boolean} Whether the folder's own index is still to be dropped
+ *   (syncthingFolderWrites.owesIndexDrop).
  */
 function owesIndexDrop(appId) {
-  return indexDropOwed.has(appId);
+  return syncthingFolderWrites.owesIndexDrop(appId);
 }
 
 /**
@@ -389,18 +386,16 @@ function owesIndexDrop(appId) {
  * abandoned. The caller has stored the hold on the component's data first: the finding
  * is made from the index this drops. One that is not dropped is owed (owesIndexDrop).
  * @param {string} appId Syncthing folder id
- * @returns {Promise<boolean>} Whether the index was dropped.
+ * @returns {Promise<boolean>} Whether the index was dropped and the folder put back.
  */
 async function dropOwnIndex(appId) {
   const promotion = changes.byFolder(appId);
   if (promotion?.state === Role.PROMOTING) promotion.standDown = true;
   const dropped = await syncthingFolderWrites.dropOwnIndex(appId).catch((error) => ({ status: 'error', data: { message: error.message } }));
   if (dropped?.status !== 'success') {
-    log.error(`primaryRole - the index of ${appId} was not dropped (${dropped?.data?.message}); it is owed`);
-    indexDropOwed.add(appId);
+    log.error(`primaryRole - ${appId} did not come back without its index (${dropped?.data?.message})`);
     return false;
   }
-  indexDropOwed.delete(appId);
   return true;
 }
 
@@ -418,7 +413,7 @@ async function holdForLostVolume(appId) {
   const stored = await appsRuntimeState.recordVolumeLostItsData(appId);
   appReconciler.enqueue(appId);
   if (!stored) {
-    indexDropOwed.add(appId);
+    syncthingFolderWrites.oweIndexDrop(appId);
     return false;
   }
   return dropOwnIndex(appId);

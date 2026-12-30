@@ -539,6 +539,29 @@ async function comesBackWithoutItsIndex(folderId) {
   return (await dataHoldReason(folderId)) === DataHold.VOLUME_LOST_ITS_DATA;
 }
 
+// Folders whose own index is to be dropped and has not been: dropOwnIndex was asked
+// for, or a caller that could not yet ask said so (oweIndexDrop), and syncthing has
+// not had the folder removed since. Any removal drops the index, whoever makes it.
+const indexDropOwed = new Set();
+
+/**
+ * Says a folder's own index is to be dropped, for a caller that cannot ask for the
+ * drop yet.
+ * @param {string} folderId
+ * @returns {void}
+ */
+function oweIndexDrop(folderId) {
+  indexDropOwed.add(folderId);
+}
+
+/**
+ * @param {string} folderId
+ * @returns {boolean} Whether the folder's own index is still to be dropped.
+ */
+function owesIndexDrop(folderId) {
+  return indexDropOwed.has(folderId);
+}
+
 /**
  * deleteFolder's write, for a caller that holds the folder.
  * @param {string} folderId
@@ -547,6 +570,7 @@ async function comesBackWithoutItsIndex(folderId) {
 async function removeNow(folderId) {
   const response = await syncthingService.adjustConfigFolders('delete', undefined, folderId);
   if (response?.status === 'success') {
+    indexDropOwed.delete(folderId);
     globalState.promotedFolderIds?.delete(folderId);
     recordedTypes.delete(folderId);
     pausedHere.delete(folderId);
@@ -736,10 +760,14 @@ function pauseForVolumeAway(folderId) {
  * Refused over a volume that is not mounted: an index dropped there takes with it what
  * may be the only record of files that are still on the volume, and syncthing makes
  * its marker for a folder it has no records of wherever it can write.
+ *
+ * The drop is owed (owesIndexDrop) from here until syncthing has had the folder
+ * removed, by this call or by any other write.
  * @param {string} folderId
  * @returns {Promise<object>} syncthing's response to the put, or the refusal
  */
 function dropOwnIndex(folderId) {
+  indexDropOwed.add(folderId);
   return exclusive([folderId], () => dropOwnIndexNow(folderId));
 }
 
@@ -965,6 +993,8 @@ module.exports = {
   deleteFolder,
   pauseForVolumeAway,
   dropOwnIndex,
+  oweIndexDrop,
+  owesIndexDrop,
   mark,
   publishWritable,
   typesRecordedSince,
