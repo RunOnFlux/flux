@@ -12,7 +12,8 @@
  * emptied, syncthing's marker left on them or not; the other holder saves; and syncthing comes back
  * paused, then FluxOS. In a second case the volumes stay mounted all along, as an old @reboot job
  * would have them. In a third FluxOS alone goes down and syncthing runs on, so no folder is paused
- * when FluxOS is back: the look pauses each itself before it judges the volume. In the last only
+ * when FluxOS is back: the look pauses each itself before it judges the volume, and leaves it
+ * paused, its own index unread, for the monitor's first pass. In the last only
  * syncthing goes and comes back paused, under a running FluxOS: an app that runs has had its volume
  * all along, and is left running.
  */
@@ -211,22 +212,29 @@ describe('a volume emptied while its node was down', function () {
     await startsNothingAndIsFilledAgain(mark);
   });
 
-  it('under a syncthing that ran on, has its folder paused by the look that finds it, and starts nothing until its data is back', async function () {
+  it('under a syncthing that ran on, has its folder paused by the look that finds it and left so for the monitor, and starts nothing until its data is back', async function () {
     this.timeout(10 * SYNC_MS);
     const { container } = client(HOLDER);
     let mark;
     try {
       mark = await nodeGoesAndComesBack('stays', (a) => emptyUnmountedVolume(container, a.folderId), { syncthingStays: true, monitorHeld: true });
-      // The monitor makes no pass, so the pause, the mount in place and the unpause as a receiver are the look's.
-      await Promise.all(WITH_DATA.map((a) => client(HOLDER).waitForEvent('syncthing:ownIndexDropped', (d) => d.folder === a.folderId, SYNC_MS, { afterId: mark })));
+      // The monitor makes no pass, so the pause, the hold and the mount in place are the look's.
       await until(async () => (await Promise.all(WITH_DATA.map(async (a) => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted'))).every(Boolean), 'every emptied volume is mounted in place, the monitor held');
       // canary: the monitor reaches its first pass held, having made none
       await volumes.holdMonitor(HOLDER);
       expect(since(lastEventBeforeStart, 'syncthing:passComplete', () => true), 'passes the monitor has made since FluxOS started').to.deep.equal([]);
+      expect(WITH_DATA.map((a) => volumes.recorded(a, HOLDER, mark, true)), 'emptied volumes found so, the monitor held').to.deep.equal(WITH_DATA.map(() => true));
+      expect(await Promise.all(WITH_DATA.map(async (a) => {
+        const { paused, type } = await getFolderConfig(client(HOLDER), a.folderId);
+        return { paused, type };
+      })), 'the folders of the emptied volumes, the monitor held').to.deep.equal(WITH_DATA.map(() => ({ paused: true, type: 'receiveonly' })));
+      expect(since(lastEventBeforeStart, 'syncthing:ownIndexDropped', () => true).map((e) => e.data.folder), 'folders brought back without their own index, the monitor held').to.deep.equal([]);
     } finally {
       await restoreStartConfig(container);
       await volumes.letOn(HOLDER);
     }
+    // canary: let on, the monitor reads each folder's own index, which lists the data
+    await Promise.all(WITH_DATA.map((a) => client(HOLDER).waitForEvent('syncthing:ownIndexDropped', (d) => d.folder === a.folderId, SYNC_MS, { afterId: lastEventBeforeStart })));
     await startsNothingAndIsFilledAgain(mark);
     // canary: each folder was judged as a paused one, which only a pause made since FluxOS started allows
     expect(
