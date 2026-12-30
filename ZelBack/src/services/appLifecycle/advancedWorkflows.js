@@ -5156,9 +5156,9 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
  * (holdersThatCanStart), and is connected and staying up. Its word does not cover what was written
  * here and has not reached it, which this node's syncthing knows of each folder it has.
  *
- * A folder this node's syncthing does not have leaves the holder's word, for a copy with data in
- * it. The syncthing monitor makes a missing folder again at each pass while its volume is mounted,
- * so nothing written here goes unheard for longer than one pass.
+ * A folder this node's syncthing does not have, or has paused, leaves the holder's word, for a
+ * copy with data in it. The syncthing monitor makes a missing folder again at each pass while its
+ * volume is mounted, so nothing written here goes unheard for longer than one pass.
  * @param {object} installedApp Installed app specification, decrypted.
  * @param {object[]} members The app's g: components.
  * @param {string} localSocketAddr
@@ -5176,7 +5176,8 @@ async function holderToTakeOver(installedApp, members, localSocketAddr) {
     syncthingServiceModule.connectedDeviceIds(),
     syncthingServiceModule.getConfigFolders(),
   ]);
-  const here = new Set(configured.map((folder) => folder.id));
+  // A paused folder answers nothing of its peers: it is read as one this node's syncthing does not have.
+  const here = new Set(configured.filter((folder) => folder.paused !== true).map((folder) => folder.id));
   const folders = evacuationSafety.syncedComponents(installedApp).filter((component) => component.syncMode === 'g');
   // eslint-disable-next-line no-restricted-syntax
   for (const { ip, holdsData } of able) {

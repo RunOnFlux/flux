@@ -3814,6 +3814,7 @@ describe('advancedWorkflows tests', () => {
       let whole;
       // What this node's syncthing has, and is connected to.
       let folders;
+      let paused;
       let connected;
 
       const namesNode = (ip) => ({ data: { status: 'success', data: { ips: [ip] } } });
@@ -3837,13 +3838,16 @@ describe('advancedWorkflows tests', () => {
         missing = [WEB];
         startable = { [PEER]: { [`flux${DB}`]: true, [`flux${WEB}`]: false }, [OTHER]: {} };
         folders = [`flux${DB}`, `flux${WEB}`];
+        paused = [];
         connected = new Set(['P', 'O']);
         whole = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
         serviceHelperStub.resolves(fdmNoPrimary());
         fluxNetworkHelperStub.resolves(SELF);
         dockerServiceStub.callsFake((identifier) => `flux${identifier}`);
         registryManagerStub.resolves([SELF, PEER, OTHER].map((ip, n) => ({ name: APP, ip, runningSince: `2026-01-01T00:0${n}:00.000Z` })));
-        syncthingServiceStub.callsFake(async () => folders.map((id) => ({ id, path: `/apps/${id}`, type: 'receiveonly' })));
+        syncthingServiceStub.callsFake(async () => folders.map((id) => ({
+          id, path: `/apps/${id}`, type: 'receiveonly', paused: paused.includes(id),
+        })));
         sinon.stub(syncthingService, 'connectedDeviceIds').callsFake(async () => connected);
         syncthingDevicesStub.resolves([{ deviceID: 'P', name: PEER }, { deviceID: 'O', name: OTHER }]);
         dockerActualStub.callsFake(async (identifier) => ({
@@ -3963,6 +3967,43 @@ describe('advancedWorkflows tests', () => {
           await runPass();
 
           sinon.assert.notCalled(primaryRole.demoteForSafety);
+        });
+      });
+
+      // A paused folder answers nothing of the other holders, whatever its index held.
+      describe('with a folder this node\'s syncthing has paused', () => {
+        beforeEach(() => {
+          missing = [];
+          cannotRun = [{ identifier: WEB, reason: 'mount_host_refused' }];
+          volumeService.mountFault.withArgs(`flux${WEB}`).returns('mount_host_refused');
+          paused = [`flux${WEB}`];
+          whole[PEER] = [`flux${DB}`];
+          startable[PEER][`flux${WEB}`] = true;
+        });
+
+        it('takes the word of a holder whose whole copy holds data, and makes the folder receive', async () => {
+          await runPass();
+
+          stoodDown();
+          sinon.assert.calledOnceWithExactly(primaryRole.demoteForSafety, `flux${WEB}`);
+          sinon.assert.neverCalledWith(syncthingFolderStateMachine.findSyncedPeer, `flux${WEB}`);
+        });
+
+        it('stops nothing for a holder whose copy holds none', async () => {
+          startable[PEER][`flux${WEB}`] = false;
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('asks its own syncthing again once the folder is no longer paused', async () => {
+          paused = [];
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+          sinon.assert.calledWith(syncthingFolderStateMachine.findSyncedPeer, `flux${WEB}`);
         });
       });
 
