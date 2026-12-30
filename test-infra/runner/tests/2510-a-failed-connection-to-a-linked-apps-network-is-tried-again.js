@@ -10,6 +10,11 @@
  * is looked for every five minutes: `linked` is stopped by its owner and its network
  * pruned, and made again at once.
  *
+ * A linked app that an operation holds is left out of a start: web, stopped, is started
+ * while a hard redeploy of `linked`, which has made its network again, is still sending
+ * its announcement. It starts on its own network alone, and is connected to the new one
+ * as the redeploy lets `linked` go.
+ *
  * The other pass that would find a missing network is the sweep of every component
  * (`reconciler:swept`), which comes with an announcement and when docker's event stream
  * is opened again. The fleet runs on production's location timings, which put
@@ -21,7 +26,7 @@ import {
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  answerByName, appContainer, appNetwork, containerState, disconnectFrom, listenerComponent, pushListener, removeNetwork,
+  answerByName, appContainer, appNetwork, containerState, disconnectFrom, listenerComponent, networkId, pushListener, removeNetwork,
 } from '../framework/app-networks.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
@@ -43,6 +48,7 @@ describe('a failed connection to a linked app\'s network', function () {
   const SUBJECT = 1;
   const BEFORE_START = 'reconciler:beforeStart';
   const BEFORE_CONNECT = 'container:beforeNetworkConnect';
+  const ANNOUNCING = 'apps:beforeAnnouncementSent';
   // past the retry of a network docker has, and well short of one it does not have
   const FIRST_RETRY_MS = 60000;
   const stamp = Date.now();
@@ -163,6 +169,36 @@ describe('a failed connection to a linked app\'s network', function () {
     const starting = mark();
     expect((await client().appControl('appstart', linked, auth)).status).to.equal(200);
     await actuated(`api_${linked}`, 'started', starting);
+    await isWhole();
+  });
+
+  it('is made once a redeploy that held the linked app through its start lets it go', async function () {
+    this.timeout(600000);
+    const auth = (await authenticate(client().url, appOwnerKey())).zelidauth;
+    const from = mark();
+    expect((await client().appControl('appstop', app, auth)).status).to.equal(200);
+    await actuated(`web_${app}`, 'stopped', from);
+    const was = await networkId(node(), LINKED);
+
+    // the redeploy holds the app until its announcement is sent
+    await client().holdCheckpoint(ANNOUNCING);
+    const redeployed = { answer: client().redeployApp(linked, auth, { force: true }) };
+    redeployed.answer.catch(() => {});
+    await client().waitForEvent('checkpoint:held', (d) => d?.name === ANNOUNCING, 300000, { afterId: from });
+    const made = await networkId(node(), LINKED);
+    expect(made !== null && made !== was, 'canary: the linked app has a new network').to.equal(true);
+
+    const starting = mark();
+    expect((await client().appControl('appstart', app, auth)).status).to.equal(200);
+    await actuated(`web_${app}`, 'started', starting);
+    expect(Object.keys((await containerState(node(), WEB)).networks), 'canary: it started without the linked network').to.deep.equal([OWN]);
+
+    const releasing = mark();
+    await client().releaseCheckpoint(ANNOUNCING);
+    await redeployed.answer;
+    await client().waitForEvent('app:operationEnded', (d) => d?.appName === linked && d?.operation === 'redeploy', 120000, { afterId: releasing });
+    await waitForNetworkConnected(client(), WEB, LINKED, FIRST_RETRY_MS, { afterId: releasing });
+    noSweepSince(releasing);
     await isWhole();
   });
 });
