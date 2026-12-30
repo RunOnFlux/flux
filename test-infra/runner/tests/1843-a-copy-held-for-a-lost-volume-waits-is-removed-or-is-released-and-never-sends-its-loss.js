@@ -287,12 +287,15 @@ describe('a copy held for a lost volume', function () {
       }
       if (!a.saves) {
         await Promise.all(HOLDERS.map((node) => scanFolder(client(node), a.folderId)));
-        // eslint-disable-next-line no-restricted-syntax
-        for (const node of HOLDERS) {
-          // eslint-disable-next-line no-await-in-loop
+        // Each holder settles its own file mount as it is released, and syncthing puts a
+        // pull that meets a file not yet rescanned off for a minute.
+        const needs = () => Promise.all(HOLDERS.map(async (node) => {
           const status = await getFolderStatus(client(node), a.folderId);
-          expect({ needDeletes: status.needDeletes, needFiles: status.needFiles }, `node ${node}: what it still needs of the other`).to.deep.equal({ needDeletes: 0, needFiles: 0 });
-        }
+          return { needDeletes: status.needDeletes, needFiles: status.needFiles };
+        }));
+        await waitFor(async () => (await needs()).every((need) => need.needDeletes === 0 && need.needFiles === 0), {
+          timeout: SYNC_MS, interval: 2000, label: `${a.name}: neither holder needs anything of the other`,
+        });
       }
     });
   });

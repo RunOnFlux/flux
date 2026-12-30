@@ -7,7 +7,7 @@
 import { expect } from 'chai';
 import { createTestEnv } from './test-env.js';
 import { A, B, LOCATION_TTL_S } from './silent-primary.js';
-import { execInContainer, isAppContainerRunning } from './container.js';
+import { execInContainer, isAppContainerRunning, releaseFluxos } from './container.js';
 import { pushImage, mirrorExecutorImage, executorImageReference } from './registry-helper.js';
 import { buildSeedableSyncthingApp } from './seed-helper.js';
 import { electMaster, resetFdm } from './fdm-control.js';
@@ -212,17 +212,46 @@ export function standbyChangedToNothing(getEnv) {
     }
   }
 
+  // Passes of the standby's heal that left its data held.
+  const heldPasses = (app) => client(A).getDecisionCount('syncthing:volumeLostItsData', app.folder, 'held');
+  const released = (app, since) => client(A).getEventBuffer()
+    .some((e) => e.id > since && e.event === 'dataHold:released' && e.data?.identifier === app.identifier);
+  const PASSES_HELD = 5;
+
   /**
-   * Starts the primary's syncthing, its FluxOS still down, and expects the standby
-   * to take the primary's copy in place of its own, then send and run each app, with
-   * the primary's data whole on both.
+   * Starts the primary's syncthing, its FluxOS still down, and expects the standby to
+   * stay as it is, its data held: the primary's syncthing lists the data, and nobody on
+   * the primary says what its volume holds.
+   * @param {number} since The standby's last event id before its FluxOS started.
    */
-  async function expectHealsFromThePrimaryAndTakesOver() {
+  async function expectStaysHeldWhileThePrimarysFluxosIsDown(since) {
     const standbyDevice = await getDeviceId(client(A));
     await startDaemon(client(B), { paused: false });
     await waitFor(async () => (await getConnectedDevices(client(B))).includes(standbyDevice), {
       timeout: SYNC_MS, interval: 3000, label: 'the primary\'s syncthing is connected to the standby\'s',
     });
+    // eslint-disable-next-line no-restricted-syntax
+    for (const app of apps) {
+      /* eslint-disable no-await-in-loop */
+      const before = await heldPasses(app);
+      await waitFor(async () => released(app, since) || (await heldPasses(app)) >= before + PASSES_HELD, {
+        timeout: SYNC_MS, interval: 2000, label: `${app.name}: the standby's heal has passed ${PASSES_HELD} times beside the primary's syncthing, or its data is released`,
+      });
+      expect(released(app, since), `${app.name}: the standby's data is released`).to.equal(false);
+      expect(await folderType(A, app), `${app.name}: the standby's folder`).to.equal('receiveonly');
+      expect(await isUp(A, app), `${app.name}: the standby runs the app`).to.equal(false);
+      expect(await holds(B, app), `${app.name}: what the primary has`).to.deep.equal(whole(app));
+      /* eslint-enable no-await-in-loop */
+    }
+  }
+
+  /**
+   * Starts the primary's FluxOS, its syncthing already back, and expects the standby
+   * to take the primary's copy in place of its own, then send and run each app, with
+   * the primary's data whole on both.
+   */
+  async function expectHealsOnceThePrimaryAnswersAndTakesOver() {
+    await releaseFluxos(client(B).container);
     // eslint-disable-next-line no-restricted-syntax
     for (const app of apps) {
       /* eslint-disable no-await-in-loop */
@@ -241,6 +270,6 @@ export function standbyChangedToNothing(getEnv) {
 
   return {
     apps, boot, changeOnStandby, folderType, isUp, seedRefusals, promotionRefusals, expectStaysReceiving, expectTakesTheOtherHoldersCopy,
-    expectHealsFromThePrimaryAndTakesOver,
+    expectStaysHeldWhileThePrimarysFluxosIsDown, expectHealsOnceThePrimaryAnswersAndTakesOver,
   };
 }

@@ -11,16 +11,16 @@
  * leaves them. Syncthing there still lists the files, and a folder that sends deletes on
  * every holder what its index lists and its disk does not have. FluxOS stops each
  * component over it, the holder still on the release has its files throughout, and the
- * files in `appdata` come back from it: to an `r:` or `s:` app's holder at once,
- * with its component running again, and to the `g:` app's once FDM has moved the app to the other
- * holder, since a former primary keeps what it changed while no holder runs the app.
+ * files in `appdata` come back from it, with the component running again on the holder
+ * that lost them. The holder on the release answers none of what this build asks of a
+ * named folder: it is taken for a source on what its own answer says of the folder.
  *
  * Real syncthing, because what the holder's index lists is the subject.
  */
 import { fileURLToPath } from 'node:url';
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
-import { electMaster, resetFdm } from '../framework/fdm-control.js';
+import { resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { upgradeBase } from '../framework/upgrade-base.js';
@@ -68,19 +68,13 @@ describe('a holder that lost its empty files, through an upgrade', function () {
         return app.stoppedOverPhantom(HOLDER, mark);
       }, { timeout: SYNC_MS, interval: 1000, label: `${app.name}: the holder that lost its files stops its component over a stale index` });
 
-      const runner = app.mode === 'g' ? OTHER : HOLDER;
-      if (app.mode === 'g') {
-        await electMaster(app.name, env.clients[OTHER].ip);
-        await waitForUp(env.clients[OTHER], app.name, `${app.name}: the other holder runs it`, { timeout: SYNC_MS, interval: 3000 });
-        await keeps();
-      }
       if (app.contents !== 'emptyFileNothingNames') {
         await waitFor(async () => {
           await keeps();
           return app.holds(HOLDER);
         }, { timeout: SYNC_MS, interval: 1000, label: `${app.name}: its files are back on the holder that lost them` });
       }
-      await waitForUp(env.clients[runner], app.name, `${app.name}: its component runs`, { timeout: SYNC_MS, interval: 3000 });
+      await waitForUp(env.clients[HOLDER], app.name, `${app.name}: its component runs`, { timeout: SYNC_MS, interval: 3000 });
       await keeps();
     });
   });

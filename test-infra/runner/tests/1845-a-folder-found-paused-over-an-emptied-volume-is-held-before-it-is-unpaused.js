@@ -20,6 +20,18 @@
  *
  * In the second case only syncthing goes and comes back paused, under a running
  * FluxOS: a container that runs has had its volume all along, and is left running.
+ *
+ * A volume with no file under a stopped container is decided on what its folder's own
+ * index lists, read with the folder shared with no other holder. In the third case
+ * FluxOS is stopped again between bringing the first such folder up and reading it, and
+ * the FluxOS that starts next goes on from there. Three folders are decided so: one that
+ * sent and whose files went while the node was down, one that received and had scanned
+ * its files as gone before syncthing stopped, and the app without data's.
+ *
+ * The fourth case is that receiver alone, with FluxOS left running through the read:
+ * its index holds no byte, only deletions it recorded, and a folder that scanned while
+ * it was shared with no other holder would have dropped them and read as one that
+ * never had data.
  */
 import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
@@ -27,11 +39,13 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
-import { isAppContainerRunning, crashFluxos, releaseFluxos } from '../framework/container.js';
+import {
+  isAppContainerRunning, crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
+} from '../framework/container.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, getFolderConfig, holdsEveryFile, scanFolder, stopDaemon, startDaemon,
+  isDaemonUp, getDeviceId, getFolderConfig, getRemoteState, holdsEveryFile, patchFolderConfig, scanFolder, stopDaemon, startDaemon,
 } from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
@@ -43,6 +57,8 @@ const HOLDER = 1; // goes down
 const OTHER = 2;
 const HOLDERS = [HOLDER, OTHER];
 const SYNC_MS = 240000;
+const BEFORE_OWN_INDEX_READ = 'syncthing:beforeOwnIndexRead';
+const INDEX_READ_MARKER_NAMES = ['.stfolder/own-index-read/sendreceive', '.stfolder/own-index-read/receiveonly'];
 // Locations outlive the time the node is down.
 const LOCATION_TTL_S = 30 * 60;
 
@@ -82,6 +98,8 @@ describe('a folder found paused', function () {
   const up = (a) => isAppContainerRunning(client(HOLDER).container, a.name);
   const since = (mark, event, matches) => client(HOLDER).getEventBuffer().filter((e) => e.id > mark && e.event === event && matches(e.data ?? {}));
   const judged = (a, verdict) => client(HOLDER).getDecisionCount('syncthing:pausedFolder', a.folderId, verdict);
+  // How a folder brought up to have its own index read came out, since FluxOS started.
+  const ownIndexRead = (a, outcome) => client(HOLDER).getDecisionCount('syncthing:ownIndexRead', a.folderId, outcome);
   const paused = async (a) => (await getFolderConfig(client(HOLDER), a.folderId))?.paused;
 
   before(async function () {
@@ -126,6 +144,7 @@ describe('a folder found paused', function () {
 
   // A case that fails leaves no monitor held for the next.
   afterEach(async function () {
+    await restoreStartConfig(client(HOLDER).container).catch(() => {});
     await Promise.all(HOLDERS.map((node) => client(node).releaseAllCheckpoints().catch(() => {})));
   });
 
@@ -179,6 +198,15 @@ describe('a folder found paused', function () {
     expect(since(mark, 'dataHold:set', (d) => d.identifier === bare.identifier).map((e) => e.data.reason), `${bare.name}: what its data was held for`).to.deep.equal([LOST]);
     expect(await volumes.outcome(bare, HOLDER, 'nothingListed'), `${bare.name}: releases for an index that lists nothing`).to.equal(1);
     expect(await volumes.outcome(bare, HOLDER, 'healed'), `${bare.name}: heals`).to.equal(0);
+    // On its own index, read before any holder was asked: no pass of its heal waited for one.
+    expect({ listsNothing: await ownIndexRead(bare, 'listsNothing'), passesWaitingForAHolder: await volumes.outcome(bare, HOLDER, 'holderNotHeard') }, `${bare.name}: what released it`)
+      .to.deep.equal({ listsNothing: 1, passesWaitingForAHolder: 0 });
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of [running, elected]) {
+      // eslint-disable-next-line no-await-in-loop
+      expect({ listsData: await ownIndexRead(a, 'listsData'), listsNothing: await ownIndexRead(a, 'listsNothing') }, `${a.name}: what its own index was read as`)
+        .to.deep.equal({ listsData: 1, listsNothing: 0 });
+    }
 
     await Promise.all(WITH_DATA.map((a) => a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`)));
     await Promise.all(WITH_DATA.flatMap((a) => HOLDERS.map((node) => scanFolder(client(node), a.folderId))));
@@ -202,6 +230,92 @@ describe('a folder found paused', function () {
     const after = await Promise.all(APPS.map((a) => judged(a, 'asWritten')));
     APPS.forEach((a, i) => expect(after[i], `canary: ${a.name}: its paused folder was judged, as written`).to.be.greaterThan(before[i]));
     expect(await Promise.all(APPS.map((a) => judged(a, 'asReceiver'))), 'folders unpaused only as receivers, counted since the node came back').to.deep.equal(asReceiverBefore);
+    await keep();
+  });
+
+  it('brought up to have its own index read when FluxOS stops again is shown to no holder, and is decided by the FluxOS that starts next', async function () {
+    this.timeout(12 * SYNC_MS);
+    const { container } = client(HOLDER);
+    const subjects = [running, shared, bare];
+    const holderDevice = await getDeviceId(client(HOLDER));
+    await crashFluxos(container, { hold: true });
+    await Promise.all(subjects.map((a) => a.sh(HOLDER, `docker stop -t 1 ${a.container}`)));
+    // The s: folder receives, as a lost database or a bad mount leaves it, and syncthing
+    // has scanned its files as gone before it stops: its index holds no byte, only deletions.
+    await patchFolderConfig(client(HOLDER), shared.folderId, { type: 'receiveonly' });
+    await shared.sh(HOLDER, `find ${shared.volume}/appdata -mindepth 1 -delete`);
+    await scanFolder(client(HOLDER), shared.folderId);
+    await waitFor(async () => (await volumes.ownDeletions(shared, HOLDER)) === Object.keys(shared.files).length, {
+      timeout: 60000, interval: 1000, label: `fixture: ${shared.name}: syncthing counts every file as a deletion of its own`,
+    });
+    await stopDaemon(client(HOLDER));
+    await running.sh(HOLDER, `find ${running.volume}/appdata -mindepth 1 -delete`);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of [running, shared]) {
+      // eslint-disable-next-line no-await-in-loop
+      expect(await a.sh(HOLDER, `mountpoint -q ${a.volume} && find ${a.volume}/appdata -mindepth 1 | wc -l`), `fixture: ${a.name}: entries left on its mounted volume`).to.equal('0');
+    }
+    await startDaemon(client(HOLDER), { paused: true });
+    await patchConfigAtNextStart(container, { testCheckpointsHeldAtStart: [BEFORE_OWN_INDEX_READ] });
+    const first = client(HOLDER).getLastEventId();
+    await releaseFluxos(container);
+
+    // The first folder brought up alone is held there, its index unread.
+    const held = await client(HOLDER).waitForEvent('checkpoint:held', (d) => d?.name === BEFORE_OWN_INDEX_READ, SYNC_MS, { afterId: first });
+    const between = subjects.find((a) => a.folderId === held.data.key);
+    expect(between, `canary: the folder held before its own index is read (${held.data.key}) is one of the three`).to.not.equal(undefined);
+    const alone = await getFolderConfig(client(HOLDER), between.folderId);
+    expect({ paused: alone.paused, type: alone.type, devices: alone.devices.map(({ deviceID }) => deviceID) }, `${between.name}: the folder as syncthing holds it while its index is unread`)
+      .to.deep.equal({ paused: false, type: 'receiveonly', devices: [holderDevice] });
+    expect(INDEX_READ_MARKER_NAMES, `${between.name}: the marker names of an index read`).to.include(alone.markerName);
+    await until(async () => (await getRemoteState(client(OTHER), between.folderId, holderDevice)) === 'notSharing', `${between.name}: the other holder reads the copy as not shared with it`);
+
+    await crashFluxos(container, { hold: true });
+    await restoreStartConfig(container);
+    const second = client(HOLDER).getLastEventId();
+    await releaseFluxos(container);
+
+    await until(async () => (await Promise.all(subjects.map(up))).every(Boolean), 'the three apps run again', 2 * SYNC_MS);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const a of [running, shared]) {
+      /* eslint-disable no-await-in-loop */
+      expect(await holds(a, HOLDER), `${a.name}: its files, back on the holder`).to.deep.equal(a.files);
+      expect({ listsData: await ownIndexRead(a, 'listsData'), listsNothing: await ownIndexRead(a, 'listsNothing') }, `${a.name}: what its own index was read as`)
+        .to.deep.equal({ listsData: 1, listsNothing: 0 });
+      /* eslint-enable no-await-in-loop */
+    }
+    expect({ listsData: await ownIndexRead(bare, 'listsData'), listsNothing: await ownIndexRead(bare, 'listsNothing') }, `${bare.name}: what its own index was read as`)
+      .to.deep.equal({ listsData: 0, listsNothing: 1 });
+    expect(await client(HOLDER).getDecisionCount('syncthing:folderPass', between.folderId, 'ownIndexRead'), `canary: ${between.name}: passes that went on from a folder found alone`).to.equal(1);
+    expect(since(second, 'dataHold:released', () => true).map((e) => e.data.identifier).sort(), 'holds released').to.deep.equal(subjects.map((a) => a.identifier).sort());
+    await Promise.all(subjects.map((a) => a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`)));
+    await keep();
+  });
+
+  it('that received and had recorded its files as deletions is read as it stood: held, and filled again', async function () {
+    this.timeout(8 * SYNC_MS);
+    const { container } = client(HOLDER);
+    await crashFluxos(container, { hold: true });
+    await shared.sh(HOLDER, `docker stop -t 1 ${shared.container}`);
+    await patchFolderConfig(client(HOLDER), shared.folderId, { type: 'receiveonly' });
+    await shared.sh(HOLDER, `find ${shared.volume}/appdata -mindepth 1 -delete`);
+    await scanFolder(client(HOLDER), shared.folderId);
+    await waitFor(async () => (await volumes.ownDeletions(shared, HOLDER)) === Object.keys(shared.files).length, {
+      timeout: 60000, interval: 1000, label: `fixture: ${shared.name}: syncthing counts every file as a deletion of its own`,
+    });
+    await stopDaemon(client(HOLDER));
+    expect(await shared.sh(HOLDER, `mountpoint -q ${shared.volume} && find ${shared.volume}/appdata -mindepth 1 | wc -l`), `fixture: ${shared.name}: entries left on its mounted volume`).to.equal('0');
+    await startDaemon(client(HOLDER), { paused: true });
+    await releaseFluxos(container);
+
+    const read = async () => ({ listsData: await ownIndexRead(shared, 'listsData'), listsNothing: await ownIndexRead(shared, 'listsNothing') });
+    await until(async () => { const counted = await read(); return counted.listsData + counted.listsNothing > 0; }, `${shared.name}: its own index is read`);
+    expect(await read(), `${shared.name}: what its own index was read as`).to.deep.equal({ listsData: 1, listsNothing: 0 });
+    await until(async () => JSON.stringify(await holds(shared, HOLDER)) === JSON.stringify(shared.files), `${shared.name}: its files are back on the holder`, 2 * SYNC_MS);
+    // Its container was stopped by the suite before, and one that exits so waits out
+    // the reconciler's pause before its next start.
+    await until(() => up(shared), `${shared.name}: runs again`, 2 * SYNC_MS);
+    await shared.strays.types([HOLDER], ['sendreceive'], `${shared.name}: its folder sends again`);
     await keep();
   });
 });

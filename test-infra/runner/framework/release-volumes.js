@@ -40,9 +40,10 @@ export const CONTENTS = {
  * A fleet whose two holders are on the release.
  * @param {object} hookCtx The before hook's `this`.
  * @param {string} baseTag The release's image tag.
+ * @param {object} [fluxapps] Settings of the fleet's `fluxapps` beside its own.
  * @returns {Promise<object>} The environment.
  */
-export async function bootReleaseHolders(hookCtx, baseTag) {
+export async function bootReleaseHolders(hookCtx, baseTag, fluxapps = {}) {
   const env = await createTestEnv({
     hookCtx,
     nodes: 3,
@@ -50,7 +51,9 @@ export async function bootReleaseHolders(hookCtx, baseTag) {
     tickerAutostart: false,
     nodeImageTags: { [OTHER]: baseTag, [HOLDER]: baseTag },
     configOverrides: {
-      fluxapps: { minOutgoing: 1, minIncoming: 1, volumeOperations: { image: executorImageReference() } },
+      fluxapps: {
+        minOutgoing: 1, minIncoming: 1, volumeOperations: { image: executorImageReference() }, ...fluxapps,
+      },
     },
   });
   await mirrorExecutorImage();

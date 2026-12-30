@@ -16,10 +16,11 @@
  * copy is not the cluster's. FDM then names the standby and its FluxOS starts. With
  * no holder serving the folder, the standby is elected to seed it, and a seed's own
  * changes are what it seeds: nothing reverts them first. Its folder must stay
- * receiving. Then the primary's syncthing comes back without its FluxOS: a holder
- * with the data is there again, the standby is no longer the seed, its changes are
- * reverted to the primary's copy, and it takes the apps over with the data whole on
- * both.
+ * receiving. Then the primary's syncthing comes back without its FluxOS: the data is
+ * listed again, and nobody on the primary says what its volume holds, so the standby
+ * stays as it is. Then the primary's FluxOS starts and answers: the standby's changes
+ * are reverted to the primary's copy, and it takes the apps over with the data whole
+ * on both.
  *
  * A standby already judged whole is not judged again when it is elected, so the
  * change is made before its FluxOS starts.
@@ -90,8 +91,13 @@ describe('a standby whose data was changed to nothing does not seed over the pri
     });
   });
 
-  it('takes the primary\'s copy in place of its own once the primary\'s syncthing is back, and takes the apps over with it', async function () {
+  it('stays as it is while the primary\'s syncthing is back and its FluxOS is not', async function () {
+    this.timeout(4 * SYNC_MS);
+    await fleet.expectStaysHeldWhileThePrimarysFluxosIsDown(startedAt);
+  });
+
+  it('takes the primary\'s copy in place of its own once the primary\'s FluxOS answers, and takes the apps over with it', async function () {
     this.timeout(8 * SYNC_MS);
-    await fleet.expectHealsFromThePrimaryAndTakesOver();
+    await fleet.expectHealsOnceThePrimaryAnswersAndTakesOver();
   });
 });
