@@ -65,6 +65,8 @@ export async function buildSeedableApp({
   owner = null,
   staticip = false,
   enterprise = '',
+  // Free text, which is where an owner links the app to others (networkWith:[...]).
+  description = `Seeded test app ${name}`,
   expire = 22000,
   allowExternalRepotag = false,
   // Two apps in a suite wanting one port is refused here by default. A suite
@@ -89,7 +91,7 @@ export async function buildSeedableApp({
   const spec = {
     version: 8,
     name,
-    description: `Seeded test app ${name}`,
+    description,
     owner: appOwner,
     compose: compose ?? [{
       name,

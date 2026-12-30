@@ -1,8 +1,9 @@
 /*
  * An app that names another in its description (networkWith:[...]) is joined to that app's
- * private network only when both have one owner: when the named app redeploys and its network's
- * members are reconnected, and when the node boots onto stopped app containers, as after a
- * reboot, and reconciles every link.
+ * private network only when both have one owner: on the reconciler's next pass once the link is
+ * added, when the named app redeploys and its network's members are reconnected, when one of the
+ * linking app's own networks is connected again, and when the node boots onto stopped app
+ * containers, as after a reboot, and reconciles every link.
  *
  * Installing a linked app checks its owner, but a description-only update changes the link without
  * installing anything: the node rewrites its record and redeploys nothing. So the two linking apps
@@ -18,7 +19,8 @@ import {
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { waitFor } from '../framework/wait.js';
+import { waitFor, waitForNetworkConnected } from '../framework/wait.js';
+import { appNetwork, containerState, disconnectFrom } from '../framework/app-networks.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { appOwnerKey, otherOwnerKeys } from '../framework/keys.js';
@@ -117,13 +119,31 @@ describe('a network link joins apps of one owner', function () {
       const records = await Promise.all(linked.map(([name]) => installedRecord(name)));
       return records.every((record) => record?.description?.includes(token));
     }, { timeout: 300000, interval: 5000, label: 'the holder rewrites both records with the link' });
-    // Rewritten without an install, so neither has been joined yet.
-    expect(await isMember(sameOwner), `${sameOwner} on ${network} before any reconnect`).to.equal(false);
-    expect(await isMember(otherOwner), `${otherOwner} on ${network} before any reconnect`).to.equal(false);
   });
 
   afterTeardown(async function () {
     await env?.teardown();
+  });
+
+  it('joins the same owner\'s app, and not another owner\'s, once each has added the link', async function () {
+    this.timeout(300000);
+    const mark = holder.getLastEventId();
+    await waitFor(() => isMember(sameOwner), {
+      timeout: 180000, interval: 2000, label: `${sameOwner} joins ${network}`,
+    });
+    // a sweep passes every component, the other owner's with them
+    await holder.waitForEvent('reconciler:swept', () => true, 180000, { afterId: mark });
+    await holder.waitForEvent('reconciler:swept', () => true, 180000, { afterId: holder.getLastEventId() });
+    expect(await isMember(otherOwner), `${otherOwner} on ${network}`).to.equal(false);
+  });
+
+  it('puts another owner\'s app back on its own network alone', async function () {
+    this.timeout(120000);
+    const own = appNetwork(otherOwner);
+    const mark = holder.getLastEventId();
+    await disconnectFrom(holder.container, own, appId(otherOwner));
+    await waitForNetworkConnected(holder, appId(otherOwner), own, 60000, { afterId: mark });
+    expect(Object.keys((await containerState(holder.container, appId(otherOwner))).networks)).to.deep.equal([own]);
   });
 
   it('joins the same owner\'s app, and not another owner\'s, when the named app redeploys', async function () {

@@ -2452,6 +2452,8 @@ async function connectMissingNetworks(containerInfo, linkedNetworks = []) {
   // eslint-disable-next-line no-restricted-syntax
   for (const network of missingNetworks(networks, linkedNetworks)) {
     const container = containerInfo.Name.replace(/^\//, '');
+    // eslint-disable-next-line no-await-in-loop
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_BEFORE_NETWORK_CONNECT, container);
     try {
       // eslint-disable-next-line no-await-in-loop
       await (network === networks.own ? connectToOwnNetwork(container, network) : appDockerNetworkConnect(container, network));

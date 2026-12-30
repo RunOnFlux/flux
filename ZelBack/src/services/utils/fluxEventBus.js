@@ -70,6 +70,9 @@ const Checkpoint = Object.freeze({
   // A reconcile pass has found a component's container missing and has not yet
   // recreated it. Keyed by the component identifier.
   RECONCILER_BEFORE_RECREATE: 'reconciler:beforeRecreate',
+  // A container is about to be connected to a network it is missing. Keyed by the
+  // container's name.
+  CONTAINER_BEFORE_NETWORK_CONNECT: 'container:beforeNetworkConnect',
   // An election pass is about to decide a g: component it does not skip. Keyed
   // by the component identifier.
   MASTERSLAVE_BEFORE_DECISION: 'masterSlave:beforeDecision',
