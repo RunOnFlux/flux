@@ -344,6 +344,25 @@ async function isOnReadOnlyFilesystem(target) {
 }
 
 /**
+ * What is mounted, from one read of /proc/self/mountinfo, for a caller that asks
+ * about many paths in one go.
+ * @returns {Promise<(function(string): boolean)|null>} Whether a path had a
+ *   filesystem mounted on it at the read; null when the read failed.
+ */
+async function readMounts() {
+  const mountinfo = await fs.readFile('/proc/self/mountinfo', 'utf8').catch(() => null);
+  if (mountinfo === null) return null;
+  // field 5 of each mountinfo line is the mount point, with space/tab/newline/
+  // backslash octal-escaped
+  const unescapeMount = (s) => s.replace(/\\(\d{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+  const mountPoints = new Set(mountinfo.split('\n')
+    .map((line) => line.split(' '))
+    .filter((fields) => fields.length > 4)
+    .map((fields) => unescapeMount(fields[4])));
+  return (dirPath) => mountPoints.has(path.resolve(dirPath));
+}
+
+/**
  * Whether a path currently has a filesystem mounted on it. Reads
  * /proc/self/mountinfo - one silent file read instead of forking
  * mountpoint(1), so callers can probe freely without process-spawn cost or
@@ -352,19 +371,12 @@ async function isOnReadOnlyFilesystem(target) {
  * @returns {Promise<boolean>} True if the path is a mountpoint.
  */
 async function isPathMounted(dirPath) {
-  const mountinfo = await fs.readFile('/proc/self/mountinfo', 'utf8').catch(() => null);
-  if (mountinfo === null) {
+  const mounted = await readMounts();
+  if (mounted === null) {
     const result = await serviceHelper.runCommand('mountpoint', { params: ['-q', dirPath], logError: false });
     return !result.error;
   }
-  const target = path.resolve(dirPath);
-  // field 5 of each mountinfo line is the mount point, with space/tab/newline/
-  // backslash octal-escaped
-  const unescapeMount = (s) => s.replace(/\\(\d{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
-  return mountinfo.split('\n').some((line) => {
-    const fields = line.split(' ');
-    return fields.length > 4 && unescapeMount(fields[4]) === target;
-  });
+  return mounted(dirPath);
 }
 
 /**
@@ -1841,6 +1853,7 @@ module.exports = {
   settleFileMounts,
   moveUnclaimedEntries,
   isPathMounted,
+  readMounts,
   getVolumeFilePath,
   checkResize,
   resizeVolume,

@@ -168,6 +168,24 @@ async function foldersWithoutTheirMarker(folders) {
 }
 
 /**
+ * The folders, of those given, that syncthing runs with no volume mounted at their
+ * path. Each is the mount check's, whichever way it syncs: its volume is mounted
+ * again, or the folder is paused. A paused folder is unpaused only once its volume has
+ * been looked at (syncthingFolderWrites.judgePausedVolume).
+ * @param {Array<{id: string, paused?: boolean}>} folders As syncthing holds them.
+ * @returns {Promise<string[]>} Folder ids
+ */
+async function foldersOverAVolumeAway(folders) {
+  const running = folders.filter((folder) => folder.paused !== true);
+  if (!running.length) return [];
+  // one read of what is mounted answers for every folder
+  const mounted = await volumeService.readMounts();
+  // with no reading, no folder is shown to be without its volume
+  if (!mounted) return [];
+  return running.filter((folder) => !mounted(`${appsFolder}${folder.id}`)).map((folder) => folder.id);
+}
+
+/**
  * The components of one installed app, each as its docker app identifier (which
  * IS its syncthing folder id) paired with the containerData that decides
  * whether it syncs. A version <= 3 app is a single component - itself.
@@ -994,9 +1012,10 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // case: loop mounts may not be up yet, and the check repairs them), recorded
     // by the first pass and kept until the check ends in an outcome, so a
     // component this pass gives no verdict is checked by a later one. After
-    // that, a vanished mount takes the folder's .stfolder marker with it,
-    // syncthing halts the folder and raises FolderErrors, and only the flagged
-    // folders, and those that send and have no marker, are verified here
+    // that, a vanished mount takes the folder's .stfolder marker with it and
+    // syncthing halts the folder, raising FolderErrors only when a pull of it
+    // failed on a file: the flagged folders, those that send and have no marker, and
+    // those syncthing runs over a path where no volume is mounted are verified here
     // (checkAppFolderMounts repairs an unmounted volume itself when the backing
     // image still exists, so a non-empty unmountedApps means repair failed too).
     // The first two are durable levels, resolved only by a
@@ -1021,8 +1040,12 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     volumeLooks.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
     const pendingFolderIds = syncthingEventsConsumer.mountVerifyPendingIds();
     // No folder is given its marker back before its data is found.
-    const markerLostIds = await foldersWithoutTheirMarker(allFolders.filter((folder) => installedComponentIds.has(folder.id)));
-    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds]);
+    const installedFolders = allFolders.filter((folder) => installedComponentIds.has(folder.id));
+    const markerLostIds = await foldersWithoutTheirMarker(installedFolders);
+    // Nor is one left running over a volume that is not mounted: what its index lists
+    // cannot be looked at, and it goes out to its peers as a copy that runs.
+    const volumeAwayIds = await foldersOverAVolumeAway(installedFolders);
+    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds, ...volumeAwayIds]);
     // What a folder that sends tells its peers is what its volume holds, and so is
     // what a folder without its marker would once it had one: both are checked
     // against the index, not only for their mount.

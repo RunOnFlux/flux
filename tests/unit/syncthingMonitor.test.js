@@ -70,6 +70,7 @@ const volumeServiceMock = {
   ensureAppVolumeMounted: sinon.stub().resolves({ mounted: true, alreadyMounted: true }),
   // every app directory has its volume mounted unless a test says otherwise
   isPathMounted: sinon.stub().resolves(true),
+  readMounts: sinon.stub().resolves(() => true),
 };
 
 const appReconcilerMock = {
@@ -169,6 +170,7 @@ const primaryRole = proxyquire('../../ZelBack/src/services/appLifecycle/primaryR
 
 const appUninstallerMock = { removeAppLocally: sinon.stub().resolves() };
 const askedFolders = require('../../ZelBack/src/services/appMonitoring/askedFolders');
+const volumeLooks = require('../../ZelBack/src/services/appMonitoring/volumeLooks');
 
 const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingMonitor', {
   './peerFolderLiveness': peerFolderLivenessMock,
@@ -567,6 +569,29 @@ describe('syncthingMonitor tests', () => {
       sinon.assert.notCalled(syncthingServiceMock.systemRestart);
     });
 
+    it('restarts the promotion count of a folder whose volume it finds without its data', async () => {
+      mockState.syncthingAppsFirstRun = true;
+      mockInstalledAppsFn.resolves({
+        status: 'success',
+        data: [{ name: 'testapp', version: 3, containerData: 'g:/appdata' }],
+      });
+      syncthingMonitorHelpersMock.requiresSyncing.returns(true);
+      mockState.receiveOnlySyncthingAppsCache.set('testapp', { numberOfExecutions: 9, restarted: true });
+      syncthingServiceMock.getConfigFolders.resolves([{ id: 'testapp', path: '/apps/testapp', type: 'sendreceive' }]);
+      syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });
+
+      monitorControl = syncthingMonitor.syncthingApps(
+        mockState,
+        mockInstalledAppsFn,
+        mockGetGlobalStateFn,
+      );
+      await clock.tickAsync(100);
+
+      sinon.assert.calledWithExactly(syncthingServiceMock.adjustConfigFolders, 'delete', undefined, 'testapp');
+      expect(mockState.receiveOnlySyncthingAppsCache.get('testapp')).to.deep.equal({ numberOfExecutions: 0 });
+    });
+
     // This pass replaces the record when it mounts from somewhere other than
     // where the record puts it, so no later pass can re-derive the fact: the
     // one that mounted has to record it, or the population this data exists to
@@ -687,6 +712,98 @@ describe('syncthingMonitor tests', () => {
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
       sinon.assert.callOrder(demote, appReconcilerMock.setControllerDesired);
       demote.restore();
+    });
+
+    // A folder that receives raises nothing when its volume goes: syncthing halts it
+    // and reports no pull error. With no flag, no check owed and its marker read as
+    // there, the missing mount at its path alone brings the check.
+    describe('a folder that receives with no volume mounted at its path', () => {
+      let demote;
+
+      beforeEach(() => {
+        mockInstalledAppsFn.resolves({
+          status: 'success',
+          data: [{ name: 'testapp', version: 3, containerData: 'g:/appdata' }, { name: 'otherapp', version: 3, containerData: 'g:/appdata' }],
+        });
+        syncthingMonitorHelpersMock.requiresSyncing.returns(true);
+        syncthingServiceMock.getDeviceId.resolves('DEVICE-ID');
+        fluxNetworkHelperMock.getLocalSocketAddress.resolves('10.0.0.1:16127');
+        syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
+        volumeServiceMock.readMounts.resolves((dir) => !dir.endsWith('/testapp'));
+        syncthingFolderStateMachineMock.verifyFolderMountSafety.withArgs('testapp').resolves({ isSafe: false, isMounted: false, reason: 'empty_unmounted_directory' });
+        volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'mount_failed' });
+        demote = sinon.spy(primaryRole, 'pauseForVolumeAway');
+      });
+
+      afterEach(() => {
+        demote.restore();
+        volumeServiceMock.readMounts.reset();
+        volumeServiceMock.readMounts.resolves(() => true);
+      });
+
+      const folders = (testapp) => syncthingServiceMock.getConfigFolders.resolves([
+        { id: 'testapp', path: `${appsFolder}testapp`, ...testapp },
+        { id: 'otherapp', path: `${appsFolder}otherapp`, type: 'receiveonly' },
+      ]);
+      const pass = async () => {
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+      };
+
+      it('is paused and its component held when the volume cannot be mounted again', async () => {
+        folders({ type: 'receiveonly' });
+
+        await pass();
+
+        sinon.assert.calledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp');
+        sinon.assert.calledWith(demote, 'testapp');
+        sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
+        // the folder beside it, whose volume is mounted, is asked nothing
+        sinon.assert.neverCalledWith(syncthingFolderStateMachineMock.verifyFolderMountSafety, 'otherapp');
+        sinon.assert.neverCalledWith(demote, 'otherapp');
+      });
+
+      it('is left as it is when the volume mounts again', async () => {
+        folders({ type: 'receiveonly' });
+        syncthingFolderStateMachineMock.verifyFolderMountSafety.withArgs('testapp')
+          .onSecondCall().resolves({ isSafe: true, isMounted: true, fileCount: 1 });
+        volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: false });
+
+        await pass();
+
+        sinon.assert.calledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp');
+        sinon.assert.notCalled(demote);
+        sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
+      });
+
+      it('is asked nothing while it is paused', async () => {
+        folders({ type: 'receiveonly', paused: true });
+
+        await pass();
+
+        sinon.assert.neverCalledWith(syncthingFolderStateMachineMock.verifyFolderMountSafety, 'testapp');
+        sinon.assert.neverCalledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp');
+        sinon.assert.notCalled(demote);
+      });
+
+      it('is asked nothing while what is mounted cannot be read', async () => {
+        folders({ type: 'receiveonly' });
+        volumeServiceMock.readMounts.resolves(null);
+
+        await pass();
+
+        sinon.assert.neverCalledWith(syncthingFolderStateMachineMock.verifyFolderMountSafety, 'testapp');
+        sinon.assert.notCalled(demote);
+      });
+
+      it('reads what is mounted once for every folder of the pass', async () => {
+        folders({ type: 'receiveonly' });
+        volumeServiceMock.readMounts.resetHistory();
+
+        await pass();
+
+        sinon.assert.calledOnce(volumeServiceMock.readMounts);
+      });
     });
 
     it('leaves a folder whose volume FluxOS is shrinking for a later pass, neither demoted nor held', async () => {
@@ -2021,6 +2138,22 @@ describe('syncthingMonitor tests', () => {
 
           expect(askedFolders.named()).to.deep.equal({});
         });
+
+        it('has no look at its volume kept once its component is gone', async () => {
+          const ASKER = '10.0.0.9:16127';
+          const holdsData = async () => true;
+          try {
+            volumeLooks.askedBy('fluxgone_app', ASKER, '1', holdsData);
+            await clock.tickAsync(1);
+            expect(volumeLooks.askedBy('fluxgone_app', ASKER, '1', holdsData), 'fixture: the look made for this asker is told to it').to.equal(true);
+
+            await pass('sendreceive');
+
+            expect(volumeLooks.askedBy('fluxgone_app', ASKER, '1', holdsData)).to.equal(null);
+          } finally {
+            volumeLooks.keepOnly(() => false);
+          }
+        });
       });
 
       it('that sends goes on sending, with no decider asked', async () => {
@@ -2598,18 +2731,22 @@ describe('syncthingMonitor tests', () => {
         sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
       });
 
-      it('is the mount check\'s, not this one\'s, where it receives and its volume is not mounted', async () => {
+      it('has its mount checked, and is not asked what its volume holds, where it receives and its volume is not mounted', async () => {
         await loses('receiveonly');
         volumeServiceMock.isPathMounted.callsFake(async (dir) => !dir.endsWith('otherapp'));
+        volumeServiceMock.readMounts.resolves((dir) => !dir.endsWith('otherapp'));
         syncthingMonitorHelpersMock.ensureStfolderExists.callsFake(async (dir) => (dir.endsWith('otherapp') ? false : 'there'));
         try {
           await clock.tickAsync(30000);
         } finally {
           volumeServiceMock.isPathMounted.resetBehavior();
           volumeServiceMock.isPathMounted.resolves(true);
+          volumeServiceMock.readMounts.reset();
+          volumeServiceMock.readMounts.resolves(() => true);
         }
 
-        expect(verified()).to.deep.equal([]);
+        sinon.assert.calledWith(syncthingFolderStateMachineMock.verifyFolderMountSafety, 'otherapp');
+        sinon.assert.neverCalledWith(syncthingFolderStateMachineMock.verifySendReceiveFolderSafety, 'otherapp');
         expect(scanned()).to.deep.equal([]);
         sinon.assert.notCalled(appsRuntimeStateMock.recordVolumeLostItsData);
       });

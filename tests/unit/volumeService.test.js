@@ -208,6 +208,25 @@ describe('volumeService tests', () => {
     });
   });
 
+  describe('readMounts tests', () => {
+    it('answers for every path from one read', async () => {
+      fsStub.promises.readFile.resolves(mountinfoWith('/dat', '/some/dir', '/other/dir\\040with\\040space'));
+      fsStub.promises.readFile.resetHistory();
+
+      const mounted = await volumeService.readMounts();
+
+      expect([mounted('/some/dir'), mounted('/some/dir/'), mounted('/other/dir with space'), mounted('/some/dir/deeper'), mounted('/absent')])
+        .to.deep.equal([true, true, true, false, false]);
+      sinon.assert.calledOnce(fsStub.promises.readFile);
+      expect(callsFor('mountpoint')).to.have.lengthOf(0);
+    });
+
+    it('is null when mountinfo is unreadable, and spawns nothing', async () => {
+      expect(await volumeService.readMounts()).to.equal(null);
+      expect(callsFor('mountpoint')).to.have.lengthOf(0);
+    });
+  });
+
   describe('placementVolumesInGib tests', () => {
     const mount = (source, target, sizeBytes, fstype = 'ext4') => ({
       source, target, fstype, sizeBytes, usedBytes: 0, availableBytes: sizeBytes,
