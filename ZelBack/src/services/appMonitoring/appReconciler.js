@@ -749,7 +749,8 @@ async function networkHealBlocker(identifier, spec) {
  * force-remove (keeping bind-mounted data) and recreate with a fresh endpoint.
  * Force-remove is required because the recreate path (appDockerCreate) 409s on an
  * existing container name; `docker network connect` on a live container does not
- * restore published host ports, so only a recreate fully heals it.
+ * restore published host ports, so a running container is healed by a recreate.
+ * A stopped one is reconnected by appDockerStart instead.
  */
 async function healDetachedNetwork(identifier, mainAppName, spec) {
   // Confirm in-pass: a detached read can be transient (dockerd mid-restart, the
@@ -1223,7 +1224,7 @@ async function reconcile(rawIdentifier) {
     // external connectivity" (e.g. a host-port bind conflict on a restart after
     // an unclean reboot). It then runs with no IP, no embedded DNS (cannot
     // resolve sibling components by name) and no published ports, and no future
-    // `docker start` repairs it - only a recreate clears the stale endpoint.
+    // `docker start` repairs it. While it runs, the heal is a recreate.
     // Verify the attachment (from the inspect dockerActual already did) before
     // trusting "running"; heal by recreating, confirmed in-pass and paced.
     if (!dockerService.isContainerDetachedFromNetwork(actual.attachment)) {

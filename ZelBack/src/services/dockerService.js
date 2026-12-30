@@ -1476,7 +1476,7 @@ const networkConnects = new Map();
  */
 function connectOwnNetwork(containerInfo, networkName, previousIp) {
   const connect = async () => {
-    // null only when the network cannot be read: the old address is then the best guess
+    // null when there is no answer (network unreadable or full): keep the old address
     const ip = await getNextAvailableIPForApp(networkName.slice('fluxDockerNetwork_'.length), previousIp) || previousIp;
     await appDockerNetworkConnect(containerInfo.Id, networkName, ip ? { IPAMConfig: { IPv4Address: ip } } : undefined);
   };
@@ -1511,25 +1511,28 @@ async function restoreOwnNetwork(containerInfo) {
 }
 
 /**
- * Runs a start or restart and, if it fails, reconnects whichever flux networks the
- * failure took from the container, including those of linked apps.
+ * Runs a start or restart without letting the container lose its flux networks: a
+ * stopped one that already lost its own is connected first, and whatever a failed
+ * attempt takes from it, linked apps' networks included, is connected again.
  *
  * @param {object} before - docker inspect of the container before the attempt
  * @param {Function} attempt - the start or restart
  * @returns {Promise<void>}
  */
 async function keepingNetworks(before, attempt) {
+  const restored = await restoreOwnNetwork(before);
   try {
     await attempt();
   } catch (error) {
-    const networks = Object.entries(before?.NetworkSettings?.Networks || {})
-      .filter(([name]) => name.startsWith('fluxDockerNetwork_'));
+    const own = before?.HostConfig?.NetworkMode;
+    const networks = before?.NetworkSettings?.Networks || {};
+    const names = Object.keys(networks).filter((name) => name.startsWith('fluxDockerNetwork_'));
+    if (restored) names.push(own);
     // eslint-disable-next-line no-restricted-syntax
-    for (const [name, endpoint] of networks) {
-      const config = endpoint?.IPAMConfig;
-      const reconnect = name === before.HostConfig?.NetworkMode
-        ? connectOwnNetwork(before, name, config?.IPv4Address)
-        : appDockerNetworkConnect(before.Id, name, config ? { IPAMConfig: config } : undefined);
+    for (const name of names) {
+      const reconnect = name === own
+        ? connectOwnNetwork(before, own, networks[own]?.IPAMConfig?.IPv4Address)
+        : appDockerNetworkConnect(before.Id, name);
       // eslint-disable-next-line no-await-in-loop
       await reconnect.catch((connectError) => {
         log.error(`Failed to reconnect ${before.Name} to ${name}: ${connectError.message}`);
@@ -1551,11 +1554,8 @@ async function appDockerStart(idOrName) {
     // container ID or name
     const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
-    let stoppedInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
+    const stoppedInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
     await requirePlainBindSources(stoppedInfo);
-    if (await restoreOwnNetwork(stoppedInfo)) {
-      stoppedInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-    }
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
     await keepingNetworks(stoppedInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) })); // may throw
@@ -1641,11 +1641,8 @@ async function appDockerRestart(idOrName) {
   await requirePlainBindSources(containerInfo);
   if (!containerInfo.State.Running) {
     // If stopped, start it instead of restarting
-    const before = await restoreOwnNetwork(containerInfo)
-      ? await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) })
-      : containerInfo;
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await keepingNetworks(before, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
+    await keepingNetworks(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
     return `Flux App ${idOrName} was stopped, successfully started.`;
   }
 
@@ -1895,8 +1892,8 @@ async function appDockerImageRemove(idOrName) {
  * NetworkMode still names the network, but NetworkSettings.Networks no longer
  * carries it (or carries it without an IP). Such a container runs with no IP, no
  * embedded DNS (it cannot resolve sibling components by name) and no published
- * ports, and a plain start never repairs it - only a recreate, which allocates a
- * fresh endpoint, clears the stale state. This pure classifier over a Docker
+ * ports, and a plain `docker start` never repairs it. A recreate does, and so does
+ * connecting it while stopped (keepingNetworks, on FluxOS's own starts). This pure classifier over a Docker
  * inspect object surfaces that condition so callers (the reconciler, which
  * already holds the inspect) can detect and heal it.
  *
