@@ -1803,8 +1803,9 @@ const judged = new Set();
  *   the docker app id and where the volume is mounted for the look: whether it may be mounted in place.
  * @param {function(string, string): Promise<{wait?: boolean}>} look.judgeMounted judge, for a volume
  *   this process finds mounted.
- * @param {function(string, function(): Promise<object>): Promise<object|null>} look.mountWhilePaused
- *   Runs a mount with the folder held paused; null when the folder is not paused.
+ * @param {function(string, function(): Promise<object>, object): Promise<object|null>} look.mountWhilePaused
+ *   Runs a mount with the folder held paused, given what judge answered; null when the folder is
+ *   not paused.
  */
 function setVolumeLook(look) {
   volumeLook = look;
@@ -1860,7 +1861,7 @@ async function mountOnceLookedAt(appId, lookPoint, mountInPlace) {
   const notEnded = await endLook(lookPoint);
   if (notEnded) return { reason: notEnded };
   if (verdict.wait) return { reason: 'volume_data_not_established' };
-  const mountRes = verdict.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace) : await mountInPlace();
+  const mountRes = verdict.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace, verdict) : await mountInPlace();
   return mountRes ? { mountRes } : { reason: 'volume_data_not_established' };
 }
 
