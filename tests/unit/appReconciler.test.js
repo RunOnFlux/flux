@@ -1269,6 +1269,23 @@ describe('appReconciler tests', () => {
       expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'recreation_failed')).to.be.false;
     });
 
+    it('keeps an app that never ran here when the recreate finds the volume not mounted, and retries', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+        stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+        stubs.containerHealthMonitor.recreateMissingContainers.rejects(Object.assign(new Error('not mounted'), { transient: true }));
+
+        await appReconciler.reconcile('www_App');
+
+        expect(stubs.appUninstaller.removeAppLocally.called).to.be.false;
+        expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'recreation_failed')).to.be.false;
+        expect(clock.countTimers()).to.equal(1);
+      } finally {
+        clock.restore();
+      }
+    });
+
     it('removes the app when the recreate of a component that never ran here fails', async () => {
       stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
       stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up

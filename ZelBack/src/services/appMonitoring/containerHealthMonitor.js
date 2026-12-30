@@ -5,11 +5,27 @@ const generalService = require('../generalService');
 const appInstaller = require('../appLifecycle/appInstaller');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const { localAppsInformation } = require('../utils/appConstants');
-const { verifyAppVolumeMount } = require('../utils/volumeService');
-
+const volumeService = require('../utils/volumeService');
 
 /**
- * Recreates the container(s) for an app/component from its local spec.
+ * Whether a component whose container is recreated is to be given a new volume: only
+ * when FluxOS owes it one. Its volume is mounted here when it is not.
+ * @param {string} identifier `<component>_<app>`
+ * @returns {Promise<boolean>}
+ * @throws {Error} Marked transient, when its volume is neither mounted nor owed.
+ */
+async function needsNewVolume(identifier) {
+  const volume = await volumeService.ensureAppVolumeMounted(identifier).catch((error) => ({ mounted: false, reason: error.message }));
+  if (volume.mounted) return false;
+  if (volume.reason === 'volume_owed') return true;
+  const error = new Error(`the data volume of ${identifier} is not mounted (${volume.reason})`);
+  error.transient = true;
+  throw error;
+}
+
+/**
+ * Recreates the container(s) for an app/component from its local spec, each on the
+ * volume its component has.
  *
  * start: false creates a soft-installed container without starting it, for the
  * reconciler, whose next pass starts it against the component's desired state.
@@ -55,51 +71,24 @@ async function recreateMissingContainers(componentIdentifier, options = {}) {
   const tier = await generalService.nodeTier();
   const isComponent = componentIdentifier.includes('_');
 
-  if (isComponent) {
-    const componentName = componentIdentifier.split('_')[0];
-    const componentSpec = appSpec.compose.find((c) => c.name === componentName);
-    if (!componentSpec) {
-      throw new Error(`Component ${componentName} not found in app ${mainAppName}`);
-    }
-    const hddTier = `hdd${tier}`;
-    const ramTier = `ram${tier}`;
-    const cpuTier = `cpu${tier}`;
-    componentSpec.cpu = componentSpec[cpuTier] || componentSpec.cpu;
-    componentSpec.ram = componentSpec[ramTier] || componentSpec.ram;
-    componentSpec.hdd = componentSpec[hddTier] || componentSpec.hdd;
-    let volumeMounted = false;
-    try {
-      volumeMounted = await verifyAppVolumeMount(mainAppName, true, componentName);
-    } catch {
-      // volume not mounted
-    }
-    if (volumeMounted) {
-      await appInstaller.installApplicationSoft(componentSpec, mainAppName, true, null, appSpec, { start, signal });
-    } else {
+  const components = isComponent
+    ? appSpec.compose.filter((c) => c.name === componentIdentifier.split('_')[0])
+    : appSpec.compose;
+  if (!components.length) {
+    throw new Error(`Component ${componentIdentifier.split('_')[0]} not found in app ${mainAppName}`);
+  }
+
+  for (const componentSpec of components) {
+    componentSpec.cpu = componentSpec[`cpu${tier}`] || componentSpec.cpu;
+    componentSpec.ram = componentSpec[`ram${tier}`] || componentSpec.ram;
+    componentSpec.hdd = componentSpec[`hdd${tier}`] || componentSpec.hdd;
+    // eslint-disable-next-line no-await-in-loop
+    if (await needsNewVolume(`${componentSpec.name}_${mainAppName}`)) {
+      // eslint-disable-next-line no-await-in-loop
       await appInstaller.installApplicationHard(componentSpec, mainAppName, true, null, appSpec, { signal });
-    }
-  } else {
-    for (const componentSpec of appSpec.compose) {
-      const hddTier = `hdd${tier}`;
-      const ramTier = `ram${tier}`;
-      const cpuTier = `cpu${tier}`;
-      componentSpec.cpu = componentSpec[cpuTier] || componentSpec.cpu;
-      componentSpec.ram = componentSpec[ramTier] || componentSpec.ram;
-      componentSpec.hdd = componentSpec[hddTier] || componentSpec.hdd;
-      let volumeMounted = false;
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        volumeMounted = await verifyAppVolumeMount(mainAppName, true, componentSpec.name);
-      } catch {
-        // volume not mounted
-      }
-      if (volumeMounted) {
-        // eslint-disable-next-line no-await-in-loop
-        await appInstaller.installApplicationSoft(componentSpec, mainAppName, true, null, appSpec, { start, signal });
-      } else {
-        // eslint-disable-next-line no-await-in-loop
-        await appInstaller.installApplicationHard(componentSpec, mainAppName, true, null, appSpec, { signal });
-      }
+    } else {
+      // eslint-disable-next-line no-await-in-loop
+      await appInstaller.installApplicationSoft(componentSpec, mainAppName, true, null, appSpec, { start, signal });
     }
   }
 

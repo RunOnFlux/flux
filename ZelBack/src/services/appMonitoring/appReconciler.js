@@ -706,9 +706,9 @@ async function recreateMissing(identifier, op) {
       scheduleRetry(identifier, MANAGED_RETRY_MS);
       return;
     }
-    // A database that did not answer says nothing about the container: the
-    // recreate never got as far as building it.
-    if (dbHelper.isDatabaseError(err)) {
+    // A database that did not answer, or a volume that is not mounted, says nothing
+    // about the container: the recreate never got as far as building it.
+    if (dbHelper.isDatabaseError(err) || err.transient) {
       log.warn(`appReconciler - recreate of ${identifier} could not read what it needs (${err.message}); retrying, not removing`);
       scheduleRetry(identifier, MANAGED_RETRY_MS);
       return;
@@ -1133,8 +1133,8 @@ async function reconcile(rawIdentifier) {
   // a missing one is rebuilt, created and not started, before any run decision.
   if (!actual.exists) {
     // The recreate is an operation on the app, taken only while nothing else holds
-    // it - a backup or restore included: a recreate that cannot find the volume
-    // mounted rebuilds it, under the archive being read or the data being replaced.
+    // it - a backup or restore included: a recreate mounts the volume,
+    // or makes one that is owed, under the archive being read or the data being replaced.
     // The checkpoint stands before the app is taken.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
     await rebuildContainer(identifier, (op) => recreateMissing(identifier, op));
