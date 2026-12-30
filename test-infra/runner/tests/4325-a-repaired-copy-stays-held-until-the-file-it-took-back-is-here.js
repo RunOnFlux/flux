@@ -192,7 +192,7 @@ describe('a repaired copy whose missing file has not come back', function () {
     await until(() => strays.reverts(HOLDER, mark).length >= 1, 'the missing file is taken back by a revert');
     await until(async () => (await heldBack()).length === 0, 'its app\'s files are let back');
     const from = await counted('held');
-    await until(async () => (await counted('held')) >= from + PASSES, 'passes of the heal since its files were let back');
+    await until(async () => (await counted('held')) >= from + PASSES || (await stored()) !== REPAIRED, 'passes of the heal since its files were let back, or the hold released');
 
     const status = await getFolderStatus(client(HOLDER), a.folderId);
     expect({ state: status.state, needFiles: status.needFiles, ownDeletes: status.receiveOnlyChangedDeletes }, 'fixture: the folder is idle, needs the file, and counts no deletion of its own')
