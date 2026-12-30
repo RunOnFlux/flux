@@ -1504,6 +1504,11 @@ async function healHolding(appId, others) {
   }
   if (!hold) return false;
   const { counter } = HOLDS[hold.reason];
+  // held from the disk alone: nothing is healed before its own index has been read
+  if (hold.reason === DataHold.VOLUME_LOST_ITS_DATA && hold.indexUnread) {
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
   // the hold is read from the store here, so an index still owed can go
   if (hold.reason === DataHold.VOLUME_LOST_ITS_DATA && primaryRole.owesIndexDrop(appId)) {
     await primaryRole.dropOwnIndex(appId);

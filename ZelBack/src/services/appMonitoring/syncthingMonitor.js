@@ -452,10 +452,9 @@ async function processContainerData(params) {
   // Nothing reads a paused folder's index, so what its volume holds is asked of the
   // volume before any write of this pass unpauses the folder
   // (syncthingFolderWrites.judgePausedVolume). A volume found without data has the
-  // component's data held from here, and the folder is written receiving and unpaused
-  // by this pass; one not judged stays paused, held out of the pass. A folder that sends
-  // while its data is held is judged as one that is not held: its volume may have lost
-  // its data since.
+  // component's data held from here, its folder's index still to be read; one not judged
+  // stays paused, held out of the pass. A folder that sends while its data is held is
+  // judged as one that is not held: its volume may have lost its data since.
   if (syncFolder?.paused && (!heldFor || HOLDS[heldFor].sends)) {
     const verdict = await syncthingFolderWrites.judgePausedVolume(appId);
     if (verdict === syncthingFolderWrites.Unpause.AS_RECEIVER) {
@@ -467,6 +466,37 @@ async function processContainerData(params) {
       unsafeFolderIds.add(appId);
       return false;
     }
+  }
+
+  // A paused folder held for a volume with no file, while its index could not be read,
+  // has that index read before this pass decides anything of it
+  // (syncthingFolderWrites.comeBackOnOwnIndex). One that lists nothing is no longer
+  // held, and goes on through the pass as the paused folder it was found as. One that
+  // lists data has come back without that index, and is left to the next pass, which
+  // reads it afresh. One that is not read is held out of the pass.
+  if (syncFolder?.paused && heldFor === DataHold.VOLUME_LOST_ITS_DATA) {
+    const read = await syncthingFolderWrites.comeBackOnOwnIndex(appId).catch((error) => ({ status: 'error', data: { message: error.message } }));
+    if (read) {
+      heldFor = read.status === 'success' ? await syncthingFolderWrites.dataHoldReason(appId) : null;
+      appReconciler.enqueue(appId);
+      if (heldFor !== false) {
+        if (heldFor === null) log.warn(`processContainerData - ${appId} is held while its own index is unread, and it was not read: ${read.data?.message ?? 'its hold could not be read'}`);
+        fluxEventBus.count('syncthing:folderPass', appId, heldFor ? 'ownIndexDropped' : 'ownIndexUnread');
+        unsafeFolderIds.add(appId);
+        return false;
+      }
+    }
+  }
+
+  // A folder brought up alone to have its own index read, by a FluxOS that stopped
+  // before it was brought back, goes on from where it stands in the write module, and
+  // is held out of this pass: until then it is shared with no other holder.
+  if (syncthingFolderWrites.awaitsOwnIndexRead(syncFolder) && !syncFolder.paused) {
+    const finished = await syncthingFolderWrites.finishOwnIndexRead(appId).catch((error) => ({ status: 'error', data: { message: error.message } }));
+    if (finished && finished.status !== 'success') log.warn(`processContainerData - ${appId} is shared with no other holder while its own index is read, and was not brought back: ${finished.data?.message}`);
+    fluxEventBus.count('syncthing:folderPass', appId, 'ownIndexRead');
+    unsafeFolderIds.add(appId);
+    return false;
   }
 
   // A copy held for a lost volume asks the other holders what it still lacks, and

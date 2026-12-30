@@ -221,6 +221,9 @@ const Checkpoint = Object.freeze({
   // The syncthing monitor's pass on an app has begun on one of its syncing
   // components and has decided nothing of it yet. Keyed by the folder id.
   SYNCTHING_BEFORE_FOLDER_STEP: 'syncthing:beforeFolderStep',
+  // A folder held for a volume with no file has been brought up shared with no other
+  // device, and its own index has not been read. Keyed by folder id.
+  SYNCTHING_BEFORE_OWN_INDEX_READ: 'syncthing:beforeOwnIndexRead',
   // The syncthing monitor has computed a folder's config from the folder list
   // its pass opened with, and has not written it. Keyed by folder id.
   SYNCTHING_BEFORE_FOLDER_WRITE: 'syncthing:beforeFolderWrite',

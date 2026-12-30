@@ -298,8 +298,8 @@ async function recordRestartGeneration(identifier, generation) {
   await setFields(identifier, { actuatedRestartGeneration: generation });
 }
 
-// identifier -> { reason, at } of a hold whose stored write has not landed. Read as
-// the hold until it has.
+// identifier -> { reason, at, indexUnread } of a hold whose stored write has not
+// landed. Read as the hold until it has.
 const holdsNotStored = new Map();
 
 /**
@@ -314,13 +314,16 @@ async function isRestoreUnfinished(identifier) {
 }
 
 /**
- * The hold on a component's data: why it is held, when the hold was set, and whether
- * a scan of its folder asked for since has finished. One hold stands at a time: an
- * unfinished restore's, kept in the restore's own fields, or the one recorded under
- * dataHoldReason. Rejects when the read fails: an unread hold is not an absent one.
+ * The hold on a component's data: why it is held, when the hold was set, whether
+ * a scan of its folder asked for since has finished, and whether it was set for a
+ * volume without any file while its folder's index could not be read (`indexUnread`:
+ * that index is still to be read, and decides whether the volume lost anything). One
+ * hold stands at a time: an unfinished restore's, kept in the restore's own fields, or
+ * the one recorded under dataHoldReason. Rejects when the read fails: an unread hold is
+ * not an absent one.
  * @param {string} rawIdentifier
- * @returns {Promise<{reason: string, at: (number|null), scanned: boolean}|null>} null
- *   when nothing holds it; `at` is null for a record that carries no time
+ * @returns {Promise<{reason: string, at: (number|null), scanned: boolean, indexUnread: boolean}|null>}
+ *   null when nothing holds it; `at` is null for a record that carries no time
  */
 async function dataHold(rawIdentifier) {
   const identifier = canonical(rawIdentifier);
@@ -330,16 +333,22 @@ async function dataHold(rawIdentifier) {
       reason: DataHold.RESTORE_UNFINISHED,
       at: Number.isFinite(state.restoreUnfinishedAt) ? state.restoreUnfinishedAt : null,
       scanned: state.restoreScanned === true,
+      indexUnread: false,
     };
   }
   const notStored = holdsNotStored.get(identifier);
   const stored = HOLDS[state?.dataHoldReason] ? state.dataHoldReason : null;
-  if (notStored && outranks(notStored.reason, stored)) return { reason: notStored.reason, at: notStored.at, scanned: false };
+  if (notStored && outranks(notStored.reason, stored)) {
+    return {
+      reason: notStored.reason, at: notStored.at, scanned: false, indexUnread: notStored.indexUnread,
+    };
+  }
   if (!stored) return null;
   return {
     reason: stored,
     at: Number.isFinite(state.dataHoldAt) ? state.dataHoldAt : null,
     scanned: state.dataHoldScanned === true,
+    indexUnread: state.dataHoldIndexUnread === true,
   };
 }
 
@@ -379,7 +388,9 @@ async function followHold(identifier) {
 }
 
 // What a document carries when no hold but a restore's stands.
-const NO_DATA_HOLD = Object.freeze({ dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false });
+const NO_DATA_HOLD = Object.freeze({
+  dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, dataHoldIndexUnread: false,
+});
 
 /**
  * Records that a restore has begun replacing this component's data (true, set
@@ -415,7 +426,9 @@ async function storeHoldsNotStored() {
   for (const [identifier, hold] of [...holdsNotStored]) {
     try {
       // eslint-disable-next-line no-await-in-loop
-      await setFields(identifier, { dataHoldReason: hold.reason, dataHoldAt: hold.at, dataHoldScanned: false });
+      await setFields(identifier, {
+        dataHoldReason: hold.reason, dataHoldAt: hold.at, dataHoldScanned: false, dataHoldIndexUnread: hold.indexUnread,
+      });
       if (holdsNotStored.get(identifier) === hold) holdsNotStored.delete(identifier);
     } catch (error) {
       log.error(`appsRuntimeState - ${identifier}: that its data is held (${hold.reason}) could not be stored (${error.message}); held from memory until it is`);
@@ -431,14 +444,17 @@ async function storeHoldsNotStored() {
  * that outranks the one in place takes it over.
  * @param {string} rawIdentifier
  * @param {string} reason A DataHold other than RESTORE_UNFINISHED.
+ * @param {object} [options]
+ * @param {boolean} [options.indexUnread] The hold is set for a volume without any file
+ *   while its folder's index could not be read.
  * @returns {Promise<boolean>} Whether the hold is stored: false while it is held from
  *   memory alone, which a FluxOS restart would lose
  */
-async function holdData(rawIdentifier, reason) {
+async function holdData(rawIdentifier, reason, { indexUnread = false } = {}) {
   const identifier = canonical(rawIdentifier);
   const held = await dataHold(identifier).catch(() => null);
   if (outranks(reason, held?.reason)) {
-    holdsNotStored.set(identifier, { reason, at: Date.now() });
+    holdsNotStored.set(identifier, { reason, at: Date.now(), indexUnread });
     folderStates.dataHeld(dockerService.getAppIdentifier(identifier), true);
     fluxEventBus.publish('dataHold:set', { identifier, reason });
   }
@@ -450,10 +466,33 @@ async function holdData(rawIdentifier, reason) {
  * Records that a component's volume was found without its data (holdData,
  * DataHold.VOLUME_LOST_ITS_DATA).
  * @param {string} rawIdentifier
+ * @param {object} [options]
+ * @param {boolean} [options.indexUnread] The volume was found without any file while
+ *   its folder's index could not be read: whether it lost anything is that index's to
+ *   say, once it is read.
  * @returns {Promise<boolean>} Whether the hold is stored.
  */
-function recordVolumeLostItsData(rawIdentifier) {
-  return holdData(rawIdentifier, DataHold.VOLUME_LOST_ITS_DATA);
+function recordVolumeLostItsData(rawIdentifier, { indexUnread = false } = {}) {
+  return holdData(rawIdentifier, DataHold.VOLUME_LOST_ITS_DATA, { indexUnread });
+}
+
+/**
+ * Records that the index of a folder held for a volume without any file has been
+ * read, and lists data the volume does not have: the hold stands as one whose finding
+ * is made. Rejects when the write fails.
+ * @param {string} rawIdentifier
+ * @returns {Promise<void>}
+ */
+async function recordOwnIndexRead(rawIdentifier) {
+  const identifier = canonical(rawIdentifier);
+  const notStored = holdsNotStored.get(identifier);
+  if (notStored) notStored.indexUnread = false;
+  await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier, dataHoldReason: DataHold.VOLUME_LOST_ITS_DATA },
+    { $set: { dataHoldIndexUnread: false, updatedAt: Date.now() } },
+  );
 }
 
 /**
@@ -899,7 +938,7 @@ async function remove(rawIdentifier) {
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null, comingBackSince: null,
+    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null, comingBackSince: null, comingBackFromSending: false,
   });
 }
 
@@ -910,10 +949,27 @@ async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
  * started meanwhile knows of it. Cleared when the folder is next written to send
  * (clearComingBack), by a new volume's record, and with the component's state.
  *
+ * The record keeps whether the folder sent before it was set to receive
+ * (cameBackFromSending): once said of a copy, it stands until the record is cleared.
+ *
  * @param {string} rawIdentifier Component identifier or docker app id.
+ * @param {object} [options]
+ * @param {boolean} [options.fromSending] The folder was set to send until this.
  */
-async function recordComingBack(rawIdentifier) {
-  await setFields(rawIdentifier, { comingBackSince: Date.now() });
+async function recordComingBack(rawIdentifier, { fromSending = false } = {}) {
+  await setFields(rawIdentifier, { comingBackSince: Date.now(), ...(fromSending ? { comingBackFromSending: true } : {}) });
+}
+
+/**
+ * Whether a component's folder sent before it was set to receive for a volume that was
+ * away (recordComingBack). Rejects when the record cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<boolean>}
+ */
+async function cameBackFromSending(rawIdentifier) {
+  const state = await getState(rawIdentifier);
+  return Number.isFinite(state?.comingBackSince) && state.comingBackFromSending === true;
 }
 
 /**
@@ -934,7 +990,7 @@ async function isComingBack(rawIdentifier) {
  * @param {string} rawIdentifier Component identifier or docker app id.
  */
 async function clearComingBack(rawIdentifier) {
-  await dbHelper.updateOneInDatabase(collection(), appsRuntimeState, { identifier: canonical(rawIdentifier) }, { $set: { comingBackSince: null } });
+  await dbHelper.updateOneInDatabase(collection(), appsRuntimeState, { identifier: canonical(rawIdentifier) }, { $set: { comingBackSince: null, comingBackFromSending: false } });
 }
 
 /**
@@ -1260,6 +1316,7 @@ async function prepareCollection() {
           dataHoldReason: held.dataHoldReason,
           dataHoldAt: held.dataHoldAt ?? null,
           dataHoldScanned: held.dataHoldScanned === true,
+          dataHoldIndexUnread: held.dataHoldIndexUnread === true,
         } : NO_DATA_HOLD),
         // a start waits on the election only if no locked twin withholds it: a
         // stop without one is the operator's later word
@@ -1314,6 +1371,7 @@ module.exports = {
   setRestoreUnfinished,
   holdData,
   recordVolumeLostItsData,
+  recordOwnIndexRead,
   storeHoldsNotStored,
   releaseDataHold,
   operatorHeldIdentifiers,
@@ -1352,6 +1410,7 @@ module.exports = {
   isVolumeOwed,
   recordComingBack,
   isComingBack,
+  cameBackFromSending,
   clearComingBack,
   getVolumeImage,
   remove,

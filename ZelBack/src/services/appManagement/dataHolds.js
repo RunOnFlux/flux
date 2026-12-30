@@ -8,10 +8,11 @@ const DataHold = Object.freeze({
   // finishes, its owner's start, a new volume, or healing from a peer that holds the data.
   RESTORE_UNFINISHED: 'restoreUnfinished',
   // The volume was found without the data syncthing's index lists for it, or without
-  // any data while its folder could not be read. Released by healing from a peer that
-  // holds the data, a restore that finishes, or a new volume; and, while no holder
-  // lists any data, as it stands. Its owner's start does not release it: the folder
-  // would send what the volume lost as deletions to every other holder.
+  // any file while its folder's index could not be read. Released by healing from a
+  // peer that holds the data, a restore that finishes, or a new volume; while no holder
+  // lists any data, as it stands; and, held while its index could not be read, once
+  // that index is read and lists nothing. Its owner's start does not release it: the
+  // folder would send what the volume lost as deletions to every other holder.
   VOLUME_LOST_ITS_DATA: 'volumeLostItsData',
   // The copy cannot take the data the other holders have, and holds changes of its
   // app's that no other holder has. Its folder sends, with its component stopped, so
