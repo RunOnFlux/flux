@@ -10,6 +10,10 @@
  * files back and reverts, which makes the missing file one its folder needs and no longer a change
  * of its own. The other holder is cut off at that moment, held at the step before the revert is
  * sent, so the file cannot come: the copy needs a file and has nothing left to revert.
+ *
+ * In the last case the other holder stays and the copy's own volume takes no file. The copy is
+ * nudged as any copy that makes no progress is, past the point where another would be removed or
+ * handed over: its folder never sends while a file the repair left out is missing.
  */
 import {
   describe, it, before, afterEach,
@@ -23,9 +27,11 @@ import { isAppContainerRunning } from '../framework/container.js';
 import { waitFor, waitForUp, waitForDown } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, holdsEveryFile, scanFolder, stopWatching, dropConnections, getConnectedDevices, getDeviceId, getFolderStatus,
+  isDaemonUp, holdsEveryFile, scanFolder, stopWatching, dropConnections, getConnectedDevices, getDeviceId, getFolderStatus, getDaemonEvents, lastDaemonEventId,
 } from '../framework/syncthing-real.js';
-import { hideFolderVolume, showFolderVolume, damageHiddenVolume } from '../framework/volume-fixture.js';
+import {
+  hideFolderVolume, showFolderVolume, damageHiddenVolume, fixEntries,
+} from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
 import { lostVolumes } from '../framework/lost-volume.js';
@@ -37,6 +43,7 @@ const OTHER = 2;
 const HOLDERS = [HOLDER, OTHER];
 const SYNC_MS = 240000;
 const REPAIRED = 'volumeRepaired';
+const HANDING_OVER = 'handingOver';
 const COUNTER = 'syncthing:volumeRepaired';
 const BEFORE_REVERT = 'syncthing:beforeHeldRevert';
 const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
@@ -44,10 +51,14 @@ const LOST_FILE = 'appdata/players.sav';
 // Locations outlive the time the other holder is cut off: one that lapses takes its device out of the folder.
 const LOCATION_TTL_S = 30 * 60;
 const PASSES = 3;
+// A removal is due at the third nudge at the latest (two nudges made, and 30 s of them): a fourth
+// nudge is a copy nudged on past it.
+const NUDGES_PAST_REMOVAL = 4;
 
 describe('a repaired copy whose missing file has not come back', function () {
   let env;
   let cut = false;
+  let letTakeFiles = null;
   dumpLogsOnFailure(() => env);
 
   const name = `e2ewait${Date.now()}`;
@@ -55,11 +66,11 @@ describe('a repaired copy whose missing file has not come back', function () {
   const a = fileMountHolders(() => env, { appName: name, file: 'settings.conf', syncMs: SYNC_MS });
   const strays = strayEntries(() => env, a, SYNC_MS);
   const volumes = lostVolumes(() => env, SYNC_MS);
-  // What every holder is to have once the copy is whole.
-  const files = {
+  // What the other holder has, and what every holder is to have once the copy is whole.
+  let had = { 'appdata/world.sav': 'world-0', [LOST_FILE]: 'players-0' };
+  let files = {
     'appdata/world.sav': 'world-1', [LOST_FILE]: 'players-0', 'appdata/last.sav': 'last-1', 'appdata/made/new.sav': 'new-1',
   };
-  const had = { 'appdata/world.sav': 'world-0', [LOST_FILE]: 'players-0' };
   const holds = async (node, of = files) => Object.fromEntries(
     await Promise.all(Object.keys(of).map(async (file) => [file, await a.read(node, file)])),
   );
@@ -74,6 +85,32 @@ describe('a repaired copy whose missing file has not come back', function () {
   const counted = (which) => client(HOLDER).getDecisionCount(COUNTER, a.folderId, which);
   const heldBack = async () => (await a.ignores(HOLDER)).filter((line) => line.includes('.sav'));
   let mark;
+  let otherDevice;
+  // A nudge pauses and resumes every device of the folder: the other holder's pauses are the nudges.
+  const nudgesSince = async (daemonMark) => (await getDaemonEvents(client(HOLDER), { since: daemonMark, events: ['DevicePaused'] }))
+    .filter((e) => e.data?.device === otherDevice).length;
+
+  // The volume goes with the app stopped, and its filesystem is damaged so that the repair leaves out one file.
+  async function goesAndIsDamaged() {
+    await hideFolderVolume(client(HOLDER).container, a.folderId);
+    await strays.types([HOLDER], ['receiveonly'], 'its folder receives while its volume is away');
+    await waitForDown(client(HOLDER), name, 'the app is stopped', { timeout: 120000 });
+    await damageHiddenVolume(client(HOLDER).container, a.folderId, [LOST_FILE]);
+  }
+
+  // Both holders have everything, and the copy runs and sends as before.
+  async function whole() {
+    await until(async () => (await stored()) === false, 'nothing holds its data any more', 2 * SYNC_MS);
+    await until(() => up(), 'its component runs again');
+    await strays.types([HOLDER], ['sendreceive'], 'its folder sends again');
+    expect(await holds(HOLDER), 'what the repaired copy has').to.deep.equal(files);
+    await scanFolder(client(HOLDER), a.folderId);
+    await waitFor(async () => {
+      const now = await holds(OTHER);
+      return Object.entries(files).every(([file, content]) => now[file] === content);
+    }, { timeout: SYNC_MS, interval: 2000, label: 'the other holder has everything, the app\'s last writes among it' });
+    expect(await a.sh(HOLDER, `find ${a.volume} -name "*sync-conflict*" | wc -l`), 'conflict copies').to.equal('0');
+  }
 
   before(async function () {
     this.timeout(1200000);
@@ -106,12 +143,17 @@ describe('a repaired copy whose missing file has not come back', function () {
     await a.arrives(OTHER, 'appdata/world.sav', 'world-0', 'its world');
     await a.arrives(OTHER, LOST_FILE, 'players-0', 'its players');
     await waitFor(() => holdsEveryFile(client(OTHER), a.folderId, 2), { timeout: SYNC_MS, interval: 2000, label: 'the other holder\'s index lists both' });
+    otherDevice = await getDeviceId(client(OTHER));
   });
 
-  // A case that fails leaves no step held and no holders cut off for the next.
+  // A case that fails leaves no step held and no directory fixed for the next.
   afterEach(async function () {
     this.timeout(120000);
     await Promise.all(HOLDERS.map((node) => client(node).releaseAllCheckpoints().catch(() => {})));
+    if (letTakeFiles) {
+      await letTakeFiles().catch(() => {});
+      letTakeFiles = null;
+    }
   });
 
   afterTeardown(async function () {
@@ -126,10 +168,7 @@ describe('a repaired copy whose missing file has not come back', function () {
     await a.inApp(HOLDER, 'sh -c "echo world-1 > /appdata/world.sav; echo last-1 > /appdata/last.sav"');
     await a.inApp(HOLDER, 'mkdir -p /appdata/made');
     await a.inApp(HOLDER, 'sh -c "echo new-1 > /appdata/made/new.sav"');
-    await hideFolderVolume(client(HOLDER).container, a.folderId);
-    await strays.types([HOLDER], ['receiveonly'], 'its folder receives while its volume is away');
-    await waitForDown(client(HOLDER), name, 'the app is stopped', { timeout: 120000 });
-    await damageHiddenVolume(client(HOLDER).container, a.folderId, [LOST_FILE]);
+    await goesAndIsDamaged();
 
     mark = client(HOLDER).getLastEventId();
     await client(HOLDER).holdCheckpoint(BEFORE_REVERT, a.folderId);
@@ -173,16 +212,39 @@ describe('a repaired copy whose missing file has not come back', function () {
     await waitFor(async () => (await getConnectedDevices(client(HOLDER))).includes(peer), {
       timeout: SYNC_MS, interval: 2000, label: 'the holders\' syncthing are connected again',
     });
-    await until(async () => (await stored()) === false, 'nothing holds its data any more', 2 * SYNC_MS);
-    await until(() => up(), 'its component runs again');
-    await strays.types([HOLDER], ['sendreceive'], 'its folder sends again');
-    expect(await holds(HOLDER), 'what the repaired copy has').to.deep.equal(files);
-    await scanFolder(client(HOLDER), a.folderId);
-    await waitFor(async () => {
-      const now = await holds(OTHER);
-      return Object.entries(files).every(([file, content]) => now[file] === content);
-    }, { timeout: SYNC_MS, interval: 2000, label: 'the other holder has everything, the app\'s last writes among it' });
-    expect(await a.sh(HOLDER, `find ${a.volume} -name "*sync-conflict*" | wc -l`), 'conflict copies').to.equal('0');
+    await whole();
     expect(strays.reverts(HOLDER, mark).length, 'reverts since the volume came back').to.equal(1);
+  });
+
+  it('is nudged, and neither removed nor handed over, while its volume takes no file; and is made whole once it does', async function () {
+    this.timeout(8 * SYNC_MS);
+    had = { ...files };
+    await stopWatching(client(HOLDER), a.folderId);
+    await a.inApp(HOLDER, 'sh -c "echo world-2 > /appdata/world.sav; echo last-2 > /appdata/last.sav"');
+    files = { ...files, 'appdata/world.sav': 'world-2', 'appdata/last.sav': 'last-2' };
+    await goesAndIsDamaged();
+
+    await volumes.holdMonitor(HOLDER);
+    mark = client(HOLDER).getLastEventId();
+    const daemonMark = await lastDaemonEventId(client(HOLDER));
+    await showFolderVolume(client(HOLDER).container, a.folderId);
+    await until(async () => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted', 'its volume is mounted again');
+    const since = () => client(HOLDER).getEventBuffer().filter((e) => e.id > mark && e.event === 'dataHold:set' && e.data?.identifier === a.identifier);
+    expect(since().some((e) => e.data.reason === REPAIRED), 'held since its repair').to.equal(true);
+    letTakeFiles = await fixEntries(client(HOLDER).container, `${a.volume}/appdata`);
+    await volumes.letOn(HOLDER);
+
+    await until(() => strays.reverts(HOLDER, mark).length >= 1, 'the missing file is taken back by a revert');
+    await until(async () => (await nudgesSince(daemonMark)) >= NUDGES_PAST_REMOVAL, 'the copy is nudged past the point where a removal would be due', 2 * SYNC_MS);
+    expect(since().map((e) => e.data.reason), 'holds set since the volume came back').to.not.include(HANDING_OVER);
+    expect(await stored(), 'the hold as the node has it stored').to.equal(REPAIRED);
+    expect((await client(HOLDER).installedApps()).data.some((installed) => installed.name === name), 'the app is installed on the node').to.equal(true);
+    expect(await volumes.folderType(a, HOLDER), 'its folder').to.equal('receiveonly');
+    expect(await up(), 'its component runs').to.equal(false);
+    expect(await holds(HOLDER), 'what the copy has').to.deep.equal({ ...files, [LOST_FILE]: '' });
+
+    await letTakeFiles();
+    letTakeFiles = null;
+    await whole();
   });
 });
