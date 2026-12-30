@@ -65,10 +65,11 @@ export function listenerComponent(name, repotag, { needsNetwork = false } = {}) 
  * What docker holds for a container.
  * @param {object} node
  * @param {string} name The container's name.
- * @returns {Promise<{id: string, running: boolean, startedAt: string, networks: Object<string, string>, fixed: Object<string, (string|null)>}>}
+ * @returns {Promise<{id: string, running: boolean, startedAt: string, networks: Object<string, string>, fixed: Object<string, (string|null)>, networkIds: Object<string, string>}>}
  *   networks: each network it is on, and its address there ('' while it is stopped).
  *   fixed: each network it is on, and the address it is given there at every start, or
  *   null where docker picks one.
+ *   networkIds: each network it is on, and the id docker holds for that connection.
  */
 export async function containerState(node, name) {
   const [info] = JSON.parse(await run(node, `docker inspect ${name}`, `inspecting ${name}`));
@@ -80,6 +81,8 @@ export async function containerState(node, name) {
       .map(([network, endpoint]) => [network, info.State.Running ? endpoint.IPAddress : ''])),
     fixed: Object.fromEntries(Object.entries(info.NetworkSettings.Networks ?? {})
       .map(([network, endpoint]) => [network, endpoint.IPAMConfig?.IPv4Address ?? null])),
+    networkIds: Object.fromEntries(Object.entries(info.NetworkSettings.Networks ?? {})
+      .map(([network, endpoint]) => [network, endpoint.NetworkID])),
   };
 }
 
@@ -110,8 +113,14 @@ export async function removeNetwork(node, network) {
   };
 }
 
+/** The id of a node's docker network of this name; null when it has none. */
+export async function networkId(node, network) {
+  const networks = (await run(node, 'docker network ls --no-trunc --format "{{.Name}} {{.ID}}"', 'listing networks')).split('\n').map((line) => line.split(' '));
+  return networks.find(([name]) => name === network)?.[1] ?? null;
+}
+
 export async function networkExists(node, network) {
-  return (await run(node, 'docker network ls --format "{{.Name}}"', 'listing networks')).split('\n').includes(network);
+  return (await networkId(node, network)) !== null;
 }
 
 // The node's nc and busybox's both exit non-zero on a refused, unresolved or silent

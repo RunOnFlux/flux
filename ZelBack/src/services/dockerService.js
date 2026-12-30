@@ -1617,9 +1617,9 @@ async function startOnPlainBindSources(containerInfo, start) {
 }
 
 /**
- * Starts app's docker, on every network it belongs to: one it is missing is
- * connected first, and a container that cannot be put on its app's own network is
- * not started.
+ * Starts app's docker, on every network it belongs to: one docker no longer has is
+ * left first, one it is missing is connected, and a container that cannot be put on
+ * its app's own network is not started.
  *
  * @param {string} idOrName
  * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
@@ -1633,7 +1633,7 @@ async function appDockerStart(idOrName, linkedNetworks = []) {
 
     const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
     // eslint-disable-next-line no-use-before-define
-    await connectMissingNetworks(containerInfo, linkedNetworks);
+    await connectMissingNetworks(await leaveGoneNetworks(containerInfo), linkedNetworks);
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
     await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) })); // may throw
@@ -2428,6 +2428,32 @@ async function connectToAppNetwork(container, networkName) {
     if (!address) throw new Error(`no address could be chosen for ${container} on ${networkName}`);
     await appDockerNetworkConnect(container, networkName, address);
   });
+}
+
+/**
+ * Takes a stopped container off every app network docker no longer has. Docker removes
+ * a network only stopped containers are on, keeps their connection to it by its id, and
+ * refuses to start them while it stands, also once another network has the name.
+ * @param {object} containerInfo - a docker container inspect object
+ * @returns {Promise<object>} containerInfo, on the networks that are left
+ */
+async function leaveGoneNetworks(containerInfo) {
+  const connections = Object.entries(containerInfo.NetworkSettings?.Networks ?? {});
+  if (containerInfo.State?.Running || !connections.some(([name]) => name.startsWith(APP_NETWORK_PREFIX))) return containerInfo;
+  const idOf = new Map((await getFluxDockerNetworks()).map((network) => [network.Name, network.Id]));
+  // a connection that no start has used yet names its network and has no id for it
+  const gone = connections
+    .filter(([name, endpoint]) => name.startsWith(APP_NETWORK_PREFIX) && (!idOf.has(name) || (endpoint?.NetworkID && endpoint.NetworkID !== idOf.get(name))))
+    .map(([name]) => name);
+  const container = containerInfo.Name.replace(/^\//, '');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of gone) {
+    // eslint-disable-next-line no-await-in-loop
+    await docker.getNetwork(name).disconnect({ Container: container, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    log.info(`Took ${container} off ${name}, a network docker no longer has`);
+  }
+  const left = connections.filter(([name]) => !gone.includes(name));
+  return { ...containerInfo, NetworkSettings: { ...containerInfo.NetworkSettings, Networks: Object.fromEntries(left) } };
 }
 
 /**
