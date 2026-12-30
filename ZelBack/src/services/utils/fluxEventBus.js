@@ -211,6 +211,9 @@ const Checkpoint = Object.freeze({
   // has found the folder the one checked, and has not yet sent the revert. Keyed
   // by folder id.
   SYNCTHING_BEFORE_LOCAL_CHANGE_REVERT_SENT: 'syncthing:beforeLocalChangeRevertSent',
+  // The heal of a folder whose data is held has found a holder to revert to, and has
+  // not sent the revert. Keyed by folder id.
+  SYNCTHING_BEFORE_HELD_REVERT: 'syncthing:beforeHeldRevert',
   // The syncthing monitor has reached a receive-only folder and not yet measured
   // what this node holds in it. Keyed by folder id.
   SYNCTHING_BEFORE_HOLDINGS: 'syncthing:beforeHoldings',

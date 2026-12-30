@@ -1223,6 +1223,7 @@ async function statusScannedSinceHold(appId, hold) {
  */
 async function revertHeld(appId, syncStatus, why) {
   log.warn(`healHeldFolder - ${appId} ${why}`);
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_HELD_REVERT, appId);
   try {
     await syncthingFolderWrites.exclusive([appId], async () => messageHelper.dataOrThrow(await syncthingService.dbRevert(appId)));
     fluxEventBus.publish('syncthing:localChangesReverted', {
