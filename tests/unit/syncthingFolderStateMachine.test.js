@@ -4148,6 +4148,8 @@ describe('syncthingFolderStateMachine tests', () => {
         let elsewhere;
         let peer;
         let released;
+        let comesBack;
+        let toCome;
 
         const scan = () => {
           counted = [
@@ -4165,6 +4167,8 @@ describe('syncthingFolderStateMachine tests', () => {
           elsewhere = true;
           peer = true;
           released = false;
+          comesBack = true;
+          toCome = 0;
           mockParams.heldFor = 'volumeRepaired';
           mockParams.containerDataFlags = 'r';
           mockParams.receiveOnlySyncthingAppsCache.set('test-app', { restarted: false, numberOfExecutions: 1 });
@@ -4174,13 +4178,14 @@ describe('syncthingFolderStateMachine tests', () => {
           syncthingServiceMock.getConfig.resolves({ folders: [{ id: 'test-app', type: 'receiveonly', devices: [{ deviceID: 'PEER-DEVICE' }] }] });
           syncthingServiceMock.getDbCompletion.callsFake(async () => ({ completion: 100, remoteState: peer ? 'valid' : 'unknown' }));
           syncthingServiceMock.getDbStatus.callsFake(async () => ({
-            globalBytes: 1024, inSyncBytes: 1024, state: 'idle', receiveOnlyChangedFiles: counted.filter((item) => !item.deleted).length, receiveOnlyChangedDeletes: counted.filter((item) => item.deleted).length,
+            globalBytes: 1024, inSyncBytes: 1024, needFiles: toCome, state: 'idle', receiveOnlyChangedFiles: counted.filter((item) => !item.deleted).length, receiveOnlyChangedDeletes: counted.filter((item) => item.deleted).length,
           }));
           syncthingServiceMock.scanFolder.callsFake(async () => scan());
           syncthingServiceMock.getDbLocalChanged.callsFake(async () => ({ files: [...counted] }));
           syncthingServiceMock.getDbFile.callsFake(async () => ({ global: elsewhere ? { deleted: false, localFlags: 0 } : { deleted: true, localFlags: 8 } }));
           syncthingServiceMock.dbRevert.callsFake(async () => {
             if (!ignored) scan();
+            if (!comesBack) toCome = volume.missing.length;
             volume.missing = [];
             volume.own = volume.own.filter((name) => !counted.some((item) => item.name === name));
             counted = [];
@@ -4256,6 +4261,42 @@ describe('syncthingFolderStateMachine tests', () => {
           peer = true;
           await passes(20);
           expect(volume).to.deep.equal({ missing: [], own: OWN });
+        });
+
+        // Reverted, a missing file is one the folder needs, and no change of its own.
+        it('stays held, and is nudged and not removed, while a file it reverted for has not come back, and is released once it has', async () => {
+          comesBack = false;
+          await passes(20);
+          sinon.assert.calledOnce(syncthingServiceMock.dbRevert);
+          expect(released, 'released with a file still to come').to.equal(false);
+          expect(ignored, 'files still held back').to.equal(null);
+
+          mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
+            restarted: false, numberOfExecutions: 1, lastProgressBytes: 512, lastProgressAt: Date.now() - 200 * 60000, evidenceSince: Date.now() - 190 * 60000, nudgeCount: 9, lastNudgeAt: Date.now() - 100 * 60000,
+          });
+          syncthingServiceMock.getDbStatus.callsFake(async () => ({
+            globalBytes: 1024, inSyncBytes: 512, needFiles: toCome, state: 'idle', receiveOnlyChangedFiles: counted.length,
+          }));
+          const result = await onePass();
+          sinon.assert.called(syncthingServiceMock.systemPause);
+          expect(result.cannotSync).to.equal(undefined);
+          expect(result.handOver).to.equal(undefined);
+          expect(released).to.equal(false);
+
+          toCome = 0;
+          syncthingServiceMock.getDbStatus.callsFake(async () => ({
+            globalBytes: 1024, inSyncBytes: 1024, needFiles: toCome, state: 'idle', receiveOnlyChangedFiles: counted.length,
+          }));
+          await passes(3);
+          expect(released).to.equal(true);
+          expect(volume.own).to.deep.equal(OWN);
+        });
+
+        it('stays held while syncthing does not say how many files it needs', async () => {
+          volume.missing = [];
+          toCome = undefined;
+          await passes(4);
+          expect(released).to.equal(false);
         });
 
         it('holds nothing back while that cannot be stored', async () => {

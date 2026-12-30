@@ -1559,6 +1559,7 @@ async function listedElsewhere(appId, names) {
  * One step a pass, each decided on a scan finished since the last:
  *
  *   nothing missing that another holder lists | files held back are let back; with none, released
+ *                                             | once the folder needs no file
  *   something is, and no peer has it all      | waits
  *   something is, beside files of the app's   | the files are held back
  *   something is, and nothing else is a file  | reverted
@@ -1590,6 +1591,8 @@ async function healRepairedVolume(appId, syncStatus, counter, hold) {
   if (missing === null) return stays('held');
   if (!missing) {
     if (syncthingIgnorePolicy.holdsBack(appId)) return letBack();
+    // A file that was reverted is no deletion of this copy's, and is not here until it is pulled.
+    if (syncStatus.needFiles !== 0) return stays('held');
     return releaseHeld(appId, counter, 'healed', 'lacks no file another holder has');
   }
   if (!(await findSyncedPeer(appId))) return stays('noSource');
