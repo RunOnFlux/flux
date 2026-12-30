@@ -65,8 +65,10 @@ export function listenerComponent(name, repotag, { needsNetwork = false } = {}) 
  * What docker holds for a container.
  * @param {object} node
  * @param {string} name The container's name.
- * @returns {Promise<{id: string, running: boolean, startedAt: string, networks: Object<string, string>}>}
+ * @returns {Promise<{id: string, running: boolean, startedAt: string, networks: Object<string, string>, fixed: Object<string, (string|null)>}>}
  *   networks: each network it is on, and its address there ('' while it is stopped).
+ *   fixed: each network it is on, and the address it is given there at every start, or
+ *   null where docker picks one.
  */
 export async function containerState(node, name) {
   const [info] = JSON.parse(await run(node, `docker inspect ${name}`, `inspecting ${name}`));
@@ -76,12 +78,22 @@ export async function containerState(node, name) {
     startedAt: info.State.StartedAt,
     networks: Object.fromEntries(Object.entries(info.NetworkSettings.Networks ?? {})
       .map(([network, endpoint]) => [network, info.State.Running ? endpoint.IPAddress : ''])),
+    fixed: Object.fromEntries(Object.entries(info.NetworkSettings.Networks ?? {})
+      .map(([network, endpoint]) => [network, endpoint.IPAMConfig?.IPv4Address ?? null])),
   };
 }
 
 /** Takes a container, running or stopped, off a network. */
 export async function disconnectFrom(node, network, name) {
   await run(node, `docker network disconnect ${network} ${name}`, `disconnecting ${name} from ${network}`);
+}
+
+/**
+ * Connects a container to a network at whatever address docker picks, as FluxOS 8.27.0
+ * and earlier connect one to a linked app's.
+ */
+export async function connectAnywhere(node, network, name) {
+  await run(node, `docker network connect ${network} ${name}`, `connecting ${name} to ${network}`);
 }
 
 /**

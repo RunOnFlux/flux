@@ -18,6 +18,11 @@
  * linked app's network, so `pair`'s still reach each other over that one, and keep their
  * published ports, when only their own is lost.
  *
+ * Docker holds no address for a stopped container, and gives one with no fixed address
+ * whichever is free when it starts. So a container has a fixed address on a linked app's
+ * network as on its own, or the one of the two apps that starts first after a reboot can
+ * take the other's.
+ *
  * What a running container is missing is connected on docker's disconnect event. The
  * sweep of every component (`reconciler:swept`), the other pass that would find it,
  * comes with the announcement after next: each case starts as one is sent, and its
@@ -32,7 +37,7 @@ import {
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  answerByName, answerOnPort, appContainer, appNetwork, containerState, disconnectFrom, listenerComponent,
+  answerByName, answerOnPort, appContainer, appNetwork, connectAnywhere, containerState, disconnectFrom, listenerComponent,
   networkExists, pushListener, removeNetwork,
 } from '../framework/app-networks.js';
 import { buildSeedableApp, buildSeedableLegacyApp } from '../framework/seed-helper.js';
@@ -302,6 +307,38 @@ describe('a container missing a network', function () {
     await isWhole(plain, 'everything answers again');
     const now = await containerState(node(), PLAIN_WEB);
     expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
+  });
+
+  [
+    { what: 'connected to its network by FluxOS', connect: async () => {} },
+    {
+      what: 'connected to its network at no fixed address, as the release does it',
+      connect: async () => {
+        await disconnectFrom(node(), LINKED, WEB);
+        await connectAnywhere(node(), LINKED, WEB);
+      },
+    },
+  ].forEach(({ what, connect }) => {
+    it(`starts a linked app's container after one ${what} that started first`, async function () {
+      this.timeout(300000);
+      const address = (await containerState(node(), API)).fixed[LINKED];
+      expect(address, 'canary: the linked app\'s container has a fixed address').to.match(/^172\.23\./);
+      // The container that asked first is given the lowest free address: the linked
+      // app's own, once nothing on its network runs.
+      const from = await stoppedAndHeld(WEB);
+      await stoppedAndHeld(DB);
+      await stoppedAndHeld(API);
+      await connect();
+      await client().releaseCheckpoint(BEFORE_START, identifierOf(WEB));
+      await actuated(WEB, 'started', from);
+      expect((await containerState(node(), WEB)).networks[LINKED], 'the address web is given').to.not.equal(address);
+
+      await client().releaseCheckpoint(BEFORE_START, identifierOf(API));
+      await client().releaseCheckpoint(BEFORE_START, identifierOf(DB));
+      await actuated(API, 'started', from);
+      await pairIsWhole('everything answers');
+      expect((await containerState(node(), API)).networks[LINKED]).to.equal(address);
+    });
   });
 
   it('leaves a component its owner stopped off its networks, and connects it when its owner starts it', async function () {
