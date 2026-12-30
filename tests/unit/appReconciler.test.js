@@ -1918,6 +1918,25 @@ describe('appReconciler tests', () => {
         expect(stubs.dockerService.dockerContainerInspect.calledWith('db_OtherApp')).to.be.false;
         expect(stubs.dockerService.appDockerStart.calledWith('db_OtherApp')).to.be.false;
       });
+
+      ['www', 'www and api'].forEach((missing) => {
+        it(`tries a failed recreate of ${missing} once, and leaves the next to its ladder`, async () => {
+          const names = missing.split(' and ');
+          localSpec = { name: 'App', version: 4, compose: names.map((name) => ({ name, containerData: '/data' })) };
+          installed(localSpec);
+          stubs.dockerService.dockerContainerInspect.rejects(new Error('no such container'));
+          stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true, containerCreated: true });
+          stubs.appsRuntimeState.restartWaitMs.resolves(30 * 60 * 1000);
+          stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('image pull failed'));
+          names.forEach((name) => appReconciler.enqueue(`${name}_App`));
+          for (let turn = 0; turn < 100; turn += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((resolve) => { setImmediate(resolve); });
+          }
+          const tried = stubs.containerHealthMonitor.recreateMissingContainers.getCalls().map((call) => call.args[0]);
+          expect(tried).to.deep.equal(names.map((name) => `${name}_App`));
+        });
+      });
     });
 
     // A backup or restore holds its app's components through holdStopped, and the

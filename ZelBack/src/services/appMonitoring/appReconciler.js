@@ -479,18 +479,24 @@ async function passesActingOn(mainAppName, type) {
  * to the operation. An operation may have created, started or replaced any of
  * them, and a stop it made raises no die event: an election's decision stands
  * over a container a redeploy left created.
+ *
+ * A rebuild passes only those deferred to it: it acts on one component, whose next
+ * pass it books itself, and a failed one waits out its restart ladder.
  * @param {string} mainAppName
+ * @param {string} type The operation's type.
  * @returns {Promise<void>}
  */
-async function passReleasedApp(mainAppName) {
+async function passReleasedApp(mainAppName, type) {
   const identifiers = awaitingRelease.get(mainAppName) ?? new Set();
   awaitingRelease.delete(mainAppName);
-  try {
-    const installed = await appQueryService.installedApps(mainAppName);
-    // eslint-disable-next-line no-use-before-define
-    if (installed?.status === 'success') (await componentIdsOf(installed.data)).forEach((id) => identifiers.add(id));
-  } catch (error) {
-    log.warn(`appReconciler - the components of ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
+  if (type !== 'rebuild') {
+    try {
+      const installed = await appQueryService.installedApps(mainAppName);
+      // eslint-disable-next-line no-use-before-define
+      if (installed?.status === 'success') (await componentIdsOf(installed.data)).forEach((id) => identifiers.add(id));
+    } catch (error) {
+      log.warn(`appReconciler - the components of ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
+    }
   }
   // eslint-disable-next-line no-use-before-define
   identifiers.forEach((identifier) => enqueue(identifier));
@@ -500,9 +506,10 @@ async function passReleasedApp(mainAppName) {
  * Passes a released app on the next turn. Told by the operation registry while the
  * reconciler runs.
  * @param {string} mainAppName The app whose lease was released.
+ * @param {string} type The type of the operation that held it.
  */
-function passReleased(mainAppName) {
-  setImmediate(() => passReleasedApp(mainAppName).catch((error) => log.error(`appReconciler - ${mainAppName}: ${error.message}`)));
+function passReleased(mainAppName, type) {
+  setImmediate(() => passReleasedApp(mainAppName, type).catch((error) => log.error(`appReconciler - ${mainAppName}: ${error.message}`)));
 }
 
 /**

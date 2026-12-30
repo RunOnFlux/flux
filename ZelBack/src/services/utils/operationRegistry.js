@@ -66,7 +66,7 @@ const leases = new Map();
 const queues = new Map();
 // key -> [{ target, promise }], the removals pending or running on the app
 const removals = new Map();
-// told the key of every lease released
+// told the key and the operation's type of every lease released
 const releasedListeners = [];
 // awaited once an operation has taken its app, before the operation runs
 let beforeRun = null;
@@ -127,16 +127,17 @@ function release(key, token) {
     lastTaken.set(key, takes);
   }
   fluxEventBus.publish('app:operationEnded', { appName: key, operation: lease.type });
-  releasedListeners.forEach((listener) => listener(key));
+  releasedListeners.forEach((listener) => listener(key, lease.type));
   // eslint-disable-next-line no-use-before-define
   startNext(key);
   return true;
 }
 
 /**
- * Tells `listener` the app of every lease released, before the app's next
- * operation starts, until the function it returns is called.
- * @param {function(string): void} listener
+ * Tells `listener` the app of every lease released and the type of the operation
+ * that held it, before the app's next operation starts, until the function it
+ * returns is called.
+ * @param {function(string, string): void} listener
  * @returns {function(): void} Stops telling `listener`.
  */
 function onReleased(listener) {
