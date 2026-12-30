@@ -7,13 +7,17 @@
  *
  * Two nodes hold each `s:` app, whose app saves a file as it stops. One holder's marker
  * and data go while its monitor is held (lost-volume.js), FluxOS finds the volume so, and
- * the case goes on from the state suite 1842 asserts: the folder receives, syncthing
- * reads the emptied copy as whole, the app's late save is on the volume.
+ * the case goes on from the state suite 1842 asserts: the component's data held, the
+ * node's own index of the folder dropped, the folder receiving without its marker, the
+ * app's late save on the volume.
  *   - FluxOS is started again there: the hold is read from the node, the reconciler
  *     keeps the component stopped for it, and the copy heals.
- *   - The holders are cut off from each other: nothing is reverted, the late save stays,
- *     the folder receives, pass after pass. Its owner starts the app: it stays stopped,
- *     the owner is told why, and a backup of it is refused. Joined again, it heals.
+ *   - The holders are cut off from each other before FluxOS looks: the copy's index is
+ *     dropped with no holder to send its list again, so it knows of no data anywhere.
+ *     Nothing is reverted, the late save stays, the folder receives and the hold stands,
+ *     pass after pass. Its owner starts the app: it stays
+ *     stopped, the owner is told why, and a backup of it is refused. Joined again, it
+ *     heals.
  *   - Its data cannot be written to: it is nudged, then the app is removed from that
  *     node, the hold going with it; the other holder runs on with its save. (The fleet
  *     has no third node to take the app, so the spawner then installs it there afresh.)
@@ -68,7 +72,8 @@ describe('a copy held for a lost volume', function () {
     const name = `e2eheld${tag}${stamp}`;
     const holders = fileMountHolders(() => env, { appName: name, file: 'settings.conf', syncMs: SYNC_MS });
     return {
-      name, saves, ...holders, strays: strayEntries(() => env, holders, SYNC_MS),
+      // Each app's save is its own: syncthing fills a file from any folder on the node that holds the same blocks.
+      name, saves, save: `world-${tag}`, ...holders, strays: strayEntries(() => env, holders, SYNC_MS),
     };
   };
   const restarted = app('restart');
@@ -79,26 +84,28 @@ describe('a copy held for a lost volume', function () {
   const APPS = [restarted, cutOff, stuck, allLost, allLostBare];
 
   const up = (a, node) => isAppContainerRunning(client(node).container, a.name);
-  const keeps = async (a) => expect(await a.read(OTHER, SAVE), `${a.name}: the save on the other holder`).to.equal('world-1');
+  const keeps = async (a) => expect(await a.read(OTHER, SAVE), `${a.name}: the save on the other holder`).to.equal(a.save);
   const until = (a, condition, label, timeout = SYNC_MS) => waitFor(async () => {
     await keeps(a);
     return condition();
   }, { timeout, interval: 1000, label: `${a.name}: ${label}` });
   const stored = (a, node) => dbClient(node + 1).dataHold(a.identifier);
 
-  // The holder's volume is found without its data, the app has stopped and saved, and the folder's own step has run once.
-  async function heldWithItsLateSave(a) {
-    const mark = await volumes.loseDataAndMarker(a, HOLDER);
+  // The holder's volume is found without its data: its data is held, its own index of the folder dropped, and the
+  // app has stopped and saved. The monitor is held before its next pass, so the folder has no marker and takes nothing yet.
+  async function heldWithItsLateSave(a, options) {
+    const mark = await volumes.loseDataAndMarker(a, HOLDER, options);
     await volumes.stopped(a, HOLDER, mark);
     await until(a, async () => (await a.read(HOLDER, SAVED_ON_STOP)) === 'saved-on-stop', 'fixture: its app saved onto the emptied volume as it stopped');
-    await volumes.onePass(HOLDER);
-    await until(a, () => volumes.readsWholeToSyncthing(a, HOLDER), 'fixture: syncthing reads the emptied copy as whole');
+    expect(volumes.heldThenIndexDropped(a, HOLDER, mark), `fixture: ${a.name}: its data held, then its own index dropped`).to.equal(true);
     expect(await volumes.folderType(a, HOLDER), `fixture: ${a.name}: the folder of the copy found without its data`).to.equal('receiveonly');
+    expect(await volumes.hasMarker(a, HOLDER), `fixture: ${a.name}: a marker on the emptied volume before the next pass`).to.equal(false);
+    expect(await volumes.has(a, HOLDER, SAVE), `fixture: ${a.name}: the lost save on the holder`).to.equal(false);
     return mark;
   }
   // Back as it was: the save it lost, none of what its app wrote after the loss, sending and running.
   async function healed(a) {
-    await until(a, async () => (await a.read(HOLDER, SAVE)) === 'world-1', 'the save it lost is back on the holder', 2 * SYNC_MS);
+    await until(a, async () => (await a.read(HOLDER, SAVE)) === a.save, 'the save it lost is back on the holder', 2 * SYNC_MS);
     await until(a, async () => !(await volumes.has(a, HOLDER, SAVED_ON_STOP)), 'what its app wrote after the loss is gone from the holder');
     await waitForUp(client(HOLDER), a.name, `${a.name}: its component runs again`, { timeout: SYNC_MS, interval: 3000 });
     await a.strays.types([HOLDER], ['sendreceive'], `${a.name}: sends again`);
@@ -115,6 +122,7 @@ describe('a copy held for a lost volume', function () {
     expect(await stored(a, HOLDER), `${a.name}: the hold as the node has it stored, ${why}`).to.equal(LOST);
     expect(await volumes.heldPasses(a, HOLDER), `${a.name}: passes that found it held, ${why}`).to.be.at.least(from + PASSES);
     expect(await volumes.outcome(a, HOLDER, 'healed'), `${a.name}: heals, ${why}`).to.equal(0);
+    expect(await volumes.outcome(a, HOLDER, 'nothingListed'), `${a.name}: releases for a cluster that lists nothing, ${why}`).to.equal(0);
   }
 
   before(async function () {
@@ -143,9 +151,9 @@ describe('a copy held for a lost volume', function () {
       await installOnNodes(env, built, [OTHER]);
       await waitForUp(client(OTHER), a.name, `${a.name} runs on the other holder`, { timeout: SYNC_MS, interval: 3000 });
       await a.strays.types(HOLDERS, ['sendreceive', 'sendreceive'], `${a.name}: its folders send`);
-      await a.sh(HOLDER, `echo world-1 > ${a.volume}/${SAVE}`);
+      await a.sh(HOLDER, `echo ${a.save} > ${a.volume}/${SAVE}`);
       await scanFolder(client(HOLDER), a.folderId);
-      await a.arrives(OTHER, SAVE, 'world-1', 'the save');
+      await a.arrives(OTHER, SAVE, a.save, 'the save');
       await waitFor(() => holdsEveryFile(client(OTHER), a.folderId, 1), { timeout: SYNC_MS, interval: 2000, label: `${a.name}: the other holder's index lists it` });
       /* eslint-enable no-await-in-loop */
     }
@@ -181,12 +189,18 @@ describe('a copy held for a lost volume', function () {
   it('reverts nothing and sends nothing while no holder is there to take the data from, whatever its owner asks, and heals once one is', async function () {
     this.timeout(8 * SYNC_MS);
     const a = cutOff;
-    await heldWithItsLateSave(a);
-    await env.partitionGroups([HOLDER], [OTHER]);
-    cut = true;
-    await dropConnections(client(HOLDER), [client(OTHER)]);
+    // Cut off before FluxOS looks: the index is dropped with no other holder to send its list again.
+    await heldWithItsLateSave(a, {
+      beforeItLooks: async () => {
+        await env.partitionGroups([HOLDER], [OTHER]);
+        cut = true;
+        await dropConnections(client(HOLDER), [client(OTHER)]);
+      },
+    });
+    expect((await getFolderStatus(client(HOLDER), a.folderId)).globalBytes, 'fixture: bytes the cut-off copy knows any holder to list').to.equal(0);
     await volumes.letOn(HOLDER);
 
+    await until(a, () => volumes.hasMarker(a, HOLDER), 'canary: a pass has made the marker, so the folder is out of error and has been read');
     await staysHeld(a, 'cut off from the other holder');
     expect(await a.read(HOLDER, SAVED_ON_STOP), 'canary: nothing was reverted, its app\'s late save still on the volume').to.equal('saved-on-stop');
     expect(await volumes.has(a, HOLDER, SAVE), 'the lost save on the holder').to.equal(false);
@@ -207,7 +221,7 @@ describe('a copy held for a lost volume', function () {
       component: a.identifier, running: false, desired: false, reason: LOST,
     }]);
     const backup = await client(HOLDER).appendBackupTask(a.name, [a.name], auth);
-    expect(String(typeof backup === 'string' ? backup : JSON.stringify(backup)), 'a backup of the held component').to.include('lost its data');
+    expect(String(typeof backup === 'string' ? backup : JSON.stringify(backup)), 'a backup of the held component').to.include('holds none of its data');
     await staysHeld(a, 'after a backup of it was asked for');
 
     // The holders reach each other again.

@@ -2,18 +2,20 @@
 /*
  * A holder whose volume is found without its data sends nothing of that volume until the
  * data is back from another holder, whatever lands on the volume meanwhile: the other
- * holder keeps every file it had.
+ * holder keeps every file it had, and never reads the emptied copy as a whole one.
  *
- * Syncthing calls an emptied copy that receives whole: idle, nothing needed, its losses
- * counted as its own changes. Set to send, it deletes them on every other holder. Two
- * nodes hold an `s:`, an `r:` and a `g:` app, each with a save both hold. On one of them
- * the marker and the data go while the monitor is held; FluxOS finds the volume so and
- * stops the app, which saves a file onto the emptied volume as it stops; the other holder
- * of an `s:` or `r:` app saves a new file, which the emptied copy pulls (a `g:` app's
- * other holder is a standby, and saves nothing). That is the state the case is about,
- * asserted as its own precondition: the folder receives, syncthing reads it as whole, and
- * files with bytes are on the volume. Let on from there, the copy takes back the save it
- * lost, the file its app wrote after the loss is gone, the other holder's files are all
+ * Two nodes hold an `s:`, an `r:` and a `g:` app, each with a save both hold. On one of
+ * them the marker and the data go while the monitor is held; FluxOS finds the volume so,
+ * holds the component's data, drops the node's own index of the folder and stops the app,
+ * which saves a file onto the emptied volume as it stops. That is the state the case is
+ * about, asserted as its own precondition: the folder receives with no record of what it
+ * lost, the top of its volume fixed and without syncthing's marker, and the other
+ * holder's syncthing reads the copy as one that needs its files. The other holder of an
+ * `s:` or `r:` app then saves a new file (a `g:` app's other holder is a standby, and
+ * saves nothing). The next pass makes the marker, and the copy takes the save it lost
+ * and the new file as any copy takes what it lacks: it counts no deletion of its own,
+ * and the file its app wrote after the loss is still there, its data still held. Let on
+ * from there, that file is gone, the hold is released, the other holder's files are all
  * there on both, and it sends again; the `g:` app's folder never sends while its data is
  * held.
  *
@@ -124,25 +126,40 @@ describe('a volume found without its data', function () {
         this.timeout(5 * SYNC_MS);
         mark = await volumes.loseDataAndMarker(a, HOLDER);
 
-        // FluxOS finds the volume so, makes the folder receive and stops the app, which saves as it stops.
+        // FluxOS finds the volume so: its data held, its own index dropped, its app stopped, which saves as it stops.
         seen.stoppedFor = await volumes.stopped(a, HOLDER, mark);
         await until(async () => (await a.read(HOLDER, SAVED_ON_STOP)) === 'saved-on-stop', 'its app saved onto the emptied volume as it stopped');
-        expect(await volumes.folderType(a, HOLDER), 'the folder of the copy found without its data').to.equal('receiveonly');
-        expect(await volumes.hasMarker(a, HOLDER), 'a marker made by the pass that found the volume so').to.equal(false);
+        expect(volumes.heldThenIndexDropped(a, HOLDER, mark), 'its data held, then its own index dropped, by the pass that found the volume so').to.equal(true);
         seen.held = volumes.recorded(a, HOLDER, mark, true);
+        expect(await volumes.folderType(a, HOLDER), 'the folder of the copy found without its data').to.equal('receiveonly');
+        expect(await volumes.hasMarker(a, HOLDER), 'a marker on the fixed top of the emptied volume, before the next pass').to.equal(false);
+        await until(async () => {
+          const read = await volumes.readBy(a, OTHER, HOLDER);
+          return read.remoteState === 'valid' && read.needItems > 0;
+        }, 'the other holder reads the emptied copy as one that needs its files');
+        // The reading is taken before the look at the volume: a save that is not there after it was not there before it.
+        const neverReadWhole = async () => {
+          const read = await volumes.readBy(a, OTHER, HOLDER);
+          if (!(await volumes.has(a, HOLDER, SAVE))) expect(read, 'the other holder\'s reading of the copy while it lacks the save').to.include({ whole: false });
+        };
 
-        // The other holder saves, and the emptied copy pulls it once it has its marker.
+        // The other holder saves.
         if (peerSaves) {
           await a.sh(OTHER, `echo by-peer > ${a.volume}/${SAVED_BY_PEER}`);
           await scanFolder(client(OTHER), a.folderId);
         }
-        // One pass and no more: it makes the marker.
+        // One pass and no more: it makes the marker, and the copy takes what it lacks.
         await volumes.onePass(HOLDER);
         await until(() => volumes.hasMarker(a, HOLDER), 'the marker is back once the next pass has run');
+        await until(async () => {
+          await neverReadWhole();
+          return (await a.read(HOLDER, SAVE)) === 'world-1';
+        }, 'the save it lost is back on the holder', 2 * SYNC_MS);
         if (peerSaves) await until(async () => (await a.read(HOLDER, SAVED_BY_PEER)) === 'by-peer', 'the emptied copy pulled the other holder\'s new file');
-        await until(() => volumes.readsWholeToSyncthing(a, HOLDER), 'syncthing reads the emptied copy as whole, its losses counted as its own changes');
-        expect(await volumes.has(a, HOLDER, SAVE), 'fixture: the lost save on the holder before it is let on').to.equal(false);
-        expect(await volumes.folderType(a, HOLDER), 'the folder, with files on the emptied volume').to.equal('receiveonly');
+        expect(await volumes.ownDeletions(a, HOLDER), 'files the copy counts as deletions of its own').to.equal(0);
+        expect(await a.read(HOLDER, SAVED_ON_STOP), 'what its app wrote after the loss, before the monitor looks again').to.equal('saved-on-stop');
+        expect(volumes.recorded(a, HOLDER, mark, false), 'the hold released before the monitor has looked again').to.equal(false);
+        expect(await volumes.folderType(a, HOLDER), 'the folder, with its data back and its app\'s late save on the volume').to.equal('receiveonly');
 
         // Let on from there.
         await volumes.letOn(HOLDER);
@@ -150,9 +167,9 @@ describe('a volume found without its data', function () {
           if (a.mode === 'g' && !volumes.recorded(a, HOLDER, mark, false)) {
             expect(await volumes.folderType(a, HOLDER), 'the g: folder while its data is held').to.equal('receiveonly');
           }
-          return (await a.read(HOLDER, SAVE)) === 'world-1';
-        }, 'the save it lost is back on the holder', 2 * SYNC_MS);
-        await until(async () => !(await volumes.has(a, HOLDER, SAVED_ON_STOP)), 'what its app wrote after the loss is gone from the holder');
+          return !(await volumes.has(a, HOLDER, SAVED_ON_STOP));
+        }, 'what its app wrote after the loss is gone from the holder', 2 * SYNC_MS);
+        expect(await a.read(HOLDER, SAVE), 'the save it lost, on the holder').to.equal('world-1');
         if (peerSaves) expect(await a.read(HOLDER, SAVED_BY_PEER), 'the other holder\'s new file on the holder').to.equal('by-peer');
 
         await waitForUp(client(HOLDER), a.name, `${a.name}: its component runs again`, { timeout: SYNC_MS, interval: 3000 });

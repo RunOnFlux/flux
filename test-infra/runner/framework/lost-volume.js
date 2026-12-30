@@ -1,11 +1,14 @@
 // A volume that loses its data under a holder of a replicated app, on real syncthing:
 // what a suite needs to take the data and syncthing's marker away while the monitor is
 // held, to let the monitor through one pass at a time, and to read the hold FluxOS puts
-// on the component's data (appsRuntimeState.dataHold). The monitor is stepped at the one
-// checkpoint the release has too, so a suite can run these steps against its product.
+// on the component's data (appsRuntimeState.dataHold) and what each holder's syncthing
+// then says of the copy. The monitor is stepped at the one checkpoint the release has
+// too, so a suite can run these steps against its product.
 import { expect } from 'chai';
 import { waitFor } from './wait.js';
-import { getFolders, getFolderStatus, scanFolder } from './syncthing-real.js';
+import {
+  getFolders, getFolderStatus, scanFolder, getDeviceId, getPeerCompletion,
+} from './syncthing-real.js';
 import { MONITOR_BEFORE_FOLDERS } from './stray-entries.js';
 import { pushBusybox } from './registry-helper.js';
 
@@ -66,17 +69,24 @@ export function lostVolumes(getEnv, syncMs) {
 
   /**
    * The marker goes and syncthing halts the folder; then every file of the app's data
-   * goes. The monitor, held meanwhile, then makes the one pass that finds the volume so,
-   * and is held before the next.
+   * goes. The top of the volume is left fixed, as FluxOS keeps it: syncthing can make
+   * no marker there. The monitor, held meanwhile, then makes the one pass that finds the
+   * volume so, and is held before the next.
+   * @param {object} a The app.
+   * @param {number} node The holder.
+   * @param {object} [options]
+   * @param {function(): Promise<void>} [options.beforeItLooks] Run once the data is gone, before the monitor's pass.
    * @returns {Promise<number>} The node's last event id before the monitor looked.
    */
-  async function loseDataAndMarker(a, node) {
+  async function loseDataAndMarker(a, node, { beforeItLooks } = {}) {
     await holdMonitor(node);
-    await a.sh(node, `chattr -i ${a.volume}; rm -rf ${a.volume}/.stfolder`);
+    await a.sh(node, `chattr -i ${a.volume}; rm -rf ${a.volume}/.stfolder; chattr +i ${a.volume}`);
+    expect(await a.topIsFixed(node), `fixture: ${a.name}: the top of its volume is fixed on node ${node}`).to.equal(true);
     await scanFolder(client(node), a.folderId);
     await waitFor(async () => (await state(a, node)) === 'error', { timeout: 60000, interval: 500, label: `${a.name}: syncthing has halted the folder on node ${node}` });
     await a.sh(node, `find ${a.volume}/appdata -mindepth 1 -delete`);
     expect(await a.sh(node, `find ${a.volume}/appdata -mindepth 1 | wc -l`), `fixture: ${a.name}: entries left in its data on node ${node}`).to.equal('0');
+    if (beforeItLooks) await beforeItLooks();
     const mark = client(node).getLastEventId();
     await onePass(node);
     return mark;
@@ -98,13 +108,32 @@ export function lostVolumes(getEnv, syncMs) {
   const outcome = (a, node, which) => client(node).getDecisionCount('syncthing:volumeLostItsData', a.folderId, which);
   const reconcilerHolds = (a, node) => client(node).getDecisionCount('reconciler:held', a.identifier, LOST);
 
-  /** Syncthing's account of an emptied copy that receives: idle, nothing needed, its losses counted as its own changes. */
-  const readsWholeToSyncthing = async (a, node) => {
-    const status = await getFolderStatus(client(node), a.folderId);
-    return status.state === 'idle' && status.needFiles === 0 && status.receiveOnlyChangedDeletes > 0;
+  /** Whether FluxOS has, since `mark`, held the component's data for a lost volume and then dropped the node's own index of its folder, in that order. */
+  const heldThenIndexDropped = (a, node, mark) => {
+    const events = since(a, node, mark);
+    const held = events.find((e) => e.event === 'dataHold:set' && e.data?.identifier === a.identifier && e.data.reason === LOST);
+    const dropped = events.find((e) => e.event === 'syncthing:ownIndexDropped' && e.data?.folder === a.folderId);
+    return Boolean(held && dropped && held.id < dropped.id);
   };
 
+  /** How many of the files it lists the node's syncthing counts as deletions of the node's own. */
+  const ownDeletions = async (a, node) => (await getFolderStatus(client(node), a.folderId)).receiveOnlyChangedDeletes;
+
+  /**
+   * What `reader`'s syncthing makes of `holder`'s copy: whether it reads as a connected
+   * copy that needs nothing, which is what FluxOS takes for a source of the data.
+   * @returns {Promise<{whole: boolean, remoteState: string, completion: number, needItems: number, needDeletes: number}>}
+   */
+  async function readBy(a, reader, holder) {
+    const {
+      remoteState, completion, needItems, needDeletes,
+    } = await getPeerCompletion(client(reader), a.folderId, await getDeviceId(client(holder)));
+    return {
+      whole: remoteState === 'valid' && completion === 100 && needItems === 0 && needDeletes === 0, remoteState, completion, needItems, needDeletes,
+    };
+  }
+
   return {
-    state, folderType, hasMarker, has, holdMonitor, letOn, passes, loseDataAndMarker, onePass, stopped, recorded, heldPasses, outcome, reconcilerHolds, readsWholeToSyncthing, syncMs,
+    state, folderType, hasMarker, has, holdMonitor, letOn, passes, loseDataAndMarker, onePass, stopped, recorded, heldPasses, outcome, reconcilerHolds, heldThenIndexDropped, ownDeletions, readBy, syncMs,
   };
 }
