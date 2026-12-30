@@ -9,6 +9,10 @@
  * sooner than the release looks for a container off its network, so the release starts it
  * again and again as it is. The state is the release's own, made by that failure on it.
  *
+ * The first start this tree makes must be on the network. One that is not can still come
+ * right a start later: a pass that lands while the app is exiting connects it for the
+ * next.
+ *
  * Node 2 runs this tree throughout: the image the subject is upgraded to.
  */
 import { fileURLToPath } from 'node:url';
@@ -86,12 +90,19 @@ describe('a container the release left off its network', function () {
     await env?.teardown();
   });
 
-  it('starts on its network, and stays up', async function () {
+  it('is on its network from its first start, and stays up', async function () {
     this.timeout(600000);
+    const from = client().getLastEventId();
     await env.upgradeNode(SUBJECT, { tag: env.nodeImageTag(THIS_TREE) });
     await waitFor(async () => await answerOnPort(client().container, port) === `gate_${appName}`, {
       timeout: 420000, interval: 3000, label: 'the app answers on its port on the upgraded node',
     });
+    const since = (name, after, matches) => client().getEventBuffer().find((e) => e.event === name && e.id > after && matches(e.data));
+    const settled = since('boot:settled', from, () => true);
+    expect(settled, 'canary: the upgraded node booted').to.not.equal(undefined);
+    const connected = since('container:networkConnected', settled.id, (d) => d.container === container);
+    const started = since('reconciler:actuated', settled.id, (d) => d.identifier === identifier && d.action === 'started');
+    expect(connected?.id, 'connected before its first start').to.be.below(started.id);
     const up = await containerState(client().container, container);
     expect({ id: up.id, networks: Object.keys(up.networks) }).to.deep.equal({ id, networks: [appNetwork(appName)] });
     await assertNoEvent(client(), 'reconciler:actuated', (d) => d?.identifier === identifier && ['started', 'backoff'].includes(d?.action), 15000);
