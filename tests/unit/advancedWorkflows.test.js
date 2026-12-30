@@ -7731,7 +7731,6 @@ describe('advancedWorkflows tests', () => {
       });
       sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
       sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
-      sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
       sinon.stub(appInstaller, 'ensureAppDockerNetwork').resolves();
       softUninstall = sinon.stub(appUninstaller, 'softUninstallApplication').resolves();
       installSoft = sinon.stub(appInstaller, 'installApplicationSoft').resolves();
@@ -8712,7 +8711,6 @@ describe('advancedWorkflows tests', () => {
         replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
         reconcileSwapPool = sinon.stub(appSwapPoolService, 'reconcile').resolves();
         sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
-        sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
         sinon.stub(registryManager, 'getApplicationSpecifications');
         sinon.stub(volumeService, 'ensureMountPathsExist').resolves();
         sinon.stub(appInspector, 'startAppMonitoring');
@@ -9569,7 +9567,6 @@ describe('advancedWorkflows tests', () => {
         sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
         installApplicationSoft = sinon.stub(appInstaller, 'installApplicationSoft').resolves();
         sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
-        sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
         sinon.stub(registryManager, 'getApplicationSpecifications').resolves(newSpec);
         sinon.stub(volumeService, 'ensureMountPathsExist').resolves();
         sinon.stub(appInspector, 'startAppMonitoring');
@@ -11833,7 +11830,6 @@ describe('a soft redeploy has every image on the node before it takes the app do
     sinon.stub(dbHelper, 'replaceOneInDatabase').resolves();
     sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
     sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
-    sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
     sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
     sinon.stub(appInstaller, 'ensureAppDockerNetwork').resolves();
     sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);

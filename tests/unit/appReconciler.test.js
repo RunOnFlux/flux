@@ -100,7 +100,7 @@ describe('appReconciler tests', () => {
         installedApps: sinon.stub().resolves({ status: 'success', data: [] }),
       },
       containerHealthMonitor: { recreateMissingContainers: sinon.stub().resolves() },
-      appNetworkLinker: { joinableApps: sinon.stub().resolves([]) },
+      appNetworkLinker: { joinableApps: sinon.stub().resolves([]), appsLinkedTo: sinon.stub().resolves([]) },
       appUninstaller: { removeAppLocally: sinon.stub().resolves() },
       appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), isNetworkMissingError: () => false, classifyVolumeFault },
       // a volume that does not mount decides nothing by default
@@ -1934,6 +1934,46 @@ describe('appReconciler tests', () => {
         await operationEnds();
         expect(stubs.dockerService.dockerContainerInspect.calledWith('db_OtherApp')).to.be.false;
         expect(stubs.dockerService.appDockerStart.calledWith('db_OtherApp')).to.be.false;
+      });
+
+      describe('and the components of an app linked to it', () => {
+        const operationOnOtherEnds = async (type) => {
+          operationRegistry.release('Other', operationRegistry.acquire('Other', type, 'test'));
+          for (let turn = 0; turn < 20; turn += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((resolve) => { setImmediate(resolve); });
+          }
+        };
+
+        beforeEach(() => {
+          localSpec = { name: 'App', version: 4, compose: [{ name: 'www', containerData: '/data' }] };
+          installed(localSpec);
+          stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+          stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true });
+          stubs.appNetworkLinker.joinableApps.resolves(['Other']);
+          stubs.appNetworkLinker.appsLinkedTo.withArgs('Other').resolves([localSpec]);
+          stubs.dockerService.appDockerConnectNetworks.callsFake(async () => {
+            stubs.dockerService.containerNetworks.returns({ own: 'fluxDockerNetwork_App', attached: ['fluxDockerNetwork_App', 'fluxDockerNetwork_Other'] });
+          });
+        });
+
+        ['install', 'redeploy'].forEach((type) => {
+          it(`are connected to its network once ${type === 'install' ? 'an' : 'a'} ${type} lets it go`, async () => {
+            await operationOnOtherEnds(type);
+            expect(stubs.dockerService.appDockerConnectNetworks.calledOnceWithExactly('www_App', ['fluxDockerNetwork_Other'])).to.be.true;
+          });
+        });
+
+        it('are left alone when a rebuild lets it go', async () => {
+          await operationOnOtherEnds('rebuild');
+          expect(stubs.dockerService.dockerContainerInspect.calledWith('www_App')).to.be.false;
+        });
+
+        it('are left alone when they cannot be listed', async () => {
+          stubs.appNetworkLinker.appsLinkedTo.withArgs('Other').rejects(new Error('database did not answer'));
+          await operationOnOtherEnds('redeploy');
+          expect(stubs.dockerService.dockerContainerInspect.calledWith('www_App')).to.be.false;
+        });
       });
 
       it('starts a component whose start a rebuild of another one held up, once that ends', async () => {

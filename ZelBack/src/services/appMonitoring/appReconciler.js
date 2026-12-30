@@ -481,6 +481,10 @@ async function passesActingOn(mainAppName, type) {
  * them, and a stop it made raises no die event: an election's decision stands
  * over a container a redeploy left created.
  *
+ * The components of the apps linked to it are passed with them: the operation may
+ * have made the app's network again, and each is connected to the one its
+ * container is not on.
+ *
  * A rebuild passes only those deferred to it: it acts on one component, whose next
  * pass it books itself, and a failed one waits out its restart ladder.
  * @param {string} mainAppName
@@ -497,6 +501,13 @@ async function passReleasedApp(mainAppName, type) {
       if (installed?.status === 'success') (await componentIdsOf(installed.data)).forEach((id) => identifiers.add(id));
     } catch (error) {
       log.warn(`appReconciler - the components of ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
+    }
+    try {
+      const linked = await appNetworkLinker.appsLinkedTo(mainAppName);
+      // eslint-disable-next-line no-use-before-define
+      if (linked.length) (await componentIdsOf(linked)).forEach((id) => identifiers.add(id));
+    } catch (error) {
+      log.warn(`appReconciler - the apps linked to ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
     }
   }
   // eslint-disable-next-line no-use-before-define

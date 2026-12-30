@@ -178,46 +178,23 @@ describe('appNetworkLinker tests', () => {
     });
   });
 
-  describe('reconnectLinkedApps', () => {
-    it('reconnects only the apps that are networked with the given app', async () => {
+  describe('appsLinkedTo', () => {
+    it('gives the installed apps whose specification links them to the app, whatever the case of its name', async () => {
+      const linked = { name: 'appB', description: 'networkWith:[appA]' };
+      const linkedInCapitals = { name: 'appD', description: 'networkWith:[APPA]' };
       dbHelperStub.findInDatabase.resolves([
-        { name: 'appB', description: 'networkWith:[appA]' },
+        linked,
         { name: 'appC', description: 'no links here' },
         { name: 'appA', description: 'networkWith:[appA]' },
+        linkedInCapitals,
       ]);
-      dockerServiceStub.getAppContainerNames.withArgs('appB').resolves(['fluxweb_appB', 'fluxapi_appB']);
-      dockerServiceStub.getAppContainerNames.withArgs('appC').resolves(['fluxweb_appC']);
 
-      await appNetworkLinker.reconnectLinkedApps('appA');
-
-      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
-      sinon.assert.calledWith(dockerServiceStub.connectToAppNetwork, 'fluxapi_appB', 'fluxDockerNetwork_appA');
-      expect(dockerServiceStub.connectToAppNetwork.calledWith('fluxweb_appC')).to.equal(false);
+      expect(await appNetworkLinker.appsLinkedTo('appA')).to.deep.equal([linked, linkedInCapitals]);
     });
 
-    it('does not reconnect an app owned by someone other than the owner of the given app', async () => {
-      dbHelperStub.findInDatabase.resolves([
-        { name: 'appA', owner: 'owner1' },
-        { name: 'appB', owner: 'owner2', description: 'networkWith:[appA]' },
-      ]);
-      dockerServiceStub.getAppContainerNames.withArgs('appB').resolves(['fluxweb_appB']);
-
-      await appNetworkLinker.reconnectLinkedApps('appA');
-
-      sinon.assert.notCalled(dockerServiceStub.connectToAppNetwork);
-    });
-
-    it('does not throw when the database read fails, and reconnects once a later read succeeds', async () => {
-      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
+    it('rejects when the installed apps cannot be read', async () => {
       dbHelperStub.findInDatabase.rejects(new Error('db down'));
-      await expect(appNetworkLinker.reconnectLinkedApps('appA')).to.not.be.rejected;
-      await expect(appNetworkLinker.reconnectLinkedApps('appA')).to.not.be.rejected;
-
-      dbHelperStub.findInDatabase.resolves([{ name: 'appB', description: 'networkWith:[appA]' }]);
-      dockerServiceStub.getAppContainerNames.withArgs('appB').resolves(['fluxweb_appB']);
-      await clock.tickAsync(30 * 1000);
-
-      sinon.assert.calledOnceWithExactly(dockerServiceStub.connectToAppNetwork, 'fluxweb_appB', 'fluxDockerNetwork_appA');
+      await expect(appNetworkLinker.appsLinkedTo('appA')).to.be.rejectedWith('db down');
     });
   });
 

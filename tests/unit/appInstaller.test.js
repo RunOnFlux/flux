@@ -1786,7 +1786,6 @@ describe('appInstaller tests', () => {
           removeAppLocally: removeAppLocallyStub,
         },
         './appNetworkLinker': {
-          reconnectLinkedApps: sinon.stub().resolves(),
           checkAppNetworkRequirements: failBeforeRow ? sinon.stub().rejects(new Error('a linked app is not installed')) : sinon.stub().resolves(),
           connectComponentToLinkedApps: sinon.stub().resolves(),
         },
@@ -2150,7 +2149,6 @@ describe('appInstaller tests', () => {
         './appUninstaller': { removeAppLocally: sinon.stub().resolves() },
         './advancedWorkflows': { createAppVolume: sinon.stub().resolves() },
         './appNetworkLinker': {
-          reconnectLinkedApps: sinon.stub().resolves(),
           checkAppNetworkRequirements: sinon.stub().resolves(),
           connectComponentToLinkedApps: sinon.stub().resolves(),
         },

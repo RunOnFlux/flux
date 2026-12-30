@@ -166,64 +166,17 @@ async function connectComponentToLinkedApps(componentContainerName, fullAppSpecs
 }
 
 /**
- * After an app's private network is (re)created, reconnects every locally
- * installed app that is networked with it back onto that network. Best-effort —
- * never throws, so a redeploy is not aborted by a reconnect hiccup. When the
- * installed apps cannot be read it runs again later (READ_RETRY_MS).
+ * The apps installed here whose specification links them to an app.
  *
- * @param {string} appName - the app whose network was (re)created
- * @param {number} [attempt] - how many reads failed before this one
- * @returns {Promise<void>}
+ * @param {string} appName
+ * @returns {Promise<object[]>} their installed records
+ * @throws {Error} When the installed apps cannot be read.
  */
-async function reconnectLinkedApps(appName, attempt = 0) {
-  let installedApps;
-  try {
-    const dbopen = dbHelper.databaseConnection();
-    const appsDatabase = dbopen.db(config.database.appslocal.database);
-    installedApps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, {}, { projection: { _id: 0 } });
-  } catch (error) {
-    log.error(`reconnectLinkedApps: failed to read installed apps for ${appName}, retrying later: ${error.message}`);
-    retrySweep(`reconnectLinkedApps ${appName}`, (next) => reconnectLinkedApps(appName, next), attempt);
-    return;
-  }
-
-  const networkName = `fluxDockerNetwork_${appName}`;
-  const lowerAppName = appName.toLowerCase();
-  const networkOwner = (installedApps || []).find((installed) => installed && installed.name === appName)?.owner;
-
-  // eslint-disable-next-line no-restricted-syntax
-  for (const app of installedApps || []) {
-    if (!app || app.name === appName) {
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-    const linkedApps = getLinkedApps(app);
-    if (!linkedApps.some((linked) => linked.toLowerCase() === lowerAppName)) {
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-    // The owner check ran when the link was installed, but a description-only
-    // update changes the link without installing anything.
-    if (app.owner !== networkOwner) {
-      log.warn(networkOwner === undefined
-        ? `reconnectLinkedApps: ${appName} is not among the installed apps, so ${app.name} is not connected to it`
-        : `reconnectLinkedApps: ${app.name} is not owned by the owner of ${appName}, not connecting it`);
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const containerNames = await dockerService.getAppContainerNames(app.name);
-      // eslint-disable-next-line no-restricted-syntax
-      for (const containerName of containerNames) {
-        // eslint-disable-next-line no-await-in-loop
-        await dockerService.connectToAppNetwork(containerName, networkName);
-        log.info(`Reconnected linked app ${containerName} to ${networkName}`);
-      }
-    } catch (error) {
-      log.error(`reconnectLinkedApps: failed to reconnect ${app.name} to ${networkName}: ${error.message}`);
-    }
-  }
+async function appsLinkedTo(appName) {
+  const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const installedApps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, {}, { projection: { _id: 0 } });
+  const linkedName = appName.toLowerCase();
+  return installedApps.filter((installed) => getLinkedApps(installed).some((linked) => linked.toLowerCase() === linkedName));
 }
 
 /**
@@ -260,7 +213,7 @@ async function reconcileAllAppNetworkLinks(attempt = 0) {
       const containerNames = await dockerService.getAppContainerNames(app.name);
       // eslint-disable-next-line no-restricted-syntax
       for (const linkedApp of linkedApps) {
-        // see reconnectLinkedApps: a link is only honoured between one owner's apps
+        // a link is only honoured between one owner's apps
         if (!ownerOf.has(linkedApp) || ownerOf.get(linkedApp) !== app.owner) {
           log.warn(`reconcileAllAppNetworkLinks: ${linkedApp} is not an installed app of ${app.name}'s owner, not connecting ${app.name}`);
           // eslint-disable-next-line no-continue
@@ -342,7 +295,7 @@ module.exports = {
   getLinkedApps,
   checkAppNetworkRequirements,
   connectComponentToLinkedApps,
-  reconnectLinkedApps,
+  appsLinkedTo,
   reconcileAllAppNetworkLinks,
   findLinkedAppLogCollector,
 };

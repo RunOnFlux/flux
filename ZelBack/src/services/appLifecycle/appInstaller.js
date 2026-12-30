@@ -624,14 +624,6 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
       throw error;
     }
 
-    // Reconnect any locally installed apps that are networked with this app —
-    // its private network was (re)created during this install. Guarded on
-    // appComponent (the unmutated entry value) since isComponent is flipped to
-    // true inside the component install loop above.
-    if (!appComponent) {
-      await appNetworkLinker.reconnectLinkedApps(appName);
-    }
-
     // "launched" only when every container was started here; the lines above say
     // what starts the others
     const successStatus = messageHelper.createSuccessMessage(started.every(Boolean)

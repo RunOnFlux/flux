@@ -1417,7 +1417,6 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
     await volumeResizes.settleWhileDown(appSpecs);
     await appInstaller.ensureAppDockerNetwork(appSpecs.name, res);
     await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal, { imagesPulled: true });
-    await appNetworkLinker.reconnectLinkedApps(appSpecs.name);
 
     log.info('Application softly redeployed');
     fluxEventBus.publish('app:softRedeployed', { name: appSpecs.name, outcome: InstallOutcome.INSTALLED });
