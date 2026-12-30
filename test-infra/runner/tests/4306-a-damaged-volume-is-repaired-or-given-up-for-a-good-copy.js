@@ -1,9 +1,9 @@
 /*
  * An app volume whose filesystem is damaged is repaired, and its app keeps running with its
- * files. The app is given up when nothing repairs the volume, and when a connected node holds a
- * whole copy of a synced component's data: a full repair can lose files without saying so, and
- * syncthing would then delete them from that copy. While another node holds only a part, the
- * volume is left as it is.
+ * files. The app is given up when nothing repairs the volume, and when another holder says its
+ * own volume holds a whole copy of a synced component's data: a full repair can lose files
+ * without saying so, and syncthing would then delete them from that copy. While another node
+ * holds only a part, the volume is left as it is.
  *
  * A repair that does not finish says nothing of the volume. It is let run however much it prints,
  * it is made again after each wait of volumeRepairRetryMs, and the app is given up when the last
@@ -17,10 +17,11 @@
  * repair. What each kind of damage needs is FilesystemDamage's: a repair that loses nothing,
  * a full repair, or none that helps. A repair that will not end is a real one, frozen.
  *
- * Real syncthing: how much of the data another node holds is what this node's syncthing knows of
- * a real folder, and the files that survive are the ones syncthing left. A holder with an empty
+ * Real syncthing: what another node holds is what it answers of its own copy, from its own
+ * syncthing and a look at its own volume, and the files that survive are the ones syncthing left. A holder with an empty
  * copy is held before it measures it, so the damaged one first meets a holder that has not
- * said, and must leave the volume as it is.
+ * said, and must leave the volume as it is. A holder whose file went in place still lists it,
+ * so only its own look at its volume keeps the damaged copy, the last one, from being given up.
  *
  * A full repair that ends in a whole filesystem with files missing is not made here.
  *
@@ -38,7 +39,7 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { installOnNodes, installSimpleAppOn } from '../framework/reconciler-suite.js';
 import {
-  getFolderConfig, getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder,
+  getFolderConfig, getFolderStatus, isFolderSynced, limitSendRate, listFolderFiles, scanFolder, stopWatching,
 } from '../framework/syncthing-real.js';
 import {
   allowFullRepairs, appId, contentOf, damageFolderVolume, endFrozenRepair, FilesystemDamage, folderVolumeRoot, freezeRepair,
@@ -316,6 +317,31 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
       expect(repairsOf(A, folder, mark), 'the repairs made').to.deep.equal([]);
       expect(await keptOn(B, folder), 'the file on the other node').to.equal(name);
       await waitForUp(client(B), name, 'the other copy runs');
+    });
+
+    // The other node's file goes in place, read by no scan: its index lists the file and needs
+    // nothing, and only a look at its volume says the file is gone.
+    it('is repaired, not given up, beside a node that lists a file its volume has lost, and both end with the file', async function () {
+      this.timeout(1500000);
+      const name = `e2esharedlisted${stamp}`;
+      const folder = await placeSharedApp(name);
+      await stopWatching(client(B), folder);
+      const emptied = await execInContainer(client(B).container, `find ${folderVolumeRoot(folder)}/appdata -mindepth 1 -delete`);
+      expect(emptied.exitCode, `fixture: ${emptied.output}`).to.equal(0);
+      const listed = await getFolderStatus(client(B), folder);
+      expect(listed.localBytes, 'fixture: bytes the other node\'s index still lists').to.be.above(0);
+      expect(listed.needFiles, 'fixture: files the other node\'s index needs').to.equal(0);
+
+      const mark = await damageAcrossRestart(A, [[folder, FilesystemDamage.SUPERBLOCK]]);
+      const givenUp = () => since(A, mark, 'app:volumeUnusable', (d) => d.appName === name);
+      await waitFor(() => givenUp().length > 0 || repairsOf(A, folder, mark).length > 0, {
+        timeout: 600000, interval: 500, label: 'the damaged copy is repaired, or its app given up',
+      });
+      expect(givenUp(), 'given up for a node whose volume lost the file it lists').to.deep.equal([]);
+      await repairedForBoth(name, folder, mark, 60000);
+      expect(await keptOn(B, folder), 'the file back on the node that lost it').to.equal(name);
+      await waitForUp(client(A), name, 'the repaired copy runs', { timeout: 300000 });
+      await waitForUp(client(B), name, 'the copy that lost its file runs', { timeout: 300000 });
     });
 
     it('is left as it is while the other node holds only a part', async function () {
