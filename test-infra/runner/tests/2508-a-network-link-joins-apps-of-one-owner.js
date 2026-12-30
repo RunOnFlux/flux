@@ -125,19 +125,15 @@ describe('a network link joins apps of one owner', function () {
     await env?.teardown();
   });
 
-  it('joins the same owner\'s app, and not another owner\'s, once each has added the link', async function () {
+  it('joins the same owner\'s app once it has added the link', async function () {
     this.timeout(300000);
-    const mark = holder.getLastEventId();
     await waitFor(() => isMember(sameOwner), {
       timeout: 180000, interval: 2000, label: `${sameOwner} joins ${network}`,
     });
-    // a sweep passes every component, the other owner's with them
-    await holder.waitForEvent('reconciler:swept', () => true, 180000, { afterId: mark });
-    await holder.waitForEvent('reconciler:swept', () => true, 180000, { afterId: holder.getLastEventId() });
-    expect(await isMember(otherOwner), `${otherOwner} on ${network}`).to.equal(false);
   });
 
-  it('puts another owner\'s app back on its own network alone', async function () {
+  // The pass that connects its own network is the one that would connect the other.
+  it('puts another owner\'s app that has added the link on its own network alone', async function () {
     this.timeout(120000);
     const own = appNetwork(otherOwner);
     const mark = holder.getLastEventId();
@@ -161,7 +157,9 @@ describe('a network link joins apps of one owner', function () {
 
   it('joins the same owner\'s app, and not another owner\'s, when the node boots with its apps stopped', async function () {
     this.timeout(420000);
-    // Neither linking app on the network, whatever the redeploy left: only the boot can join them.
+    // Neither linking app on the network, whatever the redeploy left: with FluxOS down,
+    // only the boot can join them.
+    await crashFluxos(holder.container, { hold: true });
     for (const name of [sameOwner, otherOwner]) {
       // eslint-disable-next-line no-await-in-loop
       if (await isMember(name)) {
@@ -174,7 +172,6 @@ describe('a network link joins apps of one owner', function () {
     }
 
     // What a reboot leaves FluxOS to start on: every app container stopped.
-    await crashFluxos(holder.container, { hold: true });
     for (const name of [networkApp, sameOwner, otherOwner]) {
       // eslint-disable-next-line no-await-in-loop
       const stopped = await stopAppContainer(holder.container, name);

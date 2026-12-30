@@ -34,9 +34,7 @@ import {
 } from '../framework/app-networks.js';
 import { buildSeedableApp, buildSeedableLegacyApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import {
-  crashAppContainer, execInContainer, holdHostPort, restartDockerd,
-} from '../framework/container.js';
+import { execInContainer, holdHostPort, restartDockerd } from '../framework/container.js';
 import {
   assertNoEvent, waitFor, waitForNetworkConnected, waitForReconcileActuated,
 } from '../framework/wait.js';
@@ -127,12 +125,13 @@ describe('a container missing a network', function () {
     }, label).catch(() => {});
     expect(last, label).to.deep.equal(WHOLE);
   };
-  // Holds the start the reconciler makes of a container that was just killed.
-  const crashedAndHeld = async (appName, component, container) => {
+  // Holds the start the reconciler makes of a container docker was asked to stop, which
+  // owes no crash wait.
+  const stoppedAndHeld = async (container) => {
     const from = mark();
     await client().holdCheckpoint(BEFORE_START, identifierOf(container));
-    const killed = component ? await crashAppContainer(node(), appName, component) : await execInContainer(node(), `docker kill ${container}`);
-    expect(killed.exitCode, `fixture: ${container} was killed (${killed.output})`).to.equal(0);
+    const stopped = await execInContainer(node(), `docker stop -t 1 ${container}`);
+    expect(stopped.exitCode, `fixture: ${container} was stopped (${stopped.output})`).to.equal(0);
     await isHeld(BEFORE_START, identifierOf(container), from);
     return from;
   };
@@ -174,14 +173,14 @@ describe('a container missing a network', function () {
   });
 
   [
-    { what: 'an app that exits without a network', app: gate, component: 'gate', container: GATE, name: `gate_${gate}` },
-    { what: 'an app of specification version 3', app: legacy, component: null, container: LEGACY, name: legacy },
-  ].forEach(({ what, app, component, container, name }) => {
+    { what: 'an app that exits without a network', app: gate, container: GATE, name: `gate_${gate}` },
+    { what: 'an app of specification version 3', app: legacy, container: LEGACY, name: legacy },
+  ].forEach(({ what, app, container, name }) => {
     it(`starts ${what} on its network once the host port its starts failed on is free`, async function () {
       this.timeout(400000);
       const strips = await dockerStripsOnFailedStart();
       const { id } = await containerState(node(), container);
-      const from = await crashedAndHeld(app, component, container);
+      const from = await stoppedAndHeld(container);
       const free = await holdPort(ports[app]);
       await client().releaseCheckpoint(BEFORE_START, identifierOf(container));
 
@@ -205,7 +204,7 @@ describe('a container missing a network', function () {
   it('starts a container that is on none of its networks on all of them', async function () {
     this.timeout(300000);
     const { id } = await containerState(node(), WEB);
-    const from = await crashedAndHeld(pair, 'web', WEB);
+    const from = await stoppedAndHeld(WEB);
     await disconnectFrom(node(), OWN, WEB);
     await disconnectFrom(node(), LINKED, WEB);
     expect((await containerState(node(), WEB)).networks, 'canary: it is on no network').to.deep.equal({});

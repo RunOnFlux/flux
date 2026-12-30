@@ -20,7 +20,7 @@ import {
 } from '../framework/app-networks.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { crashAppContainer, holdHostPort } from '../framework/container.js';
+import { execInContainer, holdHostPort } from '../framework/container.js';
 import { assertNoEvent, waitFor, waitForReconcileActuated } from '../framework/wait.js';
 import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { upgradeBase } from '../framework/upgrade-base.js';
@@ -70,7 +70,7 @@ describe('a container the release left off its network', function () {
 
     const from = client().getLastEventId();
     await client().holdCheckpoint(BEFORE_START, identifier);
-    await crashAppContainer(client().container, appName, 'gate');
+    await execInContainer(client().container, `docker stop -t 1 ${container}`);
     await client().waitForEvent('checkpoint:held', (d) => d?.name === BEFORE_START && d?.key === identifier, 60000, { afterId: from });
     const free = await holdHostPort(client().container, port);
     await client().releaseCheckpoint(BEFORE_START, identifier);
