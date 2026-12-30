@@ -3,9 +3,10 @@
 // A volume can come back without its data and still carry syncthing's marker: a repair of its
 // filesystem puts the files of a lost directory in lost+found and leaves the rest as it was. With
 // the marker there syncthing goes on by itself, and a file it takes from another holder makes the
-// volume look used. So the finding is made here, stored, and the folder set to receive, all before
-// the volume is mounted in place. What syncthing takes after that does no harm: the hold's heal
-// reverts the deletions it counts (appsRuntimeState.recordVolumeLostItsData).
+// volume look used. So the volume is judged here, with its folder paused: a paused folder is no
+// source of its data to any holder, and takes and sends nothing. What is found is stored before
+// the volume is mounted in place, and the folder is unpaused by the syncthing monitor, as a
+// receiver whose own index is dropped when the data is gone (syncthingFolderWrites).
 
 const log = require('../../lib/log');
 const syncthingService = require('../syncthingService');
@@ -17,12 +18,11 @@ const syncthingFolderWrites = require('./syncthingFolderWrites');
 const { checkDirectoryHasSyncScopedContent, linesOnVolume } = require('./volumeContents');
 const { DataHold } = require('../appManagement/dataHolds');
 const globalState = require('../utils/globalState');
-const { getFolderSyncCompletion, indexedDataMissing } = require('./syncthingFolderStateMachine');
 
 const MOUNT = Object.freeze({});
-const HELD = Object.freeze({ held: true });
 const WAIT = Object.freeze({ wait: true });
 const MOUNT_WHILE_PAUSED = Object.freeze({ whilePaused: true });
+const MOUNT_HELD_WHILE_PAUSED = Object.freeze({ whilePaused: true, held: true });
 
 /**
  * @param {string} appId Docker app identifier, which is the syncthing folder id.
@@ -45,88 +45,86 @@ async function needed(appId) {
 }
 
 /**
+ * Pauses a folder that is not paused yet, as the mount check does for a volume that is away, and
+ * has its component kept stopped: its copy comes back as a receiver, and sends again only once it
+ * is whole.
+ * @param {string} appId Docker app identifier.
+ * @param {object} folder The folder as syncthing has it.
+ * @returns {Promise<boolean>} Whether the folder is paused.
+ */
+async function pausedFirst(appId, folder) {
+  if (folder.paused) return true;
+  const answer = await primaryRole.pauseForVolumeAway(appId);
+  if (answer.status !== 'success') {
+    log.error(`volumeLook - the folder of ${appId} could not be paused (${answer.data?.message}); its volume is not mounted until it is`);
+    return false;
+  }
+  appReconciler.setControllerDesired(appId, 'stopped', 'its volume is looked at before its folder is used');
+  return true;
+}
+
+/**
  * Whether a volume holds its data, asked before anything can have written to it since it came back.
  *
  *   it holds data, or cannot be read        | mounted: syncthing takes neither for a deletion
  *   syncthing does not answer               | waits
- *   the folder is paused                    | mounted while it is, once syncthingFolderWrites has
- *                                           | judged it: its index cannot be read, and an s:
- *                                           | component starts before the monitor's first pass
- *   no data is listed, or none of it was    | mounted: an app without data, or a joining copy
- *   ever here                               |
- *   its data is gone                        | held and set to receive, then mounted
+ *   syncthing has no folder for it          | mounted: nothing of it is replicated yet
+ *   it holds no data                        | its folder is paused first, and judged as every paused
+ *                                           | folder is (syncthingFolderWrites.judgePausedVolume):
+ *                                           | the loss is stored, and the volume mounted while the
+ *                                           | folder stays paused
+ *   its filesystem was repaired             | its folder is paused first, whatever it holds
  *
  * Syncthing's marker says nothing of the data: a repair can keep it and lose the files, and an s:
- * component would start, and write, on a volume that has lost both.
+ * component would start, and write, on a volume that has lost both. Nor does this node's index: a
+ * paused folder's cannot be read, and an app without data is told from a copy that lost its data
+ * by what the other holders list, once the folder receives again.
  *
  * @param {string} appId Docker app identifier.
  * @param {string} at Where the volume is mounted.
- * @returns {Promise<{wait?: boolean, whilePaused?: boolean, held?: boolean}>}
+ * @param {boolean} repaired Whether the volume's filesystem was repaired.
+ * @returns {Promise<{wait?: boolean, whilePaused?: boolean, held?: boolean}>} `held` once the
+ *   judge of a paused folder has stored that the volume lost its data
  */
-async function judgeData(appId, at) {
+async function judgeData(appId, at, repaired) {
   const lines = await linesOnVolume(at);
-  if (!lines) return MOUNT;
-  const disk = await checkDirectoryHasSyncScopedContent(at, lines, { countDirs: false, limit: 1 });
-  if (disk.hasContent || !disk.readable) return MOUNT;
+  const disk = lines ? await checkDirectoryHasSyncScopedContent(at, lines, { countDirs: false, limit: 1 }) : null;
+  const holdsData = !disk || disk.hasContent || !disk.readable;
+  if (holdsData && !repaired) return MOUNT;
 
   const folder = await folderOf(appId);
   if (folder === null) {
-    log.warn(`volumeLook - the volume of ${appId} holds none of its data and syncthing does not answer; not used until it does`);
+    log.warn(`volumeLook - what the volume of ${appId} holds cannot be settled while syncthing does not answer; not used until it does`);
     return WAIT;
   }
   if (!folder) return MOUNT;
-  if (folder.paused) {
-    const verdict = await syncthingFolderWrites.judgePausedVolume(appId, { at });
-    if (verdict === syncthingFolderWrites.Unpause.WAIT) return WAIT;
-    // held now, or an app without data: the reconciler reads which
-    appReconciler.enqueue(appId);
-    return MOUNT_WHILE_PAUSED;
-  }
-  const status = await getFolderSyncCompletion(appId);
-  // a paused folder has no state
-  if (!status?.state) return WAIT;
-  const { missing } = await indexedDataMissing(appId, at, status, async () => lines);
-  if (missing === null) return WAIT;
-  // A figure syncthing did not give is not one that says nothing was here.
-  const neverHere = status.localFiles === 0 && status.localBytes === 0 && !status.receiveOnlyChangedDeletes;
-  if (!missing || neverHere) return MOUNT;
+  if (!(await pausedFirst(appId, folder))) return WAIT;
+  if (holdsData) return MOUNT_WHILE_PAUSED;
 
-  log.error(`volumeLook - the volume of ${appId} came back without its data; holding it until the data is back from a peer`);
-  // Mounted before the finding is stored, a FluxOS restart would lose it with nothing left to make it again.
-  if (!(await appsRuntimeState.recordVolumeLostItsData(appId))) return WAIT;
-  return receives(appId);
-}
-
-/**
- * Has the reconciler look at a component whose data is now held, and its folder receive.
- * @param {string} appId Docker app identifier.
- * @returns {Promise<{wait?: boolean, held?: boolean}>}
- */
-async function receives(appId) {
+  const verdict = await syncthingFolderWrites.judgePausedVolume(appId, { at });
+  if (verdict === syncthingFolderWrites.Unpause.WAIT) return WAIT;
   appReconciler.enqueue(appId);
-  const answer = await primaryRole.demoteForSafety(appId);
-  if (answer.status === 'success' || answer.data?.httpStatus === 404) return HELD;
-  log.error(`volumeLook - the folder of ${appId} could not be set to receive (${answer.data?.message}); its volume is not mounted until it is`);
-  return WAIT;
+  return MOUNT_HELD_WHILE_PAUSED;
 }
 
 /**
- * Holds the data of a component whose volume was repaired. What the copy holds of its own is its
- * app's when its folder sends, or did until the volume went (receiveOnlySyncthingAppsCache).
+ * Holds the data of a component whose volume was repaired, its folder paused. What the copy holds
+ * of its own is its app's when its folder sends, or did until the volume went
+ * (receiveOnlySyncthingAppsCache).
  * @param {string} appId Docker app identifier.
- * @returns {Promise<{wait?: boolean, held?: boolean}>}
+ * @returns {Promise<{wait?: boolean, whilePaused?: boolean}>}
  */
 async function holdRepaired(appId) {
   const folder = await folderOf(appId);
-  if (folder === null) return WAIT;
-  if (!folder) return MOUNT;
+  if (!folder) return WAIT;
   const entry = globalState.receiveOnlySyncthingAppsCache.get(appId);
   if (folder.type === 'sendreceive' || entry?.restarted === true || entry?.heldWhileSending === true) {
     await appsRuntimeState.setChangesAreTheApps(appId, true);
   }
   log.warn(`volumeLook - the filesystem of ${appId} was repaired; holding it until no file another holder has is missing`);
   if (!(await appsRuntimeState.holdData(appId, DataHold.VOLUME_REPAIRED))) return WAIT;
-  return receives(appId);
+  appReconciler.enqueue(appId);
+  return MOUNT_WHILE_PAUSED;
 }
 
 /**
@@ -139,11 +137,12 @@ async function holdRepaired(appId) {
  */
 async function judge(appId, at) {
   const repaired = await appsRuntimeState.isFilesystemRepaired(appId);
-  const judged = await judgeData(appId, at);
+  const judged = await judgeData(appId, at, repaired);
   if (!repaired || judged.wait) return judged;
-  const held = judged.held ? judged : await holdRepaired(appId);
+  // A volume syncthing has no folder for is mounted as it is: nothing of it is replicated yet.
+  const held = !judged.whilePaused || judged.held ? judged : await holdRepaired(appId);
   if (!held.wait) await appsRuntimeState.setFilesystemRepaired(appId, false);
-  return held.wait ? held : { ...held, ...(judged.whilePaused && { whilePaused: true }) };
+  return held;
 }
 
 /**

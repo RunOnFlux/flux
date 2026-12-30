@@ -8,12 +8,10 @@ const AT = '/test/look/fluxweb_app1';
 describe('volumeLook', () => {
   let look;
   let folders;
-  let status;
-  let missing;
   let disk;
   let lines;
   let stored;
-  let received;
+  let paused;
   let order;
   let linesUsed;
   let repaired;
@@ -24,25 +22,33 @@ describe('volumeLook', () => {
 
   beforeEach(() => {
     folders = [{ id: ID, type: 'sendreceive', paused: false }];
-    status = { state: 'error', localFiles: 3, localBytes: 24, receiveOnlyChangedDeletes: 0 };
-    missing = true;
     disk = { hasContent: false, readable: true };
     lines = ['/lost+found', '/backup'];
     stored = true;
     repaired = false;
     replicates = null;
-    unpause = 'asWritten';
+    unpause = 'asReceiver';
     docker = { reachable: true, running: false };
     entries = new Map();
-    received = { status: 'success' };
+    paused = { status: 'success' };
     order = [];
     linesUsed = [];
     look = proxyquire('../../ZelBack/src/services/appMonitoring/volumeLook', {
       '../../lib/log': { info: () => {}, warn: () => {}, error: () => {} },
       '../syncthingService': { getConfigFolders: async () => { if (folders instanceof Error) throw folders; return folders; } },
-      '../appLifecycle/primaryRole': { demoteForSafety: async (id) => { order.push(`receive ${id}`); return received; } },
+      '../appLifecycle/primaryRole': {
+        // as the write does: the folder receives and is paused, and its record says whether it was sending
+        pauseForVolumeAway: async (id) => {
+          order.push(`pause ${id}`);
+          if (paused.status === 'success') {
+            const folder = folders.find((held) => held.id === id);
+            entries.set(id, { numberOfExecutions: 0, heldWhileSending: folder.type === 'sendreceive' || entries.get(id)?.heldWhileSending === true });
+            Object.assign(folder, { type: 'receiveonly', paused: true });
+          }
+          return paused;
+        },
+      },
       '../appManagement/appsRuntimeState': {
-        recordVolumeLostItsData: async (id) => { order.push(`hold ${id}`); return stored; },
         holdData: async (id, reason) => { order.push(`hold ${id} ${reason}`); return stored; },
         isFilesystemRepaired: async () => { if (repaired instanceof Error) throw repaired; return repaired; },
         setFilesystemRepaired: async (id, value) => { order.push(`repaired ${value}`); },
@@ -51,26 +57,28 @@ describe('volumeLook', () => {
       '../appManagement/dataHolds': { DataHold: { VOLUME_REPAIRED: 'volumeRepaired' } },
       '../utils/globalState': { receiveOnlySyncthingAppsCache: { get: (id) => entries.get(id) } },
       '../appQuery/appQueryService': { replicates: async () => replicates },
-      './appReconciler': { enqueue: (id) => order.push(`enqueue ${id}`), dockerActual: async () => docker },
+      './appReconciler': {
+        enqueue: (id) => order.push(`enqueue ${id}`),
+        dockerActual: async () => docker,
+        setControllerDesired: (id, state) => order.push(`${state} ${id}`),
+      },
       './syncthingFolderWrites': {
         Unpause: { AS_WRITTEN: 'asWritten', AS_RECEIVER: 'asReceiver', WAIT: 'wait' },
-        judgePausedVolume: async (id, { at }) => { order.push(`paused ${id} ${at}`); return unpause; },
+        judgePausedVolume: async (id, { at }) => { order.push(`judge ${id} ${at}`); return unpause; },
         exclusive: async (ids, work) => { order.push(`holding ${ids}`); return work(); },
       },
       './volumeContents': {
         linesOnVolume: async (at) => (at === AT ? lines : undefined),
         checkDirectoryHasSyncScopedContent: async (at, given) => { linesUsed.push(given); return at === AT ? disk : null; },
       },
-      './syncthingFolderStateMachine': {
-        getFolderSyncCompletion: async () => status,
-        indexedDataMissing: async (id, at, given, readLines) => { linesUsed.push(await readLines()); return { missing }; },
-      },
     });
   });
 
   const mounts = {};
-  const held = { held: true };
+  const whilePaused = { whilePaused: true };
+  const heldWhilePaused = { whilePaused: true, held: true };
   const waits = { wait: true };
+  const PAUSE = [`pause ${ID}`, `stopped ${ID}`];
 
   it('looks at the volume of a component that replicates by its specification, and of no other, asking syncthing nothing', async () => {
     folders = new Error('connect ECONNREFUSED');
@@ -90,100 +98,68 @@ describe('volumeLook', () => {
     expect(await look.needed('fluxdb_app1')).to.equal(true);
   });
 
-  it('holds a volume that lost its data and sets its folder to receive, in that order, before it is mounted', async () => {
-    expect(await look.judge(ID, AT)).to.deep.equal(held);
-    expect(order).to.deep.equal([`hold ${ID}`, `enqueue ${ID}`, `receive ${ID}`]);
+  it('pauses the folder of a volume without data and has its component stopped, then has it judged, and is mounted while the folder stays paused', async () => {
+    expect(await look.judge(ID, AT)).to.deep.equal(heldWhilePaused);
+    expect(order).to.deep.equal([...PAUSE, `judge ${ID} ${AT}`, `enqueue ${ID}`]);
   });
 
   it('judges the volume by the ignore lines it carries', async () => {
     await look.judge(ID, AT);
-    expect(linesUsed).to.deep.equal([['/lost+found', '/backup'], ['/lost+found', '/backup']]);
+    expect(linesUsed).to.deep.equal([['/lost+found', '/backup']]);
   });
 
-  describe('mounts, and holds nothing,', () => {
+  describe('mounts, and touches no folder,', () => {
     const itIs = (name, arrange) => it(name, async () => {
       arrange();
       expect(await look.judge(ID, AT)).to.deep.equal(mounts);
       expect(order).to.deep.equal([]);
     });
-
 
     itIs('a volume that holds data', () => { disk = { hasContent: true, readable: true }; });
     itIs('a volume that holds data while syncthing does not answer', () => {
       disk = { hasContent: true, readable: true };
       folders = new Error('connect ECONNREFUSED');
     });
+    itIs('a volume that holds data and whose folder is paused', () => {
+      disk = { hasContent: true, readable: true };
+      folders = [{ id: ID, type: 'sendreceive', paused: true }];
+    });
     itIs('a volume that cannot be read', () => { disk = { hasContent: false, readable: false }; });
     itIs('a volume whose ignore lines cannot be read', () => { lines = null; });
     itIs('a volume syncthing has no folder for', () => { folders = []; });
-    itIs('a volume of an app without data', () => { missing = false; });
-    itIs('the volume of a copy that is joining', () => { status = { state: 'idle', localFiles: 0, localBytes: 0, receiveOnlyChangedDeletes: 0 }; });
   });
 
-
-  it('holds a volume whose loss syncthing has already counted as deletions', async () => {
-    status = { state: 'idle', localFiles: 0, localBytes: 0, receiveOnlyChangedDeletes: 3 };
-    await look.judge(ID, AT);
-    expect(order[0]).to.equal(`hold ${ID}`);
-  });
-
-  it('takes a figure syncthing did not give as one that may list data', async () => {
-    status = { state: 'idle', localFiles: 0, localBytes: null, receiveOnlyChangedDeletes: 0 };
-    await look.judge(ID, AT);
-    expect(order[0]).to.equal(`hold ${ID}`);
-  });
-
-  describe('waits, and holds nothing,', () => {
-    const itIs = (name, arrange) => it(name, async () => {
-      arrange();
+  describe('waits', () => {
+    it('while syncthing does not answer, and touches no folder', async () => {
+      folders = new Error('connect ECONNREFUSED');
       expect(await look.judge(ID, AT)).to.deep.equal(waits);
       expect(order).to.deep.equal([]);
     });
 
+    it('while the folder cannot be paused, and has nothing judged or stopped', async () => {
+      paused = { status: 'error', data: { message: 'no answer' } };
+      expect(await look.judge(ID, AT)).to.deep.equal(waits);
+      expect(order).to.deep.equal([`pause ${ID}`]);
+    });
 
-    itIs('while syncthing does not answer', () => { folders = new Error('connect ECONNREFUSED'); });
-    itIs('while the status cannot be read', () => { status = null; });
-    itIs('while the status is a paused folder\'s', () => { status = { state: '', localFiles: 0, localBytes: 0 }; });
-    itIs('while what is listed cannot be told', () => { missing = null; });
+    it('while the judge of the paused folder does: what was found is not stored, or docker does not say', async () => {
+      unpause = 'wait';
+      expect(await look.judge(ID, AT)).to.deep.equal(waits);
+      expect(order).to.deep.equal([...PAUSE, `judge ${ID} ${AT}`]);
+    });
   });
 
-
-  it('waits while the hold is not stored, and leaves the folder as it is', async () => {
-    stored = false;
-    expect(await look.judge(ID, AT)).to.deep.equal(waits);
-    expect(order).to.deep.equal([`hold ${ID}`]);
-  });
-
-  it('waits while the folder is not set to receive', async () => {
-    received = { status: 'error', data: { message: 'no answer', httpStatus: null } };
-    expect(await look.judge(ID, AT)).to.deep.equal(waits);
-  });
-
-  it('mounts when syncthing no longer has the folder', async () => {
-    received = { status: 'error', data: { message: 'no such folder', httpStatus: 404 } };
-    expect(await look.judge(ID, AT)).to.deep.equal(held);
-  });
-
-  describe('with the folder paused', () => {
+  describe('with the folder paused already', () => {
     beforeEach(() => { folders = [{ id: ID, type: 'sendreceive', paused: true }]; });
 
-    ['asWritten', 'asReceiver'].forEach((verdict) => {
-      it(`has the volume judged where it is, and mounted while the folder stays so (${verdict})`, async () => {
-        unpause = verdict;
-        expect(await look.judge(ID, AT)).to.deep.equal({ whilePaused: true });
-        expect(order).to.deep.equal([`paused ${ID} ${AT}`, `enqueue ${ID}`]);
-      });
+    it('has the volume judged where it is, pausing and stopping nothing again', async () => {
+      expect(await look.judge(ID, AT)).to.deep.equal(heldWhilePaused);
+      expect(order).to.deep.equal([`judge ${ID} ${AT}`, `enqueue ${ID}`]);
     });
 
     it('waits while that judge does', async () => {
       unpause = 'wait';
       expect(await look.judge(ID, AT)).to.deep.equal(waits);
-    });
-
-    it('asks it nothing of a volume that holds data', async () => {
-      disk = { hasContent: true, readable: true };
-      expect(await look.judge(ID, AT)).to.deep.equal(mounts);
-      expect(order).to.deep.equal([]);
     });
 
     it('mounts holding the folder against every write', async () => {
@@ -201,30 +177,37 @@ describe('volumeLook', () => {
   });
 
   describe('a volume whose filesystem was repaired', () => {
-    const HOLD = [`hold ${ID} volumeRepaired`, `enqueue ${ID}`, `receive ${ID}`, 'repaired false'];
+    const HOLD = [`hold ${ID} volumeRepaired`, `enqueue ${ID}`, 'repaired false'];
     beforeEach(() => {
       repaired = true;
       disk = { hasContent: true, readable: true };
     });
 
-    it('is held, its changes on record as its app\'s, and on record as repaired until its folder receives', async () => {
-      expect(await look.judge(ID, AT)).to.deep.equal(held);
-      expect(order).to.deep.equal(['the app\'s true', ...HOLD]);
+    it('has its folder paused though it holds data, is held with its changes on record as its app\'s, and is mounted while the folder stays paused', async () => {
+      expect(await look.judge(ID, AT)).to.deep.equal(whilePaused);
+      expect(order).to.deep.equal([...PAUSE, 'the app\'s true', ...HOLD]);
     });
 
-    [['was sending until its volume went', { heldWhileSending: true }, true], ['was ready', { restarted: true }, true], ['is joining', { restarted: false }, false], ['has no entry', undefined, false]].forEach(([what, entry, theApps]) => {
-      it(`holds changes that are ${theApps ? '' : 'not '}its app's when its folder receives and the copy ${what}`, async () => {
-        folders = [{ id: ID, type: 'receiveonly', paused: false }];
+    [
+      ['was sending until its volume went', { type: 'receiveonly', paused: true }, { heldWhileSending: true }, true],
+      ['was ready', { type: 'receiveonly', paused: true }, { restarted: true }, true],
+      ['sends, paused since its node started', { type: 'sendreceive', paused: true }, undefined, true],
+      ['is joining', { type: 'receiveonly', paused: true }, { restarted: false }, false],
+      ['receives and has no record', { type: 'receiveonly', paused: true }, undefined, false],
+      ['receives, and is paused by this look', { type: 'receiveonly', paused: false }, undefined, false],
+    ].forEach(([what, folder, entry, theApps]) => {
+      it(`holds changes that are ${theApps ? '' : 'not '}its app's when the copy ${what}`, async () => {
+        folders = [{ id: ID, ...folder }];
         if (entry) entries.set(ID, entry);
         await look.judge(ID, AT);
-        expect(order).to.deep.equal(theApps ? ['the app\'s true', ...HOLD] : HOLD);
+        expect(order.filter((step) => !PAUSE.includes(step))).to.deep.equal(theApps ? ['the app\'s true', ...HOLD] : HOLD);
       });
     });
 
-    it('is held as one without its data when it has none', async () => {
+    it('is held as one without its data, and not as a repaired one, when it has none', async () => {
       disk = { hasContent: false, readable: true };
-      expect(await look.judge(ID, AT)).to.deep.equal(held);
-      expect(order).to.deep.equal([`hold ${ID}`, `enqueue ${ID}`, `receive ${ID}`, 'repaired false']);
+      expect(await look.judge(ID, AT)).to.deep.equal(heldWhilePaused);
+      expect(order).to.deep.equal([...PAUSE, `judge ${ID} ${AT}`, `enqueue ${ID}`, 'repaired false']);
     });
 
     it('is no concern of syncthing\'s when it has no folder for it', async () => {
@@ -234,8 +217,8 @@ describe('volumeLook', () => {
     });
 
     [['syncthing does not answer', () => { folders = new Error('connect ECONNREFUSED'); }],
-      ['the hold is not stored', () => { stored = false; }],
-      ['its folder is not set to receive', () => { received = { status: 'error', data: { httpStatus: null } }; }]].forEach(([why, arrange]) => {
+      ['its folder cannot be paused', () => { paused = { status: 'error', data: { message: 'no answer' } }; }],
+      ['the hold is not stored', () => { stored = false; }]].forEach(([why, arrange]) => {
       it(`waits, on record as repaired, while ${why}`, async () => {
         arrange();
         expect(await look.judge(ID, AT)).to.deep.equal(waits);
@@ -251,8 +234,8 @@ describe('volumeLook', () => {
 
   describe('a volume this process finds mounted', () => {
     it('is judged as any other when its container does not run', async () => {
-      expect(await look.judgeMounted(ID, AT)).to.deep.equal(held);
-      expect(order[0]).to.equal(`hold ${ID}`);
+      expect(await look.judgeMounted(ID, AT)).to.deep.equal(heldWhilePaused);
+      expect(order).to.deep.equal([...PAUSE, `judge ${ID} ${AT}`, `enqueue ${ID}`]);
     });
 
     [['runs', { reachable: true, running: true }], ['is frozen', { reachable: true, running: false, paused: true }]].forEach(([what, actual]) => {
