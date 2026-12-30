@@ -327,6 +327,18 @@ export function dbClient(nodeNum) {
       } : null;
     },
 
+    // What this node records of a component's container: whether FluxOS 8.27.0 or
+    // earlier removed it to rebuild it on its network, and whether a run of it has
+    // lasted the proof window; null where the node has no runtime record of it.
+    async containerRecord(identifier) {
+      const localDb = await db('appsLocal');
+      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
+      return state ? {
+        removedForNetworkHeal: state.networkHealRemoval === true,
+        ranHere: state.hasSuccessfullyStarted === true,
+      } : null;
+    },
+
     // The version this node announces an app at while its update switches, or
     // null when no switch of it is in progress.
     async switchingFrom(appName) {
