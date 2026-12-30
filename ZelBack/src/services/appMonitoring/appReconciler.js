@@ -1308,6 +1308,7 @@ async function reconcile(rawIdentifier) {
     .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   volumeFaultNoted.delete(identifier);
   unfinishedRepairs.delete(identifier);
+  unusableVolume.mounted(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);
   }

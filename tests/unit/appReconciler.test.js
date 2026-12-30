@@ -113,7 +113,9 @@ describe('appReconciler tests', () => {
       appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), isNetworkMissingError: () => false, classifyVolumeFault },
       serviceHelper: { delay: sinon.stub().resolves() },
       // a volume that does not mount decides nothing by default
-      unusableVolume: { VolumeDecision, decide: sinon.stub().resolves(VolumeDecision.NONE), giveUp: sinon.stub() },
+      unusableVolume: {
+        VolumeDecision, decide: sinon.stub().resolves(VolumeDecision.NONE), giveUp: sinon.stub(), mounted: sinon.stub(),
+      },
     };
 
     appReconciler = proxyquire('../../ZelBack/src/services/appMonitoring/appReconciler', {
@@ -730,6 +732,13 @@ describe('appReconciler tests', () => {
         });
         sinon.assert.notCalled(stubs.unusableVolume.giveUp);
         sinon.assert.notCalled(stubs.volumeService.repairVolume);
+        sinon.assert.notCalled(stubs.unusableVolume.mounted);
+      });
+
+      it('is told to the decision once it is mounted, so nothing of it is asked of the other holders any more', async () => {
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.unusableVolume.mounted, 'db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.decide);
       });
 
       it('has its app given up, and is not repaired', async () => {

@@ -7,37 +7,50 @@ const { isVolumeLost, isVolumeDamaged } = require('../../ZelBack/src/services/ut
 describe('unusableVolume tests', () => {
   const HERE = '198.51.100.10:16127';
   const ELSEWHERE = '198.51.100.20:16127';
+  const THIRD = '198.51.100.30:16127';
+  const FOLDER = 'fluxdb_App';
+  const REASON = 'volumeDamaged';
   let stubs;
   let unusableVolume;
   let globalState;
   let answers;
-  let syncedPeer;
-  const FOLDER = 'fluxdb_App';
-  const answer = (overrides) => ({
-    reachable: true, ready: true, folders: [], holding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {}, ...overrides,
+  let askedFrom;
+  // What a holder answers of its own copy of the folder this node names (appQueryService.askedFolderAnswer).
+  const own = (overrides) => ({
+    running: true, diskHoldsItsData: true, needsNothing: true, listsData: true, ...overrides,
+  });
+  const answer = (said, overrides) => ({
+    reachable: true, ready: true, folders: [], holding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {}, asked: said ? { [FOLDER]: { own: said } } : {}, ...overrides,
   });
   const component = (overrides) => ({
     identifier: 'db_App', appName: 'App', synced: true, reason: 'volume_damaged', ...overrides,
   });
+  const holders = (...ips) => stubs.registryManager.appLocation.resolves([HERE, ...ips].map((ip) => ({ ip })));
 
   beforeEach(() => {
     globalState = resetGlobalState();
     globalState.appDatabaseSynced.open('test');
-    answers = { [ELSEWHERE]: answer({ folders: [FOLDER], published: { [FOLDER]: 7 } }) };
-    syncedPeer = { deviceID: 'PEER', globalBytes: 7 };
+    answers = { [ELSEWHERE]: answer(own()) };
+    askedFrom = [];
     stubs = {
       log: { warn: sinon.stub() },
       fluxNetworkHelper: { getLocalSocketAddress: sinon.stub().resolves(HERE) },
       registryManager: { appLocation: sinon.stub().resolves([{ ip: HERE }, { ip: ELSEWHERE }]) },
       fluxEventBus: { publish: sinon.stub() },
       localRemovalQueue: { queueRemovals: sinon.stub() },
+      askedFolders: { ask: sinon.stub(), stopAsking: sinon.stub() },
     };
     unusableVolume = proxyquire('../../ZelBack/src/services/appLifecycle/unusableVolume', {
       '../../lib/log': stubs.log,
       '../dockerService': { getAppIdentifier: (id) => `flux${id}` },
       '../fluxNetworkHelper': stubs.fluxNetworkHelper,
-      '../appMonitoring/syncthingFolderStateMachine': { findSyncedPeer: async (folder) => (folder === FOLDER ? syncedPeer : null) },
-      '../appMonitoring/peerFolderLiveness': { createPeerFolderLiveness: () => ({ read: async (ip) => answers[ip] }) },
+      '../appMonitoring/askedFolders': stubs.askedFolders,
+      '../appMonitoring/peerFolderLiveness': {
+        createPeerFolderLiveness: (localSocketAddr) => {
+          askedFrom.push(localSocketAddr);
+          return { read: async (ip) => answers[ip] };
+        },
+      },
       '../appDatabase/registryManager': stubs.registryManager,
       '../utils/fluxEventBus': stubs.fluxEventBus,
       '../utils/volumeService': { isVolumeLost, isVolumeDamaged },
@@ -49,67 +62,125 @@ describe('unusableVolume tests', () => {
   afterEach(() => { sinon.restore(); resetGlobalState(); });
 
   ['volume_file_missing', 'volume_incomplete_install: bad superblock', 'volume_image_unrecognised', 'host_filesystem_absent', 'host_filesystem_readonly'].forEach((reason) => {
-    it(`gives up an app whose volume is lost, synced or not: ${reason}`, async () => {
+    it(`gives up an app whose volume is lost, synced or not, and asks no holder: ${reason}`, async () => {
       expect(await unusableVolume.decide(component({ reason }))).to.equal('giveUp');
       expect(await unusableVolume.decide(component({ reason, synced: false }))).to.equal('giveUp');
       sinon.assert.notCalled(stubs.registryManager.appLocation);
+      sinon.assert.notCalled(stubs.askedFolders.ask);
+      sinon.assert.calledTwice(stubs.askedFolders.stopAsking);
+      sinon.assert.alwaysCalledWithExactly(stubs.askedFolders.stopAsking, FOLDER, REASON);
     });
   });
 
   ['loop_unavailable', 'mount_host_refused: busy', 'mount_table_unreadable', 'record_unreadable', 'mount_point_unavailable: denied', 'volume_owed', 'volume_removed_by_fluxos', 'volume_reshaping', 'volume_checking'].forEach((reason) => {
-    it(`decides nothing for the node's own trouble or FluxOS's own work: ${reason}`, async () => {
+    it(`decides nothing for the node's own trouble or FluxOS's own work, and names no folder: ${reason}`, async () => {
       expect(await unusableVolume.decide(component({ reason }))).to.equal('none');
       expect(await unusableVolume.decide(component({ reason, synced: false }))).to.equal('none');
+      sinon.assert.notCalled(stubs.askedFolders.ask);
+      sinon.assert.calledTwice(stubs.askedFolders.stopAsking);
     });
   });
 
   ['volume_damaged', 'mount_failed: wrong fs type', 'volume_check_failed', 'volume_check_unfinished'].forEach((reason) => {
-    it(`repairs damaged data no other node holds, and gives up a copy another node holds whole: ${reason}`, async () => {
+    it(`repairs damaged data that does not sync, asking no holder: ${reason}`, async () => {
       expect(await unusableVolume.decide(component({ reason, synced: false }))).to.equal('repair');
+      sinon.assert.notCalled(stubs.registryManager.appLocation);
+      sinon.assert.notCalled(stubs.askedFolders.ask);
+      sinon.assert.calledOnceWithExactly(stubs.askedFolders.stopAsking, FOLDER, REASON);
+    });
+
+    it(`decides damaged synced data by its other holders: ${reason}`, async () => {
       expect(await unusableVolume.decide(component({ reason }))).to.equal('giveUp');
-      syncedPeer = null;
-      stubs.registryManager.appLocation.resolves([{ ip: HERE }]);
+      holders();
       expect(await unusableVolume.decide(component({ reason }))).to.equal('repair');
     });
   });
 
-  describe('a damaged synced volume, by what the other holders answer', () => {
-    const THIRD = '198.51.100.30:16127';
+  describe('a damaged synced volume, by what each other holder says of its own copy', () => {
+    it('names its folder to the other holders, and asks them as this node', async () => {
+      await unusableVolume.decide(component());
+      sinon.assert.calledOnceWithExactly(stubs.askedFolders.ask, FOLDER, REASON);
+      sinon.assert.notCalled(stubs.askedFolders.stopAsking);
+      expect(askedFrom).to.deep.equal([HERE]);
+    });
 
-    beforeEach(() => { syncedPeer = null; });
+    it('is given up for a holder whose volume holds its data, and whose copy needs nothing and lists data', async () => {
+      expect(await unusableVolume.decide(component())).to.equal('giveUp');
+    });
 
-    it('is repaired when every other copy is empty or gone, as it may be the only one with data', async () => {
-      const FOURTH = '198.51.100.40:16127';
-      stubs.registryManager.appLocation.resolves([HERE, ELSEWHERE, THIRD, FOURTH].map((ip) => ({ ip })));
-      answers[ELSEWHERE] = answer({ holding: { [FOLDER]: { bytes: 0 } } });
-      answers[THIRD] = answer({ volumeGone: [FOLDER] });
-      answers[FOURTH] = answer({ folders: [FOLDER], published: { [FOLDER]: 0 } });
-      expect(await unusableVolume.decide(component())).to.equal('repair');
+    it('is given up for one such holder, whatever another says', async () => {
+      holders(ELSEWHERE, THIRD);
+      answers[THIRD] = answer(null);
+      expect(await unusableVolume.decide(component())).to.equal('giveUp');
     });
 
     [
-      ['sends a copy that is not whole', { folders: ['fluxdb_App'], published: { fluxdb_App: 7 } }],
-      ['sends a copy and has not said what it holds', { folders: ['fluxdb_App'] }],
-      ['holds bytes it has yet to send', { holding: { fluxdb_App: { bytes: 7 } } }],
-      ['does not answer', { ready: false, reachable: false, volumeGone: ['fluxdb_App'] }],
-      ['has not measured its copy', { notLookedAt: ['fluxdb_App'] }],
-      ['cannot mount its own volume', { heldOut: ['fluxdb_App'] }],
-      ['says nothing of this folder', {}],
-      ['could not read its copy', { holding: { fluxdb_App: { bytes: null } } }],
+      ['whose node has not looked at its volume yet', { diskHoldsItsData: null }],
+      ['whose volume does not hold its data', { diskHoldsItsData: false }],
+      ['whose copy needs a file', { needsNothing: false }],
+      ['whose syncthing does not say what it needs', { needsNothing: null }],
+      ['whose index cannot be read for data', { listsData: null }],
+      ['whose folder is paused', {
+        running: false, diskHoldsItsData: null, needsNothing: null, listsData: null,
+      }],
     ].forEach(([what, said]) => {
-      it(`is left as it is when a holder ${what}, unless another holds a whole copy`, async () => {
-        stubs.registryManager.appLocation.resolves([{ ip: ELSEWHERE }, { ip: THIRD }]);
-        answers[ELSEWHERE] = answer(said);
-        answers[THIRD] = answer({ holding: { [FOLDER]: { bytes: 0 } } });
+      it(`is left as it is beside a holder ${what}`, async () => {
+        answers[ELSEWHERE] = answer(own(said));
         expect(await unusableVolume.decide(component())).to.equal('none');
-        syncedPeer = { deviceID: 'PEER', globalBytes: 7 };
-        expect(await unusableVolume.decide(component())).to.equal('giveUp');
       });
     });
 
+    [
+      ['does not answer', () => ({
+        reachable: false, ready: false, folders: [], holding: {}, notLookedAt: [], heldOut: [], volumeGone: [],
+      })],
+      ['answers nothing of the folder, as a release that does not know the question', () => answer(null)],
+      ['answers for another folder', () => answer(null, { asked: { fluxweb_App: { own: own({ listsData: false }) } } })],
+      ['has lost the volume of another folder', () => answer(null, { volumeGone: ['fluxweb_App'] })],
+    ].forEach(([what, said]) => {
+      it(`is left as it is beside a holder that ${what}, though every other holds none`, async () => {
+        holders(ELSEWHERE, THIRD);
+        answers[ELSEWHERE] = said();
+        answers[THIRD] = answer(own({ listsData: false, diskHoldsItsData: false }));
+        expect(await unusableVolume.decide(component())).to.equal('none');
+      });
+    });
+
+    it('is repaired when every other holder lists none of the data or has lost its volume, as it may be the only one with data', async () => {
+      const FOURTH = '198.51.100.40:16127';
+      holders(ELSEWHERE, THIRD, FOURTH);
+      answers[ELSEWHERE] = answer(own({ listsData: false, diskHoldsItsData: false }));
+      answers[THIRD] = answer(null, { volumeGone: [FOLDER] });
+      // a copy that is joining: nothing listed, and nothing looked for on its volume
+      answers[FOURTH] = answer(own({ listsData: false, diskHoldsItsData: null, needsNothing: false }));
+      expect(await unusableVolume.decide(component())).to.equal('repair');
+    });
+
+    // A folder made again over a volume that holds the data lists nothing until its first scan has ended.
+    [
+      ['whose node has not looked at the folder yet', { notLookedAt: [FOLDER] }],
+      ['whose node has made no pass over its folders yet', { ready: false }],
+      ['that cannot mount its volume', { heldOut: [FOLDER] }],
+    ].forEach(([what, told]) => {
+      it(`is left as it is beside a holder ${what}, though its index lists none of the data`, async () => {
+        answers[ELSEWHERE] = answer(own({ listsData: false, diskHoldsItsData: null }), told);
+        expect(await unusableVolume.decide(component())).to.equal('none');
+      });
+    });
+
+    it('is left as it is beside a holder that lists data and is not shown to hold all of it, though the others hold none', async () => {
+      holders(ELSEWHERE, THIRD);
+      answers[ELSEWHERE] = answer(own({ needsNothing: false }));
+      answers[THIRD] = answer(own({ listsData: false, diskHoldsItsData: false }));
+      expect(await unusableVolume.decide(component())).to.equal('none');
+    });
+
+    it('is repaired when no other node holds the app', async () => {
+      holders();
+      expect(await unusableVolume.decide(component())).to.equal('repair');
+    });
+
     it('is left as it is while where the app is held cannot be read', async () => {
-      stubs.registryManager.appLocation.resolves([{ ip: HERE }]);
-      answers[HERE] = answer({ holding: { [FOLDER]: { bytes: 0 } } });
       globalState.appDatabaseSynced.close('test');
       expect(await unusableVolume.decide(component()), 'the app database is not current').to.equal('none');
       globalState.appDatabaseSynced.open('test');
@@ -119,6 +190,11 @@ describe('unusableVolume tests', () => {
       stubs.registryManager.appLocation.rejects(new Error('database'));
       expect(await unusableVolume.decide(component()), 'the locations cannot be read').to.equal('none');
     });
+  });
+
+  it('no longer names the folder of a component whose volume is mounted again', () => {
+    unusableVolume.mounted('db_App');
+    sinon.assert.calledOnceWithExactly(stubs.askedFolders.stopAsking, FOLDER, REASON);
   });
 
   it('gives an app up through the removal queue, which tells the network', () => {
