@@ -12,7 +12,11 @@
  * The rest of the cases are the same volume come back where
  *   - the repair left out nothing: the copy is released after one scan, nothing reverted;
  *   - the other holder is cut off: the copy waits, stopped, everything on it as it was;
- *   - FluxOS starts again while the app's files are held back from the revert.
+ *   - FluxOS starts again while the app's files are held back from the revert;
+ *   - FluxOS started again between the volume going and its repair. What the copy holds of its own
+ *     is then no longer known to be its app's: it is a joining copy, and they are reverted;
+ *   - the other holder of a g: app has taken the app over meanwhile. What the old primary had not
+ *     sent is dropped, as any standby's changes are.
  */
 import {
   describe, it, before, afterEach,
@@ -239,5 +243,51 @@ describe('a volume whose filesystem was repaired', function () {
 
     await restartFluxos(client(HOLDER).container);
     await whole(a, had);
+  });
+
+  // What the app wrote in `damaged` and no other holder has: gone from the copy, and nothing of the other holder's changed.
+  async function dropsItsOwn(a, before, written) {
+    await waitFor(async () => {
+      expect(await holds(a, OTHER, before), `${a.name}: what the other holder has`).to.deep.equal(before);
+      const own = await Promise.all(written.map((file) => a.read(HOLDER, file)));
+      return own.every((content) => content === '') && Object.entries(await holds(a, HOLDER, before)).every(([file, content]) => content === before[file]);
+    }, { timeout: 2 * SYNC_MS, interval: 2000, label: `${a.name}: the copy has what the other holder has, and nothing of its own` });
+    expect((await a.ignores(HOLDER)).filter((line) => line.includes('.sav')), `${a.name}: files still held back`).to.deep.equal([]);
+  }
+
+  it('is a joining copy when FluxOS started again between its volume going and its repair: the file comes back, and what it holds of its own is reverted', async function () {
+    this.timeout(7 * SYNC_MS);
+    const a = running;
+    const before = { ...a.files };
+    const had = await damaged(a, ['appdata/players.sav']);
+    const written = Object.keys(a.files).filter((file) => !(file in before));
+    a.files = before;
+    await restartFluxos(client(HOLDER).container);
+
+    const mark = await comesBack(a, had);
+    await until(a, had, async () => (await stored(a)) === false, 'nothing holds its data any more', 2 * SYNC_MS);
+    await dropsItsOwn(a, before, written);
+    await until(a, had, () => up(a), 'its component runs again');
+    await a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`);
+    expect(a.strays.reverts(HOLDER, mark).length, 'canary: reverts since the volume came back').to.be.at.least(1);
+  });
+
+  it('g: beside a holder that has taken the app over, takes the file back and drops what it had not sent', async function () {
+    this.timeout(7 * SYNC_MS);
+    const a = elected;
+    const before = { ...a.files };
+    const had = await damaged(a, ['appdata/players.sav']);
+    const written = Object.keys(a.files).filter((file) => !(file in before));
+    a.files = before;
+    await electMaster(a.name, client(OTHER).ip);
+    await waitForUp(client(OTHER), a.name, `${a.name} runs on the other holder`, { timeout: SYNC_MS, interval: 3000 });
+
+    const mark = await comesBack(a, had);
+    await until(a, had, async () => (await stored(a)) === false, 'nothing holds its data any more', 2 * SYNC_MS);
+    await dropsItsOwn(a, before, written);
+    expect(await up(a), 'the old primary\'s component runs').to.equal(false);
+    expect(await isAppContainerRunning(client(OTHER).container, a.name), 'the other holder\'s component runs').to.equal(true);
+    await a.strays.types(HOLDERS, ['receiveonly', 'sendreceive'], `${a.name}: the old primary receives and the other holder sends`);
+    expect(a.strays.reverts(HOLDER, mark).length, 'canary: reverts since the volume came back').to.be.at.least(1);
   });
 });

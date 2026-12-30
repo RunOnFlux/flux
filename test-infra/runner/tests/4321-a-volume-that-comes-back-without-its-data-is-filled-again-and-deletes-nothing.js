@@ -14,7 +14,9 @@
  *   - without the marker, which has syncthing halt the folder and is no reason to look later;
  *   - with syncthing down. Whether the volume lost anything cannot be told, and it is not mounted
  *     until syncthing answers. One that holds its data is mounted meanwhile;
- *   - with the other holder cut off. The copy stays held, receiving and stopped, until it is back.
+ *   - with the other holder cut off. The copy stays held, receiving and stopped, until it is back;
+ *   - while the node cannot store what it found. A finding kept in memory alone would be lost at a
+ *     FluxOS start, so the volume is not mounted until it is stored.
  * What a held copy does beyond that, whatever found its volume so, is suite 1843's.
  */
 import {
@@ -36,6 +38,7 @@ import { hideFolderVolume, showFolderVolume, emptyHiddenVolume } from '../framew
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
 import { lostVolumes, LOST } from '../framework/lost-volume.js';
+import { failCommands } from '../framework/mongo-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -53,6 +56,7 @@ describe('a volume that comes back without its data', function () {
   let env;
   let cut = false;
   let down = false;
+  let unstored = null;
   dumpLogsOnFailure(() => env);
 
   const stamp = Date.now();
@@ -177,7 +181,7 @@ describe('a volume that comes back without its data', function () {
     }
   });
 
-  // A case that fails leaves no monitor held, no daemon down and no holders cut off for the next.
+  // A case that fails leaves no monitor held, no daemon down, no holders cut off and no write failing for the next.
   afterEach(async function () {
     this.timeout(180000);
     await Promise.all(HOLDERS.map((node) => client(node).releaseAllCheckpoints().catch(() => {})));
@@ -188,6 +192,10 @@ describe('a volume that comes back without its data', function () {
     if (cut) {
       await env.healPartition([HOLDER], [OTHER]).catch(() => {});
       cut = false;
+    }
+    if (unstored) {
+      await unstored().catch(() => {});
+      unstored = null;
     }
   });
 
@@ -283,6 +291,29 @@ describe('a volume that comes back without its data', function () {
     await waitFor(async () => (await getConnectedDevices(client(HOLDER))).includes(peer), {
       timeout: SYNC_MS, interval: 2000, label: 'the holders\' syncthing are connected again',
     });
+    await filledAgain(a);
+  });
+
+  it('is not mounted while what was found cannot be stored, and is held, mounted and filled again once it can', async function () {
+    this.timeout(8 * SYNC_MS);
+    const a = running;
+    await volumeGoesAndLosesItsData(a, { marker: true, save: 'unstored' });
+    const mark = client(HOLDER).getLastEventId();
+    unstored = await failCommands(HOLDER + 1, 'localzelapps', 'zelappsruntimestate', { commands: ['update'] });
+
+    await showFolderVolume(client(HOLDER).container, a.folderId);
+    await client(HOLDER).waitForEvent(
+      'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'volumeUnavailable' && d.reason === NOT_ESTABLISHED, SYNC_MS, { afterId: mark },
+    );
+    expect(await mounted(a), 'its volume is mounted').to.equal(false);
+    expect(await stored(a), 'the hold as the node has it stored').to.equal(false);
+    expect(await up(a), 'its component runs').to.equal(false);
+
+    const failed = await unstored();
+    unstored = null;
+    expect(failed, 'canary: writes of the node\'s record of its components that failed').to.be.at.least(1);
+    await until(a, async () => (await stored(a)) === LOST, 'what was found is stored once the write goes through');
+    await until(a, () => mounted(a), 'its volume is mounted again');
     await filledAgain(a);
   });
 });
