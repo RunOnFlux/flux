@@ -3868,6 +3868,7 @@ describe('advancedWorkflows tests', () => {
         sinon.stub(primaryRole, 'promote').returns(true);
         sinon.stub(primaryRole, 'holdAsPrimary').resolves();
         sinon.stub(primaryRole, 'demoteForSafety').resolves({ status: 'success' });
+        sinon.stub(primaryRole, 'pauseForVolumeAway').resolves({ status: 'success' });
         sinon.stub(volumeService, 'mountFault').returns(null);
       });
 
@@ -3944,17 +3945,18 @@ describe('advancedWorkflows tests', () => {
           volumeService.mountFault.withArgs(`flux${WEB}`).returns('loop_unavailable');
         });
 
-        // The monitor passes over it, and while it sends every other holder stands aside.
-        it('makes that folder receive unscanned, and no other, before it stops anything', async () => {
+        // The monitor's mount check does not come to a folder that receives, and one left unpaused reads to the other holders as a whole copy.
+        it('pauses that folder, and no other, before it stops anything', async () => {
           await runPass();
 
-          sinon.assert.calledOnceWithExactly(primaryRole.demoteForSafety, `flux${WEB}`);
-          expect(primaryRole.demoteForSafety.calledBefore(setDesired)).to.equal(true);
+          sinon.assert.calledOnceWithExactly(primaryRole.pauseForVolumeAway, `flux${WEB}`);
+          expect(primaryRole.pauseForVolumeAway.calledBefore(setDesired)).to.equal(true);
+          sinon.assert.notCalled(primaryRole.demoteForSafety);
           stoodDown();
         });
 
         it('stops nothing while syncthing does not confirm it', async () => {
-          primaryRole.demoteForSafety.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+          primaryRole.pauseForVolumeAway.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
 
           await runPass();
 
@@ -3966,7 +3968,7 @@ describe('advancedWorkflows tests', () => {
 
           await runPass();
 
-          sinon.assert.notCalled(primaryRole.demoteForSafety);
+          sinon.assert.notCalled(primaryRole.pauseForVolumeAway);
         });
       });
 
@@ -3981,11 +3983,11 @@ describe('advancedWorkflows tests', () => {
           startable[PEER][`flux${WEB}`] = true;
         });
 
-        it('takes the word of a holder whose whole copy holds data, and makes the folder receive', async () => {
+        it('takes the word of a holder whose whole copy holds data, and has the folder paused and set to receive', async () => {
           await runPass();
 
           stoodDown();
-          sinon.assert.calledOnceWithExactly(primaryRole.demoteForSafety, `flux${WEB}`);
+          sinon.assert.calledOnceWithExactly(primaryRole.pauseForVolumeAway, `flux${WEB}`);
           sinon.assert.neverCalledWith(syncthingFolderStateMachine.findSyncedPeer, `flux${WEB}`);
         });
 
@@ -4021,7 +4023,7 @@ describe('advancedWorkflows tests', () => {
           await runPass();
 
           stoodDown();
-          sinon.assert.notCalled(primaryRole.demoteForSafety);
+          sinon.assert.notCalled(primaryRole.pauseForVolumeAway);
         });
 
         it('stops nothing for a holder whose copy holds none', async () => {

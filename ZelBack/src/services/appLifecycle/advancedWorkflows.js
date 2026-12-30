@@ -5204,8 +5204,10 @@ async function holderToTakeOver(installedApp, members, localSocketAddr) {
  * run. A folder that sent goes on sending until the syncthing monitor finds its component not held
  * here and makes it receive, scanned first (primaryRole.holdAsStandby), so what was written here
  * goes out; until then the other holders read this node as holding the app. One whose volume is not
- * mounted is made to receive here, unscanned: the monitor passes over it, and a scan would read its
- * files as deleted. Nothing is stopped unless syncthing confirms it.
+ * mounted is paused here, set to receive (primaryRole.pauseForVolumeAway): a scan would read its
+ * files as deleted, the monitor's mount check does not come to a folder that already receives, and
+ * left unpaused it reads to the other holders as a copy that has everything. Nothing is stopped
+ * unless syncthing confirms it.
  * @param {object} installedApp Installed app specification, decrypted.
  * @param {object[]} members The app's g: components.
  * @param {string[]} runHere The components this node runs (runningHere).
@@ -5238,9 +5240,9 @@ async function leaveToAHolderThatCan(installedApp, members, runHere, localSocket
     }
     const sends = new Set((await syncthingServiceModule.getConfigFolders()).map((folder) => folder.id));
     const unmounted = held.filter((member) => volumeService.mountFault(member.appId) && sends.has(member.appId));
-    const demoted = await Promise.all(unmounted.map((member) => primaryRole.demoteForSafety(member.appId)));
+    const demoted = await Promise.all(unmounted.map((member) => primaryRole.pauseForVolumeAway(member.appId)));
     if (!demoted.every((response) => response?.status === 'success')) {
-      log.warn(`masterSlaveApps: app:${name} is not left to ${holder}: a folder over a volume that is not mounted here still sends`);
+      log.warn(`masterSlaveApps: app:${name} is not left to ${holder}: a folder over a volume that is not mounted here is not paused`);
       return false;
     }
     log.warn(`masterSlaveApps: standing down as primary of app:${name} for ${holder}, as it cannot run in full here - ${what}`);
