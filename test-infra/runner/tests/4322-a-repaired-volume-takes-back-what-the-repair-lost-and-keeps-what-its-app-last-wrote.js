@@ -16,7 +16,11 @@
  *   - FluxOS started again between the volume going and its repair. What the copy holds of its own
  *     is then no longer known to be its app's: it is a joining copy, and they are reverted;
  *   - the other holder of a g: app has taken the app over meanwhile. What the old primary had not
- *     sent is dropped, as any standby's changes are.
+ *     sent is dropped, as any standby's changes are;
+ *   - the repair is on record and the volume not yet mounted when the node goes down, and the node
+ *     comes back with the volume mounted and its container running, as an @reboot job and docker's
+ *     restart policy leave them. Its folder was never set to receive, so left as it is it would
+ *     send, and the other holder would delete the file the repair left out.
  */
 import {
   describe, it, before, afterEach,
@@ -27,13 +31,17 @@ import { dbClient } from '../framework/db-client.js';
 import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
-import { isAppContainerRunning, restartFluxos } from '../framework/container.js';
+import {
+  isAppContainerRunning, restartFluxos, crashFluxos, releaseFluxos,
+} from '../framework/container.js';
 import { waitFor, waitForUp, waitForDown } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, holdsEveryFile, scanFolder, stopWatching, dropConnections, getConnectedDevices, getDeviceId,
+  isDaemonUp, holdsEveryFile, scanFolder, stopWatching, dropConnections, getConnectedDevices, getDeviceId, getFolderConfig, stopDaemon, startDaemon,
 } from '../framework/syncthing-real.js';
-import { hideFolderVolume, showFolderVolume, damageHiddenVolume } from '../framework/volume-fixture.js';
+import {
+  hideFolderVolume, showFolderVolume, damageHiddenVolume, folderVolumeImage,
+} from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
 import { lostVolumes } from '../framework/lost-volume.js';
@@ -46,6 +54,7 @@ const HOLDERS = [HOLDER, OTHER];
 const SYNC_MS = 240000;
 const REPAIRED = 'volumeRepaired';
 const COUNTER = 'syncthing:volumeRepaired';
+const NOT_ESTABLISHED = 'volume_data_not_established';
 const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
 // Locations outlive the time the component is stopped, as they do in production.
 const LOCATION_TTL_S = 30 * 60;
@@ -54,6 +63,8 @@ const PASSES = 3;
 describe('a volume whose filesystem was repaired', function () {
   let env;
   let cut = false;
+  let down = false;
+  let crashed = false;
   let round = 0;
   dumpLogsOnFailure(() => env);
 
@@ -83,8 +94,10 @@ describe('a volume whose filesystem was repaired', function () {
   const up = (a) => isAppContainerRunning(client(HOLDER).container, a.name);
   const counted = (a, which) => client(HOLDER).getDecisionCount(COUNTER, a.folderId, which);
 
-  // The app's last writes, unread by syncthing; then its volume goes and is damaged. `a.files` becomes what every holder is to have.
-  async function damaged(a, lost) {
+  const mounted = async (a) => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted';
+
+  // The app's last writes, unread by syncthing. `a.files` becomes what every holder is to have.
+  async function lastWrites(a) {
     round += 1;
     const had = { ...a.files };
     await stopWatching(client(HOLDER), a.folderId);
@@ -97,6 +110,12 @@ describe('a volume whose filesystem was repaired', function () {
       [`appdata/last-${round}.sav`]: `last-${round}`,
       [`appdata/made-${round}/new.sav`]: `new-${round}`,
     };
+    return had;
+  }
+
+  // The app's last writes; then its volume goes and is damaged.
+  async function damaged(a, lost) {
+    const had = await lastWrites(a);
     await hideFolderVolume(client(HOLDER).container, a.folderId);
     await a.strays.types([HOLDER], ['receiveonly'], `${a.name}: its folder receives while its volume is away`);
     await waitForDown(client(HOLDER), a.name, 'the app is stopped', { timeout: 120000 });
@@ -182,6 +201,14 @@ describe('a volume whose filesystem was repaired', function () {
     if (cut) {
       await env.healPartition([HOLDER], [OTHER]).catch(() => {});
       cut = false;
+    }
+    if (down) {
+      await startDaemon(client(HOLDER)).catch(() => {});
+      down = false;
+    }
+    if (crashed) {
+      await releaseFluxos(client(HOLDER).container).catch(() => {});
+      crashed = false;
     }
   });
 
@@ -274,6 +301,51 @@ describe('a volume whose filesystem was repaired', function () {
     await until(a, had, () => up(a), 'its component runs again');
     await a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`);
     expect(a.strays.reverts(HOLDER, mark).length, 'canary: reverts since the volume came back').to.be.at.least(1);
+  });
+
+  it('s: found mounted under a running container by the FluxOS that starts, is held as any repaired volume, and the other holder loses nothing', async function () {
+    this.timeout(8 * SYNC_MS);
+    const a = shared;
+    const { container } = client(HOLDER);
+    // The monitor is held, so nothing sets the folder to receive when its volume goes.
+    await volumes.holdMonitor(HOLDER);
+    const had = await lastWrites(a);
+    await hideFolderVolume(container, a.folderId);
+    await a.sh(HOLDER, `docker stop -t 10 ${a.container}`);
+    await damageHiddenVolume(container, a.folderId, ['appdata/players.sav']);
+    expect((await getFolderConfig(client(HOLDER), a.folderId)).type, 'fixture: its folder while its volume is away, the monitor held').to.equal('sendreceive');
+
+    // The repair is made and put on record, and the volume left unmounted: syncthing does not say what its folder is.
+    const mark = client(HOLDER).getLastEventId();
+    down = true;
+    await stopDaemon(client(HOLDER));
+    await showFolderVolume(container, a.folderId);
+    await client(HOLDER).waitForEvent('volume:repaired', (d) => d.identifier === a.folderId, SYNC_MS, { afterId: mark });
+    await client(HOLDER).waitForEvent(
+      'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'volumeUnavailable' && d.reason === NOT_ESTABLISHED, SYNC_MS, { afterId: mark },
+    );
+    expect(await mounted(a), 'fixture: its volume is mounted while syncthing does not answer').to.equal(false);
+
+    // The node goes down, and comes back with the volume mounted, the container running and syncthing paused, as at every start of a node.
+    crashed = true;
+    await crashFluxos(container, { hold: true });
+    await a.sh(HOLDER, `mount -o loop,nosuid,nodev ${folderVolumeImage(a.folderId)} ${a.volume}`);
+    await a.sh(HOLDER, `docker start ${a.container}`);
+    expect([await mounted(a), await up(a)], 'fixture: its volume is mounted, and its container runs').to.deep.equal([true, true]);
+    expect(await a.read(HOLDER, 'appdata/players.sav'), 'fixture: the file the repair left out').to.equal('');
+    await startDaemon(client(HOLDER), { paused: true });
+    down = false;
+    expect((await getFolderConfig(client(HOLDER), a.folderId)).type, 'fixture: its folder as syncthing comes back').to.equal('sendreceive');
+    const started = client(HOLDER).getLastEventId();
+    await releaseFluxos(container);
+    crashed = false;
+
+    const heldSince = () => client(HOLDER).getEventBuffer().some((e) => e.id > started && e.event === 'dataHold:set'
+      && e.data?.identifier === a.identifier && e.data.reason === REPAIRED);
+    await until(a, had, heldSince, 'its data is held as a repaired volume\'s');
+    await waitForDown(client(HOLDER), a.name, 'its component is stopped while its data is held', { timeout: 120000 });
+    await whole(a, had);
+    expect(a.strays.reverts(HOLDER, started).length, 'canary: the missing file was taken back by a revert').to.be.at.least(1);
   });
 
   it('g: beside a holder that has taken the app over, takes the file back and drops what it had not sent', async function () {
