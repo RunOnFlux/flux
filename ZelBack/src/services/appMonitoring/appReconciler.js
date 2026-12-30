@@ -1308,9 +1308,11 @@ async function reconcile(rawIdentifier) {
     return;
   }
   // Nor if another subsystem took the app over during them: a removal begun since
-  // this pass checked owns it now.
+  // this pass checked owns it now. The component is passed again once it is let go: a
+  // rebuild of another component starts nothing of this one.
   if (isManagedElsewhere(identifier)) {
-    log.info(`appReconciler - ${identifier}: taken over during this pass, not starting it`);
+    log.info(`appReconciler - ${identifier}: taken over during this pass, not starting it until it is let go`);
+    deferManaged(identifier);
     return;
   }
   // The attempt is recorded once it is made, whatever it came to: a pass that

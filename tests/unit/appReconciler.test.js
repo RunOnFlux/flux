@@ -1936,6 +1936,24 @@ describe('appReconciler tests', () => {
         expect(stubs.dockerService.appDockerStart.calledWith('db_OtherApp')).to.be.false;
       });
 
+      it('starts a component whose start a rebuild of another one held up, once that ends', async () => {
+        localSpec = { name: 'App', version: 4, compose: ['www', 'api'].map((name) => ({ name, containerData: '/data' })) };
+        installed(localSpec);
+        let token;
+        stubs.volumeService.ensureMountPathsExist.callsFake(async () => { token = operationRegistry.acquire('App', 'rebuild', 'test'); });
+        await appReconciler.reconcile('www_App');
+        expect(token, 'canary: the rebuild took the app during the pass').to.be.a('string');
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+
+        stubs.volumeService.ensureMountPathsExist.callsFake(async () => {});
+        operationRegistry.release('App', token);
+        for (let turn = 0; turn < 20; turn += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => { setImmediate(resolve); });
+        }
+        expect(stubs.dockerService.appDockerStart.getCalls().map((call) => call.args[0])).to.deep.equal(['www_App']);
+      });
+
       ['www', 'www and api'].forEach((missing) => {
         it(`tries a failed recreate of ${missing} once, and leaves the next to its ladder`, async () => {
           const names = missing.split(' and ');
