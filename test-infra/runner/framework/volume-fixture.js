@@ -105,6 +105,36 @@ export async function restoreFolderVolume(container, folderId) {
   await run(container, `blkid -p ${sq(image)}`, `read the restored image of ${folderId} as a filesystem`);
 }
 
+const hiddenImage = (folderId) => `${folderImage(folderId)}.hidden`;
+
+/**
+ * Leaves a component's volume unmounted, with the node unable to tell whether its image is still
+ * there, as over a disk that answers with errors: the image is moved aside and its path answers
+ * ELOOP. The node keeps the app and tries again, until showFolderVolume. An unmount the node acts
+ * on is made last, once the path no longer answers.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ */
+export async function hideFolderVolume(container, folderId) {
+  const root = folderRoot(folderId);
+  const image = folderImage(folderId);
+  await run(
+    container,
+    `mv ${sq(image)} ${sq(hiddenImage(folderId))} && ln -s ${sq(image)} ${sq(image)} && umount -l ${sq(root)} && chattr -i ${sq(root)}`,
+    `hide the volume of ${folderId}`,
+  );
+  const read = await execInContainer(container, `cat ${sq(image)}`);
+  if (!/symbolic links/i.test(read.output)) throw new Error(`hideFolderVolume: ${image} answers something other than ELOOP: ${read.output}`);
+}
+
+/**
+ * Puts back the image hideFolderVolume moved aside, so the volume mounts again.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ */
+export async function showFolderVolume(container, folderId) {
+  const image = folderImage(folderId);
+  await run(container, `mv -T ${sq(hiddenImage(folderId))} ${sq(image)} && blkid -p ${sq(image)}`, `show the volume of ${folderId}`);
+}
+
 /**
  * destroyFolderVolume for an app whose one component shares its name.
  */

@@ -253,15 +253,20 @@ describe('a holder whose volume holds no data sends beside a holder with an entr
       return emptied.getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:desiredChanged'
         && e.data?.identifier === marked.identifier && e.data.state === 'stopped' && String(e.data.reason).includes(PHANTOM));
     }, { timeout: SYNC_MS, interval: 1000, label: 'the emptied holder stops its component over a stale index' });
-    // It heals where it is: what it lost is taken back from the other holder, and the app is not removed to be installed again.
-    const reverted = await emptied.waitForEvent('syncthing:localChangesReverted', (d) => d.folder === marked.folderId, SYNC_MS, { afterId: mark });
-    expect(reverted.data.deletes, 'the deletions the emptied holder took back').to.equal(EMPTY_FILES.length);
+    // It heals where it is: its own index of the folder is dropped, so it lists none of what it lost as a
+    // deletion of its own; the files are taken back from the other holder, and the app is not removed to be
+    // installed again.
+    await emptied.waitForEvent('syncthing:ownIndexDropped', (d) => d.folder === marked.folderId, SYNC_MS, { afterId: mark });
     await waitFor(async () => {
       await keeps();
       return (await holdsEmptyFiles(GIVEN, marked)) && (await folderType(GIVEN, marked)) === 'sendreceive';
     }, { timeout: 2 * SYNC_MS, interval: 1000, label: 'the emptied holder has its empty files again and sends' });
     await waitForUp(emptied, marked.name, 'the component runs again on the holder that was emptied', { timeout: SYNC_MS, interval: 3000 });
     expect(emptied.getEventBuffer().filter((e) => e.id > mark && e.event === 'app:removed' && e.data?.name === marked.name), 'removals of the app from the emptied holder').to.deep.equal([]);
+    const deletionsReverted = emptied.getEventBuffer()
+      .filter((e) => e.id > mark && e.event === 'syncthing:localChangesReverted' && e.data?.folder === marked.folderId)
+      .map((e) => e.data.deletes);
+    expect(deletionsReverted.filter((deletes) => deletes > 0), 'deletions of its own the emptied holder had to revert').to.deep.equal([]);
     await everyFileArrives(UPGRADED, marked);
     await keeps();
   });

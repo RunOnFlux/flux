@@ -323,6 +323,23 @@ export async function patchFolderConfig(client, folderId, fields) {
 }
 
 /**
+ * Limits how fast this node's daemon receives, over the fleet's own network too, so a
+ * large file is a long time arriving and the folder that takes it is behind meanwhile,
+ * its bytes still moving. 0 lifts the limit.
+ * @param {object} client
+ * @param {number} kibPerSecond
+ */
+export async function setReceiveLimit(client, kibPerSecond) {
+  const key = await apiKey(client);
+  const fields = JSON.stringify({ maxRecvKbps: kibPerSecond, limitBandwidthInLan: kibPerSecond > 0 });
+  const r = await execInContainer(client.container,
+    `curl -sS -f -X PATCH -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '${fields}' "http://127.0.0.1:8384/rest/config/options"`);
+  if (r.exitCode !== 0) throw new Error(`syncthing-real: a receive limit of ${kibPerSecond} KiB/s was not set: ${r.stderr || r.output}`);
+  const options = await api(client, '/rest/config/options');
+  if (options.maxRecvKbps !== kibPerSecond) throw new Error(`syncthing-real: the receive limit reads ${options.maxRecvKbps}, not ${kibPerSecond}`);
+}
+
+/**
  * Turns off the daemon's own watch of a folder's files and returns once the folder has
  * been scanned since: what then changes on disk is found only by a scan something asks
  * for, or by the rescan interval. With the watch on, any earlier write brings a scan

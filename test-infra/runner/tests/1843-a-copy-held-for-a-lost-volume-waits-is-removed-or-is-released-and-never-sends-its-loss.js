@@ -25,7 +25,9 @@
  *     released as it stands, sends again and runs; the late saves are what the app has.
  *     The same with an app that saves nothing: both end empty, sending and running.
  *
- * Real syncthing. The monitor is let through one pass at a time until each state is reached.
+ * Real syncthing. The monitor is let through one pass at a time until each state is
+ * reached. The fleet keeps a holder's location for as long as production does: a holder
+ * cut off for the length of a case is still a holder of its app.
  */
 import {
   describe, it, before, afterEach,
@@ -33,6 +35,7 @@ import {
 import { expect } from 'chai';
 import { authenticate } from '../auth.js';
 import { createTestEnv } from '../framework/test-env.js';
+import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { dbClient } from '../framework/db-client.js';
 import { appOwnerKey } from '../framework/keys.js';
 import { restartFluxos, isAppContainerRunning } from '../framework/container.js';
@@ -133,7 +136,9 @@ describe('a copy held for a lost volume', function () {
       syncthing: 'binary',
       tickerAutostart: false,
       configOverrides: {
-        fluxapps: { minOutgoing: 1, minIncoming: 1, volumeOperations: { image: executorImageReference() } },
+        fluxapps: {
+          ...PRODUCTION_LOCATION_EXPIRIES, minOutgoing: 1, minIncoming: 1, volumeOperations: { image: executorImageReference() },
+        },
       },
     });
     await mirrorExecutorImage();

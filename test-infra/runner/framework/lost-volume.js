@@ -76,9 +76,10 @@ export function lostVolumes(getEnv, syncMs) {
    * @param {number} node The holder.
    * @param {object} [options]
    * @param {function(): Promise<void>} [options.beforeItLooks] Run once the data is gone, before the monitor's pass.
+   * @param {boolean} [options.looks] false to leave the monitor held where it is, its pass not made.
    * @returns {Promise<number>} The node's last event id before the monitor looked.
    */
-  async function loseDataAndMarker(a, node, { beforeItLooks } = {}) {
+  async function loseDataAndMarker(a, node, { beforeItLooks, looks = true } = {}) {
     await holdMonitor(node);
     await a.sh(node, `chattr -i ${a.volume}; rm -rf ${a.volume}/.stfolder; chattr +i ${a.volume}`);
     expect(await a.topIsFixed(node), `fixture: ${a.name}: the top of its volume is fixed on node ${node}`).to.equal(true);
@@ -88,7 +89,7 @@ export function lostVolumes(getEnv, syncMs) {
     expect(await a.sh(node, `find ${a.volume}/appdata -mindepth 1 | wc -l`), `fixture: ${a.name}: entries left in its data on node ${node}`).to.equal('0');
     if (beforeItLooks) await beforeItLooks();
     const mark = client(node).getLastEventId();
-    await onePass(node);
+    if (looks) await onePass(node);
     return mark;
   }
 
