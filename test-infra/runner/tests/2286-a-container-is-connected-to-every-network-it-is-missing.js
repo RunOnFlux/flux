@@ -26,7 +26,7 @@
  * Docker removes a network only stopped containers are on, and then starts none of them
  * while their connection to it stands. `lone` is linked to `guest` and `visitor`, and its
  * one container is stopped while its own network or one of theirs goes: it starts all the
- * same.
+ * same, by a start or by a restart that finds it stopped.
  *
  * What a running container is missing is connected on docker's disconnect event. The
  * sweep of every component (`reconciler:swept`), the other pass that would find it,
@@ -65,6 +65,7 @@ describe('a container missing a network', function () {
   const SUBJECT = 1;
   const BEFORE_START = 'reconciler:beforeStart';
   const BEFORE_CONNECT = 'container:beforeNetworkConnect';
+  const BEFORE_RESTART = 'reconciler:beforeRestart';
   const stamp = Date.now();
   const gate = `e2enetgate${stamp}`;
   const pair = `e2enetpair${stamp}`;
@@ -443,6 +444,33 @@ describe('a container missing a network', function () {
       const now = await containerState(node(), WEB);
       expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
     });
+  });
+
+  it('starts a container a restart finds stopped, off a linked app\'s network that was made again meanwhile', async function () {
+    this.timeout(400000);
+    const auth = await ownerAuth();
+    const was = await containerState(node(), LONE);
+    const from = mark();
+    // an owner's restart answers once it is made, which the hold keeps from happening
+    await client().holdCheckpoint(BEFORE_RESTART, identifierOf(LONE));
+    const asked = { answer: client().appControl('apprestart', lone, auth) };
+    asked.answer.catch(() => {});
+    await isHeld(BEFORE_RESTART, identifierOf(LONE), from);
+    const stopped = await execInContainer(node(), `docker stop -t 1 ${LONE}`);
+    expect(stopped.exitCode, `fixture: it was stopped (${stopped.output})`).to.equal(0);
+    const id = await networkId(node(), appNetwork(guest));
+    await client().redeployApp(guest, auth, { force: true });
+    const now = await networkId(node(), appNetwork(guest));
+    expect(now !== null && now !== id, 'canary: the linked app has another network of that name').to.equal(true);
+    expect((await containerState(node(), LONE)).networkIds[appNetwork(guest)], 'canary: it is still connected to the one that is gone').to.equal(id);
+
+    await client().releaseCheckpoint(BEFORE_RESTART, identifierOf(LONE));
+    await actuated(LONE, 'restarted', from);
+    expect((await asked.answer).status, 'fixture: the owner\'s restart was taken').to.equal(200);
+    expect(events('reconciler:actuated', from, (d) => d.identifier === identifierOf(LONE) && d.action === 'restartRequestFailed').map((e) => e.data.reason), 'no restart of it failed').to.deep.equal([]);
+    const state = await containerState(node(), LONE);
+    expect({ id: state.id, running: state.running, networks: Object.keys(state.networks).sort() }).to.deep.equal({ id: was.id, running: true, networks: [lone, guest, visitor].map(appNetwork).sort() });
+    await eventually(async () => await answerOnPort(node(), ports[lone]) === `web_${lone}`, 'it answers on its port');
   });
 
   [
