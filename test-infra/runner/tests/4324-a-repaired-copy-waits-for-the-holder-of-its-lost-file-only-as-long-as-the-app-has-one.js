@@ -31,6 +31,9 @@ const HOLDER = 1; // its volume is damaged
 const OTHER = 2; // does not come back
 const SYNC_MS = 240000;
 const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
+// The location of the holder that is cut off outlives the passes it takes the copy to find it has no
+// source, each of which waits out its ask of that holder, and lapses within the suite.
+const LOCATION_TTL_S = 150;
 
 describe('a repaired copy whose lost file only a holder that is gone has', function () {
   let env;
@@ -52,7 +55,11 @@ describe('a repaired copy whose lost file only a holder that is gone has', funct
       nodes: 3,
       syncthing: 'binary',
       tickerAutostart: false,
-      configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1, volumeOperations: { image: executorImageReference() } } },
+      configOverrides: {
+        fluxapps: {
+          minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S, volumeOperations: { image: executorImageReference() },
+        },
+      },
     });
     await mirrorExecutorImage();
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
