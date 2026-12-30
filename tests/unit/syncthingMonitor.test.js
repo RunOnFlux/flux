@@ -168,6 +168,7 @@ const primaryRole = proxyquire('../../ZelBack/src/services/appLifecycle/primaryR
 });
 
 const appUninstallerMock = { removeAppLocally: sinon.stub().resolves() };
+const askedFolders = require('../../ZelBack/src/services/appMonitoring/askedFolders');
 
 const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingMonitor', {
   './peerFolderLiveness': peerFolderLivenessMock,
@@ -1979,6 +1980,47 @@ describe('syncthingMonitor tests', () => {
         syncthingFolderStateMachineMock.manageFolderSyncState.resetBehavior();
         syncthingFolderStateMachineMock.manageFolderSyncState.resolves({ syncthingFolder: { type: 'sendreceive' }, cache: null });
         mockState.receiveOnlySyncthingAppsCache.delete('otherapp');
+      });
+
+      describe('and what this node asks the other holders about', () => {
+        afterEach(() => askedFolders.keepOnly(() => false));
+
+        it('is named there while its data is held for a lost volume, and no other folder is', async () => {
+          appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves(LOST);
+          stillHeld();
+
+          await pass('receiveonly');
+
+          expect(Object.keys(askedFolders.named())).to.deep.equal(['otherapp']);
+        });
+
+        it('is named no longer from the pass that finds the hold gone', async () => {
+          appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves(LOST);
+          stillHeld();
+          await pass('receiveonly');
+
+          appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves(null);
+          await clock.tickAsync(30000);
+
+          expect(askedFolders.named()).to.deep.equal({});
+        });
+
+        it('is not named for a hold of another kind', async () => {
+          appsRuntimeStateMock.dataHold.withArgs('otherapp').resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
+          stillHeld();
+
+          await pass('receiveonly');
+
+          expect(askedFolders.named()).to.deep.equal({});
+        });
+
+        it('is named no longer once its component is gone', async () => {
+          askedFolders.ask('fluxgone_app', 'volumeLostItsData');
+
+          await pass('sendreceive');
+
+          expect(askedFolders.named()).to.deep.equal({});
+        });
       });
 
       it('that sends goes on sending, with no decider asked', async () => {

@@ -10,7 +10,7 @@ const { appsFolder } = require('../utils/appConstants');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const { socketAddressesMatch, extractIp } = require('../utils/socketAddressUtils');
 const fluxEventBus = require('../utils/fluxEventBus');
-const { silenceVerdict, SilenceVerdict } = require('./peerFolderLiveness');
+const { silenceVerdict, SilenceVerdict, peerDeviceId } = require('./peerFolderLiveness');
 const {
   LEADER_CONFIRM_COUNT,
   MONITOR_INTERVAL_MS,
@@ -1241,18 +1241,118 @@ async function releaseHeld(appId, counter, outcome, why) {
 }
 
 /**
+ * What the other holders of a folder say of it, for a copy held for a lost volume. That
+ * copy's own index was dropped, so it knows of the others' lists only what they have
+ * sent since, which may be a part of them: what it still lacks, and whether any data is
+ * left anywhere, is asked of each other holder, who answers from its own syncthing and
+ * its own volume as it is asked (askedFolders, appQueryService.promotedFolderHoldings).
+ *
+ * Each other device of the folder is answered for by the peer of the app's locations
+ * whose device it is. A device no such peer answers for, a peer that does not answer
+ * for the folder (its FluxOS is down, or it does not know the question), and a folder
+ * paused or unread there are not heard. A peer whose volume is gone for good
+ * (`volumeGone`) holds nothing, and is heard as that.
+ *
+ *   notSources           - the devices that are no source of the data: every one but
+ *                          those whose folder runs and whose node looked at its volume,
+ *                          for this node's asking, and found the data its index lists.
+ *                          What a holder lists is no proof that its volume holds it.
+ *   everyOneNeedsNothing - every other holder's syncthing reads this node's copy as
+ *                          connected and needing no item and no deletion.
+ *   everyOneListsNothing - every other holder's index of the cluster lists none of the
+ *                          owner's data.
+ *
+ * What a holder says of this node's copy, and of its own as a source, counts only once
+ * this node held a part of that holder's list on an earlier pass. A holder sends its
+ * list to a copy with a new index only once it has dropped the rows it held of the old
+ * one, so an answer asked for after that is about the index this node has now; a
+ * scanned folder lists at least its `appdata` directory, so every holder that has
+ * looked at its folder since sends a part. Which devices' lists this node holds is
+ * kept on the folder's entry. An index that lists nothing, and a volume that is gone,
+ * need no such proof: a holder still on this node's old rows lists data, and says so.
+ * @param {string} appId Folder id.
+ * @param {Array<{ip: string}>} peers The app's locations.
+ * @param {string} localSocketAddr This node's socket address.
+ * @param {object} liveness The pass's answers from its peers (peerFolderLiveness).
+ * @param {object} cache The folder's entry.
+ * @returns {Promise<{notSources: Set<string>, everyOneNeedsNothing: boolean, everyOneListsNothing: boolean}|null>}
+ *   null when this node's own syncthing does not say which devices the folder has
+ */
+async function otherHoldersOf(appId, peers, localSocketAddr, liveness, cache) {
+  const entry = cache;
+  try {
+    const folder = (await syncthingService.getConfig())?.folders?.find((f) => f.id === appId);
+    if (!folder) return null;
+    const localDeviceId = await syncthingService.getDeviceId();
+    const devices = (folder.devices ?? []).map(({ deviceID }) => deviceID).filter((deviceID) => deviceID !== localDeviceId);
+    const peerOf = new Map();
+    await Promise.all((peers ?? [])
+      .filter((peer) => peer?.ip && !socketAddressesMatch(peer.ip, localSocketAddr))
+      .map(async (peer) => {
+        const deviceID = await peerDeviceId(peer.ip);
+        if (deviceID) peerOf.set(deviceID, peer.ip);
+      }));
+    const heldBefore = entry.listsHeld ?? {};
+    const listsHeld = {};
+    const holders = await Promise.all(devices.map(async (deviceID) => {
+      const answer = peerOf.has(deviceID) ? await liveness.read(peerOf.get(deviceID)) : null;
+      const read = await syncthingService.getDbCompletion({ folder: appId, device: deviceID }).catch(() => null);
+      listsHeld[deviceID] = read?.sequence > 0;
+      return {
+        deviceID,
+        gone: Boolean(answer?.volumeGone?.includes(appId)),
+        said: answer?.asked?.[appId] ?? null,
+        // on this pass and on the one before
+        listHeld: listsHeld[deviceID] && heldBefore[deviceID] === true,
+      };
+    }));
+    entry.listsHeld = listsHeld;
+    const isSource = ({ said, listHeld }) => listHeld && said?.own?.running === true && said.own.diskHoldsItsData === true;
+    const needsNothing = ({ gone, said, listHeld }) => gone
+      || (listHeld && said?.asker?.remoteState === 'valid' && said.asker.needItems === 0 && said.asker.needDeletes === 0);
+    const listsNothing = ({ gone, said }) => gone || said?.global?.listsData === false;
+    return {
+      notSources: new Set(holders.filter((holder) => !isSource(holder)).map(({ deviceID }) => deviceID)),
+      everyOneNeedsNothing: holders.every(needsNothing),
+      everyOneListsNothing: holders.every(listsNothing),
+    };
+  } catch (error) {
+    log.warn(`otherHoldersOf - ${appId}: what its other holders say could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Counts a pass in which a copy held for a lost volume was not released for want of
+ * the other holders' word.
+ * @param {string} appId Folder id.
+ * @param {string} counter The hold's counter.
+ * @returns {boolean} false: the hold stands
+ */
+function waitsToBeHeard(appId, counter) {
+  fluxEventBus.count(counter, appId, 'held');
+  fluxEventBus.count(counter, appId, 'holderNotHeard');
+  return false;
+}
+
+/**
  * The heal every hold ends in: the folder's own changes reverted to the copy a
  * connected peer holds, and the hold released once the folder is synced, a peer holds
  * the data and no change of its own is left. With no such peer nothing is reverted
  * and nothing released.
+ *
+ * A copy held for a lost volume takes for that peer only a source among the other
+ * holders, and is released only once every other holder reads it as needing nothing
+ * (otherHoldersOf): its own index, dropped, may list a part of what the others hold.
  * @param {string} appId Folder id.
  * @param {object} syncStatus statusScannedSinceHold's answer.
  * @param {string} counter The hold's counter.
+ * @param {object} [others] otherHoldersOf's answer, for a copy held for a lost volume.
  * @returns {Promise<boolean>} true once the hold is released
  */
-async function healFromAPeer(appId, syncStatus, counter) {
+async function healFromAPeer(appId, syncStatus, counter, others) {
   const localChanges = receiveOnlyChanges(syncStatus);
-  const aPeerHasData = Boolean(await findSyncedPeer(appId));
+  const aPeerHasData = Boolean(await findSyncedPeer(appId, others ? { exclude: others.notSources } : undefined));
   if (aPeerHasData === true && localChanges > 0) {
     await revertHeld(appId, syncStatus, `holds ${localChanges} local changes that are not the app's data; reverting to the copy its peers hold`);
   }
@@ -1260,6 +1360,7 @@ async function healFromAPeer(appId, syncStatus, counter) {
     fluxEventBus.count(counter, appId, 'held');
     return false;
   }
+  if (others && !others.everyOneNeedsNothing) return waitsToBeHeard(appId, counter);
   return releaseHeld(appId, counter, 'healed', 'has synced from a peer that holds the data');
 }
 
@@ -1270,13 +1371,20 @@ async function healFromAPeer(appId, syncStatus, counter) {
  * released as it is, for the election to decide; one that holds none sheds its changes
  * first, so no deletion goes to a holder that later brings the data back. Otherwise
  * it heals from a peer.
+ *
+ * This copy's own index was dropped, and lists nothing until the other holders have
+ * sent theirs again: that no holder has the data is every other holder's word, each of
+ * the index it holds itself (otherHoldersOf), and never this index's alone.
  * @param {string} appId Folder id.
  * @param {object} syncStatus statusScannedSinceHold's answer.
  * @param {string} counter The hold's counter.
+ * @param {object|null} others otherHoldersOf's answer; null when it could not be read.
  * @returns {Promise<boolean>} true once the hold is released
  */
-async function healLostVolume(appId, syncStatus, counter) {
-  if (!(syncStatus.globalBytes === 0 && syncStatus.ownedEmptyFiles === 0)) return healFromAPeer(appId, syncStatus, counter);
+async function healLostVolume(appId, syncStatus, counter, others) {
+  if (!others) return waitsToBeHeard(appId, counter);
+  if (!(syncStatus.globalBytes === 0 && syncStatus.ownedEmptyFiles === 0)) return healFromAPeer(appId, syncStatus, counter, others);
+  if (!others.everyOneListsNothing) return waitsToBeHeard(appId, counter);
   const localChanges = receiveOnlyChanges(syncStatus);
   const holdings = await localHoldings(appId);
   if (!holdings) {
@@ -1361,10 +1469,11 @@ const HEALS = Object.freeze({
 /**
  * healHeldFolder's pass, run holding the app.
  * @param {string} appId Folder id.
+ * @param {object|null} [others] otherHoldersOf's answer, for a copy held for a lost volume.
  * @returns {Promise<boolean|string>} true once the hold is released; HANDED_OVER once
  *   the app is to be removed from this node
  */
-async function healHolding(appId) {
+async function healHolding(appId, others) {
   let hold;
   try {
     hold = await appsRuntimeState.dataHold(appId);
@@ -1385,7 +1494,7 @@ async function healHolding(appId) {
     fluxEventBus.count(counter, appId, 'held');
     return false;
   }
-  return HEALS[hold.reason](appId, syncStatus, counter);
+  return HEALS[hold.reason](appId, syncStatus, counter, hold.reason === DataHold.VOLUME_LOST_ITS_DATA ? others ?? null : undefined);
 }
 
 /**
@@ -1406,10 +1515,11 @@ async function healHolding(appId) {
  * app's name, as a backup or restore does: a v1-3 app's folder id is the app's
  * docker name.
  * @param {string} appId Folder id.
+ * @param {object|null} [others] otherHoldersOf's answer, for a copy held for a lost volume.
  * @returns {Promise<boolean|string>} true once the hold is released; HANDED_OVER once
  *   a copy being handed over is to be removed from this node
  */
-async function healHeldFolder(appId) {
+async function healHeldFolder(appId, others) {
   const appName = appId.includes('_') ? appId.split('_')[1] : dockerService.getBaseAppName(appId);
   const lease = operationRegistry.acquire(appName, 'heal', 'healHeldFolder');
   if (!lease) {
@@ -1418,7 +1528,7 @@ async function healHeldFolder(appId) {
     return false;
   }
   try {
-    return await healHolding(appId);
+    return await healHolding(appId, others);
   } finally {
     operationRegistry.release(appName, lease);
   }
@@ -1772,7 +1882,9 @@ async function handleReceiveOnlyTransition(params) {
   // data is nudged, and in the end removed, as any copy that receives is; none of
   // its changes is the app's.
   if (heldFor) {
-    const healed = await healHeldFolder(appId);
+    const lostVolume = heldFor === DataHold.VOLUME_LOST_ITS_DATA;
+    const others = lostVolume ? await otherHoldersOf(appId, runningAppList, localSocketAddr, liveness, cache) : undefined;
+    const healed = await healHeldFolder(appId, others);
     if (healed === HANDED_OVER) {
       // The pass removes the whole app once its work on it has ended.
       decideType(syncthingFolder, containerDataFlags, 'sendreceive');
@@ -1781,13 +1893,16 @@ async function handleReceiveOnlyTransition(params) {
     }
     if (healed !== true) {
       decideType(syncthingFolder, containerDataFlags, HOLDS[heldFor].sends ? 'sendreceive' : 'receiveonly');
-      if (heldFor === DataHold.VOLUME_LOST_ITS_DATA && syncStatus && !syncStatus.isSynced) {
+      if (lostVolume && syncStatus && !syncStatus.isSynced) {
+        // it cannot take the data only from a holder shown to have it
+        const aSourceHasData = Boolean(others && await findSyncedPeer(appId, { exclude: others.notSources }));
         return nudgeOrRemoveStalled({
-          appId, cache, syncStatus, aPeerHasData, syncthingFolder, keepsItsOwnChanges: async () => false,
+          appId, cache, syncStatus, aPeerHasData: aSourceHasData, syncthingFolder, keepsItsOwnChanges: async () => false,
         });
       }
       return { syncthingFolder, cache };
     }
+    delete cache.listsHeld;
     onHealed();
     // A copy that was being handed over sends already: it is an ordinary holder from
     // the next pass on.

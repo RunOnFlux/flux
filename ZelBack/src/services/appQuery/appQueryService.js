@@ -28,6 +28,13 @@ const log = require('../../lib/log');
 const FOLDER_RECORDS_LIMIT = 101;
 const FOLDER_RECORDS_AT_ONCE = 8;
 
+// How many folders one question may name: more than a node holds for one reason at once.
+const ASKED_FOLDERS_LIMIT = 16;
+
+// Socket addresses of nodes whose named folders are being answered for: one question
+// at a time per node.
+const askedFoldersAnswering = new Set();
+
 // Socket addresses of nodes whose folder records request is being answered: one at a
 // time per node.
 const folderRecordsAnswering = new Set();
@@ -634,18 +641,130 @@ function provenAsker(body, signatureChecked) {
   return signatureChecked && body.version === 2 && !body.pubKey ? body.from : undefined;
 }
 
-async function callerHoldsFolder(req, body) {
-  const { folder } = body;
+/**
+ * The folders of the apps installed here that the network lists at the caller's
+ * address too: the folders the caller holds as this node does. `from` is the caller's
+ * socket address, covered by its signature: the request has to come from that
+ * address's IP, and the signing key has to own the node listed there.
+ * @param {object} req Request.
+ * @param {object} body The request body.
+ * @returns {Promise<Set<string>>} Folder ids; none for a caller that proves neither.
+ */
+async function foldersHeldByCaller(req, body) {
   const from = callerOf(body);
-  if (typeof from !== 'string' || typeof folder !== 'string') return false;
+  if (typeof from !== 'string') return new Set();
   const source = bareIp(callerAddress(req));
-  if (!source || source !== extractIp(from)) return false;
-  if (!(await callerIsFluxnode(body, { socketAddress: from }))) return false;
+  if (!source || source !== extractIp(from)) return new Set();
+  if (!(await callerIsFluxnode(body, { socketAddress: from }))) return new Set();
   const names = await installedAppsListedAt(from);
-  if (!names.length) return false;
+  if (!names.length) return new Set();
   const { readable } = await decryptEnterpriseApps(await installedAppSpecs({ name: { $in: names } }), { formatSpecs: false });
-  return readable.some((app) => Array.isArray(app.compose)
-    && app.compose.some((component) => `flux${component.name}_${app.name}` === folder));
+  return new Set(readable.flatMap((app) => (Array.isArray(app.compose)
+    ? app.compose.map((component) => `flux${component.name}_${app.name}`)
+    : [])));
+}
+
+async function callerHoldsFolder(req, body) {
+  return typeof body.folder === 'string' && (await foldersHeldByCaller(req, body)).has(body.folder);
+}
+
+/**
+ * What this node says of one folder to another holder of its app that names it
+ * (askedFolders), read from this node's syncthing as the question is answered.
+ *
+ *   own    - this node's own copy: `running` (its folder is neither paused nor halted),
+ *            `diskHoldsItsData` (a look at its volume found the data its index lists:
+ *            true or false, null while no look made for this asker has established
+ *            it - volumeLooks), `needsNothing` (it has every file the cluster lists)
+ *            and `listsData` (its own index lists any of the owner's data). Each is
+ *            null where syncthing does not say.
+ *   global - `listsData`: whether the index of the whole cluster, as this node holds
+ *            it, lists any of the owner's data; null when that cannot be said.
+ *   asker  - how this node's syncthing reads the asker's copy: `remoteState`, and the
+ *            items and deletions it counts the asker as needing. Left out when this
+ *            node knows no device by the asker's address.
+ *
+ * Nothing is answered for a folder whose status syncthing does not give. A paused
+ * folder answers `own.running` false and nothing else: syncthing reads none of its index.
+ * @param {string} folderId
+ * @param {string} asker The asking holder's socket address.
+ * @param {string} since Since when the asker asks about the folder, as it says.
+ * @returns {Promise<object|undefined>}
+ */
+async function askedFolderAnswer(folderId, asker, since) {
+  /* eslint-disable global-require */
+  const stateMachine = require('../appMonitoring/syncthingFolderStateMachine');
+  const volumeLooks = require('../appMonitoring/volumeLooks');
+  const { peerDeviceId } = require('../appMonitoring/peerFolderLiveness');
+  const fileMounts = require('../appSystem/fileMounts');
+  /* eslint-enable global-require */
+  const { status, reason } = await stateMachine.probeFolderSyncCompletion(folderId);
+  if (!status) {
+    return reason === 'paused' ? {
+      own: {
+        running: false, diskHoldsItsData: null, needsNothing: null, listsData: null,
+      },
+      global: { listsData: null },
+    } : undefined;
+  }
+  const folderPath = `${appConstants.appsFolder}${folderId}`;
+  const diskHoldsItsData = volumeLooks.askedBy(folderId, asker, since, () => stateMachine.volumeHoldsItsData(folderId, folderPath));
+  // Of an index without bytes, the files that are not a file mount's own empty ones.
+  let ownEmptyFiles = 0;
+  if (status.localBytes === 0 && status.localFiles > 0) {
+    const names = await fileMountNames(folderId);
+    const nodesOwn = names && await fileMounts.emptyFilesIndexed(folderId, names);
+    ownEmptyFiles = nodesOwn ? Math.max(0, status.localFiles - nodesOwn.local) : null;
+  }
+  const hasFigures = Number.isFinite(status.localBytes) && Number.isInteger(status.localFiles);
+  const answer = {
+    own: {
+      running: status.state !== 'error',
+      diskHoldsItsData,
+      needsNothing: Number.isFinite(status.needBytes) && Number.isInteger(status.needFiles) ? status.needBytes === 0 && status.needFiles === 0 : null,
+      listsData: !hasFigures || ownEmptyFiles === null ? null : status.localBytes > 0 || ownEmptyFiles > 0,
+    },
+    global: { listsData: status.ownedEmptyFiles === null ? null : status.globalBytes > 0 || status.ownedEmptyFiles > 0 },
+  };
+  const device = await peerDeviceId(asker);
+  const read = device ? await syncthingService.getDbCompletion({ folder: folderId, device }).catch(() => null) : null;
+  if (read) answer.asker = { remoteState: read.remoteState ?? 'unknown', needItems: read.needItems ?? null, needDeletes: read.needDeletes ?? null };
+  return answer;
+}
+
+/**
+ * What this node says of the folders a question names (askedFolderAnswer): of each it
+ * holds whose app the asker holds too, and of no other. One question at a time per
+ * asker, and of ASKED_FOLDERS_LIMIT folders at most.
+ * @param {object} req Request.
+ * @param {object} body The request body, whose `asked` names folders, each with since when.
+ * @returns {Promise<object|undefined>} By folder id; undefined when nothing is answered.
+ */
+async function askedFolderAnswers(req, body) {
+  const asked = serviceHelper.ensureObject(body.asked);
+  const names = asked && !Array.isArray(asked) ? Object.keys(asked).slice(0, ASKED_FOLDERS_LIMIT) : [];
+  if (!names.length) return undefined;
+  const held = await foldersHeldByCaller(req, body);
+  const answered = names.filter((folderId) => held.has(folderId));
+  if (!answered.length) return undefined;
+  const asker = normalizeSocketAddress(callerOf(body));
+  if (askedFoldersAnswering.has(asker)) return undefined;
+  askedFoldersAnswering.add(asker);
+  try {
+    const answers = {};
+    // eslint-disable-next-line no-restricted-syntax
+    for (const folderId of answered) {
+      // eslint-disable-next-line no-await-in-loop
+      const answer = await askedFolderAnswer(folderId, asker, String(asked[folderId])).catch((error) => {
+        log.warn(`promotedFolderHoldings - ${folderId} is not answered for ${asker}: ${error.message}`);
+        return undefined;
+      });
+      if (answer) answers[folderId] = answer;
+    }
+    return Object.keys(answers).length ? answers : undefined;
+  } finally {
+    askedFoldersAnswering.delete(asker);
+  }
 }
 
 /**
@@ -968,9 +1087,13 @@ async function callerIsFluxnode(body, options = {}) {
  * nothing. A peer about to seed leaves this node out of the choice, and does not seed
  * over a `heldOut` folder unless another holder has data.
  *
+ * `asked` answers for the folders the question names, to a node that holds their app
+ * (askedFolderAnswers). It is read from syncthing as the question is answered, and
+ * never kept: what a holder says of another's copy is true of the moment it is asked.
+ *
  * @param {object} req Request.
  * @param {object} res Response.
- * @returns {object} Message carrying { ready, folders, notLookedAt, heldOut, volumeGone, holding, seeding }.
+ * @returns {object} Message carrying { ready, folders, notLookedAt, heldOut, volumeGone, holding, seeding, asked }.
  */
 async function promotedFolderHoldings(req, res) {
   try {
@@ -1006,6 +1129,7 @@ async function promotedFolderHoldings(req, res) {
     } = ready ? folderStates.answer(ids) : {
       holding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {},
     };
+    const asked = entitled && authorized !== true ? await askedFolderAnswers(req, body) : undefined;
     const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.PROMOTED_FOLDERS, body, provenAsker(body, entitled && authorized !== true));
     const response = messageHelper.createDataMessage(await seal({
       ready,
@@ -1018,6 +1142,7 @@ async function promotedFolderHoldings(req, res) {
         published,
         seeding: Object.fromEntries(globalState.seedMarks),
       } : {}),
+      ...(asked ? { asked } : {}),
     }));
     return res ? res.json(response) : response;
   } catch (error) {

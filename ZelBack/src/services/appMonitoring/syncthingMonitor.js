@@ -47,6 +47,8 @@ const syncthingFolderWrites = require('./syncthingFolderWrites');
 const volumeContents = require('./volumeContents');
 const folderStates = require('./folderStates');
 const mountCheckOwed = require('./mountCheckOwed');
+const askedFolders = require('./askedFolders');
+const volumeLooks = require('./volumeLooks');
 const primaryRole = require('../appLifecycle/primaryRole');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
@@ -448,6 +450,12 @@ async function processContainerData(params) {
       return false;
     }
   }
+
+  // A copy held for a lost volume asks the other holders what it still lacks, and
+  // whether any of them has the data: its folder is named in what this node asks them
+  // for as long as that hold stands.
+  if (heldFor === DataHold.VOLUME_LOST_ITS_DATA) askedFolders.ask(appId, DataHold.VOLUME_LOST_ITS_DATA);
+  else askedFolders.stopAsking(appId, DataHold.VOLUME_LOST_ITS_DATA);
 
   // A folder that has lost its marker is given it back only by a pass that found its
   // data (markerWaitsForData); without that it is left in error, and held out of this
@@ -1007,6 +1015,10 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // owed, and is checked by id while its folder sends, or as a component once
     // the specification reads.
     mountCheckOwed.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
+    // Neither is a folder asked about, or looked at for another holder, once its
+    // component is gone.
+    askedFolders.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
+    volumeLooks.keepOnly((id) => installedComponentIds.has(id) || ownedByUnreadableApp(id));
     const pendingFolderIds = syncthingEventsConsumer.mountVerifyPendingIds();
     // No folder is given its marker back before its data is found.
     const markerLostIds = await foldersWithoutTheirMarker(allFolders.filter((folder) => installedComponentIds.has(folder.id)));
@@ -1151,7 +1163,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // and the next cycle is dropped for every folder on the node. Asking the
     // whole set at once costs one timeout no matter how many folders wait on it.
     // Nothing is probed unless a folder is actually awaiting promotion.
-    const liveness = createPeerFolderLiveness();
+    const liveness = createPeerFolderLiveness(localSocketAddr);
     const awaitingPromotion = appsAwaitingPromotion(
       appsInstalled.data,
       new Set(state.heldApps),

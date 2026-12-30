@@ -25,6 +25,7 @@ const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 const peerIdentityService = require('../peerIdentityService');
 const registryManager = require('../appDatabase/registryManager');
 const { ABSENCE_GRACE_MS } = require('../utils/appConstants');
+const askedFolders = require('./askedFolders');
 
 // Bounded because this runs on the pass a node is about to promote, and a slow
 // peer must not hold the promotion open.
@@ -77,6 +78,21 @@ async function signedPeerRequest(socketAddr, challenge, fields = {}) {
 }
 
 /**
+ * What the question carries of the folders this node asks its peers about
+ * (askedFolders): the folders, each with since when, and this node's own address, as
+ * a peer answers for a folder only to a holder of its app at the address the question
+ * comes from. Nothing while no folder is named or the address is not given.
+ * @param {string} [localSocketAddr] This node's socket address.
+ * @returns {object|function(number): object} As signedPeerRequest takes its fields.
+ */
+function namedFolders(localSocketAddr) {
+  const asked = askedFolders.named();
+  if (!localSocketAddr || !Object.keys(asked).length) return {};
+  // A version 2 request's `from` is its signer's collateral, so the address goes as `asker`.
+  return (version) => ({ asked, [version === 2 ? 'asker' : 'from']: localSocketAddr });
+}
+
+/**
  * A peer's answer as the callers read it.
  * @param {object} answer The `data` of the reply.
  * @returns {{reachable: boolean, answerable: boolean, ready: boolean, folders: string[], holding: object, seeding: object, notLookedAt: string[], heldOut: string[], volumeGone: string[]}}
@@ -104,8 +120,12 @@ function readAnswer(answer) {
   // What each folder the peer sends holds in the index, in file bytes. Absent on a peer
   // too old to say and on one that would not serve it to this caller: no evidence.
   const published = (answer && typeof answer.published === 'object' && answer.published) || {};
+  // What the peer says of the folders this node named in the question (askedFolders),
+  // by folder. Absent for a folder it does not answer for, and on a peer too old to
+  // answer for any: nothing is known of that folder there.
+  const asked = (answer && typeof answer.asked === 'object' && answer.asked) || {};
   return {
-    reachable: true, answerable: true, ready, folders, holding, seeding, notLookedAt, heldOut, volumeGone, published,
+    reachable: true, answerable: true, ready, folders, holding, seeding, notLookedAt, heldOut, volumeGone, published, asked,
   };
 }
 
@@ -146,9 +166,11 @@ function notReady() {
  *   somewhere else, and says nothing of the peer.
  *
  * @param {string} socketAddr Peer socket address
+ * @param {string} [localSocketAddr] This node's socket address, sent with the folders
+ *   it asks its peers about.
  * @returns {Promise<{reachable: boolean, answerable: boolean, misrouted?: boolean, unproven?: boolean, ready: boolean, folders: string[], holding: object, seeding: object, notLookedAt: string[], heldOut: string[], volumeGone: string[]}>}
  */
-async function probePeer(socketAddr) {
+async function probePeer(socketAddr, localSocketAddr) {
   const ip = extractIp(socketAddr);
   const port = extractPort(socketAddr);
   const { IdentityVerdict, AnswerPurpose } = peerIdentityService;
@@ -162,7 +184,7 @@ async function probePeer(socketAddr) {
     socketAddr,
     '/apps/promotedfolders',
     AnswerPurpose.PROMOTED_FOLDERS,
-    async (challenge) => (await signedPeerRequest(socketAddr, challenge)) ?? {},
+    async (challenge) => (await signedPeerRequest(socketAddr, challenge, namedFolders(localSocketAddr))) ?? {},
     { timeout: PROBE_TIMEOUT_MS },
   );
 
@@ -231,14 +253,16 @@ async function probePeer(socketAddr) {
  * `read` answers from that set or asks on demand for a peer it did not cover.
  * Both share one map of in-flight requests, so a peer is never asked twice even
  * when the two paths race.
+ * @param {string} [localSocketAddr] This node's socket address: given, each peer is
+ *   also asked about the folders this node names (askedFolders).
  * @returns {{read: Function, reread: Function, prewarm: Function, localConnectivity: Function}}
  */
-function createPeerFolderLiveness() {
+function createPeerFolderLiveness(localSocketAddr) {
   const answers = new Map();
   let connectivity = null;
 
   const read = (socketAddr) => {
-    if (!answers.has(socketAddr)) answers.set(socketAddr, probePeer(socketAddr));
+    if (!answers.has(socketAddr)) answers.set(socketAddr, probePeer(socketAddr, localSocketAddr));
     return answers.get(socketAddr);
   };
 
@@ -253,7 +277,7 @@ function createPeerFolderLiveness() {
      * @returns {Promise<object>} As read.
      */
     reread(socketAddr) {
-      answers.set(socketAddr, probePeer(socketAddr));
+      answers.set(socketAddr, probePeer(socketAddr, localSocketAddr));
       return answers.get(socketAddr);
     },
 
@@ -481,6 +505,7 @@ async function silenceVerdict(folderId, peerIp, liveness) {
 module.exports = {
   createPeerFolderLiveness,
   signedPeerRequest,
+  peerDeviceId,
   silenceVerdict,
   SilenceVerdict,
   PROBE_TIMEOUT_MS,
