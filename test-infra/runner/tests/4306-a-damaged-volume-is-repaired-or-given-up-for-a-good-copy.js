@@ -26,7 +26,9 @@
  *
  * A = the standby, B = the primary, C holds the apps whose data does not sync.
  */
-import { describe, it, before, after } from 'mocha';
+import {
+  describe, it, before, after, afterEach,
+} from 'mocha';
 import { expect } from 'chai';
 import {
   bootSilentPrimaryFleet, placeSilentPrimaryAppWithFiles, A, B, C,
@@ -43,9 +45,7 @@ import {
   refuseFullRepairs, repairIsThere,
   seedFolderFile, seedManyFiles, tryMountFromCopy,
 } from '../framework/volume-fixture.js';
-import {
-  waitFor, waitForAppRemoved, waitForReconcileActuated, waitForUp,
-} from '../framework/wait.js';
+import { waitFor, waitForAppRemoved, waitForUp } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const ABSENCE_GRACE_S = 120;
@@ -78,15 +78,24 @@ describe('a damaged volume is repaired, or given up for a good copy', function (
 
   // Two passes over a volume that does not mount, neither of which repaired it or gave it up.
   async function leftAsItIs(i, name, mark, why) {
-    const first = await waitForReconcileActuated(client(i), `${name}_${name}`, 'volumeUnavailable', 240000, { afterId: mark });
-    await waitForReconcileActuated(client(i), `${name}_${name}`, 'volumeUnavailable', 120000, { afterId: first.id });
-    expect(repairsOf(i, appId(name), mark), `repaired ${why}`).to.deep.equal([]);
-    expect(since(i, mark, 'app:volumeUnusable', (d) => d.appName === name), `given up ${why}`).to.deep.equal([]);
+    const passes = () => since(i, mark, 'reconciler:actuated', (d) => d.identifier === `${name}_${name}` && d.action === 'volumeUnavailable');
+    const repairs = () => repairsOf(i, appId(name), mark);
+    const givenUp = () => since(i, mark, 'app:volumeUnusable', (d) => d.appName === name);
+    await waitFor(() => passes().length >= 2 || repairs().length > 0 || givenUp().length > 0, {
+      timeout: 360000, interval: 500, label: `two passes over the volume of ${name}, or its repair, or its app given up`,
+    });
+    expect(repairs(), `repaired ${why}`).to.deep.equal([]);
+    expect(givenUp(), `given up ${why}`).to.deep.equal([]);
   }
 
   before(async function () {
     this.timeout(600000);
     env = await bootSilentPrimaryFleet({ hookCtx: this, absenceGraceS: ABSENCE_GRACE_S });
+  });
+
+  // A case that fails leaves no monitor held for the next.
+  afterEach(async function () {
+    await Promise.all((env?.clients ?? []).map((c) => c?.releaseAllCheckpoints().catch(() => {})));
   });
 
   after(async function () {
