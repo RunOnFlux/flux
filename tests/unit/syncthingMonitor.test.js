@@ -3156,6 +3156,19 @@ describe('syncthingMonitor tests', () => {
         expect(scanned()).to.deep.equal(['otherapp']);
       });
 
+      it('is not scanned when it was turned to send while its state was read, its data not shown to be there', async () => {
+        await comesBack('receiveonly');
+        syncthingFolderStateMachineMock.getFolderSyncCompletion.withArgs('otherapp').callsFake(async () => {
+          globalStateModule.promotedFolderIds.add('otherapp');
+          return { state: 'error' };
+        });
+        await clock.tickAsync(30000);
+
+        expect(syncthingFolderStateMachineMock.getFolderSyncCompletion.calledWith('otherapp'), 'canary: its state was read').to.equal(true);
+        expect(scanned()).to.deep.equal([]);
+        expect(mountedAnew.ids()).to.deep.equal(['otherapp']);
+      });
+
       it('is not scanned where it sends and its data is gone', async () => {
         await comesBack('sendreceive');
         syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });
