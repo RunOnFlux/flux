@@ -736,8 +736,8 @@ async function recreateMissing(identifier, op) {
 
 /**
  * The networks of the apps a component's app is linked to, which its container belongs
- * on. An app being installed, redeployed or removed is left out: that operation takes
- * every container off its network before it removes it, and joins them again itself.
+ * on. An app being installed, redeployed or removed is left out: a removal takes every
+ * container off its network to remove it, and an install or a redeploy joins them itself.
  * @param {object} appSpec
  * @returns {Promise<string[]>}
  */

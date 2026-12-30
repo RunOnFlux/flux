@@ -38,7 +38,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
   answerByName, answerOnPort, appContainer, appNetwork, connectAnywhere, containerState, disconnectFrom, listenerComponent,
-  networkExists, networkId, pushListener, removeNetwork,
+  networkExists, pushListener, removeNetwork,
 } from '../framework/app-networks.js';
 import { buildSeedableApp, buildSeedableLegacyApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
@@ -396,29 +396,19 @@ describe('a container missing a network', function () {
   const joinsSince = (from) => ['container:networkConnected', 'container:networkConnectFailed']
     .flatMap((name) => events(name, from, (d) => d.container === WEB && d.network === LINKED)).map((e) => e.data);
 
-  it('keeps a linked app\'s network through a redeploy of that app', async function () {
-    this.timeout(400000);
-    const was = await containerState(node(), WEB);
-    const from = mark();
-    await client().redeployApp(linked, await ownerAuth());
-    const redeployed = await client().waitForEvent('app:softRedeployed', (d) => d?.name === linked, 120000, { afterId: from });
-    expect(redeployed.data.outcome).to.equal('installed');
-    await pairIsWhole('everything answers after the redeploy');
-    const now = await containerState(node(), WEB);
-    expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
-  });
-
-  it('leaves a linked app\'s network to a hard redeploy that makes it again, and is joined by it', async function () {
-    this.timeout(400000);
-    const was = await containerState(node(), WEB);
-    const network = await networkId(node(), LINKED);
-    const from = mark();
-    await client().redeployApp(linked, await ownerAuth(), { force: true });
-    await pairIsWhole('everything answers after the redeploy');
-    expect(await networkId(node(), LINKED), 'canary: the network was made again').to.not.equal(network);
-    expect(joinsSince(from), 'attempts to join it under the redeploy').to.deep.equal([]);
-    const now = await containerState(node(), WEB);
-    expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
+  [{ what: 'redeploy', force: false }, { what: 'hard redeploy', force: true }].forEach(({ what, force }) => {
+    it(`is still on a linked app's network after a ${what} of that app`, async function () {
+      this.timeout(400000);
+      const was = await containerState(node(), WEB);
+      const { id } = await containerState(node(), API);
+      const from = mark();
+      await client().redeployApp(linked, await ownerAuth(), { force });
+      await pairIsWhole('everything answers after the redeploy');
+      expect((await containerState(node(), API)).id, 'canary: the linked app\'s container was replaced').to.not.equal(id);
+      expect(joinsSince(from), 'attempts to join it under the redeploy').to.deep.equal([]);
+      const now = await containerState(node(), WEB);
+      expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
+    });
   });
 
   it('does not hold up the removal of an app it is linked to', async function () {
