@@ -3169,6 +3169,33 @@ describe('syncthingMonitor tests', () => {
         expect(mountedAnew.ids()).to.deep.equal(['otherapp']);
       });
 
+      it('is not scanned when it has been brought up alone to have its own index read: it is halted on purpose', async () => {
+        await comesBack('receiveonly');
+        const usual = await syncthingServiceMock.getConfigFolders();
+        syncthingFolderStateMachineMock.getFolderSyncCompletion.withArgs('otherapp').callsFake(async () => {
+          syncthingServiceMock.getConfigFolders.resolves(usual.map((folder) => (
+            folder.id === 'otherapp' ? { ...folder, markerName: '.stfolder/own-index-read/receiveonly' } : folder)));
+          return { state: 'error' };
+        });
+        await clock.tickAsync(30000);
+
+        expect(syncthingFolderStateMachineMock.getFolderSyncCompletion.calledWith('otherapp'), 'canary: its state was read').to.equal(true);
+        expect(scanned()).to.deep.equal([]);
+        expect(mountedAnew.ids()).to.deep.equal(['otherapp']);
+      });
+
+      it('is not scanned while syncthing does not say how it holds the folder', async () => {
+        await comesBack('receiveonly');
+        syncthingFolderStateMachineMock.getFolderSyncCompletion.withArgs('otherapp').callsFake(async () => {
+          syncthingServiceMock.getConfigFolders.rejects(new Error('socket hang up'));
+          return { state: 'error' };
+        });
+        await clock.tickAsync(30000);
+
+        expect(scanned()).to.deep.equal([]);
+        expect(mountedAnew.ids()).to.deep.equal(['otherapp']);
+      });
+
       it('is not scanned where it sends and its data is gone', async () => {
         await comesBack('sendreceive');
         syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.withArgs('otherapp').resolves({ isSafe: false, isMounted: true, reason: 'phantom_index_empty_disk' });

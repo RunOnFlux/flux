@@ -759,10 +759,21 @@ async function processContainerData(params) {
 }
 
 /**
+ * Whether a folder is, as syncthing holds it now, one brought up alone to have its own index read
+ * (syncthingFolderWrites.awaitsOwnIndexRead).
+ * @param {string} id Folder id.
+ * @returns {Promise<boolean>} true as well when syncthing's folders cannot be read
+ */
+async function haltedForItsOwnIndexRead(id) {
+  const folders = await Promise.resolve().then(() => syncthingService.getConfigFolders()).catch(() => null);
+  return !Array.isArray(folders) || syncthingFolderWrites.awaitsOwnIndexRead(folders.find((folder) => folder.id === id));
+}
+
+/**
  * Has syncthing look again at the folders it put in error while their volume was away, now that
  * the volume is mounted (mountedAnew). A folder that sends is scanned only once this pass found its
- * data, as a scan publishes what is missing. One that is not looked at, or that syncthing does not
- * answer for, is left for the next pass.
+ * data, as a scan publishes what is missing. One that is not looked at, that syncthing does not
+ * answer for, or that is halted to have its own index read, is left for the next pass.
  * @param {object} pass
  * @param {Set<string>} pass.configuredIds The folders syncthing has.
  * @param {Set<string>} pass.unsafeFolderIds Held out of this pass.
@@ -789,6 +800,8 @@ async function scanFoldersMountedAnew({
     }
     // Read again: the folder can have been turned to send meanwhile.
     if (sends() && !dataFoundIds.has(id)) return;
+    // Halted on purpose, to have its own index read: there is nothing to scan it out of.
+    if (await haltedForItsOwnIndexRead(id)) return;
     log.info(`syncthingAppsCore - ${id} is in error over a volume that is mounted again; asking syncthing to scan it`);
     fluxEventBus.count('syncthing:folderPass', id, 'scannedMountedAnew');
     scanAsked.add(id);
