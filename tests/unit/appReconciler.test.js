@@ -2780,6 +2780,41 @@ describe('appReconciler tests', () => {
       expect(recorded('network_detached')).to.equal(0);
     });
 
+    [
+      { what: 'a running container', state: running, action: 'appDockerConnectNetworks' },
+      { what: 'a container it started', state: stopped, action: 'appDockerStart' },
+    ].forEach(({ what, state, action }) => {
+      [
+        { which: 'docker has', network: 'exists', wait: 30 * 1000 },
+        { which: 'docker does not have', network: 'absent', wait: 5 * 60 * 1000 },
+      ].forEach(({ which, network, wait }) => {
+        it(`looks again in ${wait / 1000}s at ${what} that is still off a linked app's network ${which}`, async () => {
+          stubs.dockerService.dockerContainerInspect.resolves(state);
+          stubs.appNetworkLinker.joinableApps.resolves(['Other']);
+          stubs.dockerService.dockerNetworkState.withArgs('fluxDockerNetwork_Other').resolves(network);
+          on(OWN);
+          await appReconciler.reconcile('www_App');
+          expect(stubs.dockerService[action].calledOnceWithExactly('www_App', ['fluxDockerNetwork_Other'])).to.be.true;
+          expect(clock.countTimers()).to.equal(1);
+          clock.tick(wait - 1);
+          expect(clock.countTimers(), 'not before then').to.equal(1);
+          clock.tick(1);
+          expect(clock.countTimers()).to.equal(0);
+          expect(recorded('network_detached') + recorded('network_pruned')).to.equal(0);
+        });
+      });
+
+      it(`books no later look at ${what} once it is on a linked app's network`, async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(state);
+        stubs.appNetworkLinker.joinableApps.resolves(['Other']);
+        on(OWN);
+        stubs.dockerService[action].callsFake(async () => { on(OWN, 'fluxDockerNetwork_Other'); });
+        await appReconciler.reconcile('www_App');
+        expect(stubs.dockerService[action].calledOnce).to.be.true;
+        expect(clock.countTimers()).to.equal(0);
+      });
+    });
+
     it('leaves a component that is to stay stopped off its networks', async () => {
       stubs.dockerService.dockerContainerInspect.resolves(stopped);
       stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });

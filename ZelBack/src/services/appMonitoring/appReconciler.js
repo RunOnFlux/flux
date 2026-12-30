@@ -156,8 +156,9 @@ function repairWaitMs(count, lastCopy) {
 // while it runs, on docker's event for the disconnect and on every pass that finds it.
 // The container is not stopped or replaced for it.
 //
-// A running container whose own network could not be connected is tried again at this
-// pace; docker refuses the connection while another process holds one of its ports.
+// A running container that could not be connected to its own network or a linked app's is
+// tried again at this pace; docker refuses its own while another process holds one of its
+// ports.
 const NETWORK_RECONNECT_RETRY_MS = 30 * 1000;
 // A network docker no longer has cannot be connected: looked for at this pace.
 const NETWORK_PRUNED_RETRY_MS = 5 * 60 * 1000;
@@ -756,6 +757,24 @@ async function linkedNetworksOf(appSpec) {
 }
 
 /**
+ * Books another pass for a container of a linked app that is still missing a network,
+ * once it has been connected to what it could be.
+ * @param {string} identifier
+ * @param {string[]} linkedNetworks
+ * @returns {Promise<void>}
+ */
+async function retryIfStillMissing(identifier, linkedNetworks) {
+  if (!linkedNetworks.length) return;
+  const { networks } = await dockerActual(identifier);
+  const missing = networks ? dockerService.missingNetworks(networks, linkedNetworks) : linkedNetworks;
+  if (!missing.length) return;
+  const states = await Promise.all(missing.map((network) => dockerService.dockerNetworkState(network)));
+  const wait = states.every((state) => state === 'absent') ? NETWORK_PRUNED_RETRY_MS : NETWORK_RECONNECT_RETRY_MS;
+  log.warn(`appReconciler - ${identifier} is not on ${missing.join(', ')}; trying again in ${wait / 1000}s`);
+  scheduleRetry(identifier, wait);
+}
+
+/**
  * Connects a running container to the networks it is missing. Being off its own is
  * recorded as tampering: nothing FluxOS does takes a running container off it.
  * @param {string} identifier
@@ -788,6 +807,7 @@ async function reconnectRunning(identifier, { own, attached }, linkedNetworks) {
   }
   networkDetachedNoted.delete(identifier);
   networkPrunedNoted.delete(identifier);
+  await retryIfStillMissing(identifier, linkedNetworks);
   return true;
 }
 
@@ -1327,6 +1347,7 @@ async function reconcile(rawIdentifier) {
   if (satisfiesRestart) {
     await appsRuntimeState.recordRestartGeneration(identifier, pendingGeneration);
   }
+  await retryIfStillMissing(identifier, linkedNetworks);
 }
 
 // --- workqueue (per-key single-flight, boot-gated) -----------------------
