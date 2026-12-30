@@ -5,18 +5,24 @@
  *
  * Two nodes hold an s:, an r: and a g: app on real syncthing, each with two files, and an app
  * without data. The volume of one of them goes; the node, which cannot tell why, stops its
- * component and has the folder receive. While it is away the volume loses everything the app put
- * on it, and it comes back
- *   - with syncthing's marker, as a repair that lost the app's directory leaves it. Syncthing then
- *     goes on by itself: a save of the other holder's is taken, and the volume holds a file. The
- *     monitor is held from before the volume is back until that has happened, so what is recorded
- *     of the volume by then was found before it was mounted in place;
- *   - without the marker, which has syncthing halt the folder and is no reason to look later;
- *   - with syncthing down. Whether the volume lost anything cannot be told, and it is not mounted
- *     until syncthing answers. One that holds its data is mounted meanwhile;
+ * component and pauses the folder, set to receive: paused, it is a source of its files to nobody.
+ * While it is away the volume loses everything the app put on it, and it comes back
+ *   - with syncthing's marker, as a repair that lost the app's directory leaves it. The monitor is
+ *     held from before the volume is back, so everything up to the folder's unpause is the doing of
+ *     the look made before the volume is mounted in place: the loss stored, the volume mounted with
+ *     the folder still paused, and the folder unpaused as a receiver without its own index.
+ *     Syncthing then takes every file back by itself, the component still stopped;
+ *   - without the marker, which decides nothing;
+ *   - with syncthing down. What its folder is cannot be told, and the volume is not mounted until
+ *     syncthing answers. One that holds its data is mounted meanwhile;
  *   - with the other holder cut off. The copy stays held, receiving and stopped, until it is back;
  *   - while the node cannot store what it found. A finding kept in memory alone would be lost at a
  *     FluxOS start, so the volume is not mounted until it is stored.
+ * An app without data is held as a copy that lost its data is, and released as it stands. Under a
+ * container that runs it is left alone: unmounted and mounted again between two passes of the
+ * monitor, its folder is neither paused nor held, as that container has had the volume all along.
+ * A g: primary whose volume goes stands down for the other holder within a second or two, which
+ * can be before the monitor has looked: the stand-down pauses the folder itself.
  * What a held copy does beyond that, whatever found its volume so, is suite 1843's.
  */
 import {
@@ -29,10 +35,12 @@ import { pushBusybox, mirrorExecutorImage, executorImageReference } from '../fra
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { isAppContainerRunning } from '../framework/container.js';
-import { waitFor, waitForUp, waitForDown } from '../framework/wait.js';
+import {
+  waitFor, waitForUp, waitForDown, waitForReconcileActuated,
+} from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, getFolderStatus, holdsEveryFile, scanFolder, scanIntoError, stopDaemon, startDaemon, dropConnections, getConnectedDevices, getDeviceId,
+  isDaemonUp, getFolderConfig, holdsEveryFile, scanFolder, stopDaemon, startDaemon, dropConnections, getConnectedDevices, getDeviceId,
 } from '../framework/syncthing-real.js';
 import { hideFolderVolume, showFolderVolume, emptyHiddenVolume } from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
@@ -98,25 +106,42 @@ describe('a volume that comes back without its data', function () {
     a.files = { ...a.files, [`appdata/${name}.sav`]: name };
   }
 
-  // The volume is away, the component stopped, the folder receiving and in error.
+  const folder = (a) => getFolderConfig(client(HOLDER), a.folderId);
+  const pausedReceiving = async (a) => {
+    const { paused, type } = await folder(a);
+    return { paused, type };
+  };
+
+  // The volume is away, the component stopped, the folder paused and set to receive.
   async function volumeGoes(a) {
     await hideFolderVolume(client(HOLDER).container, a.folderId);
-    await a.strays.types([HOLDER], ['receiveonly'], `${a.name}: its folder receives while its volume is away`);
+    await waitFor(async () => (await folder(a)).paused === true, { timeout: 120000, interval: 1000, label: `${a.name}: its folder is paused while its volume is away` });
+    expect(await pausedReceiving(a), `${a.name}: its folder while its volume is away`).to.deep.equal({ paused: true, type: 'receiveonly' });
     await waitForDown(client(HOLDER), a.name, 'the app is stopped', { timeout: 120000 });
-    await scanIntoError(client(HOLDER), a.folderId);
   }
 
   // As volumeGoes, with everything the app put on the volume lost, and a save of the other holder's it has not got.
   async function volumeGoesAndLosesItsData(a, { marker, save }) {
     await volumeGoes(a);
-    if (otherRuns(a)) {
-      await otherSaves(a, save);
-      await waitFor(async () => (await getFolderStatus(client(HOLDER), a.folderId)).needFiles === 1, {
-        timeout: SYNC_MS, interval: 2000, label: `${a.name}: the holder's syncthing has heard of the other holder's save`,
-      });
-    }
+    if (otherRuns(a)) await otherSaves(a, save);
     await emptyHiddenVolume(client(HOLDER).container, a.folderId, { marker });
-    expect((await getFolderStatus(client(HOLDER), a.folderId)).localFiles, `fixture: ${a.name}: the files syncthing still lists for the emptied volume`).to.be.at.least(2);
+  }
+
+  // What the look does before the monitor's next pass: the loss stored, the volume mounted, and the folder
+  // unpaused as a receiver without its own index.
+  async function foundAndUnpausedByTheLook(a, mark) {
+    expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume once it is mounted, the monitor held`).to.equal(true);
+    expect(await stored(a), `${a.name}: the hold as the node has it stored once the volume is mounted`).to.equal(LOST);
+    await client(HOLDER).waitForEvent('syncthing:ownIndexDropped', (d) => d.folder === a.folderId, SYNC_MS, { afterId: mark });
+    await until(a, async () => (await folder(a))?.paused === false, 'its folder is unpaused, the monitor held');
+    expect((await folder(a)).type, `${a.name}: its folder once unpaused`).to.equal('receiveonly');
+  }
+
+  // Syncthing takes every file back by itself, and the component stays stopped while its data is held.
+  async function takenBackWhileStopped(a) {
+    await until(a, async () => Object.entries(await holds(a, HOLDER)).every(([file, content]) => content === a.files[file]), 'every file is back on the holder, the monitor held', 2 * SYNC_MS);
+    expect(await up(a), `${a.name}: its component runs, the monitor held`).to.equal(false);
+    expect(await stored(a), `${a.name}: the hold, the monitor held`).to.equal(LOST);
   }
 
   const comesBack = async (a) => {
@@ -205,20 +230,16 @@ describe('a volume that comes back without its data', function () {
   });
 
   [shared, running, elected].forEach((a) => {
-    it(`${a.mode}: with syncthing's marker, is found so before it is mounted in place, and is filled again`, async function () {
+    it(`${a.mode}: with syncthing's marker, is found so before it is mounted in place, unpaused without its index, and is filled again`, async function () {
       this.timeout(8 * SYNC_MS);
       await volumeGoesAndLosesItsData(a, { marker: true, save: 'whileaway' });
       await volumes.holdMonitor(HOLDER);
       const mark = client(HOLDER).getLastEventId();
 
       await comesBack(a);
-      expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume once it is mounted, the monitor held`).to.equal(true);
-      expect(await stored(a), `${a.name}: the hold as the node has it stored once the volume is mounted`).to.equal(LOST);
-      if (otherRuns(a)) {
-        await otherSaves(a, 'onceback');
-        await until(a, async () => (await a.read(HOLDER, 'appdata/onceback.sav')) === 'onceback', 'syncthing has put a file on the emptied volume by itself');
-        expect(await a.read(HOLDER, 'appdata/world.sav'), `fixture: ${a.name}: a file the volume lost`).to.equal('');
-      }
+      await foundAndUnpausedByTheLook(a, mark);
+      if (otherRuns(a)) await otherSaves(a, 'onceback');
+      await takenBackWhileStopped(a);
 
       await volumes.letOn(HOLDER);
       await filledAgain(a);
@@ -226,15 +247,14 @@ describe('a volume that comes back without its data', function () {
   });
 
   [shared, running, elected].forEach((a) => {
-    it(`${a.mode}: without the marker, is found so before it is mounted in place too, and is filled again`, async function () {
+    it(`${a.mode}: without the marker, is found so before it is mounted in place and unpaused without its index too, and is filled again`, async function () {
       this.timeout(8 * SYNC_MS);
       await volumeGoesAndLosesItsData(a, { marker: false, save: 'nomarker' });
       await volumes.holdMonitor(HOLDER);
       const mark = client(HOLDER).getLastEventId();
 
       await comesBack(a);
-      expect(volumes.recorded(a, HOLDER, mark, true), `${a.name}: what is recorded of the volume once it is mounted, the monitor held`).to.equal(true);
-      expect(await volumes.state(a, HOLDER), `fixture: ${a.name}: syncthing's state of the folder without its marker`).to.equal('error');
+      await foundAndUnpausedByTheLook(a, mark);
 
       await volumes.letOn(HOLDER);
       await filledAgain(a);
@@ -265,7 +285,9 @@ describe('a volume that comes back without its data', function () {
     await filledAgain(shared);
     await filledAgain(running);
     await until(bare, () => up(bare), 'the app without data runs again');
-    expect([running, bare].map((a) => volumes.recorded(a, HOLDER, mark, true)), 'holds of a volume that lost nothing').to.deep.equal([false, false]);
+    expect(volumes.recorded(running, HOLDER, mark, true), 'a hold of the volume that kept its data').to.equal(false);
+    expect([volumes.recorded(bare, HOLDER, mark, true), volumes.recorded(bare, HOLDER, mark, false)], 'the app without data: held, and released').to.deep.equal([true, true]);
+    expect(await stored(bare), 'the hold of the app without data, as the node has it stored').to.equal(false);
   });
 
   it('stays held, receiving and stopped, while the other holder is cut off, and is filled again once it is back', async function () {
@@ -316,5 +338,49 @@ describe('a volume that comes back without its data', function () {
     await until(a, async () => (await stored(a)) === LOST, 'what was found is stored once the write goes through');
     await until(a, () => mounted(a), 'its volume is mounted again');
     await filledAgain(a);
+  });
+
+  it('is left as it is under a container that runs: without data, unmounted and mounted again between two passes of the monitor', async function () {
+    this.timeout(3 * SYNC_MS);
+    const a = bare;
+    await until(a, () => up(a), 'fixture: the app without data runs');
+    const startedAt = await a.startedAt(HOLDER);
+    const was = await pausedReceiving(a);
+    expect(was, 'fixture: its folder before its volume goes').to.deep.equal({ paused: false, type: 'sendreceive' });
+    await volumes.holdMonitor(HOLDER);
+    const mark = client(HOLDER).getLastEventId();
+
+    await a.sh(HOLDER, `umount -l ${a.volume}`);
+    await waitForReconcileActuated(client(HOLDER), a.identifier, 'volumeMounted', SYNC_MS, { afterId: mark });
+    expect(await mounted(a), 'canary: its volume is mounted again, the monitor held').to.equal(true);
+    expect(await pausedReceiving(a), 'its folder, the monitor held').to.deep.equal(was);
+    expect(volumes.recorded(a, HOLDER, mark, true), 'a hold of its data').to.equal(false);
+
+    await volumes.letOn(HOLDER);
+    await volumes.passes(HOLDER, PASSES);
+    expect(await a.startedAt(HOLDER), 'when its container started, and whether it runs').to.equal(startedAt);
+    expect(await pausedReceiving(a), 'its folder after those passes').to.deep.equal(was);
+    expect(await stored(a), 'the hold as the node has it stored').to.equal(false);
+  });
+
+  it('g: has its folder paused by the primary that stands down, before the monitor has looked', async function () {
+    this.timeout(6 * SYNC_MS);
+    const a = elected;
+    await until(a, () => up(a), 'fixture: the app runs on its primary');
+    expect(await pausedReceiving(a), 'fixture: its folder before its volume goes').to.deep.equal({ paused: false, type: 'sendreceive' });
+    await volumes.holdMonitor(HOLDER);
+    const mark = client(HOLDER).getLastEventId();
+
+    await hideFolderVolume(client(HOLDER).container, a.folderId);
+    await client(HOLDER).waitForEvent('masterSlave:handedOver', (d) => d.appName === a.name, SYNC_MS, { afterId: mark });
+    expect(await pausedReceiving(a), 'its folder once the primary has stood down, the monitor held').to.deep.equal({ paused: true, type: 'receiveonly' });
+    await waitForDown(client(HOLDER), a.name, 'the app is stopped', { timeout: 120000 });
+
+    await volumes.letOn(HOLDER);
+    await comesBack(a);
+    await until(a, () => up(a), 'its component runs again');
+    await a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`);
+    expect(await holds(a, HOLDER), `${a.name}: what the holder has`).to.deep.equal(a.files);
+    expect(volumes.recorded(a, HOLDER, mark, true), 'a hold of its data').to.equal(false);
   });
 });
