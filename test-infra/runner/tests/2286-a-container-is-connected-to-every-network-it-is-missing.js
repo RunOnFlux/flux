@@ -38,7 +38,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
   answerByName, answerOnPort, appContainer, appNetwork, connectAnywhere, containerState, disconnectFrom, listenerComponent,
-  networkExists, pushListener, removeNetwork,
+  networkExists, networkId, pushListener, removeNetwork,
 } from '../framework/app-networks.js';
 import { buildSeedableApp, buildSeedableLegacyApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
@@ -391,7 +391,12 @@ describe('a container missing a network', function () {
     await assertNoEvent(client(), 'container:networkConnected', () => true, 20000, { afterId: from });
   });
 
-  it('stays off a linked app\'s network while that app is redeployed, and is joined to it by the redeploy', async function () {
+  // Attempts the rule made to join `pair`'s web to the linked app's network. What an
+  // install or a redeploy of the linked app joins itself is not one.
+  const joinsSince = (from) => ['container:networkConnected', 'container:networkConnectFailed']
+    .flatMap((name) => events(name, from, (d) => d.container === WEB && d.network === LINKED)).map((e) => e.data);
+
+  it('keeps a linked app\'s network through a redeploy of that app', async function () {
     this.timeout(400000);
     const was = await containerState(node(), WEB);
     const from = mark();
@@ -403,6 +408,19 @@ describe('a container missing a network', function () {
     expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
   });
 
+  it('leaves a linked app\'s network to a hard redeploy that makes it again, and is joined by it', async function () {
+    this.timeout(400000);
+    const was = await containerState(node(), WEB);
+    const network = await networkId(node(), LINKED);
+    const from = mark();
+    await client().redeployApp(linked, await ownerAuth(), { force: true });
+    await pairIsWhole('everything answers after the redeploy');
+    expect(await networkId(node(), LINKED), 'canary: the network was made again').to.not.equal(network);
+    expect(joinsSince(from), 'attempts to join it under the redeploy').to.deep.equal([]);
+    const now = await containerState(node(), WEB);
+    expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
+  });
+
   it('does not hold up the removal of an app it is linked to', async function () {
     this.timeout(400000);
     const was = await containerState(node(), WEB);
@@ -410,8 +428,7 @@ describe('a container missing a network', function () {
     await client().removeAppLocally(linked, client().zelidauth);
     expect(await networkExists(node(), LINKED), 'the linked app\'s network').to.equal(false);
 
-    const joins = (name) => events(name, from, (d) => d.container === WEB && d.network === LINKED).map((e) => e.data);
-    expect([...joins('container:networkConnected'), ...joins('container:networkConnectFailed')], 'attempts to join it under the removal').to.deep.equal([]);
+    expect(joinsSince(from), 'attempts to join it under the removal').to.deep.equal([]);
     const now = await containerState(node(), WEB);
     expect({ id: now.id, startedAt: now.startedAt, networks: Object.keys(now.networks) }).to.deep.equal({ id: was.id, startedAt: was.startedAt, networks: [OWN] });
     expect(await answerByName(node(), WEB, 'db'), 'its own network still works').to.equal(`db_${pair}`);

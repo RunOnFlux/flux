@@ -114,6 +114,11 @@ export async function networkExists(node, network) {
   return (await run(node, 'docker network ls --format "{{.Name}}"', 'listing networks')).split('\n').includes(network);
 }
 
+/** Docker's id of a network: another one once the network has been made again. */
+export async function networkId(node, network) {
+  return run(node, `docker network inspect ${network} -f '{{.Id}}'`, `inspecting ${network}`);
+}
+
 // The node's nc and busybox's both exit non-zero on a refused, unresolved or silent
 // peer; the reply is then ''.
 async function reply(node, command) {
