@@ -143,6 +143,9 @@ describe('the store takes only well-formed reports and removals', () => {
       type: 'fluxappremoved', version: 1, appName: 'web', ip, broadcastedAt: Date.now(), ...fields,
     });
 
+    // The tidy reads the whole collection, so each case starts from an empty one.
+    beforeEach(() => events.deleteMany({}));
+
     it('deletes every stored report and removal that is not well formed, and only those', async () => {
       const now = Date.now();
       const good = [
