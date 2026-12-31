@@ -26,6 +26,7 @@ const serviceHelperMock = {
 const dockerServiceMock = {
   getAppIdentifier: sinon.stub((id) => id),
   dockerContainerInspect: sinon.stub(),
+  isContainerNotFound: (error) => error?.code === 'CONTAINER_NOT_FOUND' || error?.statusCode === 404,
   appDockerStart: sinon.stub(),
 };
 
@@ -145,8 +146,10 @@ const appTamperingDetectionServiceMock = { recordEvent: sinon.stub().resolves() 
 const syncthingDroppedDevicesMock = {
   dropped: sinon.stub().resolves(),
   addedBack: sinon.stub().resolves(new Map()),
+  addedBackAfterIndexRead: sinon.stub().resolves(new Set()),
   cleared: sinon.stub().resolves(),
   folderRemoved: sinon.stub().resolves(),
+  takenOutForIndexRead: sinon.stub().resolves(),
 };
 // Whether an unfinished restore holds a folder's component.
 const appsRuntimeStateMock = {

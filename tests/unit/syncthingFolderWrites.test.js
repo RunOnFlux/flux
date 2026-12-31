@@ -30,7 +30,10 @@ let records;
 let asked;
 const recordCollection = {
   updateOne: async (filter, update) => { records.set(filter._id, { _id: filter._id, ...update.$set }); },
-  find: (filter) => ({ toArray: async () => [...records.values()].filter((doc) => filter._id.$in.includes(doc._id)) }),
+  find: (filter) => ({
+    toArray: async () => [...records.values()]
+      .filter((doc) => filter._id.$in.includes(doc._id) && (filter.forIndexRead === undefined || doc.forIndexRead === filter.forIndexRead)),
+  }),
   deleteMany: async (filter) => {
     [...records.values()]
       .filter((doc) => (filter._id ? filter._id.$in.includes(doc._id) : doc.folder === filter.folder))
@@ -1002,6 +1005,16 @@ describe('a folder found paused', () => {
     sinon.assert.calledOnceWithExactly(adjust, 'patch', { paused: false }, folder);
   });
 
+  it('takes a component whose container the lookup does not find for one that is stopped', async () => {
+    dockerService.dockerContainerInspect.withArgs(folder).rejects(Object.assign(new Error(`Container ${folder} not found`), { code: 'CONTAINER_NOT_FOUND' }));
+    holdsData.resolves(false);
+    storesTheHold();
+
+    expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+    sinon.assert.calledOnceWithExactly(record, folder, { indexUnread: true });
+  });
+
   it('takes a component with no container for one that is stopped', async () => {
     dockerService.dockerContainerInspect.withArgs(folder).rejects(NOT_FOUND);
     holdsData.resolves(false);
@@ -1346,6 +1359,120 @@ describe('a folder found paused', () => {
       expect(nothingListed()).to.deep.equal([[folder, 'nothingListed']]);
     });
 
+    describe('whose own index lists nothing, its devices taken out for the read', () => {
+      let refetches;
+      let publish;
+      const ANEW = (type) => [
+        ['delete', undefined, folder],
+        ['put', [{
+          id: folder, path, type, paused: false, devices, markerName: '.stfolder',
+        }]],
+      ];
+
+      beforeEach(() => {
+        ownStatus.resolves(halted());
+        // syncthing holds the folder alone once the write that brings it up has landed
+        adjust.withArgs('patch', sinon.match({ devices: ALONE.devices }), folder).callsFake(async (method, fields) => {
+          alone({ markerName: fields.markerName });
+          return { status: 'success' };
+        });
+        refetches = sinon.stub(syncthingService, 'refetchesDroppedDevices').resolves(false);
+        publish = sinon.stub(fluxEventBus, 'publish');
+      });
+
+      it('records each device as taken out for an index read before the write that takes it out', async () => {
+        adjust.withArgs('patch', ALONE, folder).callsFake(async () => {
+          expect([...records.values()].map(({ device, forIndexRead }) => [device, forIndexRead])).to.deep.equal([['OTHER', true]]);
+          alone();
+          return { status: 'success' };
+        });
+
+        await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+        sinon.assert.calledWith(adjust, 'patch', ALONE, folder);
+      });
+
+      it('is left paused and held when that cannot be recorded', async () => {
+        sinon.stub(recordCollection, 'updateOne').rejects(new Error('database down'));
+
+        const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+        expect(response.status).to.equal('error');
+        sinon.assert.notCalled(adjust);
+        sinon.assert.notCalled(release);
+      });
+
+      it('is removed and put back as it was on a syncthing that does not hear a device\'s whole list again', async () => {
+        expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+        expect(adjust.args).to.deep.equal([['patch', ALONE, folder], ...ANEW('receiveonly')]);
+        sinon.assert.calledOnceWithExactly(release, folder);
+        sinon.assert.callOrder(release, adjust.withArgs('delete'));
+        sinon.assert.notCalled(indexRead);
+        expect(outcomes()).to.deep.equal(['listsNothing']);
+        sinon.assert.calledWith(publish, 'syncthing:folderPutAnew', { folder });
+        sinon.assert.neverCalledWith(publish, 'syncthing:ownIndexDropped', sinon.match.any);
+        sinon.assert.neverCalledWith(publish, 'syncthing:deviceReconnected', sinon.match.any);
+        expect(records.size, 'devices still recorded as taken out').to.equal(0);
+      });
+
+      [['receiveonly', false], ['sendreceive', true]].forEach(([type, sent]) => {
+        it(`is put back paused with the type it had (${type}), and not recorded as sending, where the read found it paused and nothing unpauses it`, async () => {
+          appsRuntimeState.cameBackFromSending.withArgs(folder).resolves(sent);
+          globalState.promotedFolderIds = new Set();
+
+          expect((await syncthingFolderWrites.comeBackOnOwnIndex(folder)).status).to.equal('success');
+
+          expect(adjust.args[2]).to.deep.equal(['put', [{
+            id: folder, path, type, paused: true, devices, markerName: '.stfolder',
+          }]]);
+          expect(globalState.promotedFolderIds.has(folder)).to.equal(false);
+        });
+      });
+
+      it('is given its devices back in one write on a syncthing that hears a device\'s whole list again', async () => {
+        refetches.resolves(true);
+
+        expect((await syncthingFolderWrites.patchFolder(folder, { paused: false })).status).to.equal('success');
+
+        expect(adjust.args).to.deep.equal([['patch', ALONE, folder], BACK]);
+        sinon.assert.neverCalledWith(publish, 'syncthing:folderPutAnew', sinon.match.any);
+        expect(records.size, 'devices still recorded as taken out').to.equal(0);
+      });
+
+      it('stays alone and held while syncthing\'s release cannot be read', async () => {
+        refetches.rejects(new Error('no answer'));
+
+        const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+        expect(response.status).to.equal('error');
+        expect(adjust.args).to.deep.equal([['patch', ALONE, folder]]);
+        sinon.assert.notCalled(release);
+        expect(outcomes()).to.deep.equal(['unread']);
+      });
+
+      it('stays alone and held while the record of its devices cannot be read', async () => {
+        sinon.stub(recordCollection, 'find').throws(new Error('database down'));
+
+        const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+        expect(response.status).to.equal('error');
+        expect(adjust.args).to.deep.equal([['patch', ALONE, folder]]);
+        sinon.assert.notCalled(release);
+      });
+
+      it('has no memory of the folder left where the put is refused after the removal', async () => {
+        adjust.withArgs('put').resolves({ status: 'error', data: { message: 'refused' } });
+        globalState.promotedFolderIds = new Set([folder]);
+
+        const response = await syncthingFolderWrites.patchFolder(folder, { paused: false });
+
+        expect(response.status).to.equal('error');
+        expect(globalState.promotedFolderIds.has(folder)).to.equal(false);
+        expect(globalState.receivingFolderIds.has(folder)).to.equal(false);
+      });
+    });
+
     ['receiveOnlyChangedFiles', 'receiveOnlyChangedDirectories', 'receiveOnlyChangedSymlinks', 'receiveOnlyChangedDeletes'].forEach((figure) => {
       it(`whose own index holds no byte and counts a change of its own (${figure}) lists data`, async () => {
         ownStatus.resolves(halted({ [figure]: 2 }));
@@ -1521,6 +1648,28 @@ describe('a folder found paused', () => {
         expect(adjust.args).to.deep.equal([['patch', { markerName: '.stfolder' }, folder]]);
       });
 
+      it('is given back the type its marker name keeps as well, where nothing holds its data and it sent', async () => {
+        alone({ markerName: aloneFrom('sendreceive').markerName });
+        appsRuntimeState.dataHold.withArgs(folder).resolves(null);
+        globalState.promotedFolderIds = new Set();
+
+        expect((await syncthingFolderWrites.finishOwnIndexRead(folder)).status).to.equal('success');
+
+        sinon.assert.notCalled(ownStatus);
+        expect(adjust.args).to.deep.equal([['patch', { markerName: '.stfolder', type: 'sendreceive' }, folder]]);
+        expect(globalState.promotedFolderIds.has(folder), 'among the folders this node sends').to.equal(true);
+      });
+
+      it('is given its marker name back alone where it sent and its volume is not mounted in place', async () => {
+        alone({ markerName: aloneFrom('sendreceive').markerName });
+        appsRuntimeState.dataHold.withArgs(folder).resolves(null);
+        volumeService.isPathMounted.withArgs(path).resolves(false);
+
+        await syncthingFolderWrites.finishOwnIndexRead(folder);
+
+        expect(adjust.args).to.deep.equal([['patch', { markerName: '.stfolder' }, folder]]);
+      });
+
       it('is left as it is while its hold cannot be read', async () => {
         alone();
         appsRuntimeState.dataHold.withArgs(folder).rejects(new Error('database down'));
@@ -1589,20 +1738,32 @@ describe('a folder found paused', () => {
         const answer = await syncthingFolderWrites.comeBackOnOwnIndex(folder);
 
         expect(answer).to.include({ status: 'success', ownIndex: syncthingFolderWrites.OwnIndex.NOTHING });
+        expect(adjust.args[0], 'brought up under the name that keeps the type it sent with').to.deep.equal(['patch', aloneFrom('sendreceive'), folder]);
         expect(adjust.args[1]).to.deep.equal(['patch', {
           type: 'sendreceive', paused: true, devices, markerName: '.stfolder',
         }, folder]);
         sinon.assert.callOrder(appsRuntimeState.cameBackFromSending, release, appsRuntimeState.clearComingBack);
       });
 
-      it('that received before, or whose record of having sent cannot be read, stays a receiver', async () => {
+      it('that received before stays a receiver', async () => {
         holds({ paused: true, type: 'receiveonly' });
         ownStatus.resolves(halted());
-        appsRuntimeState.cameBackFromSending.withArgs(folder).rejects(new Error('database down'));
 
         await syncthingFolderWrites.comeBackOnOwnIndex(folder);
 
+        expect(adjust.args[0]).to.deep.equal(['patch', aloneFrom('receiveonly'), folder]);
         expect(adjust.args[1][1]).to.include({ type: 'receiveonly', paused: true });
+      });
+
+      it('is left paused and held while whether it sent before its volume went away cannot be read', async () => {
+        holds({ paused: true, type: 'receiveonly' });
+        appsRuntimeState.cameBackFromSending.withArgs(folder).rejects(new Error('database down'));
+
+        const answer = await syncthingFolderWrites.comeBackOnOwnIndex(folder);
+
+        expect(answer.status).to.equal('error');
+        sinon.assert.notCalled(adjust);
+        sinon.assert.notCalled(release);
       });
 
       it('whose index lists data comes back without it, unpaused and receiving', async () => {
@@ -2400,6 +2561,87 @@ describe('a device added back to a folder', () => {
     sinon.assert.neverCalledWith(publish, 'syncthing:deviceReconnected', sinon.match.any);
   });
 
+  describe('that was taken out so that the folder\'s own index could be read', () => {
+    const takenOutForRead = (device) => records.set(`${folderId}|${device}`, {
+      _id: `${folderId}|${device}`, folder: folderId, device, forIndexRead: true,
+    });
+    const both = [{ deviceID: 'ME' }, { deviceID: 'PEER' }];
+    let adjust;
+
+    beforeEach(() => {
+      configFolders().resolves([{ ...held(['ME'])[0], type: 'receiveonly', markerName: '.stfolder' }]);
+      takenOutForRead('PEER');
+      adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+    });
+
+    it('comes back to a folder removed and put anew, with what the write names, on a release that keeps a dropped device\'s sequence', async () => {
+      sinon.stub(syncthingService, 'refetchesDroppedDevices').resolves(false);
+
+      expect((await syncthingFolderWrites.patchFolder(folderId, { devices: both })).status).to.equal('success');
+
+      expect(adjust.args).to.deep.equal([
+        ['delete', undefined, folderId],
+        ['put', [{
+          id: folderId, path: `${appsFolder}${folderId}`, type: 'receiveonly', markerName: '.stfolder', devices: both,
+        }]],
+      ]);
+      sinon.assert.notCalled(pause);
+      sinon.assert.calledWith(publish, 'syncthing:folderPutAnew', { folder: folderId });
+      expect(records.size).to.equal(0);
+    });
+
+    it('comes back so by a whole-folder write too, the folder removed first', async () => {
+      sinon.stub(syncthingService, 'refetchesDroppedDevices').resolves(false);
+      const whole = [{ id: folderId, type: 'receiveonly', devices: both }];
+
+      await syncthingFolderWrites.putFolders(whole);
+
+      expect(adjust.args).to.deep.equal([['delete', undefined, folderId], ['put', whole]]);
+      sinon.assert.notCalled(pause);
+      sinon.assert.calledWith(publish, 'syncthing:folderPutAnew', { folder: folderId });
+      expect(records.size).to.equal(0);
+    });
+
+    it('comes back by the write as it is on a release that hears a returning device\'s whole index', async () => {
+      sinon.stub(syncthingService, 'refetchesDroppedDevices').resolves(true);
+
+      await syncthingFolderWrites.patchFolder(folderId, { devices: both });
+
+      expect(adjust.args).to.deep.equal([['patch', { devices: both }, folderId]]);
+      expect(records.size).to.equal(0);
+    });
+
+    it('is not added back while syncthing\'s release cannot be read', async () => {
+      sinon.stub(syncthingService, 'refetchesDroppedDevices').rejects(new Error('no answer'));
+
+      const patched = await syncthingFolderWrites.patchFolder(folderId, { devices: both });
+      const put = await syncthingFolderWrites.putFolders([{ id: folderId, type: 'receiveonly', devices: both }]);
+
+      expect([patched.status, put.status]).to.deep.equal(['error', 'error']);
+      sinon.assert.notCalled(adjust);
+      expect(records.size).to.equal(1);
+    });
+
+    it('is not added back while the record of devices taken out cannot be read', async () => {
+      sinon.stub(recordCollection, 'find').throws(new Error('database down'));
+
+      const response = await syncthingFolderWrites.patchFolder(folderId, { devices: both });
+
+      expect(response.status).to.equal('error');
+      sinon.assert.notCalled(adjust);
+    });
+
+    it('leaves a write that adds no device as it is', async () => {
+      const version = sinon.stub(syncthingService, 'refetchesDroppedDevices').resolves(false);
+
+      await syncthingFolderWrites.patchFolder(folderId, { type: 'receiveonly' });
+
+      expect(adjust.args).to.deep.equal([['patch', { type: 'receiveonly' }, folderId]]);
+      sinon.assert.notCalled(version);
+      expect(records.size).to.equal(1);
+    });
+  });
+
   it('leaves the write standing when syncthing\'s version cannot be read', async () => {
     configFolders().resolves(held(['ME']));
     takenOut('PEER');
@@ -2533,16 +2775,17 @@ describe('a device added back to a folder', () => {
     expect(records.size).to.equal(0);
   });
 
-  it('reconnects every device a write adds back when the record cannot be read', async () => {
+  it('adds no device while the record of devices taken out cannot be read', async () => {
     configFolders().resolves(held(['ME']));
     sinon.stub(recordCollection, 'find').returns({ toArray: async () => { throw new Error('no answer'); } });
     sinon.stub(syncthingService, 'refetchesDroppedDevices').resolves(false);
-    sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+    const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
 
     const response = await syncthingFolderWrites.patchFolder(folderId, { devices: [{ deviceID: 'ME' }, { deviceID: 'PEER' }] });
 
-    expect(response.status).to.equal('success');
-    sinon.assert.calledOnceWithExactly(pause, 'PEER');
+    expect(response.status).to.equal('error');
+    sinon.assert.notCalled(adjust);
+    sinon.assert.notCalled(pause);
   });
 
   it('makes the write when the removal cannot be recorded', async () => {
