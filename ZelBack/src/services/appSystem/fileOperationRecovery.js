@@ -1,7 +1,9 @@
+const path = require('node:path');
 const deviceHelper = require('../deviceHelper');
 const log = require('../../lib/log');
 const { appsFolder } = require('../utils/appConstants');
 const executor = require('./volumeExecutor');
+const backupRestoreService = require('../backupRestoreService');
 const { sessionForMountedVolume } = require('./volumeSession');
 const fluxEventBus = require('../utils/fluxEventBus');
 
@@ -10,7 +12,8 @@ const fluxEventBus = require('../utils/fluxEventBus');
  *
  * An operation's container is detached from the process that started it, so a
  * restart leaves it running with nobody waiting for its exit code, and its
- * staging directory sitting on the volume. Neither is visible at a destination
+ * staging directory sitting on the volume; a backup's, the archive it was writing
+ * in the volume's backup folder. Neither is visible at a destination
  * path: a publish is one atomic exchange, so a destination always holds
  * something complete and nothing the user can see is left inconsistent. This is
  * about not accumulating debris.
@@ -67,6 +70,9 @@ async function sweepEveryMountedVolume() {
       // eslint-disable-next-line no-await-in-loop
       const result = await executor.sweepStagingDirectories(sessionForMountedVolume(volume));
       removed += result.removed.length;
+      // The archive of a backup that was running: one this process is writing is left to it.
+      // eslint-disable-next-line no-await-in-loop
+      if (!executor.isVolumeReserved(path.basename(volume.target))) removed += await backupRestoreService.removeUnfinishedArchives(volume.target);
     } catch (error) {
       // One unreadable volume must not strand the debris on every other app.
       log.error(`fileOperationRecovery - could not sweep ${volume.target}: ${error.message}`);

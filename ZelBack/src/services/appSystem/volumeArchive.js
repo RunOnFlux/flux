@@ -17,6 +17,11 @@ const { WORK_ROOT } = require('./volumeSession');
 
 const APPDATA = `${WORK_ROOT}/appdata`;
 
+// What the name of an archive ends in while it is being written. A file so named
+// in a backup folder is no backup: one a run left behind is removed
+// (backupRestoreService.removeUnfinishedArchives).
+const UNFINISHED_SUFFIX = '.tar.gz.partial';
+
 /**
  * Where an archive is inside the container.
  * @param {string} type The backup folder it is in: local, remote or upload.
@@ -134,14 +139,16 @@ async function unpack(mount, type, component, { signal } = {}) {
  */
 async function pack(mount, component, { signal } = {}) {
   const script = [
-    'rm -f "$1" "$1.partial" || exit $?',
-    'tar --numeric-owner -czf "$1.partial" -C "$2" . || { status=$?; rm -f "$1.partial"; exit $status; }',
-    'mv -f "$1.partial" "$1"',
+    'rm -f "$1" "$3" || exit $?',
+    'tar --numeric-owner -czf "$3" -C "$2" . || { status=$?; rm -f "$3"; exit $status; }',
+    'mv -f "$3" "$1"',
   ].join('\n');
-  await onVolume(mount, ['sh', '-c', script, 'pack', archivePath('local', component), APPDATA], signal);
+  const archive = archivePath('local', component);
+  await onVolume(mount, ['sh', '-c', script, 'pack', archive, APPDATA, `${archive.slice(0, -'.tar.gz'.length)}${UNFINISHED_SUFFIX}`], signal);
 }
 
 module.exports = {
+  UNFINISHED_SUFFIX,
   inspect,
   appdataBytes,
   clear,

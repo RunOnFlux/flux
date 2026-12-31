@@ -2551,6 +2551,8 @@ async function appendBackupTask(req, res) {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BACKUP_BEFORE_ARCHIVE, appname);
       // eslint-disable-next-line global-require
       const IOUtils = require('../IOUtils');
+      // eslint-disable-next-line global-require
+      const backupRestoreService = require('../backupRestoreService');
       // eslint-disable-next-line no-restricted-syntax
       for (const component of backup) {
         operationRegistry.throwIfPreempted(signal);
@@ -2571,6 +2573,9 @@ async function appendBackupTask(req, res) {
             // eslint-disable-next-line no-await-in-loop
             await volumeArchive.pack(mounts[0].mount, component.component, { signal });
           } catch (error) {
+            // what the run was writing is no archive, and a container that was killed removed nothing
+            // eslint-disable-next-line no-await-in-loop
+            await backupRestoreService.removeUnfinishedArchives(mounts[0].mount).catch((failure) => log.warn(`appendBackupTask - ${failure.message}`));
             operationRegistry.throwIfPreempted(signal);
             throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${error.message}`);
           }

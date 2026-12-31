@@ -10,6 +10,7 @@ describe('fileOperationRecovery tests', () => {
   const APPS_FOLDER = '/test/apps/folder/';
 
   let executorStub;
+  let backupStub;
   let deviceHelperStub;
   let logStub;
   let recovery;
@@ -22,7 +23,9 @@ describe('fileOperationRecovery tests', () => {
     executorStub = {
       reapOrphanedContainers: sinon.stub().resolves(0),
       sweepStagingDirectories: sinon.stub().resolves({ removed: [] }),
+      isVolumeReserved: sinon.stub().returns(false),
     };
+    backupStub = { removeUnfinishedArchives: sinon.stub().resolves(0) };
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([]) };
     logStub = {
       info: sinon.stub(), warn: sinon.stub(), error: sinon.stub(), debug: sinon.stub(),
@@ -41,6 +44,7 @@ describe('fileOperationRecovery tests', () => {
     recovery = proxyquire('../../ZelBack/src/services/appSystem/fileOperationRecovery', {
       '../deviceHelper': deviceHelperStub,
       './volumeExecutor': executorStub,
+      '../backupRestoreService': backupStub,
       './volumeSession': volumeSession,
       '../../lib/log': logStub,
       '../utils/appConstants': { appsFolder: APPS_FOLDER },
@@ -139,6 +143,26 @@ describe('fileOperationRecovery tests', () => {
 
     expect(result.removed).to.equal(1);
     expect(executorStub.sweepStagingDirectories.callCount).to.equal(2);
+  });
+
+  it('removes the archive a backup left unfinished on each mounted volume, and counts it', async () => {
+    deviceHelperStub.listMountedFilesystems.resolves([mount(`${APPS_FOLDER}fluxweb_shop`), mount(`${APPS_FOLDER}fluxdb_shop`)]);
+    backupStub.removeUnfinishedArchives.withArgs(`${APPS_FOLDER}fluxdb_shop`).resolves(1);
+
+    const result = await recovery.recoverInterruptedFileOperations();
+
+    expect(backupStub.removeUnfinishedArchives.getCalls().map((c) => c.args[0])).to.deep.equal([`${APPS_FOLDER}fluxweb_shop`, `${APPS_FOLDER}fluxdb_shop`]);
+    expect(result.removed).to.equal(1);
+    expect(executorStub.reapOrphanedContainers.calledBefore(backupStub.removeUnfinishedArchives)).to.equal(true);
+  });
+
+  it('leaves the archive of a volume a backup of this process holds', async () => {
+    deviceHelperStub.listMountedFilesystems.resolves([mount(`${APPS_FOLDER}fluxweb_shop`), mount(`${APPS_FOLDER}fluxdb_shop`)]);
+    executorStub.isVolumeReserved.withArgs('fluxweb_shop').returns(true);
+
+    await recovery.recoverInterruptedFileOperations();
+
+    expect(backupStub.removeUnfinishedArchives.getCalls().map((c) => c.args[0])).to.deep.equal([`${APPS_FOLDER}fluxdb_shop`]);
   });
 
   it('reaps before sweeping, so a live container cannot rewrite what was just cleaned', async () => {

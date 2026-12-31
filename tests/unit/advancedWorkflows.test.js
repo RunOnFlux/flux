@@ -6038,6 +6038,22 @@ describe('advancedWorkflows tests', () => {
       expect(globalState.backupInProgress).to.not.include(appname);
     });
 
+    it('removes what the archive was being written as when the archive fails', async () => {
+      sinon.stub(stateMachine, 'probeFolderSyncCompletion').resolves({
+        status: { isSynced: true, syncPercentage: 100, inSyncBytes: 1000, globalBytes: 1000 },
+        reason: 'ok',
+      });
+      // eslint-disable-next-line global-require
+      const backupRestoreService = require('../../ZelBack/src/services/backupRestoreService');
+      sinon.stub(backupRestoreService, 'removeUnfinishedArchives').resolves(1);
+      volumeArchive.pack.rejects(new Error('exit status 137'));
+
+      await advancedWorkflows.appendBackupTask(backupReq(), makeRes());
+
+      sinon.assert.calledOnce(backupRestoreService.removeUnfinishedArchives);
+      sinon.assert.callOrder(volumeArchive.pack, backupRestoreService.removeUnfinishedArchives);
+    });
+
     // The app was stopped for the archive; a backup that fails after that must
     // not leave it held down until FluxOS restarts.
     [['an unfinished restore holds', 'restoreUnfinished', 'Refused: a restore of palworld did not finish'],

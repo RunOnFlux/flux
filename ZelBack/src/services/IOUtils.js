@@ -275,9 +275,10 @@ async function getVolumeInfo(appname, component, multiplier, decimal, fields) {
  * @param {string} targetpath - The path of the directory.
  * @param {string} multiplier - Unit to convert file sizes (B, KB, MB, GB).
  * @param {number} decimal - Number of decimal places for file sizes.
+ * @param {string[]} [suffixes] - Only files whose name ends in one of these are listed; every file when empty.
  * @returns {Array} An array of file information or returns an empty array if there's an issue reading the directory or obtaining file information.
  */
-async function getPathFileList(targetpath, multiplier, decimal, filterKeywords = [], number = false) {
+async function getPathFileList(targetpath, multiplier, decimal, suffixes = [], number = false) {
   try {
     const files = await fs.readdir(targetpath);
     const filesArray = [];
@@ -291,10 +292,7 @@ async function getPathFileList(targetpath, multiplier, decimal, filterKeywords =
       // eslint-disable-next-line no-await-in-loop
       const stats = await fs.lstat(filePath);
       // eslint-disable-next-line no-await-in-loop
-      const passesFilter = filterKeywords.length === 0 || filterKeywords.some((keyword) => {
-        const includes = file.includes(keyword);
-        return includes;
-      });
+      const passesFilter = suffixes.length === 0 || suffixes.some((suffix) => file.endsWith(suffix));
       if (passesFilter) {
         const fileSize = convertFileSize(stats.size, multiplier, decimal, number);
         const fileInfo = {

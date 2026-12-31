@@ -346,6 +346,55 @@ describe('backupRestoreService tests', () => {
     });
   });
 
+  describe('removeUnfinishedArchives', () => {
+    const os = require('os');
+    const path = require('path');
+    let volume;
+    let local;
+
+    beforeEach(() => {
+      fs.mkdirSync(appsFolder, { recursive: true });
+      volume = fs.mkdtempSync(path.join(appsFolder, 'fluxunfinished-'));
+      local = path.join(volume, 'backup', 'local');
+    });
+
+    afterEach(() => fs.rmSync(volume, { recursive: true, force: true }));
+
+    it('removes the file an archive was being written as, and nothing else in the folder', async () => {
+      fs.mkdirSync(local, { recursive: true });
+      fs.writeFileSync(path.join(local, 'backup_web.tar.gz.partial'), 'half');
+      fs.writeFileSync(path.join(local, 'backup_web.tar.gz'), 'whole');
+      fs.writeFileSync(path.join(local, 'notes.partial'), 'the owner\'s');
+      fs.symlinkSync('/etc/hostname', path.join(local, 'link.tar.gz.partial'));
+      fs.mkdirSync(path.join(local, 'folder.tar.gz.partial'));
+
+      expect(await backupRestoreService.removeUnfinishedArchives(volume)).to.equal(1);
+
+      expect(fs.readdirSync(local).sort()).to.deep.equal(['backup_web.tar.gz', 'folder.tar.gz.partial', 'link.tar.gz.partial', 'notes.partial']);
+    });
+
+    it('finds none in a volume without the folder', async () => {
+      expect(await backupRestoreService.removeUnfinishedArchives(volume)).to.equal(0);
+    });
+
+    it('removes nothing through a link at backup/local', async () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'unfinished-outside-'));
+      try {
+        fs.writeFileSync(path.join(outside, 'backup_web.tar.gz.partial'), 'x');
+        fs.mkdirSync(path.join(volume, 'backup'));
+        fs.symlinkSync(outside, local);
+
+        const refusal = await backupRestoreService.removeUnfinishedArchives(volume).then(() => null, (error) => error);
+
+        expect(refusal).to.be.an('error');
+
+        expect(fs.existsSync(path.join(outside, 'backup_web.tar.gz.partial'))).to.equal(true);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+  });
+
   describe('cleanLocalBackup', () => {
     const os = require('os');
     const path = require('path');

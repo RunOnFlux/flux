@@ -11,6 +11,7 @@ const pathSecurity = require('./utils/pathSecurity');
 
 const { sanitizePath, verifyRealPathOfExistingPath } = pathSecurity;
 const volumeExecutor = require('./appSystem/volumeExecutor');
+const { UNFINISHED_SUFFIX } = require('./appSystem/volumeArchive');
 const { Privilege, authOf } = require('./utils/privileges');
 
 // ToDo: Fix all the string concatenation in this file and use path.join()
@@ -385,6 +386,41 @@ async function downloadLocalFile(req, res) {
   }
 }
 
+/**
+ * Removes the archives a backup left unfinished in a volume's local backup folder:
+ * a run that failed, was stopped, or belonged to a FluxOS that is gone. Only a
+ * plain file named as an archive being written is removed, as an entry of the
+ * folder that was opened: a link or a folder of that name is left as it is.
+ * The caller holds the volume's reservation, or has seen that nobody does.
+ * @param {string} mount Where the volume is mounted.
+ * @returns {Promise<number>} How many were removed.
+ * @throws {Error} When the folder is not the volume's own, or a file could not be removed.
+ */
+async function removeUnfinishedArchives(mount) {
+  let local;
+  try {
+    local = await openBackupFolder(path.join(mount, 'backup', 'local'));
+    let removed = 0;
+    // eslint-disable-next-line no-restricted-syntax
+    for (const file of await fs.readdir(local.entries)) {
+      const filePath = `${local.entries}/${file}`;
+      // eslint-disable-next-line no-await-in-loop
+      if (file.endsWith(UNFINISHED_SUFFIX) && (await fs.lstat(filePath)).isFile()) {
+        // eslint-disable-next-line no-await-in-loop
+        await fs.unlink(filePath);
+        removed += 1;
+      }
+    }
+    return removed;
+  } catch (error) {
+    // a volume without the folder holds none
+    if (error.code === 'ENOENT') return 0;
+    throw error;
+  } finally {
+    if (local) await local.handle.close().catch(() => {});
+  }
+}
+
 async function cleanLocalBackup() {
   try {
     // Get a list of folders in the root path
@@ -452,4 +488,5 @@ module.exports = {
   removeBackupFile,
   downloadLocalFile,
   cleanLocalBackup,
+  removeUnfinishedArchives,
 };

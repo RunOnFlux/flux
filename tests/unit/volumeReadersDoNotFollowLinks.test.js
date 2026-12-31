@@ -88,4 +88,13 @@ describe('readers of an app volume do not follow links', () => {
     expect(link, 'the filtered listing should still contain the entry').to.not.equal(undefined);
     expect(link.size).to.be.below(1000);
   });
+
+  it('lists a file by what its name ends in: an archive still being written is not a backup', async () => {
+    await fs.writeFile(path.join(volume, 'backup_web.tar.gz'), 'whole');
+    await fs.writeFile(path.join(volume, 'backup_web.tar.gz.partial'), 'half');
+
+    const listed = await IOUtils.getPathFileList(volume, 'B', 0, ['.tar.gz'], true);
+
+    expect(listed.map((entry) => entry.name)).to.include('backup_web.tar.gz').and.not.include('backup_web.tar.gz.partial');
+  });
 });

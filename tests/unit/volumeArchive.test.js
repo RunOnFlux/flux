@@ -132,10 +132,11 @@ describe('volumeArchive tests', () => {
     const [, , argv] = ran();
     expect(argv.slice(0, 2)).to.deep.equal(['sh', '-c']);
     expect(argv[2].split('\n')).to.deep.equal([
-      'rm -f "$1" "$1.partial" || exit $?',
-      'tar --numeric-owner -czf "$1.partial" -C "$2" . || { status=$?; rm -f "$1.partial"; exit $status; }',
-      'mv -f "$1.partial" "$1"',
+      'rm -f "$1" "$3" || exit $?',
+      'tar --numeric-owner -czf "$3" -C "$2" . || { status=$?; rm -f "$3"; exit $status; }',
+      'mv -f "$3" "$1"',
     ]);
-    expect(argv.slice(3)).to.deep.equal(['pack', '/work/backup/local/backup_web.tar.gz', '/work/appdata']);
+    expect(argv.slice(3)).to.deep.equal(['pack', '/work/backup/local/backup_web.tar.gz', '/work/appdata', '/work/backup/local/backup_web.tar.gz.partial']);
+    expect(argv[6].endsWith(volumeArchive.UNFINISHED_SUFFIX)).to.equal(true);
   });
 });
