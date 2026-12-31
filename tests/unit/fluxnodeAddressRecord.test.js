@@ -163,6 +163,51 @@ describe('fluxnodeAddressRecord', () => {
     expect(await recordOf(A)).to.not.equal(null);
   });
 
+  describe('a block that lists its confirmations apart from its transactions', () => {
+    // An entry of `confirms` as fluxd's getblock gives it at verbosity 2.
+    const confirm = (collateral, ip, sigtime = 1796000000) => ({
+      number: 7,
+      update_type: 1,
+      benchmark_tier: 'CUMULUS',
+      collateral: `COutPoint(${collateral.txhash}, ${collateral.outidx})`,
+      txhash: collateral.txhash,
+      outidx: Number(collateral.outidx),
+      sigtime,
+      ...(ip ? { ip } : {}),
+    });
+    const blockOf = (height, confirms, tx = []) => fluxnodeAddressRecord.recordBlock({
+      height, confirmations: 1, tx, confirms,
+    });
+
+    it('records where each confirmed, and when it was signed', async () => {
+      await blockOf(base, [confirm(A, '203.0.113.1:16127', 1795999990), confirm(B, '203.0.113.9')]);
+
+      expect(await fluxnodeAddressRecord.lastConfirmation(idOf(A))).to.deep.equal({ ip: '203.0.113.1:16127', height: base, signedAt: 1795999990 });
+      expect((await recordOf(B)).ip).to.equal('203.0.113.9:16127');
+    });
+
+    it('proves a move from a node\'s last confirmation by transaction', async () => {
+      await block(base, [confirmation(A, '203.0.113.1:16127')]);
+      await blockOf(base + 10, [confirm(A, '203.0.113.2:16127')]);
+
+      expect(await fluxnodeAddressRecord.movedBetween(idOf(A), '203.0.113.1:16127', '203.0.113.2:16127')).to.equal(true);
+    });
+
+    it('records a start among the transactions beside them', async () => {
+      await blockOf(base, [confirm(A, '203.0.113.1:16127')], [confirmation(B, '203.0.113.9:16127')]);
+
+      expect((await recordOf(A)).ip).to.equal('203.0.113.1:16127');
+      expect((await recordOf(B)).ip).to.equal('203.0.113.9:16127');
+    });
+
+    it('leaves a node\'s record as it was where its confirmation gives no address', async () => {
+      await block(base, [confirmation(A, '203.0.113.1:16127')]);
+      await blockOf(base + 10, [confirm(A)]);
+
+      expect(await recordOf(A)).to.include({ ip: '203.0.113.1:16127', height: base });
+    });
+  });
+
   it('ignores a transaction that is not a fluxnode start or confirmation', async () => {
     await block(base, [{ version: 4, txid: 'ee'.repeat(32), vout: [] }, { version: 5, txhash: A.txhash, outidx: '0' }]);
 
