@@ -8,7 +8,9 @@
  * docker does not answer: once while web runs, and once in a start of web, which goes on
  * without that network. It is tried again within a minute. A network docker does not have
  * is looked for every five minutes: `linked` is stopped by its owner and its network
- * pruned, and made again at once.
+ * pruned, and made again at once. A network FluxOS makes again is not waited for: `linked`
+ * is stopped, its network pruned, and the start FluxOS then makes of it makes the network
+ * and connects web to it.
  *
  * A linked app that an operation holds is left out of a start: web, stopped, is started
  * while a hard redeploy of `linked`, which has made its network again, is still sending
@@ -169,6 +171,27 @@ describe('a failed connection to a linked app\'s network', function () {
     const starting = mark();
     expect((await client().appControl('appstart', linked, auth)).status).to.equal(200);
     await actuated(`api_${linked}`, 'started', starting);
+    await isWhole();
+  });
+
+  it('is made as the linked app is started on a network that had to be made again', async function () {
+    this.timeout(400000);
+    const from = mark();
+    await client().holdCheckpoint(BEFORE_START, `api_${linked}`);
+    const stopped = await execInContainer(node(), `docker stop -t 1 ${API}`);
+    expect(stopped.exitCode, `fixture: the linked app's container was stopped (${stopped.output})`).to.equal(0);
+    await isHeld(BEFORE_START, `api_${linked}`, from);
+    await client().holdCheckpoint(BEFORE_CONNECT, WEB);
+    await disconnectFrom(node(), LINKED, WEB);
+    await isHeld(BEFORE_CONNECT, WEB, from);
+    await removeNetwork(node(), LINKED);
+    await client().releaseCheckpoint(BEFORE_CONNECT, WEB);
+    const failed = await connectFailed(from);
+
+    await client().releaseCheckpoint(BEFORE_START, `api_${linked}`);
+    const made = await actuated(`api_${linked}`, 'networkPruned', failed.id);
+    await waitForNetworkConnected(client(), WEB, LINKED, FIRST_RETRY_MS, { afterId: made.id });
+    noSweepSince(from);
     await isWhole();
   });
 
