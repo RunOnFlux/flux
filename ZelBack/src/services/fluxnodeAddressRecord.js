@@ -76,15 +76,17 @@ function whenRecorded(height, timeoutMs) {
 
 /**
  * The address each fluxnode start and confirmation in a block confirms its node
- * at, and when the node signed it (s), by collateral.
- * @param {{tx?: object[]}} block A verbose block.
+ * at, and when the node signed it (s), by collateral. A start is a transaction of
+ * the block; a confirmation is one, or an entry of the block's `confirms`.
+ * @param {{tx?: object[], confirms?: object[]}} block A verbose block.
  * @returns {Map<string, {ip: string, signedAt?: number}>}
  */
 function confirmationsIn(block) {
   const confirmed = new Map();
-  (block.tx ?? []).forEach((tx) => {
-    if (tx.version >= 5 && tx.txhash && tx.ip) {
-      confirmed.set(collateralOf(tx.txhash, tx.outidx), { ip: normalizeSocketAddress(tx.ip), signedAt: tx.sigtime });
+  const nodeTransactions = (block.tx ?? []).filter((tx) => tx.version >= 5);
+  [...nodeTransactions, ...(block.confirms ?? [])].forEach((entry) => {
+    if (entry.txhash && entry.ip) {
+      confirmed.set(collateralOf(entry.txhash, entry.outidx), { ip: normalizeSocketAddress(entry.ip), signedAt: entry.sigtime });
     }
   });
   return confirmed;
@@ -131,7 +133,7 @@ function keptFrom(height) {
 /**
  * Writes the fluxnode starts and confirmations of a block within RECORD_BLOCKS
  * of the tip to `records`.
- * @param {{height: number, confirmations: number, tx?: object[]}} block A verbose block.
+ * @param {{height: number, confirmations: number, tx?: object[], confirms?: object[]}} block A verbose block.
  * @param {import('mongodb').Collection} records
  * @returns {Promise<boolean>} Whether the block is within RECORD_BLOCKS of the tip.
  */
@@ -168,7 +170,7 @@ async function clear() {
  * first confirmation after the skipped blocks as a change of address made
  * there. Rejects when the record cannot be written; the explorer then
  * processes the block again.
- * @param {{height: number, confirmations: number, tx?: object[]}} block A verbose block.
+ * @param {{height: number, confirmations: number, tx?: object[], confirms?: object[]}} block A verbose block.
  * @returns {Promise<void>}
  */
 async function recordBlock(block) {
