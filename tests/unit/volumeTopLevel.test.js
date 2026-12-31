@@ -117,6 +117,130 @@ describe('volumeTopLevel tests', () => {
     });
   });
 
+  describe('a volume with no room for the node\'s folders', () => {
+    const NO_ROOM = { error: new Error('mkdir: cannot create directory: No space left on device'), stdout: '', stderr: '' };
+    let full;
+
+    // nothing can be made in it while it is full; the flag is the filesystem's and still takes
+    beforeEach(() => {
+      full = true;
+      serviceHelper.runCommand.callsFake(async (command, { params }) => {
+        commands.push([command, params]);
+        if (command === 'chattr') return { error: null, stdout: '', stderr: '' };
+        if (full) return NO_ROOM;
+        if (command === 'mkdir') await Promise.all(params.map((folder) => fs.mkdir(folder)));
+        // eslint-disable-next-line no-restricted-syntax, no-await-in-loop
+        if (command === 'install') for (const folder of params.slice(params.indexOf('-g') + 2)) await fs.mkdir(folder);
+        return { error: null, stdout: '', stderr: '' };
+      });
+    });
+
+    it('has its top folder fixed at rest all the same', async () => {
+      await volumeTopLevel.settleTopLevel(mount);
+
+      expect(await fs.readdir(mount)).to.deep.equal(['appdata']);
+      expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+    });
+
+    it('is fixed for a start, and the start is made', async () => {
+      let started = false;
+
+      await volumeTopLevel.whileTopLevelsFixed([mount], async () => {
+        expect(flagCommands().at(-1), 'the flag as the start reads the top folder').to.equal(`+i ${mount}`);
+        started = true;
+      });
+
+      expect(started).to.equal(true);
+    });
+
+    it('still answers that its top folder could not be fixed when the flag does not take', async () => {
+      serviceHelper.runCommand.callsFake(async (command, { params }) => {
+        commands.push([command, params]);
+        if (command === 'chattr' && params[0] === '+i') return { error: new Error('Operation not supported'), stdout: '', stderr: '' };
+        return command === 'chattr' ? { error: null, stdout: '', stderr: '' } : NO_ROOM;
+      });
+
+      await expect(volumeTopLevel.settleTopLevel(mount)).to.be.rejectedWith('could not be fixed');
+    });
+
+    it('is started on without the folders being tried: its top folder is not opened', async () => {
+      await volumeTopLevel.settleTopLevel(mount);
+      commands = [];
+
+      await volumeTopLevel.whileTopLevelsFixed([mount], async () => {});
+
+      expect(commands).to.deep.equal([['chattr', ['+i', mount]]]);
+    });
+
+    it('gets the folders at a later settle, once there is room', async () => {
+      await volumeTopLevel.settleTopLevel(mount);
+      full = false;
+
+      await volumeTopLevel.settleTopLevel(mount);
+
+      expect((await fs.readdir(mount)).sort()).to.deep.equal(['.flux-op', 'appdata', 'backup']);
+      expect(flagCommands().at(-1)).to.equal(`+i ${mount}`);
+    });
+
+    describe('asked for the folders by what is about to use one', () => {
+      it('refuses for want of room, its top folder fixed again', async () => {
+        await expect(volumeTopLevel.requireNodeFolders(mount)).to.be.rejectedWith('could not be made');
+
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+      });
+
+      it('makes them once there is room, with the top folder lifted for it and fixed after', async () => {
+        await volumeTopLevel.settleTopLevel(mount);
+        full = false;
+        commands = [];
+
+        await volumeTopLevel.requireNodeFolders(mount);
+
+        expect((await fs.readdir(mount)).sort()).to.deep.equal(['.flux-op', 'appdata', 'backup']);
+        expect((await fs.readdir(path.join(mount, 'backup'))).sort()).to.deep.equal(['local', 'remote']);
+        expect(commands.map(([command]) => command)).to.deep.equal(['chattr', 'mkdir', 'install', 'chattr']);
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+      });
+
+      it('makes them in the turn of work that already holds the volume', async () => {
+        full = false;
+
+        await volumeTopLevel.withTopLevelOpen(mount, () => volumeTopLevel.requireNodeFolders(mount));
+
+        expect((await fs.readdir(mount)).sort()).to.deep.equal(['.flux-op', 'appdata', 'backup']);
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+      });
+
+      it('takes a turn of its own when the work that asks outlived the turn it began in', async () => {
+        let leftRunning;
+        let turnOver;
+        const over = new Promise((resolve) => { turnOver = resolve; });
+        await volumeTopLevel.withTopLevelOpen(mount, async () => {
+          leftRunning = over.then(() => volumeTopLevel.requireNodeFolders(mount));
+        });
+        full = false;
+        commands = [];
+
+        turnOver();
+        await leftRunning;
+
+        expect((await fs.readdir(mount)).sort()).to.deep.equal(['.flux-op', 'appdata', 'backup']);
+        expect(flagCommands()).to.deep.equal([`-i ${mount}`, `+i ${mount}`]);
+      });
+    });
+  });
+
+  describe('a volume that has the node\'s folders, asked for them', () => {
+    it('is left as it is: no command runs', async () => {
+      await volumeTopLevel.settleTopLevel(mount);
+      commands = [];
+
+      await volumeTopLevel.requireNodeFolders(mount);
+
+      expect(commands).to.deep.equal([]);
+    });
+  });
+
   describe('withTopLevelOpen', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(mount, '.flux-op'));

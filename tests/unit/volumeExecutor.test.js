@@ -35,6 +35,7 @@ describe('volumeExecutor tests', () => {
   const INDEX_ID = 'sha256:9999999999999999999999999999999999999999999999999999999999999999';
 
   let dockerServiceStub;
+  let requireNodeFolders;
   let peerImageArchiveStub;
   let deviceHelperStub;
   let serviceHelperStub;
@@ -199,6 +200,10 @@ describe('volumeExecutor tests', () => {
       })),
       createReadStream: sinon.stub().callsFake(() => Readable.from([])),
     };
+
+    // the volume has the node's folders, unless a test says otherwise
+    // eslint-disable-next-line global-require
+    requireNodeFolders = sinon.stub(require('../../ZelBack/src/services/appSystem/volumeTopLevel'), 'requireNodeFolders').resolves();
 
     volumeSession = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
       '../syncthingService': { getConfigFolders: sinon.stub().rejects(new Error('syncthing is not asked in a unit test')) },
@@ -1286,6 +1291,36 @@ describe('volumeExecutor tests', () => {
       expect(rm.args[1].params).to.deep.equal(['-rf', staging.hostPath]);
     });
 
+    it('has the node\'s folders in the volume before an operation that publishes makes its container', async () => {
+      const vol = await openSession();
+      const staging = await vol.resolve('.flux-op/123e4567-e89b-12d3-a456-426614174000', { allowReserved: true });
+      const destination = await vol.resolve('appdata/new.txt');
+
+      await volumeExecutor.run(vol, ['true'], { publish: { staging, destination } });
+
+      sinon.assert.calledOnceWithExactly(requireNodeFolders, vol.mount);
+      sinon.assert.callOrder(requireNodeFolders, dockerServiceStub.createContainer);
+    });
+
+    it('makes no container for an operation that publishes into a volume with no room for the node\'s folders', async () => {
+      requireNodeFolders.rejects(new Error('The node\'s folders could not be made in fluxcomp_myapp: No space left on device'));
+      const vol = await openSession();
+      const staging = await vol.resolve('.flux-op/123e4567-e89b-12d3-a456-426614174000', { allowReserved: true });
+      const destination = await vol.resolve('appdata/new.txt');
+
+      await expect(volumeExecutor.run(vol, ['true'], { publish: { staging, destination } })).to.be.rejectedWith('No space left on device');
+
+      sinon.assert.notCalled(dockerServiceStub.createContainer);
+    });
+
+    it('asks for no folder of the node\'s for an operation that publishes nothing', async () => {
+      const vol = await openSession();
+
+      await volumeExecutor.run(vol, ['true']);
+
+      sinon.assert.notCalled(requireNodeFolders);
+    });
+
     it('creates the directory of a nested staging entry before the container runs', async () => {
       // zip cannot create its output's parent; the minted directory has to be
       // there before the command is.
@@ -1816,7 +1851,7 @@ describe('volumeExecutor tests', () => {
       });
 
       // work asked for with the volume's top folder open is run
-      topLevel = { withTopLevelOpen: sinon.stub().callsFake((mount, work) => work()) };
+      topLevel = { withTopLevelOpen: sinon.stub().callsFake((mount, work) => work()), requireNodeFolders: sinon.stub().resolves() };
 
       // No fs stub on this one - that is the whole point of the block.
       sweeper = proxyquire('../../ZelBack/src/services/appSystem/volumeExecutor', {

@@ -1980,6 +1980,9 @@ async function run(session, argv, options = {}) {
     // local name that anything with docker access can move.
     const image = await ensureImage(onProgress);
     await assertMountIsLive(session);
+    // What an operation publishes it stages in the node's staging folder, or puts
+    // where the node's own folders may be on its way: they are there first.
+    if (publish) await volumeTopLevel.requireNodeFolders(session.mount);
 
     // Every staging entry's parent has to exist before the command does, and now
     // there is always one: a plain entry is a child of the staging directory, and

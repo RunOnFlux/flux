@@ -1,6 +1,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const serviceHelper = require('../serviceHelper');
+const log = require('../../lib/log');
+const fluxEventBus = require('../utils/fluxEventBus');
 const { STAGING_ROOT } = require('./volumeReservedNames');
 const fileMounts = require('./fileMounts');
 
@@ -42,6 +45,10 @@ const NODE_FOLDERS = [STAGING_ROOT, ...OWN_FOLDERS];
 // is making at the top, nor lifted under a start that has just read it.
 const turns = new Map();
 
+// The turn the running work holds: its mount and the means it was handed. Work started in
+// a turn and left running after it carries the turn on: `ended` tells it the turn is over.
+const heldTurn = new AsyncLocalStorage();
+
 // Whether a volume's app has file mounts in it, by its mount, as the specification
 // said when it was last read (restAsSpecified).
 const specified = new Map();
@@ -61,6 +68,7 @@ async function setFlag(mount, fixed) {
   if (error) {
     throw new Error(`The top folder of ${path.basename(mount)} could not be ${fixed ? 'fixed' : 'opened'}: ${error.message}`);
   }
+  fluxEventBus.count('volume:topFolder', path.basename(mount), fixed ? 'fixed' : 'opened');
 }
 
 /**
@@ -135,13 +143,13 @@ async function fixedAtRest(mount) {
  * Runs work when every earlier turn on the volume has ended, and owns the flag
  * for as long as the turn lasts.
  *
- * The flag changes only through what work is handed: `open` lifts it, `fix` sets
- * it with the node's folders made, `rest` leaves the folder as it is kept between
- * starts. A turn that changed the flag ends by putting the folder at rest,
+ * The flag changes only through what work is handed: `open` lifts it, `makeFolders`
+ * lifts it to make the node's folders the volume lacks, `fix` sets it, `rest` leaves
+ * the folder as it is kept between starts. A turn that changed the flag ends by putting the folder at rest,
  * whether work returned or threw, so nothing that takes a turn has an undoing of
  * its own to get right. A turn that never touched the flag runs no command.
  * @param {string} mount
- * @param {function({open: Function, fix: Function, rest: Function}): Promise<*>} work
+ * @param {function({open: Function, makeFolders: Function, fix: Function, rest: Function}): Promise<*>} work
  * @returns {Promise<*>} What work returned.
  * @throws {Error} What work threw; when it returned, that the top folder could not be put at rest.
  */
@@ -165,19 +173,15 @@ async function inTurn(mount, work) {
   };
   const top = {
     open: () => set(false),
-    fix: async () => {
-      await makeNodeFolders(mount, () => set(false));
-      await set(true);
-    },
-    rest: async () => {
-      await makeNodeFolders(mount, () => set(false));
-      await set(await fixedAtRest(mount));
-    },
+    makeFolders: () => makeNodeFolders(mount, () => set(false)),
+    fix: () => set(true),
+    rest: async () => set(await fixedAtRest(mount)),
   };
+  const held = { mount, top, ended: false };
   try {
     let result;
     try {
-      result = await work(top);
+      result = await heldTurn.run(held, () => work(top));
     } catch (error) {
       // What work threw is the cause: a folder that then cannot be put at rest
       // either does not replace it.
@@ -187,20 +191,51 @@ async function inTurn(mount, work) {
     if (left !== undefined) await top.rest();
     return result;
   } finally {
+    held.ended = true;
     end();
     if (turns.get(mount) === through) turns.delete(mount);
   }
 }
 
 /**
- * Puts a volume's top folder in the state it is kept in between starts: fixed,
- * so its entries are the ones it has, or open on a volume fixedAtRest excepts.
+ * Settles the top folder of a volume newly mounted: the node's folders it lacks are
+ * made, and the folder is put in the state it is kept in between starts: fixed, so
+ * its entries are the ones it has, or open on a volume fixedAtRest excepts. A volume
+ * the folders cannot be made in is put so without them: nothing a container binds
+ * is among them, and what uses one asks for it when it runs (requireNodeFolders).
  * @param {string} mount Where the volume is mounted.
  * @returns {Promise<void>}
  * @throws {Error} When the top folder could not be fixed.
  */
 async function settleTopLevel(mount) {
-  await inTurn(mount, (top) => top.rest());
+  await inTurn(mount, async (top) => {
+    try {
+      await top.makeFolders();
+    } catch (error) {
+      log.warn(`volumeTopLevel - ${error.message}; its top folder is kept as it is without them`);
+      fluxEventBus.count('volume:nodeFolders', path.basename(mount), 'notMade');
+    }
+    await top.rest();
+  });
+}
+
+/**
+ * Has the node's folders in a volume, for what is about to use one: a file operation
+ * that stages its work, a backup or a restore. Missing ones are made in the volume's
+ * turn, the top folder lifted for it and put back as it is kept between starts; work
+ * that already holds the turn makes them in it.
+ * @param {string} mount Where the volume is mounted.
+ * @returns {Promise<void>}
+ * @throws {Error} When a folder could not be made.
+ */
+async function requireNodeFolders(mount) {
+  if (!(await missingNodeFolders(mount)).length) return;
+  const held = heldTurn.getStore();
+  if (held?.mount === mount && !held.ended) {
+    await held.top.makeFolders();
+    return;
+  }
+  await inTurn(mount, (top) => top.makeFolders());
 }
 
 /**
@@ -270,6 +305,7 @@ async function whileTopLevelsFixed(mounts, work, before) {
 module.exports = {
   NODE_FOLDERS,
   makeNodeFolders,
+  requireNodeFolders,
   settleTopLevel,
   restAsSpecified,
   withTopLevel,

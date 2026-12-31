@@ -2562,7 +2562,7 @@ async function appendBackupTask(req, res) {
           }
           // the node's folders are there, made by the node, before the archive is written into one
           // eslint-disable-next-line no-await-in-loop
-          await volumeTopLevel.settleTopLevel(mounts[0].mount);
+          await volumeTopLevel.requireNodeFolders(mounts[0].mount);
           // eslint-disable-next-line no-await-in-loop
           await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
           // eslint-disable-next-line no-await-in-loop
@@ -2808,6 +2808,9 @@ async function appendRestoreTask(req, res) {
       target.mount = mounts[0].mount;
       target.appDataPath = `${mounts[0].mount}/appdata`;
       target.archivePath = `${mounts[0].mount}/backup/${type}/backup_${target.name.toLowerCase()}.tar.gz`;
+      // the node's folders are there, made by the node, before an archive is read from one
+      // eslint-disable-next-line no-await-in-loop
+      await volumeTopLevel.requireNodeFolders(target.mount);
       // eslint-disable-next-line no-await-in-loop
       await requirePlainDirectories(target.mount, ['appdata', 'backup', `backup/${type}`]);
     }
@@ -2821,7 +2824,7 @@ async function appendRestoreTask(req, res) {
         }
         // the node's folders are there, made by the node, before the download is written into one
         // eslint-disable-next-line no-await-in-loop
-        await volumeTopLevel.settleTopLevel(target.mount);
+        await volumeTopLevel.requireNodeFolders(target.mount);
         // eslint-disable-next-line no-await-in-loop
         await requirePlainDirectories(target.mount, ['appdata', 'backup', 'backup/remote']);
         // eslint-disable-next-line no-await-in-loop

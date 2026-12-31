@@ -22,6 +22,7 @@ describe('fileMounts', () => {
   let recordedSizes;
   let unanswered;
   let openTop;
+  let noRoom;
 
   // A time as syncthing writes it: to the nanosecond, with no fraction on a whole second.
   const rfc3339 = (nanoseconds) => {
@@ -34,6 +35,7 @@ describe('fileMounts', () => {
   const carryOut = async (command, params) => {
     const paths = params.filter((param) => param.startsWith('/') && param !== '/dev/null');
     if (command === 'mkdir') {
+      if (noRoom) throw new Error('mkdir: cannot create directory: No space left on device');
       await fs.mkdir(paths[0]);
       await fs.chmod(paths[0], 0o777);
     } else if (command === 'install') {
@@ -95,6 +97,7 @@ describe('fileMounts', () => {
     recordedSizes = {};
     unanswered = false;
     openTop = sinon.stub().resolves();
+    noRoom = false;
   });
 
   afterEach(async () => {
@@ -178,6 +181,28 @@ describe('fileMounts', () => {
           expect(await sameFile()).to.equal(true);
           expect((await fs.lstat(atRoot())).ino).to.equal(before);
           expect(await fs.readFile(inFolder(), 'utf8')).to.equal('the settings');
+        });
+
+        it('leaves the file a volume made by an earlier release holds as it is when the folder cannot be made, and gives it its place at a later settle', async () => {
+          await fs.writeFile(atRoot(), 'the settings');
+          noRoom = true;
+
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(await fs.readFile(atRoot(), 'utf8')).to.equal('the settings');
+          expect((await fs.readdir(mount)).sort()).to.deep.equal(['appdata', 'settings.json']);
+
+          noRoom = false;
+          await module().settle(mount, ['settings.json'], openTop);
+
+          expect(await sameFile()).to.equal(true);
+        });
+
+        it('refuses a file mount with no file anywhere when the folder cannot be made', async () => {
+          noRoom = true;
+
+          await expect(module().settle(mount, ['settings.json'], openTop)).to.be.rejectedWith('No space left');
+          expect(await fs.readdir(mount)).to.deep.equal(['appdata']);
         });
 
         it('leaves the top folder alone when only the folder\'s copy is missing', async () => {

@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const config = require('config');
 const serviceHelper = require('../serviceHelper');
+const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { FILE_MOUNTS_FOLDER, SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE } = require('./volumeReservedNames');
 
@@ -224,7 +225,10 @@ async function copyThatIsTheMount(mount, name) {
 
 /**
  * Makes one file mount's two names one plain file, creating it empty when
- * neither is there.
+ * neither is there. A plain file at the top of a volume in which the folder cannot
+ * be made is left the mount by that name alone, as an earlier release made it: a
+ * container that binds the name starts on it, one that mounts the folder's file is
+ * not made (requirePlainFolderFiles), and each later settle tries again.
  * @param {string} mount Where the volume is mounted.
  * @param {string} name The mount's file name.
  * @param {function(): Promise<void>} openTop Lets the entries of the volume's top folder change; called only when one has to.
@@ -246,7 +250,14 @@ async function settleOne(mount, name, openTop) {
 
   if (!folderIs) {
     await openTop();
-    await asRoot('mkdir', ['-m', '777', folder]);
+    try {
+      await asRoot('mkdir', ['-m', '777', folder]);
+    } catch (error) {
+      if (!root) throw error;
+      log.warn(`fileMounts - ${FILE_MOUNTS_FOLDER} could not be made in ${path.basename(mount)}, and ${name} stays the file at its top: ${error.message}`);
+      fluxEventBus.count('volume:fileMounts', path.basename(mount), 'folderNotMade');
+      return;
+    }
   }
   // -P: a name that has become a link since it was looked at is linked as the
   // link it is, which the look before a start then refuses.

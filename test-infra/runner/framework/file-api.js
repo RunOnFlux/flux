@@ -46,6 +46,20 @@ export async function removeObject(client, appName, component, relative, zelidau
 }
 
 /**
+ * Makes a folder in a component's volume.
+ * @param {object} client The node.
+ * @param {string} appName
+ * @param {string} component
+ * @param {string} relative The folder, relative to the volume.
+ * @param {string} zelidauth The owner's session.
+ * @returns {Promise<FileOperationOutcome>}
+ */
+export async function createFolder(client, appName, component, relative, zelidauth) {
+  const answer = await client.request('GET', `/apps/createfolder/${at(appName, component, relative)}`, { headers: { zelidauth } });
+  return outcomeOf(client, answer, zelidauth);
+}
+
+/**
  * Renames an entry of a component's volume where it is.
  * @param {object} client The node.
  * @param {string} appName

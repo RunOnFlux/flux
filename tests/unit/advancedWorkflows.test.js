@@ -5762,6 +5762,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(volumeExecutor, 'reserveVolume').returns(releaseVolume);
       sinon.stub(volumeArchive, 'pack').resolves();
       sinon.stub(volumeTopLevel, 'settleTopLevel').resolves();
+      sinon.stub(volumeTopLevel, 'requireNodeFolders').resolves();
       sinon.stub(IOUtils, 'getVolumeInfo').resolves({ error: null, mounts: [{ mount: '/mnt/appdata/flux-apps/fluxpalworld_x' }] });
       sinon.stub(log, 'info');
       sinon.stub(log, 'warn');
@@ -6131,8 +6132,8 @@ describe('advancedWorkflows tests', () => {
       it('has the node make its folders in the volume before the archive is written', async () => {
         await advancedWorkflows.appendBackupTask(backupReq(), makeRes());
 
-        sinon.assert.calledWith(volumeTopLevel.settleTopLevel, tmp);
-        sinon.assert.callOrder(volumeTopLevel.settleTopLevel, volumeArchive.pack);
+        sinon.assert.calledWith(volumeTopLevel.requireNodeFolders, tmp);
+        sinon.assert.callOrder(volumeTopLevel.requireNodeFolders, volumeArchive.pack);
       });
 
       it('refuses when backup/local is a link', async () => {
@@ -6367,6 +6368,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(volumeArchive, 'clear').resolves();
       sinon.stub(volumeArchive, 'clearBackupFolder').resolves();
       sinon.stub(volumeTopLevel, 'settleTopLevel').resolves();
+      sinon.stub(volumeTopLevel, 'requireNodeFolders').resolves();
       sinon.stub(IOUtils, 'downloadFileFromUrl').resolves(true);
       sinon.stub(IOUtils, 'getRemoteFileSize').resolves(4096);
       sinon.stub(IOUtils, 'getFileSize').resolves(4096);
@@ -7122,8 +7124,16 @@ describe('advancedWorkflows tests', () => {
       it('has the node make its folders in the volume before the download\'s folder is emptied', async () => {
         await advancedWorkflows.appendRestoreTask(restoreReq(), makeRes());
 
-        sinon.assert.calledWith(volumeTopLevel.settleTopLevel, mount);
-        sinon.assert.callOrder(volumeTopLevel.settleTopLevel, volumeArchive.clearBackupFolder, IOUtils.downloadFileFromUrl);
+        sinon.assert.calledWith(volumeTopLevel.requireNodeFolders, mount);
+        sinon.assert.callOrder(volumeTopLevel.requireNodeFolders, volumeArchive.clearBackupFolder, IOUtils.downloadFileFromUrl);
+      });
+
+      it('has the node make its folders in the volume before an archive already in it is read', async () => {
+        await advancedWorkflows.appendRestoreTask(restoreReq({ type: 'upload' }), makeRes());
+
+        sinon.assert.calledWith(volumeTopLevel.requireNodeFolders, mount);
+        sinon.assert.callOrder(volumeTopLevel.requireNodeFolders, volumeArchive.inspect);
+        sinon.assert.notCalled(IOUtils.downloadFileFromUrl);
       });
 
       it('lifts its hold on the components it stopped when the app\'s spec cannot be read at the end', async () => {
