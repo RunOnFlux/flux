@@ -1645,6 +1645,40 @@ async function requestRestartOf(installed, reason, key) {
   return { asked, components: ids.length };
 }
 
+/**
+ * Asks for a restart of each component whose container runs, and answers which
+ * those are. A component whose container does not run is asked nothing: it is
+ * started, never bounced, and reads what it needs as it starts. So is one whose
+ * container is paused: a pass stops it, and it starts anew.
+ *
+ * Docker is read before anything is asked of a component, so nothing here waits
+ * for a pass over one that does not run: such a pass may be checking a volume it
+ * is about to mount. A component docker does not answer for is asked, since it
+ * may run, and is not answered as running.
+ * @param {string[]} identifiers Components, as `<component>_<app>`.
+ * @returns {Promise<string[]>} Those asked whose container runs.
+ */
+async function restartRunning(identifiers) {
+  const running = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const raw of identifiers) {
+    const identifier = canonical(raw);
+    // eslint-disable-next-line no-await-in-loop
+    const actual = await dockerActual(identifier);
+    const stopped = actual.reachable && !actual.indeterminate && !actual.running;
+    // eslint-disable-next-line no-continue
+    if (stopped) continue;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await applyIntent(identifier, () => appsRuntimeState.requestRestart(identifier));
+      if (actual.running) running.push(identifier);
+    } catch (error) {
+      log.error(`appReconciler - could not request restart of ${identifier}: ${error.message}`);
+    }
+  }
+  return running;
+}
+
 // --- controllerDesired seam (written by masterSlave/syncthing deciders) ---
 
 /**
@@ -2059,6 +2093,7 @@ module.exports = {
   applyIntent,
   enqueueAll,
   requestRestartOf,
+  restartRunning,
   setControllerDesired,
   clearControllerDesired,
   hasControllerOpinion,

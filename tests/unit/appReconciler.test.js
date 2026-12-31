@@ -87,6 +87,7 @@ describe('appReconciler tests', () => {
         // no stop asked of the container by default: an exit is judged as a death
         stopRequestedSince: sinon.stub().resolves(false),
         clearRestartLadder: sinon.stub().resolves(),
+        requestRestart: sinon.stub().resolves(),
         // no pending restart and no force by default; the tests that exercise
         // either set their own document
         getState: sinon.stub().resolves({}),
@@ -3620,6 +3621,58 @@ describe('appReconciler tests', () => {
       await new Promise(setImmediate);
 
       expect(stubs.dockerService.dockerContainerInspect.called).to.equal(true);
+    });
+
+    describe('restartRunning', () => {
+      const runs = (running) => ({ State: { Running: running, Status: running ? 'running' : 'exited', ExitCode: 0 } });
+      const asked = () => stubs.appsRuntimeState.requestRestart.args.map(([identifier]) => identifier);
+
+      it('asks for a restart of each component whose container runs, and answers those', async () => {
+        stubs.dockerService.dockerContainerInspect.callsFake(async (identifier) => runs(identifier !== 'db_App'));
+
+        expect(await appReconciler.restartRunning(['www_App', 'db_App', 'cache_App'])).to.deep.equal(['www_App', 'cache_App']);
+
+        expect(asked()).to.deep.equal(['www_App', 'cache_App']);
+      });
+
+      // A pass over a component that does not run may be checking a volume before it
+      // mounts it, for as long as the check takes.
+      it('does not wait for a pass under way on a component whose container does not run', async () => {
+        const mounting = deferred();
+        stubs.volumeService.ensureAppVolumeMounted.returns(mounting.promise);
+        appReconciler.enqueue('www_App');
+        await new Promise(setImmediate);
+
+        expect(await appReconciler.restartRunning(['www_App'])).to.deep.equal([]);
+
+        expect(asked()).to.deep.equal([]);
+        mounting.resolve({ mounted: true, alreadyMounted: true });
+      });
+
+      // A pass stops a paused container, and it starts anew from there.
+      it('asks nothing of a component whose container is paused', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Paused: true, Status: 'paused', ExitCode: 0 } });
+
+        expect(await appReconciler.restartRunning(['www_App'])).to.deep.equal([]);
+
+        expect(asked()).to.deep.equal([]);
+      });
+
+      it('asks a component docker does not answer for, and does not answer it as running', async () => {
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('socket hang up'));
+        stubs.dockerService.dockerListContainers.rejects(new Error('socket hang up'));
+
+        expect(await appReconciler.restartRunning(['www_App'])).to.deep.equal([]);
+
+        expect(asked()).to.deep.equal(['www_App']);
+      });
+
+      it('goes on to the next component when one request cannot be written', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(runs(true));
+        stubs.appsRuntimeState.requestRestart.onFirstCall().rejects(new Error('not primary'));
+
+        expect(await appReconciler.restartRunning(['www_App', 'db_App'])).to.deep.equal(['db_App']);
+      });
     });
 
     // A stand-down stops the container before its folder stops sending, so it

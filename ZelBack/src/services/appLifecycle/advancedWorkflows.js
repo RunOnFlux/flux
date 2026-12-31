@@ -2212,26 +2212,20 @@ async function startApplication(identifiers) {
  * Restarts the components an update left running, once the others are back. A
  * component looks its siblings up by name, and one that keeps what it found at
  * its start goes on using the address of a container the update replaced. The
- * containers the update made have started since, and are not restarted.
+ * containers the update made have started since, and are not restarted, and a
+ * kept component that does not run reads its siblings' addresses when it starts.
  *
- * Through the reconciler: each component gets a restart request, and the
- * reconciler bounces the ones it keeps running on this node and starts none it
- * keeps stopped. A g: component on a standby stays down - the election decides
- * where it runs - and so does one its owner stopped. A stopped component the
- * reconciler does start counts as restarted, so it is not bounced again once it
- * runs. It acts once the update lets go of the app (keptComponentsPassed).
- * @param {string[]} identifiers The components, as `<component>_<app>`.
- * @returns {Promise<void>}
+ * Through the reconciler (restartRunning), which acts once the update lets go of
+ * the app (keptComponentsPassed).
+ * @param {string[]} identifiers The kept components, as `<component>_<app>`.
+ * @returns {Promise<string[]>} Those whose restart was asked for and is to be waited for.
  */
 async function restartKeptComponents(identifiers) {
   try {
-    // eslint-disable-next-line no-restricted-syntax
-    for (const identifier of identifiers) {
-      // eslint-disable-next-line no-await-in-loop
-      await appReconciler.applyIntent(identifier, () => appsRuntimeState.requestRestart(identifier));
-    }
+    return await appReconciler.restartRunning(identifiers);
   } catch (error) {
     log.error(error);
+    return [];
   }
 }
 
@@ -4811,8 +4805,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       if (allComponentsBack) {
         log.warn(`Composed application ${appSpecifications.name} updated.`);
         if (kept.size < appSpecifications.compose.length) {
-          restarting = [...kept].map((name) => `${name}_${appSpecifications.name}`);
-          await restartKeptComponents(restarting);
+          restarting = await restartKeptComponents([...kept].map((name) => `${name}_${appSpecifications.name}`));
         }
         announceComponentsRedeployed(appSpecifications.name, replaced);
         fluxEventBus.publish('app:updated', {

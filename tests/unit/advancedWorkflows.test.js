@@ -8720,6 +8720,8 @@ describe('advancedWorkflows tests', () => {
           return true;
         });
         sinon.stub(appReconciler, 'componentIdsOf').resolves(['web_myapp', 'db_myapp']);
+        // every kept component runs, unless a test says otherwise
+        sinon.stub(appReconciler, 'restartRunning').callsFake(async (identifiers) => identifiers);
         enqueue = sinon.stub(appReconciler, 'enqueue');
         publish = sinon.spy(fluxEventBus, 'publish');
       });
@@ -8745,7 +8747,7 @@ describe('advancedWorkflows tests', () => {
       // address of a sibling the update has replaced.
       describe('the restart of what it keeps', () => {
         const cache = { ...web, name: 'cache', ports: ['31002'], containerData: 'g:/data' };
-        const restarted = () => appsRuntimeState.requestRestart.args.map(([identifier]) => identifier);
+        const restarted = () => appReconciler.restartRunning.args.flatMap(([identifiers]) => identifiers);
 
         beforeEach(() => {
           sinon.stub(dockerServiceModule, 'appDockerRestart').resolves();
@@ -8758,7 +8760,7 @@ describe('advancedWorkflows tests', () => {
 
           sinon.assert.calledOnce(installApplicationSoft);
           expect(restarted()).to.deep.equal(['web_myapp', 'cache_myapp']);
-          expect(appsRuntimeState.requestRestart.firstCall.calledAfter(installApplicationSoft.firstCall), 'restarted before its sibling was back').to.equal(true);
+          expect(appReconciler.restartRunning.firstCall.calledAfter(installApplicationSoft.firstCall), 'restarted before its sibling was back').to.equal(true);
         });
 
         it('restarts what it keeps when it adds a component, and not the one it adds', async () => {
@@ -8800,34 +8802,31 @@ describe('advancedWorkflows tests', () => {
           expect(restarted()).to.deep.equal([]);
         });
 
-        // The reconciler decides what runs on this node: it bounces a component it
-        // keeps running and starts none it keeps stopped, so a standby's g:
-        // component is not started beside its primary's.
-        it('asks the reconciler, inside its slot for the component, and never docker', async () => {
+        // The reconciler decides what runs on this node, and which of the kept components
+        // owe a restart.
+        it('asks the reconciler, and never docker', async () => {
           update(v8([cache, db], 'oldhash'), v8([cache, { ...db, description: 'again' }], 'newhash'));
 
           await updateInstalledApps();
 
-          sinon.assert.alwaysCalledWith(appReconciler.applyIntent, 'cache_myapp', sinon.match.func);
-          sinon.assert.calledOnceWithExactly(appsRuntimeState.requestRestart, 'cache_myapp');
-          expect(appReconciler.applyIntent.firstCall.calledBefore(appsRuntimeState.requestRestart.firstCall)).to.equal(true);
+          sinon.assert.calledOnceWithExactly(appReconciler.restartRunning, ['cache_myapp']);
+          sinon.assert.notCalled(appsRuntimeState.requestRestart);
           sinon.assert.notCalled(dockerServiceModule.appDockerRestart);
         });
 
-        // The reconciler puts off a pass on an app an operation holds, so the request is
-        // written while the update holds the app and waited for once it does not.
-        it('is over only once every one of them has been passed, all at once, with the app let go', async () => {
+        // The reconciler puts off a pass on an app an operation holds, so the restart is
+        // asked for while the update holds the app and waited for once it does not.
+        it('is over only once every one asked for has been passed, all at once, with the app let go', async () => {
           update(v8([web, db, cache], 'oldhash'), v8([web, { ...db, description: 'again' }, cache], 'newhash'));
           const asked = [];
           const passes = [];
-          appReconciler.applyIntent.callsFake(async (identifier, mutate, { awaitPass = false } = {}) => {
-            await mutate();
-            if (!awaitPass) {
-              asked.push([identifier, operationRegistry.isHeld('myapp')]);
-              return false;
-            }
-            return new Promise((resolve) => { passes.push({ identifier, held: operationRegistry.isHeld('myapp'), end: () => resolve(true) }); });
+          appReconciler.restartRunning.callsFake(async (identifiers) => {
+            asked.push([identifiers, operationRegistry.isHeld('myapp')]);
+            return identifiers;
           });
+          appReconciler.applyIntent.callsFake(async (identifier) => new Promise((resolve) => {
+            passes.push({ identifier, held: operationRegistry.isHeld('myapp'), end: () => resolve(true) });
+          }));
 
           let over = false;
           const updating = advancedWorkflows.applyAppUpdate('myapp').then((outcome) => { over = true; return outcome; });
@@ -8836,14 +8835,33 @@ describe('advancedWorkflows tests', () => {
             await new Promise((resolve) => { setImmediate(resolve); });
           }
 
-          expect(asked, 'asked for while the update holds the app').to.deep.equal([['web_myapp', true], ['cache_myapp', true]]);
+          expect(asked, 'asked for while the update holds the app').to.deep.equal([[['web_myapp', 'cache_myapp'], true]]);
           expect(passes.map(({ identifier, held }) => [identifier, held])).to.deep.equal([['web_myapp', false], ['cache_myapp', false]]);
-          expect(restarted(), 'each asked for once').to.deep.equal(['web_myapp', 'cache_myapp']);
+          sinon.assert.alwaysCalledWithMatch(appReconciler.applyIntent, sinon.match.string, sinon.match.func, { awaitPass: true });
           passes[0].end();
           await new Promise((resolve) => { setImmediate(resolve); });
           expect(over, 'over with a component still to be restarted').to.equal(false);
           passes[1].end();
           expect(await updating).to.deep.equal({ kind: 'switched' });
+        });
+
+        it('waits for no pass of a kept component the reconciler did not ask', async () => {
+          update(v8([web, db, cache], 'oldhash'), v8([web, { ...db, description: 'again' }, cache], 'newhash'));
+          appReconciler.restartRunning.resolves(['web_myapp']);
+          appReconciler.applyIntent.resolves(true);
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'switched' });
+
+          sinon.assert.calledOnceWithMatch(appReconciler.applyIntent, 'web_myapp', sinon.match.func, { awaitPass: true });
+        });
+
+        it('is over when the reconciler cannot be asked', async () => {
+          update(v8([web, db], 'oldhash'), v8([web, { ...db, description: 'again' }], 'newhash'));
+          appReconciler.restartRunning.rejects(new Error('docker is down'));
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'switched' });
+
+          sinon.assert.neverCalledWithMatch(appReconciler.applyIntent, sinon.match.string, sinon.match.func, { awaitPass: true });
         });
       });
 
