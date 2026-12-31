@@ -14,6 +14,7 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { DataHold } = require('../appManagement/dataHolds');
 const appQueryService = require('../appQuery/appQueryService');
 const containerHealthMonitor = require('./containerHealthMonitor');
+const appInstaller = require('../appLifecycle/appInstaller');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
 const unusableVolume = require('../appLifecycle/unusableVolume');
@@ -728,7 +729,7 @@ async function recreateMissing(identifier, op) {
     log.error(`appReconciler - failed to recreate ${identifier}: ${err.message}`);
     fluxEventBus.publish('reconciler:actuated', { identifier, action: 'recreateFailed', reason: err.message });
     await appTamperingDetectionService.recordEvent(mainAppName, 'recreation_failed', `Container recreation failure: ${err.message}`);
-    if (appTamperingDetectionService.isNetworkMissingError(err.message)) {
+    if (await dockerService.dockerNetworkState(`fluxDockerNetwork_${mainAppName}`) === 'absent') {
       await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Docker network missing during recreation: ${err.message}`);
     }
     // A recreate that fails (an image that cannot be pulled, a bad update) is no
@@ -787,6 +788,29 @@ async function retryIfStillMissing(identifier, linkedNetworks) {
 }
 
 /**
+ * Makes an installed app's own network again when docker no longer has it, and
+ * records that it was gone once for the component. Nothing else on the node makes
+ * the network of an app that is installed, and no container of the app starts or
+ * is connected without it. Whether it is gone is docker's own answer.
+ * @param {string} identifier
+ * @returns {Promise<boolean>} Whether it was gone, and is made.
+ * @throws {Error} When it is gone and cannot be made.
+ */
+async function ownNetworkMadeIfGone(identifier) {
+  const mainAppName = identifier.split('_')[1] || identifier;
+  const own = `fluxDockerNetwork_${mainAppName}`;
+  if (await dockerService.dockerNetworkState(own) !== 'absent') return false;
+  if (!networkPrunedNoted.has(identifier)) {
+    networkPrunedNoted.add(identifier);
+    log.error(`appReconciler - docker no longer has ${own}, the network of ${identifier}; making it again`);
+    await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Network ${own} missing under ${identifier}`);
+    fluxEventBus.publish('reconciler:actuated', { identifier, action: 'networkPruned' });
+  }
+  await appInstaller.ensureAppDockerNetwork(mainAppName);
+  return true;
+}
+
+/**
  * Connects a running container to the networks it is missing. Being off its own is
  * recorded as tampering: nothing FluxOS does takes a running container off it.
  * @param {string} identifier
@@ -801,20 +825,11 @@ async function reconnectRunning(identifier, { own, attached }, linkedNetworks) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'network_detached', `Container ${identifier} running off its own network`);
   }
   try {
+    if (!attached.includes(own)) await ownNetworkMadeIfGone(identifier);
     await dockerService.appDockerConnectNetworks(identifier, linkedNetworks);
   } catch (error) {
-    if (await dockerService.dockerNetworkState(own) !== 'absent') {
-      log.error(`appReconciler - ${identifier} could not be connected to ${own}: ${error.message}; retrying`);
-      scheduleRetry(identifier, NETWORK_RECONNECT_RETRY_MS);
-      return false;
-    }
-    if (!networkPrunedNoted.has(identifier)) {
-      networkPrunedNoted.add(identifier);
-      log.error(`appReconciler - ${identifier} runs off its network ${own}, which docker no longer has (app NOT touched)`);
-      await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Network ${own} missing while ${identifier} runs off it`);
-      fluxEventBus.publish('reconciler:actuated', { identifier, action: 'networkPruned' });
-    }
-    scheduleRetry(identifier, NETWORK_PRUNED_RETRY_MS);
+    log.error(`appReconciler - ${identifier} could not be connected to ${own}: ${error.message}; retrying`);
+    scheduleRetry(identifier, NETWORK_RECONNECT_RETRY_MS);
     return false;
   }
   networkDetachedNoted.delete(identifier);
@@ -1333,6 +1348,7 @@ async function reconcile(rawIdentifier) {
   // does not start the component walks no ladder.
   let startError = null;
   try {
+    await ownNetworkMadeIfGone(identifier);
     await dockerService.appDockerStart(identifier, linkedNetworks);
   } catch (err) {
     startError = err;
@@ -1353,6 +1369,7 @@ async function reconcile(rawIdentifier) {
     return;
   }
   appInspector.startAppMonitoring(identifier);
+  networkPrunedNoted.delete(identifier);
   // A restart of a container that was already stopped IS this start, so the
   // request is satisfied here. Left pending, the pass that next finds it running
   // would bounce a container the operator has just watched come up.

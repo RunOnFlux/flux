@@ -111,7 +111,6 @@ describe('peerNotification tests', () => {
     },
     '../appTamperingDetectionService': {
       recordEvent: sinon.stub().resolves(),
-      isNetworkMissingError: sinon.stub().returns(false),
     },
     '../utils/appConstants': {
       localAppsInformation: 'localAppsInformation',

@@ -167,24 +167,6 @@ let identityBackfillTimer = null;
 const appAttributionCache = new Map(); // appName -> { ownerZelid, appHash, cachedAt }
 
 /**
- * Returns true when a Docker/daemon error message indicates a missing network
- * (as opposed to an unrelated error that merely contains the word "network").
- * @param {string} errorMessage
- * @returns {boolean}
- */
-function isNetworkMissingError(errorMessage) {
-  if (!errorMessage) return false;
-  const msg = String(errorMessage).toLowerCase();
-  if (!msg.includes('network')) return false;
-  return (
-    msg.includes('not found')
-    || msg.includes('no such')
-    || msg.includes('does not exist')
-    || msg.includes('missing')
-  );
-}
-
-/**
  * Node identity (collateral outpoint, ip, operator pubkey/payout) from the
  * daemon's own fluxnode status, cached for the process lifetime. Returns null
  * while the daemon is unreachable — events record unattributed and the next
@@ -722,7 +704,6 @@ module.exports = {
   recordEvent,
   classifyVolumeFault,
   getEvents,
-  isNetworkMissingError,
   checkNodeReboot,
   prepareIncidentRollup,
   startIdentityBackfill,

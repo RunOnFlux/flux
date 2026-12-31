@@ -56,7 +56,6 @@ describe('containerHealthMonitor tests', () => {
 
     tamperingStub = {
       recordEvent: sinon.stub().resolves(),
-      isNetworkMissingError: sinon.stub().returns(false),
     };
 
     volumeServiceStub = { ensureAppVolumeMounted: sinon.stub().resolves({ mounted: false, reason: 'volume_owed' }) };

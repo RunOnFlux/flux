@@ -103,7 +103,8 @@ describe('appReconciler tests', () => {
       containerHealthMonitor: { recreateMissingContainers: sinon.stub().resolves() },
       appNetworkLinker: { joinableApps: sinon.stub().resolves([]), appsLinkedTo: sinon.stub().resolves([]) },
       appUninstaller: { removeAppLocally: sinon.stub().resolves() },
-      appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), isNetworkMissingError: () => false, classifyVolumeFault },
+      appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), classifyVolumeFault },
+      appInstaller: { ensureAppDockerNetwork: sinon.stub().resolves() },
       // a volume that does not mount decides nothing by default
       unusableVolume: {
         VolumeDecision, decide: sinon.stub().resolves(VolumeDecision.NONE), giveUp: sinon.stub(), mounted: sinon.stub(),
@@ -120,6 +121,7 @@ describe('appReconciler tests', () => {
       '../appManagement/appsRuntimeState': stubs.appsRuntimeState,
       '../appQuery/appQueryService': stubs.appQueryService,
       './containerHealthMonitor': stubs.containerHealthMonitor,
+      '../appLifecycle/appInstaller': stubs.appInstaller,
       '../appLifecycle/appUninstaller': stubs.appUninstaller,
       '../appLifecycle/unusableVolume': stubs.unusableVolume,
       '../appLifecycle/appNetworkLinker': stubs.appNetworkLinker,
@@ -1367,6 +1369,25 @@ describe('appReconciler tests', () => {
       } finally {
         clock.restore();
       }
+    });
+
+    it('records the network as pruned when a recreate fails and docker no longer has it, whatever the failure says', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]);
+      stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('boom'));
+      stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true });
+      stubs.dockerService.dockerNetworkState.resolves('absent');
+      await appReconciler.reconcile('www_App');
+      expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'network_pruned')).to.be.true;
+    });
+
+    it('records no pruned network when a recreate fails and docker has it, whatever the failure says', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]);
+      stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('network fluxDockerNetwork_App not found'));
+      stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true });
+      await appReconciler.reconcile('www_App');
+      expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'network_pruned')).to.be.false;
     });
 
     it('removes the app when the recreate of a component that never ran here fails', async () => {
@@ -3035,19 +3056,67 @@ describe('appReconciler tests', () => {
         expect(recorded('network_detached')).to.equal(2);
       });
 
-      it('is recorded as pruned, once, when docker no longer has the network', async () => {
-        stubs.dockerService.dockerNetworkState.resolves('absent');
-        await appReconciler.reconcile('www_App');
-        await appReconciler.reconcile('www_App');
-        expect(recorded('network_pruned')).to.equal(1);
-        expect(clock.countTimers()).to.equal(1);
-      });
-
-      it('is not recorded as pruned when docker cannot say whether it has the network', async () => {
+      it('is not recorded as pruned, and no network is made, when docker cannot say whether it has the network', async () => {
         stubs.dockerService.dockerNetworkState.resolves('unknown');
         await appReconciler.reconcile('www_App');
         expect(recorded('network_pruned')).to.equal(0);
+        sinon.assert.notCalled(stubs.appInstaller.ensureAppDockerNetwork);
         expect(clock.countTimers()).to.equal(1);
+      });
+    });
+
+    // Nothing else on the node makes the network of an app that is installed.
+    describe('whose app\'s own network docker no longer has', () => {
+      beforeEach(() => stubs.dockerService.dockerNetworkState.withArgs(OWN).resolves('absent'));
+
+      it('has it made again before a running container is connected', async () => {
+        on();
+        await appReconciler.reconcile('www_App');
+        sinon.assert.calledOnceWithExactly(stubs.appInstaller.ensureAppDockerNetwork, 'App');
+        sinon.assert.callOrder(stubs.appInstaller.ensureAppDockerNetwork, stubs.dockerService.appDockerConnectNetworks);
+        expect(recorded('network_pruned')).to.equal(1);
+      });
+
+      it('is recorded as pruned once while the container cannot be connected, however many passes find it gone', async () => {
+        on();
+        stubs.dockerService.appDockerConnectNetworks.rejects(new Error('address already in use'));
+        await appReconciler.reconcile('www_App');
+        await appReconciler.reconcile('www_App');
+        expect(recorded('network_pruned')).to.equal(1);
+      });
+
+      it('has it made again before a stopped container is started', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(stopped);
+        await appReconciler.reconcile('www_App');
+        sinon.assert.calledOnceWithExactly(stubs.appInstaller.ensureAppDockerNetwork, 'App');
+        sinon.assert.callOrder(stubs.appInstaller.ensureAppDockerNetwork, stubs.dockerService.appDockerStart);
+        expect(recorded('network_pruned')).to.equal(1);
+      });
+
+      it('starts nothing while it cannot be made, and looks again', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(stopped);
+        stubs.appInstaller.ensureAppDockerNetwork.rejects(new Error('No free 172.23.x.0/24 subnet available on this node.'));
+        const publish = sinon.stub(fluxEventBus, 'publish');
+        await appReconciler.reconcile('www_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+        sinon.assert.calledWithMatch(publish, 'reconciler:actuated', { identifier: 'www_App', action: 'startFailed' });
+        expect(clock.countTimers()).to.equal(1);
+      });
+
+      it('is recorded again when it goes after a start was made on it', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(stopped);
+        await appReconciler.reconcile('www_App');
+        await appReconciler.reconcile('www_App');
+        expect(recorded('network_pruned')).to.equal(2);
+      });
+
+      it('makes nothing for a running container that is on it by docker\'s account, or for a linked app\'s network that is gone', async () => {
+        stubs.dockerService.dockerNetworkState.withArgs(OWN).resolves('exists');
+        stubs.dockerService.dockerNetworkState.withArgs('fluxDockerNetwork_Other').resolves('absent');
+        stubs.appNetworkLinker.joinableApps.resolves(['Other']);
+        await appReconciler.reconcile('www_App');
+        sinon.assert.notCalled(stubs.appInstaller.ensureAppDockerNetwork);
+        expect(recorded('network_pruned')).to.equal(0);
       });
     });
   });

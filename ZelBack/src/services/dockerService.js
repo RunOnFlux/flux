@@ -2368,15 +2368,9 @@ async function forceRemoveFluxAppDockerNetwork(appname) {
 }
 
 /**
- * Connects a container to an existing docker network. Idempotent — if the
- * container is already attached to the network this resolves without error.
- *
- * Strategy: inspect the container's NetworkSettings.Networks and return early
- * if the network is already present. Falls back to a narrow string-match catch
- * only for the connect race window (another caller wired the container between
- * our inspect and connect). The previous blanket 403 catch is gone — 403 is
- * overloaded by docker for unrelated failure modes (e.g. forbidden swarm-scoped
- * operations) and was silently masking them.
+ * Connects a container to an existing docker network. Resolves when the container
+ * is on it already, before the connect or once a connect has failed: another
+ * caller may connect it between the two.
  *
  * @param {string} containerIdOrName - container id or name
  * @param {string} networkName - target docker network name
@@ -2403,9 +2397,9 @@ async function appDockerNetworkConnect(containerIdOrName, networkName, address =
       abortSignal: deadline(REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
-    if (/already exists in network|already connected/i.test(error.message || '')) {
-      return;
-    }
+    // another caller may have connected it meanwhile: the container says whether it is on it
+    const now = await docker.getContainer(containerIdOrName).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }).catch(() => null);
+    if (Object.prototype.hasOwnProperty.call(now?.NetworkSettings?.Networks ?? {}, networkName)) return;
     throw error;
   }
 }

@@ -117,51 +117,6 @@ describe('appTamperingDetectionService tests', () => {
     sinon.restore();
   });
 
-  describe('isNetworkMissingError', () => {
-    it('returns false for null/empty/undefined', () => {
-      expect(service.isNetworkMissingError(null)).to.be.false;
-      expect(service.isNetworkMissingError('')).to.be.false;
-      expect(service.isNetworkMissingError(undefined)).to.be.false;
-    });
-
-    it('returns false for messages without "network"', () => {
-      expect(service.isNetworkMissingError('container failed to start')).to.be.false;
-      expect(service.isNetworkMissingError('disk full')).to.be.false;
-    });
-
-    it('returns false for generic network errors that are not "missing"', () => {
-      expect(service.isNetworkMissingError('network timeout')).to.be.false;
-      expect(service.isNetworkMissingError('network unreachable')).to.be.false;
-      expect(service.isNetworkMissingError('network is flaky')).to.be.false;
-    });
-
-    it('returns true for "network not found"', () => {
-      expect(service.isNetworkMissingError('network foo not found')).to.be.true;
-    });
-
-    it('returns true for "no such network"', () => {
-      expect(service.isNetworkMissingError('no such network: fluxnet')).to.be.true;
-    });
-
-    it('returns true for "network ... does not exist"', () => {
-      expect(service.isNetworkMissingError('docker network abc does not exist')).to.be.true;
-    });
-
-    it('returns true for "network ... missing"', () => {
-      expect(service.isNetworkMissingError('network bridge missing from host')).to.be.true;
-    });
-
-    it('is case-insensitive', () => {
-      expect(service.isNetworkMissingError('NETWORK Not Found')).to.be.true;
-      expect(service.isNetworkMissingError('No Such Network')).to.be.true;
-    });
-
-    it('coerces non-string input safely', () => {
-      expect(service.isNetworkMissingError({ toString: () => 'network not found' })).to.be.true;
-      expect(service.isNetworkMissingError(123)).to.be.false;
-    });
-  });
-
   describe('deriveMainAppName', () => {
     it('passes a plain app name through', () => {
       expect(service.deriveMainAppName('MyApp')).to.equal('MyApp');

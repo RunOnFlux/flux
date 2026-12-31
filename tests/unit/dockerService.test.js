@@ -1793,17 +1793,28 @@ describe('dockerService tests', () => {
       sinon.assert.calledOnceWithExactly(connectStub, { Container: 'fluxweb_myapp', abortSignal: sinon.match.instanceOf(AbortSignal) });
     });
 
-    it('swallows the race-window already-exists error from connect', async () => {
+    it('resolves when a connect fails and the container is on the network by then', async () => {
+      const inspectStub = sinon.stub();
+      inspectStub.onFirstCall().resolves({ NetworkSettings: { Networks: { bridge: {} } } });
+      inspectStub.onSecondCall().resolves({ NetworkSettings: { Networks: { bridge: {}, fluxDockerNetwork_dep: {} } } });
+      sinon.stub(Dockerode.prototype, 'getContainer').returns({ inspect: inspectStub });
+      const connectStub = sinon.stub().rejects(new Error('whatever docker says'));
+      sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect: connectStub });
+
+      await expect(dockerService.appDockerNetworkConnect('fluxweb_myapp', 'fluxDockerNetwork_dep')).to.not.be.rejected;
+    });
+
+    it('rejects when a connect fails and the container is not on the network, whatever the error says', async () => {
       stubInspectWithNetworks({ bridge: {} });
       const error = new Error('endpoint with name fluxweb_myapp already exists in network fluxDockerNetwork_dep');
       error.statusCode = 403;
       const connectStub = sinon.stub().rejects(error);
       sinon.stub(Dockerode.prototype, 'getNetwork').returns({ connect: connectStub });
 
-      await expect(dockerService.appDockerNetworkConnect('fluxweb_myapp', 'fluxDockerNetwork_dep')).to.not.be.rejected;
+      await expect(dockerService.appDockerNetworkConnect('fluxweb_myapp', 'fluxDockerNetwork_dep')).to.be.rejectedWith('already exists in network');
     });
 
-    it('rethrows generic connect errors (no message match)', async () => {
+    it('rejects with the connect\'s own error', async () => {
       stubInspectWithNetworks({ bridge: {} });
       const error = new Error('network fluxDockerNetwork_dep not found');
       error.statusCode = 404;
