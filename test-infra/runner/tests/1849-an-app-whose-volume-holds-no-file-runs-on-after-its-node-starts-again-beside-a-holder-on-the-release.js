@@ -23,7 +23,14 @@
  * and setting the folder back among its holders. The FluxOS after it finds the folder
  * shared with no other device and held by nothing, and gives it back the type it sent
  * with: this holder is not the lowest address, so a `g:` folder left receiving would
- * never be seeded here and the app FDM names on it would not start.
+ * never be seeded here and the app FDM names on it would not start. A FluxOS that starts
+ * looks at every volume before its monitor runs: it pauses that folder over its stopped
+ * container and its volume with no file, and the monitor reads the folder's own index once
+ * more before the folder is set back.
+ *
+ * Then the same with syncthing running on, so that the folder is not paused when FluxOS
+ * starts: the look pauses it, which sets it to receive, and the folder is read under the
+ * marker name of a folder that sent.
  *
  * Real syncthing, because a folder found paused is the subject. Locations outlive the
  * time the node is down, so no app is given up meanwhile.
@@ -52,6 +59,7 @@ const LOCATION_TTL_S = 30 * 60;
 // Passes of the heal that leave the data held for want of another holder's word.
 const HELD_PASSES = 5;
 const BEFORE_OWN_INDEX_SET_BACK = 'syncthing:beforeOwnIndexSetBack';
+const PAUSED_BY_THE_LOOK = 'its volume is looked at before its folder is used';
 
 describe('an app whose volume holds no file, beside a holder on the release', function () {
   let env;
@@ -117,21 +125,30 @@ describe('an app whose volume holds no file, beside a holder on the release', fu
     });
   });
 
-  it('g: a FluxOS stopped between releasing its data and setting its folder back leaves it to come back sending', async function () {
-    this.timeout(4 * SYNC_MS);
+  // The node goes down with only the g: app's container stopped, and the FluxOS that starts is stopped between
+  // releasing that folder's data and setting the folder back; the FluxOS after it brings the folder back.
+  // With `syncthingStays` syncthing runs on, and the folder is not paused when the first FluxOS starts.
+  async function stoppedBeforeItsFolderIsSetBack({ syncthingStays }) {
     const elected = apps.find((app) => app.mode === 'g');
     const { container } = client(HOLDER);
+    const pausedByTheLook = (since) => client(HOLDER).getEventBuffer().filter((e) => e.id > since && e.event === 'reconciler:desiredChanged'
+      && e.data?.identifier === elected.identifier && e.data.state === 'stopped' && e.data.reason === PAUSED_BY_THE_LOOK).length;
     await crashFluxos(container, { hold: true });
-    await stopDaemon(client(HOLDER));
+    if (!syncthingStays) await stopDaemon(client(HOLDER));
     await elected.sh(HOLDER, `docker stop -t 1 ${elected.container}`);
     expect(await up(elected), 'fixture: the g: app\'s container is stopped').to.equal(false);
-    await startDaemon(client(HOLDER), { paused: true });
+    if (!syncthingStays) await startDaemon(client(HOLDER), { paused: true });
+    const found = await getFolderConfig(client(HOLDER), elected.folderId);
+    expect({ paused: found.paused, type: found.type }, 'fixture: the folder as the FluxOS that starts finds it')
+      .to.deep.equal({ paused: !syncthingStays, type: 'sendreceive' });
     await patchConfigAtNextStart(container, { testCheckpointsHeldAtStart: [BEFORE_OWN_INDEX_SET_BACK] });
     const first = client(HOLDER).getLastEventId();
     await releaseFluxos(container);
 
     const held = await client(HOLDER).waitForEvent('checkpoint:held', (d) => d?.name === BEFORE_OWN_INDEX_SET_BACK, SYNC_MS, { afterId: first });
     expect(held.data.key, 'canary: the folder held before it is set back').to.equal(elected.folderId);
+    // a folder found paused is left as it is by the look; one found sending is paused by it, and set to receive
+    expect(pausedByTheLook(first), 'canary: times the look paused the folder as this FluxOS started').to.equal(syncthingStays ? 1 : 0);
     const alone = await getFolderConfig(client(HOLDER), elected.folderId);
     expect({
       paused: alone.paused, type: alone.type, devices: alone.devices.length, markerName: alone.markerName,
@@ -142,11 +159,25 @@ describe('an app whose volume holds no file, beside a holder on the release', fu
 
     await crashFluxos(container, { hold: true });
     await restoreStartConfig(container);
+    const second = client(HOLDER).getLastEventId();
     await releaseFluxos(container);
 
     await waitFor(async () => (await elected.folderType(HOLDER)) === 'sendreceive', { timeout: SYNC_MS, interval: 2000, label: `${elected.name}: its folder sends again` });
     expect((await getFolderConfig(client(HOLDER), elected.folderId)).markerName, `${elected.name}: the folder's marker name`).to.equal('.stfolder');
     await waitFor(() => up(elected), { timeout: SYNC_MS, interval: 2000, label: `${elected.name}: its component runs again` });
-    expect(await readAsListingNothing(elected), `${elected.name}: reads of its own index since the last FluxOS started`).to.equal(0);
+    // The FluxOS that starts finds the folder not paused over a stopped container and a volume with no file:
+    // its look pauses it, and the monitor reads its own index again, under the marker name it was left with.
+    expect(pausedByTheLook(second), `canary: ${elected.name}: times the look paused the folder left alone`).to.equal(1);
+    expect(await readAsListingNothing(elected), `${elected.name}: reads of its own index since the last FluxOS started`).to.equal(1);
+  }
+
+  it('g: a FluxOS stopped between releasing its data and setting its folder back leaves it to come back sending', async function () {
+    this.timeout(4 * SYNC_MS);
+    await stoppedBeforeItsFolderIsSetBack({ syncthingStays: false });
+  });
+
+  it('g: the same of a folder the look paused, which is read under the marker name of a folder that sent', async function () {
+    this.timeout(4 * SYNC_MS);
+    await stoppedBeforeItsFolderIsSetBack({ syncthingStays: true });
   });
 });
