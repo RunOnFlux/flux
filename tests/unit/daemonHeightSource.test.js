@@ -80,6 +80,28 @@ describe('daemonHeightSource tests', () => {
     });
   });
 
+  describe('the answers kept from the chain\'s last tip', () => {
+    it('are let go as a block is announced, before the height is read', async () => {
+      const moved = sinon.stub(daemonServiceUtils, 'chainTipMoved');
+      await source.start();
+      sinon.assert.notCalled(moved);
+      read.resetHistory();
+
+      const announcement = announce();
+      sinon.assert.calledOnce(moved);
+      sinon.assert.callOrder(moved, read);
+      await announcement;
+    });
+
+    it('are let go when announcements were missed', async () => {
+      const moved = sinon.stub(daemonServiceUtils, 'chainTipMoved');
+      await source.start();
+      await fluxd().onResync('message_gap');
+      await fluxd().onResync('reconnected');
+      sinon.assert.calledTwice(moved);
+    });
+  });
+
   describe('polling', () => {
     it('is where a node starts, whatever fluxd is set to publish, and reads each interval', async () => {
       await source.start();
