@@ -478,6 +478,22 @@ async function passesActingOn(mainAppName, type) {
 }
 
 /**
+ * The components of the apps linked to an app, whose containers belong on its network.
+ * @param {string} mainAppName
+ * @returns {Promise<string[]>} None when they cannot be listed.
+ */
+async function componentsLinkedTo(mainAppName) {
+  try {
+    const linked = await appNetworkLinker.appsLinkedTo(mainAppName);
+    // eslint-disable-next-line no-use-before-define
+    return linked.length ? await componentIdsOf(linked) : [];
+  } catch (error) {
+    log.warn(`appReconciler - the apps linked to ${mainAppName} could not be listed: ${error.message}`);
+    return [];
+  }
+}
+
+/**
  * Passes every component of an app an operation has let go, with those deferred
  * to the operation. An operation may have created, started or replaced any of
  * them, and a stop it made raises no die event: an election's decision stands
@@ -504,13 +520,7 @@ async function passReleasedApp(mainAppName, type) {
     } catch (error) {
       log.warn(`appReconciler - the components of ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
     }
-    try {
-      const linked = await appNetworkLinker.appsLinkedTo(mainAppName);
-      // eslint-disable-next-line no-use-before-define
-      if (linked.length) (await componentIdsOf(linked)).forEach((id) => identifiers.add(id));
-    } catch (error) {
-      log.warn(`appReconciler - the apps linked to ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
-    }
+    (await componentsLinkedTo(mainAppName)).forEach((id) => identifiers.add(id));
   }
   // eslint-disable-next-line no-use-before-define
   identifiers.forEach((identifier) => enqueue(identifier));
@@ -791,7 +801,9 @@ async function retryIfStillMissing(identifier, linkedNetworks) {
  * Makes an installed app's own network again when docker no longer has it, and
  * records that it was gone once for the component. Nothing else on the node makes
  * the network of an app that is installed, and no container of the app starts or
- * is connected without it. Whether it is gone is docker's own answer.
+ * is connected without it. The components of the apps linked to the app are passed
+ * once it is made: their containers belong on it. Whether it is gone is docker's
+ * own answer.
  * @param {string} identifier
  * @returns {Promise<boolean>} Whether it was gone, and is made.
  * @throws {Error} When it is gone and cannot be made.
@@ -807,6 +819,8 @@ async function ownNetworkMadeIfGone(identifier) {
     fluxEventBus.publish('reconciler:actuated', { identifier, action: 'networkPruned' });
   }
   await appInstaller.ensureAppDockerNetwork(mainAppName);
+  // eslint-disable-next-line no-use-before-define
+  (await componentsLinkedTo(mainAppName)).forEach((linked) => enqueue(linked));
   return true;
 }
 

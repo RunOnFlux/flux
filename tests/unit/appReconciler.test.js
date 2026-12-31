@@ -3105,6 +3105,46 @@ describe('appReconciler tests', () => {
         expect(clock.countTimers()).to.equal(1);
       });
 
+      describe('and an app is linked to it', () => {
+        const guest = { name: 'Guest', version: 4, compose: [{ name: 'web', containerData: '/data' }] };
+        const turns = async () => {
+          for (let turn = 0; turn < 20; turn += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((resolve) => { setImmediate(resolve); });
+          }
+        };
+        const guestPassed = () => stubs.dockerService.dockerContainerInspect.calledWith('web_Guest');
+
+        beforeEach(async () => {
+          stubs.globalState.waitForBootContainerStateSettled = async () => {};
+          await appReconciler.start();
+          stubs.dockerService.dockerContainerInspect.resolves(stopped);
+          stubs.appNetworkLinker.appsLinkedTo.withArgs('App').resolves([guest]);
+          stubs.dbHelper.findOneInDatabase.callsFake(async (db, collection, query) => (query.name === 'Guest' ? guest : localSpec));
+        });
+
+        it('passes that app\'s components once it is made', async () => {
+          stubs.appInstaller.ensureAppDockerNetwork.callsFake(async () => { expect(guestPassed(), 'canary: not before it is made').to.be.false; });
+          await appReconciler.reconcile('www_App');
+          await turns();
+          expect(guestPassed()).to.be.true;
+        });
+
+        it('passes none of them while it cannot be made', async () => {
+          stubs.appInstaller.ensureAppDockerNetwork.rejects(new Error('No free 172.23.x.0/24 subnet available on this node.'));
+          await appReconciler.reconcile('www_App');
+          await turns();
+          expect(guestPassed()).to.be.false;
+        });
+
+        it('starts its own container when the linked apps cannot be listed', async () => {
+          stubs.appNetworkLinker.appsLinkedTo.withArgs('App').rejects(new Error('database did not answer'));
+          await appReconciler.reconcile('www_App');
+          sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+          expect(guestPassed()).to.be.false;
+        });
+      });
+
       it('is recorded again when it goes after a start was made on it', async () => {
         stubs.dockerService.dockerContainerInspect.resolves(stopped);
         await appReconciler.reconcile('www_App');
