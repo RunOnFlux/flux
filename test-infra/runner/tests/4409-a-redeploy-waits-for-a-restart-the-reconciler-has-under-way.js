@@ -101,13 +101,15 @@ describe('a redeploy waits for a restart under way', function () {
       .some((e) => e.id > mark && e.event === 'checkpoint:held' && e.data.name === BEFORE_RESTART && e.data.key === identifier);
     await driveUntil(subject(), restartHeld, { blocks: PASS_BLOCKS, label: 'the update\'s restart reaches the reconciler' });
     const before = await container();
+    // the update's own switch may have waited for the reconciler too
+    const held = subject().getLastEventId();
 
     const redeploy = subject().redeployApp(appName, ownerAuth, { force: false });
     // the redeploy says it waits, or takes the container down
-    await waitFor(async () => eventsAfter(mark, 'app:operationWaiting', (d) => d.appName === appName && d.for === 'reconciler').length > 0
+    await waitFor(async () => eventsAfter(held, 'app:operationWaiting', (d) => d.appName === appName && d.for === 'reconciler').length > 0
       || await container() !== before, { timeout: 120000, interval: 1000, label: 'the redeploy to wait for the restart or take the app down' });
     expect(await container(), 'the redeploy took the app down while the reconciler was restarting it').to.equal(before);
-    expect(eventsAfter(mark, 'app:operationWaiting', (d) => d.appName === appName && d.for === 'reconciler'), 'canary: the redeploy is not waiting for the restart')
+    expect(eventsAfter(held, 'app:operationWaiting', (d) => d.appName === appName && d.for === 'reconciler'), 'canary: the redeploy is not waiting for the restart')
       .to.have.lengthOf(1);
 
     await subject().releaseCheckpoint(BEFORE_RESTART, identifier);
