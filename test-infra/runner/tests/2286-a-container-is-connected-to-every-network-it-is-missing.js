@@ -396,25 +396,67 @@ describe('a container missing a network', function () {
     await pairIsWhole('everything answers once it is started');
   });
 
-  it('leaves a container running whose network docker no longer has, and connects it once it does', async function () {
+  // Nothing else on a node makes the network of an app that is installed.
+  it('makes the network docker no longer has again under a running container, and connects it without stopping it', async function () {
     this.timeout(400000);
     const was = await containerState(node(), PRUNED);
     const from = mark();
     await client().holdCheckpoint(BEFORE_CONNECT, PRUNED);
     await disconnectFrom(node(), appNetwork(pruned), PRUNED);
     await isHeld(BEFORE_CONNECT, PRUNED, from);
-    const restore = await removeNetwork(node(), appNetwork(pruned));
+    await removeNetwork(node(), appNetwork(pruned));
+    expect(await networkExists(node(), appNetwork(pruned)), 'canary: docker has no network of that name').to.equal(false);
     await client().releaseCheckpoint(BEFORE_CONNECT, PRUNED);
 
     const found = await actuated(PRUNED, 'networkPruned', from);
     expect(await tampering(pruned)).to.include('network_pruned');
-    expect((await containerState(node(), PRUNED)).running, 'left running').to.equal(true);
-    await restore();
-
     await connected(PRUNED, appNetwork(pruned), found.id, 180000);
     await eventually(async () => await answerOnPort(node(), ports[pruned]) === `web_${pruned}`, 'it answers on its port');
     const now = await containerState(node(), PRUNED);
-    expect({ id: now.id, startedAt: now.startedAt }).to.deep.equal({ id: was.id, startedAt: was.startedAt });
+    expect({ id: now.id, startedAt: now.startedAt }, 'left running').to.deep.equal({ id: was.id, startedAt: was.startedAt });
+  });
+
+  it('makes the network docker no longer has again under a stopped container, and starts it when its owner does', async function () {
+    this.timeout(400000);
+    const auth = await ownerAuth();
+    const stopping = mark();
+    expect((await client().appControl('appstop', pruned, auth)).status).to.equal(200);
+    await actuated(PRUNED, 'stopped', stopping);
+    const was = await containerState(node(), PRUNED);
+    await removeNetwork(node(), appNetwork(pruned));
+    expect(await networkExists(node(), appNetwork(pruned)), 'canary: docker has no network of that name').to.equal(false);
+
+    const starting = mark();
+    expect((await client().appControl('appstart', pruned, auth)).status).to.equal(200);
+    await actuated(PRUNED, 'started', starting);
+    expect(events('reconciler:actuated', starting, (d) => d.identifier === identifierOf(PRUNED) && d.action === 'startFailed').map((e) => e.data.reason), 'no start of it failed').to.deep.equal([]);
+    expect(await networkExists(node(), appNetwork(pruned)), 'the network is made again').to.equal(true);
+    expect(events('reconciler:actuated', starting, (d) => d.identifier === identifierOf(PRUNED) && d.action === 'networkPruned'), 'found gone once').to.have.lengthOf(1);
+    expect(await tampering(pruned)).to.include('network_pruned');
+    expect((await containerState(node(), PRUNED)).id, 'the same container').to.equal(was.id);
+    await eventually(async () => await answerOnPort(node(), ports[pruned]) === `web_${pruned}`, 'it answers on its port');
+  });
+
+  // The start an owner asks for after a stop is not paced. The ones that follow a start
+  // that failed are, once they come too fast to be healthy.
+  it('paces the starts of a container that keeps failing to start after its owner stopped and started it', async function () {
+    this.timeout(900000);
+    const auth = await ownerAuth();
+    const stopping = mark();
+    expect((await client().appControl('appstop', pruned, auth)).status).to.equal(200);
+    await actuated(PRUNED, 'stopped', stopping);
+    const free = await holdPort(ports[pruned]);
+
+    const starting = mark();
+    // answers only once the start is made
+    client().appControl('appstart', pruned, auth).catch(() => {});
+    const failed = await actuated(PRUNED, 'startFailed', starting, 120000);
+    const paced = await actuated(PRUNED, 'backoff', failed.id, 300000);
+    expect(events('reconciler:actuated', starting, (d) => d.identifier === identifierOf(PRUNED) && d.action === 'backoff').filter((e) => e.id < failed.id), 'canary: its first start was not paced').to.deep.equal([]);
+    await free();
+
+    await actuated(PRUNED, 'started', paced.id, 600000);
+    await eventually(async () => await answerOnPort(node(), ports[pruned]) === `web_${pruned}`, 'it answers on its port');
   });
 
   it('connects nothing when dockerd restarts', async function () {
