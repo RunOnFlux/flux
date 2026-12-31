@@ -4,8 +4,8 @@
  * An app whose volume holds no file runs on after its node starts again, while its
  * other holder is on the release.
  *
- * An `r:` app and a `g:` app, each with a file mount nothing was ever written to and no
- * other file, installed on the release on two holders. The holder that runs both takes
+ * An `r:`, a `g:` and an `s:` app, each with a file mount nothing was ever written to and
+ * no other file, installed on the release on two holders. The holder that runs all takes
  * this build and the other stays on the release, as an app's holders are part-way
  * through an upgrade. Then the upgraded holder's node goes down and comes back: FluxOS
  * and syncthing stop, the containers stop, syncthing comes back with every folder
@@ -15,8 +15,15 @@
  * unpaused, with its container stopped; these volumes hold no file. The holder on the
  * release answers none of the questions this build asks of another holder. Each folder
  * is decided on its own index, read while it is shared with no other holder: it lists
- * nothing of its owner's, so neither app has lost anything, no holder is asked, and
+ * nothing of its owner's, so no app has lost anything, no holder is asked, and
  * each runs again with its folder sending.
+ *
+ * In the last case the node goes down again with only the `g:` app's container stopped,
+ * and the FluxOS that starts is stopped once more between releasing that folder's data
+ * and setting the folder back among its holders. The FluxOS after it finds the folder
+ * shared with no other device and held by nothing, and gives it back the type it sent
+ * with: this holder is not the lowest address, so a `g:` folder left receiving would
+ * never be seeded here and the app FDM names on it would not start.
  *
  * Real syncthing, because a folder found paused is the subject. Locations outlive the
  * time the node is down, so no app is given up meanwhile.
@@ -24,7 +31,9 @@
 import { fileURLToPath } from 'node:url';
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
-import { crashFluxos, releaseFluxos, isAppContainerRunning } from '../framework/container.js';
+import {
+  crashFluxos, releaseFluxos, isAppContainerRunning, patchConfigAtNextStart, restoreStartConfig,
+} from '../framework/container.js';
 import { resetFdm } from '../framework/fdm-control.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -40,13 +49,15 @@ const { tag: BASE_TAG } = upgradeBase(fileURLToPath(import.meta.url));
 const LOCATION_TTL_S = 30 * 60;
 // Passes of the heal that leave the data held for want of another holder's word.
 const HELD_PASSES = 5;
+const BEFORE_OWN_INDEX_SET_BACK = 'syncthing:beforeOwnIndexSetBack';
+const SENT_MARKER_NAME = '.stfolder/own-index-read/sendreceive';
 
 describe('an app whose volume holds no file, beside a holder on the release', function () {
   let env;
   let mark;
   dumpLogsOnFailure(() => env);
 
-  const apps = ['r', 'g'].map((mode) => releaseVolume(() => env, mode, 'nothing'));
+  const apps = ['r', 'g', 's'].map((mode) => releaseVolume(() => env, mode, 'nothing'));
   const client = (node) => env.clients[node];
   const volumes = lostVolumes(() => env, SYNC_MS);
   const up = (app) => isAppContainerRunning(client(HOLDER).container, app.name);
@@ -83,6 +94,7 @@ describe('an app whose volume holds no file, beside a holder on the release', fu
   });
 
   afterTeardown(async function () {
+    if (env) await restoreStartConfig(client(HOLDER).container).catch(() => {});
     if (env) await releaseFluxos(client(HOLDER).container).catch(() => {});
     await resetFdm().catch(() => {});
     await env?.teardown();
@@ -102,5 +114,38 @@ describe('an app whose volume holds no file, beside a holder on the release', fu
         .to.deep.equal({ readAsListingNothing: 1, passesWaitingForAHolder: 0 });
       await waitFor(async () => (await app.folderType(HOLDER)) === 'sendreceive', { timeout: SYNC_MS, interval: 2000, label: `${app.name}: its folder sends again` });
     });
+  });
+
+  it('g: a FluxOS stopped between releasing its data and setting its folder back leaves it to come back sending', async function () {
+    this.timeout(4 * SYNC_MS);
+    const elected = apps.find((app) => app.mode === 'g');
+    const { container } = client(HOLDER);
+    await crashFluxos(container, { hold: true });
+    await stopDaemon(client(HOLDER));
+    await elected.sh(HOLDER, `docker stop -t 1 ${elected.container}`);
+    expect(await up(elected), 'fixture: the g: app\'s container is stopped').to.equal(false);
+    await startDaemon(client(HOLDER), { paused: true });
+    await patchConfigAtNextStart(container, { testCheckpointsHeldAtStart: [BEFORE_OWN_INDEX_SET_BACK] });
+    const first = client(HOLDER).getLastEventId();
+    await releaseFluxos(container);
+
+    const held = await client(HOLDER).waitForEvent('checkpoint:held', (d) => d?.name === BEFORE_OWN_INDEX_SET_BACK, SYNC_MS, { afterId: first });
+    expect(held.data.key, 'canary: the folder held before it is set back').to.equal(elected.folderId);
+    const alone = await getFolderConfig(client(HOLDER), elected.folderId);
+    expect({
+      paused: alone.paused, type: alone.type, devices: alone.devices.length, markerName: alone.markerName,
+    }, 'fixture: the folder as syncthing holds it, its data released and not yet set back').to.deep.equal({
+      paused: false, type: 'receiveonly', devices: 1, markerName: SENT_MARKER_NAME,
+    });
+    expect(await volumes.outcome(elected, HOLDER, 'nothingListed'), 'fixture: releases for an index that lists nothing, since this FluxOS started').to.equal(1);
+
+    await crashFluxos(container, { hold: true });
+    await restoreStartConfig(container);
+    await releaseFluxos(container);
+
+    await waitFor(async () => (await elected.folderType(HOLDER)) === 'sendreceive', { timeout: SYNC_MS, interval: 2000, label: `${elected.name}: its folder sends again` });
+    expect((await getFolderConfig(client(HOLDER), elected.folderId)).markerName, `${elected.name}: the folder's marker name`).to.equal('.stfolder');
+    await waitFor(() => up(elected), { timeout: SYNC_MS, interval: 2000, label: `${elected.name}: its component runs again` });
+    expect(await readAsListingNothing(elected), `${elected.name}: reads of its own index since the last FluxOS started`).to.equal(0);
   });
 });

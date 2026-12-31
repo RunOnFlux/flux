@@ -17,6 +17,7 @@ import {
   isDaemonUp, getFolders, getFolderStatus, holdsEveryFile, scanFolder, stopWatching,
 } from './syncthing-real.js';
 import { fileMountHolders } from './file-mount-replication.js';
+import { lostVolumes } from './lost-volume.js';
 
 export const RING = 0;
 export const OTHER = 1; // the second holder: receives a g: app's folder
@@ -68,7 +69,7 @@ export async function bootReleaseHolders(hookCtx, baseTag, fluxapps = {}) {
 /**
  * One app of the fleet.
  * @param {function(): object} getEnv The suite's environment, once it is made.
- * @param {'r'|'g'} mode
+ * @param {'r'|'g'|'s'} mode
  * @param {string} contents A key of CONTENTS.
  * @returns {object}
  */
@@ -85,6 +86,11 @@ export function releaseVolume(getEnv, mode, contents) {
     (await app.inode(node, path)) !== '' && (await app.read(node, path)) === text)))).every(Boolean);
   const judged = async (node) => {
     // The first pass after a start judges a sending folder: it holds it out as unsafe, or goes on to evaluate it.
+    // An `s:` folder that nothing holds is not evaluated as one that receives first: three passes of the monitor decide it.
+    if (mode === 's') {
+      await lostVolumes(getEnv, SYNC_MS).passes(node, 3);
+      return count(node, 'syncthing:folderPass', 'mountUnsafe');
+    }
     await waitFor(async () => (await count(node, 'syncthing:folderPass', 'mountUnsafe')) > 0
       || (await count(node, 'syncthing:folderPass', 'evaluated')) >= 3, {
       timeout: SYNC_MS, interval: 2000, label: `${name}: the monitor on node ${node} has judged the folder since the start`,

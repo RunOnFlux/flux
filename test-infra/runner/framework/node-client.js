@@ -414,6 +414,7 @@ export function nodeClient(nodeNum) {
         'dataHold:set',
         'dataHold:scanned',
         'syncthing:ownIndexDropped',
+        'syncthing:folderPutAnew',
         'dataHold:released',
         'shutdown:paused',
         'system:packages-checked',
