@@ -26,30 +26,6 @@ const dockerService = require('../dockerService');
 const log = require('../../lib/log');
 const { localAppsInformation, APP_NAME_REGEX } = require('../utils/appConstants');
 
-// The delays before a sweep whose installed-apps read failed runs again, by
-// attempt; the last repeats until the read succeeds. One retry is pending per
-// sweep at a time.
-const READ_RETRY_MS = [30 * 1000, 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
-const pendingRetries = new Map();
-
-/**
- * Runs `sweep(attempt + 1)` once the delay for `attempt` has passed, unless a
- * retry of the same sweep is pending already.
- * @param {string} key Names the sweep.
- * @param {function(number): Promise<void>} sweep
- * @param {number} attempt
- */
-function retrySweep(key, sweep, attempt) {
-  if (pendingRetries.has(key)) return;
-  const delay = READ_RETRY_MS[Math.min(attempt, READ_RETRY_MS.length - 1)];
-  const timer = setTimeout(() => {
-    pendingRetries.delete(key);
-    sweep(attempt + 1).catch((error) => log.error(`${key}: ${error.message}`));
-  }, delay);
-  if (timer.unref) timer.unref();
-  pendingRetries.set(key, timer);
-}
-
 /**
  * Parses the `networkWith:[...]` token out of an app description.
  *
@@ -180,61 +156,6 @@ async function appsLinkedTo(appName) {
 }
 
 /**
- * Boot-time sweep: ensures every installed app that declares network links is
- * attached to each linked app's network. Idempotent and best-effort. When the
- * installed apps cannot be read it runs again later (READ_RETRY_MS).
- *
- * @param {number} [attempt] - how many reads failed before this one
- * @returns {Promise<void>}
- */
-async function reconcileAllAppNetworkLinks(attempt = 0) {
-  let installedApps;
-  try {
-    const dbopen = dbHelper.databaseConnection();
-    const appsDatabase = dbopen.db(config.database.appslocal.database);
-    installedApps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, {}, { projection: { _id: 0 } });
-  } catch (error) {
-    log.error(`reconcileAllAppNetworkLinks: failed to read installed apps, retrying later: ${error.message}`);
-    retrySweep('reconcileAllAppNetworkLinks', reconcileAllAppNetworkLinks, attempt);
-    return;
-  }
-
-  const ownerOf = new Map((installedApps || []).filter(Boolean).map((installed) => [installed.name, installed.owner]));
-
-  // eslint-disable-next-line no-restricted-syntax
-  for (const app of installedApps || []) {
-    const linkedApps = getLinkedApps(app);
-    if (!linkedApps.length) {
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const containerNames = await dockerService.getAppContainerNames(app.name);
-      // eslint-disable-next-line no-restricted-syntax
-      for (const linkedApp of linkedApps) {
-        // a link is only honoured between one owner's apps
-        if (!ownerOf.has(linkedApp) || ownerOf.get(linkedApp) !== app.owner) {
-          log.warn(`reconcileAllAppNetworkLinks: ${linkedApp} is not an installed app of ${app.name}'s owner, not connecting ${app.name}`);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        const networkName = `fluxDockerNetwork_${linkedApp}`;
-        // eslint-disable-next-line no-restricted-syntax
-        for (const containerName of containerNames) {
-          // eslint-disable-next-line no-await-in-loop
-          await dockerService.connectToAppNetwork(containerName, networkName).catch((error) => {
-            log.error(`reconcileAllAppNetworkLinks: failed to connect ${containerName} to ${networkName}: ${error.message}`);
-          });
-        }
-      }
-    } catch (error) {
-      log.error(`reconcileAllAppNetworkLinks: failed for ${app.name}: ${error.message}`);
-    }
-  }
-}
-
-/**
  * For a SEND component being installed in an app whose own compose array does
  * NOT contain a LOG=COLLECT component, looks at every app this app is
  * networkWith-linked to and returns the first linked app that owns a COLLECT
@@ -296,6 +217,5 @@ module.exports = {
   checkAppNetworkRequirements,
   connectComponentToLinkedApps,
   appsLinkedTo,
-  reconcileAllAppNetworkLinks,
   findLinkedAppLogCollector,
 };

@@ -17,7 +17,6 @@ const registryManager = require('../appDatabase/registryManager');
 const appReconciler = require('../appMonitoring/appReconciler');
 const appUninstaller = require('./appUninstaller');
 const { RemovalOutcome } = require('../utils/removalOutcome');
-const appNetworkLinker = require('./appNetworkLinker');
 const appSlice = require('./appSlice');
 const appSwapPoolService = require('./appSwapPoolService');
 const nodeStatusMonitor = require('../appMonitoring/nodeStatusMonitor');
@@ -644,10 +643,6 @@ async function manageAppsOnBoot(bootContext) {
     decide('reconciled');
     // The network has dropped this node's record of each, so the removal tells it nothing.
     removeInBackground(leaving, 'No valid location record for this node at boot', removeAppBootMayNotStart);
-    // Re-apply app-to-app network links (networkWith token in the description),
-    // in case docker did not restore a secondary network membership across the
-    // reboot. The apps boot keeps start once boot settles, after this.
-    await appNetworkLinker.reconcileAllAppNetworkLinks();
   } finally {
     stopWatching();
     globalState.bootAppsDecided = true;
