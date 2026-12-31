@@ -463,7 +463,7 @@ async function containerRuns(folderId) {
   try {
     return (await dockerService.dockerContainerInspect(folderId))?.State?.Running === true;
   } catch (error) {
-    if (error.statusCode === 404) return false;
+    if (dockerService.isContainerNotFound(error)) return false;
     log.warn(`Syncthing folder ${folderId}: whether its container runs could not be read (${error.message})`);
     return null;
   }
