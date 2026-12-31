@@ -820,6 +820,31 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.stopRequestedSince(id, 4000)).to.be.false;
     });
 
+    // A start that keeps failing after a requested stop is paced like any other: its
+    // attempts fill the burst window, which is cleared for the stop and not for each look.
+    it('clears the ladder once for a requested stop, and again for the next one', async () => {
+      await appsRuntimeState.setOperatorStopped(id, false);
+      await appsRuntimeState.recordStopRequested(id, 5000);
+      await appsRuntimeState.recordRestart(id, true);
+      await appsRuntimeState.clearRestartLadderForStop(id);
+      expect(store.get(id).restartHistory, 'cleared for the stop').to.deep.equal([]);
+
+      await appsRuntimeState.recordRestart(id, false);
+      await appsRuntimeState.recordRestart(id, false);
+      await appsRuntimeState.clearRestartLadderForStop(id);
+      expect(store.get(id).autoRestartWindow, 'the starts made since are kept').to.have.lengthOf(2);
+
+      await appsRuntimeState.recordStopRequested(id, 9000);
+      await appsRuntimeState.clearRestartLadderForStop(id);
+      expect(store.get(id).autoRestartWindow, 'cleared for the next stop').to.deep.equal([]);
+    });
+
+    it('clears no ladder for a component no stop was asked of', async () => {
+      await appsRuntimeState.recordRestart(id, true);
+      await appsRuntimeState.clearRestartLadderForStop(id);
+      expect(store.get(id).restartHistory).to.have.lengthOf(1);
+    });
+
     it('clears the ladder: no rungs and an empty burst window', async () => {
       await appsRuntimeState.recordRestart(id, true);
       await appsRuntimeState.recordRestart(id, true);

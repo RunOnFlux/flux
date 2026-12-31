@@ -1286,7 +1286,7 @@ async function reconcile(rawIdentifier) {
     }
   }
   const stopRequested = !actual.oomKilled && await appsRuntimeState.stopRequestedSince(identifier, actual.startedAt);
-  if (stopRequested) await appsRuntimeState.clearRestartLadder(identifier);
+  if (stopRequested) await appsRuntimeState.clearRestartLadderForStop(identifier);
   const crashed = !stopRequested && (!!actual.oomKilled || (actual.exitCode !== null && actual.exitCode !== 0));
   const wait = await appsRuntimeState.restartWaitMs(identifier, actual.finishedAt);
   if (wait > 0) {

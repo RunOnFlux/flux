@@ -87,6 +87,7 @@ describe('appReconciler tests', () => {
         // no stop asked of the container by default: an exit is judged as a death
         stopRequestedSince: sinon.stub().resolves(false),
         clearRestartLadder: sinon.stub().resolves(),
+        clearRestartLadderForStop: sinon.stub().resolves(),
         requestRestart: sinon.stub().resolves(),
         // no pending restart and no force by default; the tests that exercise
         // either set their own document
@@ -2329,13 +2330,14 @@ describe('appReconciler tests', () => {
         },
       });
 
-      it('is not a death: its start clears the ladder before the wait is read, and earns no rung', async () => {
+      it('is not a death: the ladder is cleared for that stop before the wait is read, and its start earns no rung', async () => {
         stubs.dockerService.dockerContainerInspect.resolves(stoppedRun());
         stubs.appsRuntimeState.stopRequestedSince.resolves(true);
         await appReconciler.reconcile('www_App');
         sinon.assert.calledWithExactly(stubs.appsRuntimeState.stopRequestedSince, 'www_App', Date.parse(startedAt));
-        sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.clearRestartLadder, 'www_App');
-        sinon.assert.callOrder(stubs.appsRuntimeState.clearRestartLadder, stubs.appsRuntimeState.restartWaitMs);
+        sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.clearRestartLadderForStop, 'www_App');
+        sinon.assert.notCalled(stubs.appsRuntimeState.clearRestartLadder);
+        sinon.assert.callOrder(stubs.appsRuntimeState.clearRestartLadderForStop, stubs.appsRuntimeState.restartWaitMs);
         sinon.assert.calledWithExactly(stubs.appsRuntimeState.recordRestart, 'www_App', false);
         expect(stubs.dockerService.appDockerStart.calledOnce, 'started').to.be.true;
       });
@@ -2343,7 +2345,7 @@ describe('appReconciler tests', () => {
       it('is a death when no stop was asked for', async () => {
         stubs.dockerService.dockerContainerInspect.resolves(stoppedRun());
         await appReconciler.reconcile('www_App');
-        sinon.assert.notCalled(stubs.appsRuntimeState.clearRestartLadder);
+        sinon.assert.notCalled(stubs.appsRuntimeState.clearRestartLadderForStop);
         sinon.assert.calledWithExactly(stubs.appsRuntimeState.recordRestart, 'www_App', true);
       });
 
@@ -2351,7 +2353,7 @@ describe('appReconciler tests', () => {
         stubs.dockerService.dockerContainerInspect.resolves(stoppedRun({ OOMKilled: true }));
         stubs.appsRuntimeState.stopRequestedSince.resolves(true);
         await appReconciler.reconcile('www_App');
-        sinon.assert.notCalled(stubs.appsRuntimeState.clearRestartLadder);
+        sinon.assert.notCalled(stubs.appsRuntimeState.clearRestartLadderForStop);
         sinon.assert.calledWithExactly(stubs.appsRuntimeState.recordRestart, 'www_App', true);
       });
     });

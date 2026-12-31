@@ -854,6 +854,19 @@ async function clearRestartLadder(identifier) {
 }
 
 /**
+ * Clears the crash-recovery backoff for the start that follows a stop Docker was
+ * asked for, once for that request: the starts made after it fill the burst window
+ * and are paced, as a start that keeps failing has to be.
+ * @param {string} identifier
+ */
+async function clearRestartLadderForStop(identifier) {
+  const state = await getState(identifier);
+  const requestedAt = state?.lastStopRequestedAt || 0;
+  if (requestedAt <= (state?.ladderClearedForStopAt || 0)) return;
+  await setFields(identifier, { ...CLEAR_LADDER, ladderClearedForStopAt: requestedAt });
+}
+
+/**
  * Records that Docker was asked to stop the component's container, at Docker's
  * own time for the request. Only an existing record is written: a stop asked for
  * while the component is being removed does not bring its record back.
@@ -1478,6 +1491,7 @@ module.exports = {
   recordExit,
   setSuccessfullyStarted,
   clearRestartLadder,
+  clearRestartLadderForStop,
   recordStopRequested,
   stopRequestedSince,
   setVolumeImage,
