@@ -12,6 +12,7 @@ const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 
 const config = require('config');
+const cacheGroups = require('../utils/cacheGroups');
 const cacheManager = require('../utils/cacheManager').default;
 
 let fluxdConfig = null;
@@ -43,6 +44,10 @@ const FLUXD_UNREACHED = new Set(['ECONNREFUSED', 'ENOENT', 'EACCES']);
  * createConfirmationTransaction) from blocking unrelated RPCs like loginPhrase.
  */
 const lock = new asyncLock.AsyncLock(5);
+
+// The cached answers that a block changes: fluxd's own, kept here, and those of the /daemon
+// routes that give them.
+const CHAIN_TIP_CACHE_GROUP = 'chainTip';
 
 const cache = cacheManager.daemonGenericCache;
 const rawTxCache = cacheManager.daemonTxCache;
@@ -305,6 +310,16 @@ function askedByHeight(rpc, params) {
 }
 
 /**
+ * Records that fluxd's chain has another tip: every answer drawn from the one before is let go,
+ * and one still on its way from fluxd is not kept.
+ * @returns {void}
+ */
+function chainTipMoved() {
+  cache.clear();
+  cacheGroups.changed(CHAIN_TIP_CACHE_GROUP);
+}
+
+/**
  * To execute a remote procedure call (RPC).
  * @param {string} rpc Remote procedure call.
  * @param {string[]} params RPC parameters.
@@ -338,12 +353,13 @@ async function executeCall(rpc, params, options = {}) {
     }
 
     if (!data) {
+      const tip = cacheGroups.version(CHAIN_TIP_CACHE_GROUP);
       data = await callFluxd((client) => client.run(rpc, { params: rpcparameters }));
       if (useCache && rpc === 'getBlock') {
         blockCache.set(rpc + serviceHelper.ensureString(rpcparameters), data);
       } else if (useCache && rpc === 'getRawTransaction') {
         rawTxCache.set(rpc + serviceHelper.ensureString(rpcparameters), data);
-      } else if (useCache) {
+      } else if (useCache && tip === cacheGroups.version(CHAIN_TIP_CACHE_GROUP)) {
         cache.set(rpc + serviceHelper.ensureString(rpcparameters), data);
       }
     }
@@ -569,6 +585,8 @@ function setFluxdClient(testClient) {
 }
 
 module.exports = {
+  CHAIN_TIP_CACHE_GROUP,
+  chainTipMoved,
   buildFluxdClient,
   createBackupFluxdConfig,
   deleteConfigValue,

@@ -196,6 +196,15 @@ describe('daemonServiceMiscRpcs tests', () => {
       sinon.restore();
     });
 
+    it('says the tip moved when the height it reads is another than the last', async () => {
+      const moved = sinon.stub(daemonServiceUtils, 'chainTipMoved');
+      daemonServiceBlockchainRpcsStub.resolves({ status: 'success', data: { blocks: 7, headers: 7 } });
+      await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
+      sinon.assert.calledOnce(moved);
+      await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
+      sinon.assert.calledOnce(moved);
+    });
+
     it('should set new current header and height', async () => {
       daemonServiceBlockchainRpcsStub.resolves({
         status: 'success',

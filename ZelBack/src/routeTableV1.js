@@ -77,6 +77,7 @@ const { Privilege, PUBLIC } = require('./services/utils/privileges');
 const { NodeForm } = require('./services/nodeRequests/nodeRequest');
 const { HEALTH_CACHE_GROUP } = nodeHealthService;
 const { REGISTRY_CACHE_GROUP } = require('./services/utils/registryCache');
+const { CHAIN_TIP_CACHE_GROUP } = require('./services/daemonService/daemonServiceUtils');
 
 // The largest body of a route that carries an app specification or a raw transaction:
 // room for the largest specification, a v9 one encrypted (2,797,227 bytes), and the
@@ -138,38 +139,38 @@ module.exports = [
   // GET PUBLIC methods
   { method: 'get', path: '/daemon/help/:command?', cache: { duration: '1 hour', query: ['command'] }, auth: ANYONE, module: daemonServiceControlRpcs, fn: 'help' }, // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
   { method: 'get', path: '/daemon/getinfo', auth: ANYONE, module: daemonServiceControlRpcs, fn: 'getInfo' },
-  { method: 'get', path: '/daemon/getfluxnodestatus', cache: '60 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' },
-  { method: 'get', path: '/daemon/getzelnodestatus', cache: '60 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' }, // DEPRECATED
-  { method: 'get', path: '/daemon/listfluxnodes/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
-  { method: 'get', path: '/daemon/listzelnodes/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
-  { method: 'get', path: '/daemon/viewdeterministicfluxnodelist/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
-  { method: 'get', path: '/daemon/viewdeterministiczelnodelist/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
-  { method: 'get', path: '/daemon/listfluxnodedelegates/:txid?/:index?', cache: { duration: '30 seconds', query: ['txid', 'index'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodeDelegates' },
-  { method: 'get', path: '/daemon/getidentitykey/:txid?/:index?/:height?', cache: { duration: '30 seconds', query: ['txid', 'index', 'height'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getIdentityKey' },
-  { method: 'get', path: '/daemon/getidentitystate/:txid?/:index?', cache: { duration: '30 seconds', query: ['txid', 'index'] }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getIdentityState' },
-  { method: 'get', path: '/daemon/getfluxnodecount', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' },
-  { method: 'get', path: '/daemon/getzelnodecount', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' }, // DEPRECATED
-  { method: 'get', path: '/daemon/getdoslist', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getDOSList' },
-  { method: 'get', path: '/daemon/getstartlist', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getStartList' },
-  { method: 'get', path: '/daemon/fluxnodecurrentwinner', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'fluxNodeCurrentWinner' },
-  { method: 'get', path: '/daemon/getbestblockhash', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBestBlockHash' },
-  { method: 'get', path: '/daemon/getblock/:hashheight?/:verbosity?', cache: { duration: '30 seconds', query: ['hashheight', 'verbosity'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlock' },
-  { method: 'get', path: '/daemon/getblockchaininfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockchainInfo' },
-  { method: 'get', path: '/daemon/getblockcount', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockCount' },
+  { method: 'get', path: '/daemon/getfluxnodestatus', cache: { duration: '60 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' },
+  { method: 'get', path: '/daemon/getzelnodestatus', cache: { duration: '60 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' }, // DEPRECATED
+  { method: 'get', path: '/daemon/listfluxnodes/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
+  { method: 'get', path: '/daemon/listzelnodes/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
+  { method: 'get', path: '/daemon/viewdeterministicfluxnodelist/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
+  { method: 'get', path: '/daemon/viewdeterministiczelnodelist/:filter?', cache: { duration: '30 seconds', query: ['filter', 'limit'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
+  { method: 'get', path: '/daemon/listfluxnodedelegates/:txid?/:index?', cache: { duration: '30 seconds', query: ['txid', 'index'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodeDelegates' },
+  { method: 'get', path: '/daemon/getidentitykey/:txid?/:index?/:height?', cache: { duration: '30 seconds', query: ['txid', 'index', 'height'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getIdentityKey' },
+  { method: 'get', path: '/daemon/getidentitystate/:txid?/:index?', cache: { duration: '30 seconds', query: ['txid', 'index'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getIdentityState' },
+  { method: 'get', path: '/daemon/getfluxnodecount', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' },
+  { method: 'get', path: '/daemon/getzelnodecount', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' }, // DEPRECATED
+  { method: 'get', path: '/daemon/getdoslist', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getDOSList' },
+  { method: 'get', path: '/daemon/getstartlist', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getStartList' },
+  { method: 'get', path: '/daemon/fluxnodecurrentwinner', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'fluxNodeCurrentWinner' },
+  { method: 'get', path: '/daemon/getbestblockhash', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBestBlockHash' },
+  { method: 'get', path: '/daemon/getblock/:hashheight?/:verbosity?', cache: { duration: '30 seconds', query: ['hashheight', 'verbosity'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlock' },
+  { method: 'get', path: '/daemon/getblockchaininfo', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockchainInfo' },
+  { method: 'get', path: '/daemon/getblockcount', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockCount' },
   { method: 'get', path: '/daemon/getblockdeltas/:hash?', cache: { duration: '30 seconds', query: ['hash'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockDeltas' },
-  { method: 'get', path: '/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache: { duration: '30 seconds', query: ['high', 'logicalTimes', 'low', 'noOrphans'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashes' },
-  { method: 'get', path: '/daemon/getblockhash/:index?', cache: { duration: '30 seconds', query: ['index'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHash' },
-  { method: 'get', path: '/daemon/getblockheader/:hash?/:verbose?', cache: { duration: '30 seconds', query: ['hash', 'verbose'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHeader' },
-  { method: 'get', path: '/daemon/getdifficulty', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getDifficulty' },
-  { method: 'get', path: '/daemon/getmempoolinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getMempoolInfo' },
-  { method: 'get', path: '/daemon/getrawmempool/:verbose?', cache: { duration: '30 seconds', query: ['verbose'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getRawMemPool' },
-  { method: 'get', path: '/daemon/gettxout/:txid?/:n?/:includemempool?', cache: { duration: '30 seconds', query: ['includemempool', 'n', 'txid'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOut' },
+  { method: 'get', path: '/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache: { duration: '30 seconds', query: ['high', 'logicalTimes', 'low', 'noOrphans'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashes' },
+  { method: 'get', path: '/daemon/getblockhash/:index?', cache: { duration: '30 seconds', query: ['index'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHash' },
+  { method: 'get', path: '/daemon/getblockheader/:hash?/:verbose?', cache: { duration: '30 seconds', query: ['hash', 'verbose'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHeader' },
+  { method: 'get', path: '/daemon/getdifficulty', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getDifficulty' },
+  { method: 'get', path: '/daemon/getmempoolinfo', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getMempoolInfo' },
+  { method: 'get', path: '/daemon/getrawmempool/:verbose?', cache: { duration: '30 seconds', query: ['verbose'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getRawMemPool' },
+  { method: 'get', path: '/daemon/gettxout/:txid?/:n?/:includemempool?', cache: { duration: '30 seconds', query: ['includemempool', 'n', 'txid'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOut' },
   { method: 'get', path: '/daemon/gettxoutproof/:txids?/:blockhash?', cache: { duration: '30 seconds', query: ['blockhash', 'txids'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutProof' }, // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
-  { method: 'get', path: '/daemon/gettxoutsetinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutSetInfo' },
+  { method: 'get', path: '/daemon/gettxoutsetinfo', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutSetInfo' },
   { method: 'get', path: '/daemon/verifytxoutproof/:proof?', cache: { duration: '30 seconds', query: ['proof'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'verifyTxOutProof' },
-  { method: 'get', path: '/daemon/getspentinfo/:txid?/:index?', cache: { duration: '30 seconds', query: ['index', 'txid'] }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfo' },
+  { method: 'get', path: '/daemon/getspentinfo/:txid?/:index?', cache: { duration: '30 seconds', query: ['index', 'txid'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfo' },
   { method: 'get', path: '/daemon/getblocksubsidy/:height?', cache: { duration: '30 seconds', query: ['height'] }, auth: ANYONE, module: daemonServiceMiningRpcs, fn: 'getBlockSubsidy' },
-  { method: 'get', path: '/daemon/getmininginfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceMiningRpcs, fn: 'getMiningInfo' },
+  { method: 'get', path: '/daemon/getmininginfo', cache: { duration: '30 seconds', group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceMiningRpcs, fn: 'getMiningInfo' },
   { method: 'get', path: '/daemon/getconnectioncount', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getConnectionCount' },
   { method: 'get', path: '/daemon/getdeprecationinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getDeprecationInfo' },
   { method: 'get', path: '/daemon/getnettotals', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getNetTotals' },
@@ -187,8 +188,8 @@ module.exports = [
   { method: 'get', path: '/daemon/getaddressutxos/:address?/:chaininfo?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddressUtxos' },
   { method: 'get', path: '/daemon/getaddressmempool/:address?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddressMempool' },
   { method: 'get', path: '/daemon/createmultisig/:n?/:keys?', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'createMultiSig' },
-  { method: 'get', path: '/daemon/estimatefee/:nblocks?', cache: { duration: '30 seconds', query: ['nblocks'] }, auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'estimateFee' },
-  { method: 'get', path: '/daemon/estimatepriority/:nblocks?', cache: { duration: '30 seconds', query: ['nblocks'] }, auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'estimatePriority' },
+  { method: 'get', path: '/daemon/estimatefee/:nblocks?', cache: { duration: '30 seconds', query: ['nblocks'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'estimateFee' },
+  { method: 'get', path: '/daemon/estimatepriority/:nblocks?', cache: { duration: '30 seconds', query: ['nblocks'], group: CHAIN_TIP_CACHE_GROUP }, auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'estimatePriority' },
   { method: 'get', path: '/daemon/validateaddress/:fluxaddress?', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'validateAddress' },
   { method: 'get', path: '/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache: { duration: '30 seconds', query: ['fluxaddress', 'message', 'signature'] }, auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'verifyMessage' },
   { method: 'get', path: '/daemon/zvalidateaddress/:zaddr?', cache: { duration: '30 seconds', query: ['zaddr'] }, auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'zValidateAddress' },

@@ -4,6 +4,7 @@ const config = require('config');
 
 const log = require('../../lib/log');
 const daemonServiceMiscRpcs = require('./daemonServiceMiscRpcs');
+const daemonServiceUtils = require('./daemonServiceUtils');
 const daemonSubscriptionService = require('./daemonSubscriptionService');
 const fluxEventBus = require('../utils/fluxEventBus');
 
@@ -102,9 +103,15 @@ function followAnnouncements() {
 
   log.info(`daemonHeightSource - following ${topic}`);
   daemonSubscriptionService.subscribe(topic, {
-    onMessage: () => readHeight(Cause.announcement),
+    onMessage: () => {
+      daemonServiceUtils.chainTipMoved();
+      return readHeight(Cause.announcement);
+    },
     // A gap is seen by the announcement after it.
-    onResync: (reason) => readHeight(reason === RESYNC_REASONS.messageGap ? Cause.announcement : Cause.reconnected),
+    onResync: (reason) => {
+      daemonServiceUtils.chainTipMoved();
+      return readHeight(reason === RESYNC_REASONS.messageGap ? Cause.announcement : Cause.reconnected);
+    },
     onDisconnect: () => readHeight(Cause.disconnected),
   });
 }
