@@ -12,10 +12,14 @@
  * container would be started again by the restart, and the redeploy's removal of
  * it refused.
  *
+ * A component an update kept that does not run when the others are back is asked no
+ * restart: the update's switch ends whatever the reconciler's next pass over it has
+ * to do, and however long that takes.
+ *
  * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks (suite 85), so
  * the drive is budgeted at three passes.
  */
-import { describe, it, before } from 'mocha';
+import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { pushImage } from '../framework/registry-helper.js';
@@ -24,7 +28,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { getAppContainerId } from '../framework/container.js';
+import { execInContainer, getAppContainerId, isComponentRunning } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
@@ -34,6 +38,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
 const BEFORE_RESTART = 'reconciler:beforeRestart';
+const BEFORE_START = 'reconciler:beforeStart';
+const AFTER_TEARDOWN = 'update:afterTeardown';
 // three update passes at the longest period (suite 85)
 const PASS_BLOCKS = 108;
 
@@ -83,8 +89,12 @@ describe('a redeploy waits for a restart under way', function () {
     await waitFor(async () => Boolean(await container()), { timeout: 120000, interval: 2000, label: 'the app runs' });
   });
 
+  afterEach(async function () {
+    this.timeout(60000);
+    await subject()?.releaseAllCheckpoints().catch(() => {});
+  });
+
   afterTeardown(async function () {
-    if (env) await subject().releaseCheckpoint(BEFORE_RESTART, identifier).catch(() => {});
     await env?.teardown();
   });
 
@@ -117,5 +127,35 @@ describe('a redeploy waits for a restart under way', function () {
     const redeployed = await subject().waitForEvent('app:softRedeployed', (d) => d.name === appName, 60000, { afterId: mark });
     expect(redeployed.data.outcome, 'the redeploy did not bring the app back').to.equal('installed');
     expect(await container(), 'canary: the redeploy did not replace the container').to.not.equal(before);
+    app = updated;
+  });
+
+  // The update is held once its teardown is done, and the component it keeps is stopped
+  // there: the app is held, so its start is the reconciler's once the update lets go,
+  // and that start is held in turn.
+  it('ends an update\'s switch while the start of a component it kept, which did not run, is held', async function () {
+    this.timeout(1500000);
+    const mark = subject().getLastEventId();
+    const isHeld = (name, key) => () => subject().getEventBuffer()
+      .some((e) => e.id > mark && e.event === 'checkpoint:held' && e.data.name === name && e.data.key === key);
+    await subject().holdCheckpoint(AFTER_TEARDOWN, appName);
+    const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[1].environmentParameters = ['CHANGED=2']; });
+    await deliverApp(env, updated, [SUBJECT]);
+    await driveUntil(subject(), isHeld(AFTER_TEARDOWN, appName), { blocks: PASS_BLOCKS, label: 'the update is in its switch, its teardown done' });
+
+    await subject().holdCheckpoint(BEFORE_START, identifier);
+    const stopped = await execInContainer(subject().container, `docker stop -t 2 flux${identifier}`);
+    expect(stopped.exitCode, stopped.output).to.equal(0);
+    await subject().releaseCheckpoint(AFTER_TEARDOWN, appName);
+
+    await waitFor(isHeld(BEFORE_START, identifier), { timeout: 120000, interval: 250, label: 'canary: the start of the kept component is held' });
+    await waitFor(() => eventsAfter(mark, 'update:switched', (d) => d.name === appName).length > 0, {
+      timeout: 30000, interval: 250, label: 'the switch ends while the start of the kept component is held',
+    });
+    expect(eventsAfter(mark, 'update:switched', (d) => d.name === appName).map((e) => e.data.outcome)).to.deep.equal(['switched']);
+    expect(await isComponentRunning(subject().container, appName, KEPT), 'canary: the kept component is still to be started').to.equal(false);
+
+    await subject().releaseCheckpoint(BEFORE_START, identifier);
+    await waitFor(() => isComponentRunning(subject().container, appName, KEPT), { timeout: 120000, interval: 1000, label: 'the kept component runs' });
   });
 });
