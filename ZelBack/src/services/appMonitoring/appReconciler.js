@@ -90,6 +90,7 @@ const inFlight = new Map(); // per-key single-flight
 const dirty = new Set(); // ids re-requested while in flight -> reconcile again
 const bootPending = new Set(); // ids enqueued while passes are held: before the boot gate opened, or for the database
 const backoffTimers = new Map(); // id -> scheduled retry timeout
+const firstRunWindows = new Map(); // id -> the pass owed when its first-run window ends
 const unhandledFailures = new Map(); // id -> consecutive passes that threw
 let stopped = false; // set by stop(): nothing is enqueued or retried until start()
 // Set when the local database's loss is confirmed, and the apps are stopped for it:
@@ -1216,6 +1217,7 @@ async function reconcile(rawIdentifier) {
         return;
       }
       fluxEventBus.publish('reconciler:actuated', { identifier, action: 'restarted', reason: 'operatorRequested' });
+      if (!(restartState && restartState.hasSuccessfullyStarted)) openFirstRunWindow(identifier);
       await retryIfStillMissing(identifier, linkedNetworks);
       // Last, because it throws. The bounce above already happened, so a write
       // failure must not also cost the event a successful restart is owed - it is
@@ -1243,7 +1245,7 @@ async function reconcile(rawIdentifier) {
         await appsRuntimeState.setSuccessfullyStarted(identifier);
         fluxEventBus.publish('reconciler:actuated', { identifier, action: 'firstRunProven' });
       } else {
-        scheduleRetry(identifier, FIRST_RUN_PROOF_MS - ranMs);
+        openFirstRunWindow(identifier, ranMs);
       }
     }
     return;
@@ -1356,6 +1358,7 @@ async function reconcile(rawIdentifier) {
   // would bounce a container the operator has just watched come up.
   log.info(`appReconciler - ${identifier} restarted`);
   fluxEventBus.publish('reconciler:actuated', { identifier, action: 'started', exitCode: actual.exitCode });
+  if (!(startingState && startingState.hasSuccessfullyStarted)) openFirstRunWindow(identifier);
   // Last, because it throws - the start above already happened, and the record
   // failing must not cost the bookkeeping that start is owed.
   if (satisfiesRestart) {
@@ -1365,6 +1368,26 @@ async function reconcile(rawIdentifier) {
 }
 
 // --- workqueue (per-key single-flight, boot-gated) -----------------------
+
+/**
+ * Books the pass that finds whether a component not yet recorded as having run
+ * here has run for the proof window. The window is the component's own, apart
+ * from its retry: neither replaces the other. One that is open is left as it is:
+ * the pass at its end reads the run from docker, records it when it lasted the
+ * window, and opens what is left of the window of a run that began since.
+ * @param {string} identifier
+ * @param {number} [ranMs] How long the run has lasted.
+ */
+function openFirstRunWindow(identifier, ranMs = 0) {
+  if (stopped || firstRunWindows.has(identifier)) return;
+  const timer = setTimeout(() => {
+    firstRunWindows.delete(identifier);
+    // eslint-disable-next-line no-use-before-define
+    enqueue(identifier);
+  }, Math.max(FIRST_RUN_PROOF_MS - ranMs, 0));
+  if (timer.unref) timer.unref();
+  firstRunWindows.set(identifier, timer);
+}
 
 function scheduleRetry(identifier, delayMs) {
   if (stopped) return;
@@ -2077,6 +2100,8 @@ function stop() {
   sweepRetry = null;
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
+  firstRunWindows.forEach((t) => clearTimeout(t));
+  firstRunWindows.clear();
   unhandledFailures.clear();
   inFlight.clear();
   dirty.clear();

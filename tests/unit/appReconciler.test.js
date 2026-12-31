@@ -277,6 +277,88 @@ describe('appReconciler tests', () => {
         sinon.assert.notCalled(stubs.appsRuntimeState.setSuccessfullyStarted);
       });
 
+      // The window is the component's own: a pass is owed at its end, whatever else
+      // the component is waiting for.
+      describe('its window', () => {
+        let clock;
+        const started = () => stubs.dockerService.appDockerStart.callsFake(async () => {
+          stubs.dockerService.dockerContainerInspect.resolves(runningSince(config.fluxapps.firstRunProofMs + 1000));
+        });
+        const passAtItsEnd = async () => {
+          clock.tick(config.fluxapps.firstRunProofMs);
+          await new Promise(setImmediate);
+          await new Promise(setImmediate);
+        };
+
+        beforeEach(() => { clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); });
+        afterEach(() => clock.restore());
+
+        it('opens when the reconciler starts a component not recorded, and its end records the run', async () => {
+          started();
+
+          await appReconciler.reconcile('www_App');
+          sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+          sinon.assert.notCalled(stubs.appsRuntimeState.setSuccessfullyStarted);
+          await passAtItsEnd();
+
+          sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.setSuccessfullyStarted, 'www_App');
+        });
+
+        it('opens when the reconciler restarts a running component not recorded', async () => {
+          stubs.dockerService.dockerContainerInspect.resolves(runningSince(1000));
+          stubs.appsRuntimeState.getState.resolves({ restartGeneration: 1 });
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.calledOnce(stubs.dockerService.appDockerRestart);
+          expect(clock.countTimers()).to.equal(1);
+        });
+
+        it('does not open for a start or a restart of a component already recorded', async () => {
+          stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true });
+          await appReconciler.reconcile('www_App');
+          sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+
+          stubs.dockerService.dockerContainerInspect.resolves(runningSince(1000));
+          stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true, restartGeneration: 1 });
+          await appReconciler.reconcile('www_App');
+          sinon.assert.calledOnce(stubs.dockerService.appDockerRestart);
+
+          expect(clock.countTimers()).to.equal(0);
+        });
+
+        it('stays open beside a retry booked after it, and leaves that retry booked', async () => {
+          stubs.dockerService.dockerContainerInspect.resolves(runningSince(1000));
+          await appReconciler.reconcile('www_App');
+          expect(clock.countTimers(), 'the window').to.equal(1);
+
+          stubs.dockerService.dockerContainerInspect.rejects(new Error('socket hang up'));
+          stubs.dockerService.dockerListContainers.rejects(new Error('socket hang up'));
+          await appReconciler.reconcile('www_App');
+
+          expect(clock.countTimers(), 'the window and the retry').to.equal(2);
+        });
+
+        it('is one for a component, however many passes find it running', async () => {
+          stubs.dockerService.dockerContainerInspect.resolves(runningSince(1000));
+
+          await appReconciler.reconcile('www_App');
+          await appReconciler.reconcile('www_App');
+
+          expect(clock.countTimers()).to.equal(1);
+        });
+
+        it('opens for what is left when the run began after it opened', async () => {
+          stubs.dockerService.dockerContainerInspect.resolves(runningSince(1000));
+          await appReconciler.reconcile('www_App');
+
+          await passAtItsEnd();
+
+          sinon.assert.notCalled(stubs.appsRuntimeState.setSuccessfullyStarted);
+          expect(clock.countTimers(), 'the window of the run that began since').to.equal(1);
+        });
+      });
+
       it('is not recorded again once it is', async () => {
         stubs.dockerService.dockerContainerInspect.resolves(runningSince(config.fluxapps.firstRunProofMs + 1000));
         stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true });
@@ -2155,9 +2237,10 @@ describe('appReconciler tests', () => {
       clock.restore();
     });
 
-    it('converges after a successful start: books no later pass', async () => {
+    it('converges after a successful start of a component that has run here: books no later pass', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
       try {
+        stubs.appsRuntimeState.getState.resolves({ hasSuccessfullyStarted: true });
         stubs.dockerService.appDockerStart.callsFake(async () => {
           stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
         });
