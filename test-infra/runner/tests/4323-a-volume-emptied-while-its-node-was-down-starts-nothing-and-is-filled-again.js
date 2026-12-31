@@ -222,6 +222,9 @@ describe('a volume emptied while its node was down', function () {
       await until(async () => (await Promise.all(WITH_DATA.map(async (a) => (await a.sh(HOLDER, `mountpoint -q ${a.volume} && echo mounted`)) === 'mounted'))).every(Boolean), 'every emptied volume is mounted in place, the monitor held');
       // canary: the monitor reaches its first pass held, having made none
       await volumes.holdMonitor(HOLDER);
+      // The event stream reconnects some seconds after FluxOS starts and hands over events in order: once it
+      // carries the monitor's hold, it carries everything the look published before it.
+      await client(HOLDER).waitForEvent('checkpoint:held', (d) => d?.name === MONITOR_BEFORE_FOLDERS, SYNC_MS, { afterId: lastEventBeforeStart });
       expect(since(lastEventBeforeStart, 'syncthing:passComplete', () => true), 'passes the monitor has made since FluxOS started').to.deep.equal([]);
       expect(WITH_DATA.map((a) => volumes.recorded(a, HOLDER, mark, true)), 'emptied volumes found so, the monitor held').to.deep.equal(WITH_DATA.map(() => true));
       expect(await Promise.all(WITH_DATA.map(async (a) => {
