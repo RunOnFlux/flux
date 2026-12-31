@@ -1066,7 +1066,6 @@ const controlServer = http.createServer(async (req, res) => {
         hash: msg.hash,
         timestamp: msg.timestamp,
         signature: msg.signature,
-        arcaneSender: msg.arcaneSender ?? true,
       });
       if (Array.isArray(msg.servedOnlyTo)) servedOnlyTo.set(msg.hash, msg.servedOnlyTo);
       else servedOnlyTo.delete(msg.hash);

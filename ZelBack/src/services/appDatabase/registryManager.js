@@ -2138,8 +2138,6 @@ async function registerAppGlobalyApi(req, res) {
   // eslint-disable-next-line global-require
   const { peerManager } = require('../utils/peerState');
 
-  const isArcane = Boolean(process.env.FLUXOS_PATH);
-
   try {
     const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
     if (!authorized) {
@@ -2270,7 +2268,6 @@ async function registerAppGlobalyApi(req, res) {
       hash: messageHASH,
       timestamp,
       signature,
-      arcaneSender: isArcane,
       ...tag,
     });
     await admissionQuorum.admit(temporaryAppMessage, { daemonHeight });

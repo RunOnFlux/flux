@@ -191,7 +191,7 @@ export async function buildTempMessages(count, ttlMs, { admittedBy }) {
     } = permanentMessage;
     // The fields, in the order, its admitting node signs.
     const admitted = {
-      type, version, appSpecifications, hash, timestamp, signature, arcaneSender: true, clientTag: freshClientTag(), clientTagHeight,
+      type, version, appSpecifications, hash, timestamp, signature, clientTag: freshClientTag(), clientTagHeight,
     };
     // eslint-disable-next-line no-await-in-loop
     const origin = await admittingSignature(admitted, admittedBy);

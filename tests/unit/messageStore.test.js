@@ -261,6 +261,29 @@ describe('messageStore tests', () => {
       });
     });
 
+    describe('the arcaneSender of a stored temp message', () => {
+      const stored = async (fields) => {
+        await messageStore.storeAppTemporaryMessage({
+          type: 'fluxappregister', version: 1, appSpecifications: { name: 'test' }, hash: specHash('hash123'), timestamp: Date.now(), signature: 'sig123', ...fields,
+        }, { furtherVerification: false });
+        return dbHelperStub.insertOneToDatabase.firstCall.args[2];
+      };
+
+      beforeEach(() => {
+        messageVerifierStub.checkAppMessageExistence.resolves(null);
+        messageVerifierStub.checkAppTemporaryMessageExistence.resolves(null);
+        dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('database') });
+        dbHelperStub.findOneInDatabase.resolves(null);
+        dbHelperStub.insertOneToDatabase.resolves({ acknowledged: true });
+      });
+
+      [true, false, null, undefined].forEach((arcaneSender) => {
+        it(`is not in the record where the message carries ${arcaneSender}`, async () => {
+          expect(await stored({ arcaneSender })).to.not.have.property('arcaneSender');
+        });
+      });
+    });
+
     it('should handle database errors gracefully', async () => {
       const message = {
         type: 'fluxappregister',

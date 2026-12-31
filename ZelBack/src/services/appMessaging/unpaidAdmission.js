@@ -44,7 +44,8 @@ const ORIGIN_SIGNATURE_MAX = 100;
 /**
  * An app message as the node that admits it signs it: these fields, in this
  * order, and nothing else. The admitting node builds what it broadcasts with
- * this, and every node rebuilds it to re-check that node's signature.
+ * this, and every node rebuilds it to re-check that node's signature. This node
+ * sets no arcaneSender; one from a node that signs it is part of the form.
  * @param {object} message
  * @returns {object}
  */
@@ -58,7 +59,8 @@ function admittedMessage({
     hash,
     timestamp,
     signature,
-    arcaneSender,
+    // a node may send null where the message has none
+    ...(typeof arcaneSender === 'boolean' && { arcaneSender }),
     clientTag,
     clientTagHeight,
     // only where a submitter range granted one
@@ -442,7 +444,7 @@ async function admitUnpaid(message, { frame, daemonHeight, reads = null }) {
 
   if (typeof clientTag !== 'string' || !TAG_PATTERN.test(clientTag)) return { refused: 'its client tag is malformed' };
   if (!tagHeightIsCurrent(clientTagHeight, daemonHeight)) return { refused: `its client tag height ${clientTagHeight} is not current` };
-  if (arcaneSender !== undefined && typeof arcaneSender !== 'boolean') return { refused: 'its arcaneSender is not a boolean' };
+  if (typeof (arcaneSender ?? false) !== 'boolean') return { refused: 'its arcaneSender is not a boolean' };
   if (clientTagCap !== undefined) {
     if (!Number.isInteger(clientTagCap) || clientTagCap <= 0) return { refused: 'its client cap is malformed' };
     const { largestClientCap } = unpaidAllowances.allowances();

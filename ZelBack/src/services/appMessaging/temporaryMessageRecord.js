@@ -20,7 +20,7 @@ function temporaryMessageExpiry(timestamp) {
 /**
  * Write a pending app message. Every check it is held to has already passed.
  * @param {object} message type, version, appSpecifications (formatted), hash,
- *   timestamp, signature, arcaneSender.
+ *   timestamp, signature.
  * @param {object} [admissionFields] What admission recorded: clientTag,
  *   clientTagHeight, clientTagCap when a submitter range granted one, origin,
  *   originKey.
@@ -39,7 +39,6 @@ async function insertTemporaryMessage(message, admissionFields = {}, { paid = fa
     signature: message.signature,
     receivedAt: new Date(receivedAt),
     expireAt: new Date(paid ? receivedAt + TEMPORARY_MESSAGE_LIFETIME_MS : temporaryMessageExpiry(message.timestamp)),
-    arcaneSender: message.arcaneSender,
     ...admissionFields,
   };
   const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);

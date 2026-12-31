@@ -43,7 +43,6 @@ describe('unpaidAdmission tests', () => {
     hash: 'hash1',
     timestamp: 1793351626510,
     signature: 'ownersig',
-    arcaneSender: true,
     ...fields,
   });
   const tagged = (fields = {}) => message({ clientTag: TAG, clientTagHeight: TAG_HEIGHT, ...fields });
@@ -133,8 +132,22 @@ describe('unpaidAdmission tests', () => {
       });
 
       expect(Object.keys(built)).to.deep.equal([
-        'type', 'version', 'appSpecifications', 'hash', 'timestamp', 'signature', 'arcaneSender', 'clientTag', 'clientTagHeight',
+        'type', 'version', 'appSpecifications', 'hash', 'timestamp', 'signature', 'clientTag', 'clientTagHeight',
       ]);
+      expect(JSON.stringify(built)).to.equal(JSON.stringify(tagged()));
+    });
+
+    it('keeps an arcaneSender its admitting node signed, after the owner\'s signature', () => {
+      [true, false].forEach((arcaneSender) => {
+        const built = unpaidAdmission.admittedMessage({ ...tagged(), arcaneSender });
+
+        expect(JSON.stringify(built)).to.equal(JSON.stringify({ ...message({ arcaneSender }), clientTag: TAG, clientTagHeight: TAG_HEIGHT }));
+      });
+    });
+
+    it('has no arcaneSender where the message carries null', () => {
+      const built = unpaidAdmission.admittedMessage(tagged({ arcaneSender: null }));
+
       expect(JSON.stringify(built)).to.equal(JSON.stringify(tagged()));
     });
 
@@ -307,9 +320,8 @@ describe('unpaidAdmission tests', () => {
       expect(admission).to.deep.equal({ refused: 'its arcaneSender is not a boolean' });
     });
 
-    it('takes a tagged message that carries no arcaneSender', async () => {
-      const data = tagged();
-      delete data.arcaneSender;
+    it('takes a tagged message that carries the arcaneSender its admitting node signed', async () => {
+      const data = { ...message({ arcaneSender: true }), clientTag: TAG, clientTagHeight: TAG_HEIGHT };
 
       const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
 
@@ -574,6 +586,14 @@ describe('unpaidAdmission tests', () => {
       const admission = await unpaidAdmission.admitUnpaid(tagged({ origin: originBy() }), { daemonHeight: TIP });
 
       expect(admission.fields.originKey).to.equal(ENTRY_KEY);
+    });
+
+    it('checks a message carrying a null arcaneSender in the form with none', async () => {
+      const admission = await unpaidAdmission.admitUnpaid(tagged({ arcaneSender: null, origin: originBy() }), { daemonHeight: TIP });
+
+      expect(admission.fields?.originKey).to.equal(ENTRY_KEY);
+      const [[{ data }]] = verifyBroadcasts.firstCall.args;
+      expect(JSON.stringify(data)).to.equal(JSON.stringify(tagged()));
     });
 
     it('refuses a signature that does not verify over the message - another tag, another message', async () => {

@@ -314,7 +314,6 @@ async function storeAppTemporaryMessage(message, options = {}) {
       hash: message.hash,
       timestamp: messageTimestamp,
       signature: message.signature,
-      arcaneSender: message.arcaneSender,
     }, admission.fields, { paid: isAppRequested });
     // Another copy passed its checks alongside this one and was stored first.
     if (!inserted) return false;
