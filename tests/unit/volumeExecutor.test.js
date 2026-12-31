@@ -3070,6 +3070,22 @@ describe('volumeExecutor tests', () => {
       sinon.assert.notCalled(dockerServiceStub.createContainer);
     });
 
+    it('does not start its container for a run aborted while the container was being made, and removes it', async () => {
+      const controller = new AbortController();
+      const made = dockerServiceStub.createContainer;
+      dockerServiceStub.createContainer = sinon.stub().callsFake(async (...args) => {
+        controller.abort(new Error('the app is being removed'));
+        return made(...args);
+      });
+      containerStub.start = sinon.stub().resolves();
+
+      await expect(volumeExecutor.runOnHeldVolume('fluxcomp_myapp', MOUNT, ['tar', '-czf', '/work/a'], { signal: controller.signal }))
+        .to.be.rejectedWith('the app is being removed');
+
+      sinon.assert.notCalled(containerStub.start);
+      sinon.assert.calledWith(containerStub.remove, { force: true });
+    });
+
     it('removes the container it made when docker will not start it', async () => {
       containerStub.start = sinon.stub().rejects(new Error('no space left on device'));
 

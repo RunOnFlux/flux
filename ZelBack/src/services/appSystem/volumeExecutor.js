@@ -1507,7 +1507,10 @@ async function runOnHeldVolume(identifier, mount, argv, { signal = null } = {}) 
     const exited = container.wait({ condition: 'next-exit' });
     exited.catch(() => {});
     const output = await collectOutput(container);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.ARCHIVE_BEFORE_START, identifier);
     signal?.addEventListener('abort', kill, { once: true });
+    // A signal aborted while the container was being made calls no listener added now.
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
     await container.start();
     const result = await exited;
     if (signal?.aborted) throw signal.reason ?? new Error('aborted');

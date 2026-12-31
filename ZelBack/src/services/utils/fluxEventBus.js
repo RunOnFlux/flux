@@ -278,6 +278,9 @@ const Checkpoint = Object.freeze({
   // A backup holds its app stopped and has not yet archived a component. Keyed by
   // the app name.
   BACKUP_BEFORE_ARCHIVE: 'backup:beforeArchive',
+  // A backup's or a restore's container on a held volume is made and has not been
+  // started. Keyed by the volume's identifier.
+  ARCHIVE_BEFORE_START: 'archive:beforeStart',
   // The app swap pool has chosen a chunk to remove and has not yet switched it
   // off. Keyed by the chunk's file name.
   SWAP_POOL_BEFORE_SWAPOFF: 'swapPool:beforeSwapoff',

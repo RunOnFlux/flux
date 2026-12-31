@@ -14,11 +14,17 @@
  * archive is root: the removal is FluxOS's own, of a file root wrote into a folder
  * of its account.
  *
+ * And a backup told to stop before its container was started writes nothing: a
+ * removal that arrives while the container is being made finds the archive of the
+ * backup before as it was.
+ *
  * Beside the archive the backup folder holds a link and a folder whose names end
  * as an unfinished archive's does, and a file of the owner's: none is the node's
  * to remove, and each is there at the end.
  */
-import { describe, it, before } from 'mocha';
+import {
+  describe, it, before, afterEach,
+} from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
@@ -105,6 +111,10 @@ describe('a backup cut short', function () {
     expect(await held(), 'FIXTURE: the backup folder').to.deep.equal(OWNERS_ENTRIES);
   });
 
+  afterEach(async function () {
+    await subject().releaseAllCheckpoints().catch(() => {});
+  });
+
   afterTeardown(async function () {
     await env?.teardown();
   });
@@ -164,5 +174,35 @@ describe('a backup cut short', function () {
     expect(await held(), 'the backup folder').to.deep.equal([archive, ...OWNERS_ENTRIES].sort());
     expect(await whole(), 'the archive\'s bytes').to.be.above(600 * 1024 * 1024);
     expect(await listed(zelidauth), 'the list of backups').to.deep.equal([archive]);
+  });
+
+  it('writes nothing when a removal stops it before its container is started', async function () {
+    this.timeout(900000);
+    const zelidauth = await owner();
+    // when the file was made and last written: a file written anew can take the inode and the size of the one before
+    const written = () => sh(`stat -c "%W %y" ${local}/${archive}`);
+    const archiveBefore = await written();
+    expect(archiveBefore, 'FIXTURE: the archive of the backup before').to.match(/^\d+ \d{4}-/);
+    await subject().holdCheckpoint('archive:beforeStart', appId(name));
+    await subject().holdCheckpoint('removal:beforeTeardown', name);
+    const mark = subject().getLastEventId();
+    const backingUp = subject().appendBackupTask(name, [name], zelidauth);
+    backingUp.catch(() => {});
+    await subject().waitForEvent('checkpoint:held', (d) => d.name === 'archive:beforeStart' && d.key === appId(name), 180000, { afterId: mark });
+
+    const removing = subject().removeAppLocally(name, zelidauth);
+    removing.catch(() => {});
+    await subject().waitForEvent('app:operationPreempted', (d) => d.appName === name && d.operation === 'backup' && d.by === 'removal', 120000, { afterId: mark });
+    await subject().releaseCheckpoint('archive:beforeStart', appId(name));
+
+    expect(await backingUp, 'the backup').to.include(`${name}: stopped for its removal`);
+    // the removal is held before it takes the volume away, so what the backup left can be read
+    await subject().waitForEvent('checkpoint:held', (d) => d.name === 'removal:beforeTeardown' && d.key === name, 180000, { afterId: mark });
+    expect(await written(), 'the archive of the backup before').to.equal(archiveBefore);
+    expect(await held(), 'the backup folder').to.deep.equal([archive, ...OWNERS_ENTRIES].sort());
+
+    await subject().releaseCheckpoint('removal:beforeTeardown', name);
+    await removing;
+    await waitFor(async () => !(await running()), { timeout: 180000, interval: 2000, label: 'the app is removed' });
   });
 });
