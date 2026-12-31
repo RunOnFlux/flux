@@ -178,6 +178,24 @@ function freeSince(key, since) {
 }
 
 /**
+ * Counts work on an app as in flight on it until the work ends, as a pass is. For
+ * what a pass begins and leaves running once it has ended: an install, a redeploy
+ * or a removal that takes the app waits for it too, so the work must not wait for
+ * one of those on its own app.
+ * @param {string} key The app's name.
+ * @param {Promise<*>} work
+ */
+function acting(key, work) {
+  const settled = Promise.resolve(work).catch(() => {});
+  const inFlight = passesInFlight.get(key) ?? new Set();
+  passesInFlight.set(key, inFlight.add(settled));
+  settled.then(() => {
+    inFlight.delete(settled);
+    if (!inFlight.size && passesInFlight.get(key) === inFlight) passesInFlight.delete(key);
+  });
+}
+
+/**
  * Acts on an app for something that is not an operation. `fn` is not called while
  * an operation holds the app, or when one has taken or released it since `since`: what the
  * caller read of the app before then no longer describes it. While `fn` runs, an
@@ -190,16 +208,9 @@ function freeSince(key, since) {
  */
 async function pass(key, since, fn) {
   if (!freeSince(key, since)) return { acted: false };
-  const acting = Promise.resolve().then(fn);
-  const settled = acting.catch(() => {});
-  const inFlight = passesInFlight.get(key) ?? new Set();
-  passesInFlight.set(key, inFlight.add(settled));
-  try {
-    return { acted: true, result: await acting };
-  } finally {
-    inFlight.delete(settled);
-    if (!inFlight.size) passesInFlight.delete(key);
-  }
+  const work = Promise.resolve().then(fn);
+  acting(key, work);
+  return { acted: true, result: await work };
 }
 
 /**
@@ -469,6 +480,7 @@ module.exports = {
   mark,
   freeSince,
   pass,
+  acting,
   get,
   isHeld,
   isRemoving,

@@ -132,6 +132,37 @@ describe('operationRegistry tests', () => {
       expect(operationRegistry.isHeld('app1')).to.equal(false);
     });
 
+    // What a pass began and left running when it ended.
+    it('waits for work counted as in flight on its app, and not for work on another', async () => {
+      let end;
+      operationRegistry.acting('app1', new Promise((resolve) => { end = resolve; }));
+      operationRegistry.acting('app2', new Promise(() => {}));
+      let ran = false;
+
+      const running = operationRegistry.submit('app1', 'redeploy', async () => { ran = true; return 'done'; });
+      await new Promise(setImmediate);
+      expect(ran, 'ran beside the work').to.equal(false);
+      expect(operationRegistry.get('app1')?.type, 'the app is held while it waits').to.equal('redeploy');
+
+      end();
+      expect(await running).to.equal('done');
+    });
+
+    it('runs once work in flight on its app has failed', async () => {
+      operationRegistry.acting('app1', Promise.reject(new Error('the work failed')));
+
+      expect(await operationRegistry.submit('app1', 'redeploy', async () => 'done')).to.equal('done');
+    });
+
+    it('waits for no work in flight when it takes nothing down, nor for work that has ended', async () => {
+      operationRegistry.acting('app1', new Promise(() => {}));
+      expect(await operationRegistry.submit('app1', 'backup', async () => 'ran')).to.equal('ran');
+
+      operationRegistry.acting('app3', Promise.resolve());
+      await new Promise(setImmediate);
+      expect(await operationRegistry.submit('app3', 'redeploy', async () => 'ran')).to.equal('ran');
+    });
+
     it('waits for nothing when nothing is set, and gives back the wait it replaces', async () => {
       const wait = async () => {};
       expect(operationRegistry.setBeforeRun(wait)).to.equal(null);

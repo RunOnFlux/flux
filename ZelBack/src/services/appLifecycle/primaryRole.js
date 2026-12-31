@@ -1,5 +1,6 @@
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
+const operationRegistry = require('../utils/operationRegistry');
 const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const changes = require('./primaryRoleChanges');
@@ -170,6 +171,9 @@ function begin(identifier, appId, state, from, work) {
       announce(identifier, state, from, error.message);
     })
     .finally(() => changes.end(identifier, change));
+  // The election pass that began the change ends before it does, and an operation
+  // that takes the app waits for what is in flight on it.
+  operationRegistry.acting(identifier.split('_')[1] || identifier, change.done);
   return change;
 }
 

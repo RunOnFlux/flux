@@ -132,6 +132,38 @@ describe('primaryRole', () => {
       sinon.assert.calledWith(t.bus.count, 'masterSlave:decision', APP, 'started');
     });
 
+    // The election pass that began the promotion has ended by now. An operation that
+    // takes the app down acts once the desire to run is recorded, so what it clears
+    // is not written again behind it.
+    it('holds off a redeploy of its app until it has ended', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      while (!held.answer) await new Promise(setImmediate); // eslint-disable-line no-await-in-loop
+
+      const redeploy = operationRegistry.submit('n8napp', 'redeploy', async () => { t.calls.push(['redeploy']); });
+      await new Promise(setImmediate);
+      expect(t.calls.map(([name]) => name), 'redeployed beside the promotion').to.not.include('redeploy');
+      held.answer(true);
+      await redeploy;
+
+      expect(t.calls.map(([name]) => name).slice(-2)).to.deep.equal(['setRunningUnlessOperatorStopped', 'redeploy']);
+      operationRegistry.clear();
+    });
+
+    it('holds off no operation on another app', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      while (!held.answer) await new Promise(setImmediate); // eslint-disable-line no-await-in-loop
+
+      expect(await operationRegistry.submit('otherapp', 'redeploy', async () => 'ran')).to.equal('ran');
+
+      held.answer(true);
+      await t.role.whenSettled(APP);
+      operationRegistry.clear();
+    });
+
     // A stop given while the folder turned lands before the desire to run. The
     // component stays held by the lock with its folder sending, and nothing is
     // asked to run it.
