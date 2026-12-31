@@ -12,6 +12,8 @@
  *
  * `kept` has run here. `fresh` has not: its container goes before its first run is
  * proven, and a failed recreate of such an app takes the app off the node.
+ * The container the reconciler then starts for it is recorded as having run once that
+ * run has lasted the proof window.
  *
  * A failed recreate says how long it waits (`recreateFailedKept`). A sweep of every
  * component would try sooner, so the fleet runs on production's location timings, which
@@ -45,6 +47,8 @@ describe('a missing container is recreated on its data', function () {
   const WAIT_MS = 20000;
   // a wait is counted from the attempt, which ends before it is announced
   const WAIT_MARGIN_MS = 3000;
+  // production's: the fleet does not set it
+  const FIRST_RUN_PROOF_MS = 60000;
   const DATA = 'what the app saved';
   const stamp = Date.now();
   const kept = `e2erecreate${stamp}`;
@@ -132,8 +136,8 @@ describe('a missing container is recreated on its data', function () {
     await actuated(kept, 'web', 'started', from);
   });
 
-  it('makes no new volume and keeps an app that has not run here when the volume is away, and recreates on it once it is back', async function () {
-    this.timeout(400000);
+  it('makes no new volume and keeps an app that has not run here when the volume is away, recreates on it once it is back, and records the run it then starts', async function () {
+    this.timeout(500000);
     const installed = mark();
     await install(fresh, ['web']);
     const folder = folderOf(fresh, 'web');
@@ -151,6 +155,8 @@ describe('a missing container is recreated on its data', function () {
 
     await actuated(fresh, 'web', 'recreated', away.id);
     expect(await contentOf(node(), file)).to.equal(DATA);
-    await actuated(fresh, 'web', 'started', away.id);
+    const started = await actuated(fresh, 'web', 'started', away.id);
+    // no sweep comes in this time: the pass is the one its start left owed
+    await actuated(fresh, 'web', 'firstRunProven', started.id, FIRST_RUN_PROOF_MS + 30000);
   });
 });
