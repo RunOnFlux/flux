@@ -224,6 +224,9 @@ const Checkpoint = Object.freeze({
   // A folder held for a volume with no file has been brought up shared with no other
   // device, and its own index has not been read. Keyed by folder id.
   SYNCTHING_BEFORE_OWN_INDEX_READ: 'syncthing:beforeOwnIndexRead',
+  // A folder whose own index lists nothing has had its hold released, and has not
+  // been set back among its holders. Keyed by folder id.
+  SYNCTHING_BEFORE_OWN_INDEX_SET_BACK: 'syncthing:beforeOwnIndexSetBack',
   // The syncthing monitor has computed a folder's config from the folder list
   // its pass opened with, and has not written it. Keyed by folder id.
   SYNCTHING_BEFORE_FOLDER_WRITE: 'syncthing:beforeFolderWrite',

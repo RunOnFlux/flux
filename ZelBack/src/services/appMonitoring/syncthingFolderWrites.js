@@ -731,6 +731,7 @@ const OWN_INDEX_POLL_MS = 100;
 // What a folder's own index lists of its owner's (ownIndexLists).
 const OwnIndex = Object.freeze({ DATA: 'data', NOTHING: 'nothing' });
 
+const SENT_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'whether it sent before its volume went away could not be read: the folder is left as it is' } });
 const OWN_INDEX_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'what its own index lists could not be read: the folder stays shared with no other holder' } });
 
 /**
@@ -801,7 +802,8 @@ async function ownIndexLists(folderId) {
  * the write that unpauses it is not judged on its volume again.
  *
  * A FluxOS that stops part way leaves the folder under the marker name, and the next
- * write goes on from the hold as it then reads (patchNow, putFolders).
+ * write goes on from the hold as it then reads (patchNow, putFolders): one that
+ * nothing holds any more is given back its marker name and the type that name keeps.
  * @param {string} folderId
  * @param {object} folder The folder as syncthing holds it.
  * @param {object} [fields] What the caller's own write changes of the folder.
@@ -814,8 +816,20 @@ async function comeBackOnOwnIndexNow(folderId, folder, fields = {}) {
   const alone = awaitsOwnIndexRead(folder);
   // the devices it had before it was brought up alone, where the caller names none
   const devices = fields.devices ?? (alone ? undefined : folder.devices);
-  // under the name that keeps the type it had; one brought up before keeps that name
-  const markerName = alone ? folder.markerName : INDEX_READ_MARKER_NAMES[folder.type === 'sendreceive' ? 'sendreceive' : 'receiveonly'];
+  // under the name that keeps the type it had, which is the one it sent with where it
+  // was set to receive only because its volume was away; one brought up before keeps
+  // that name
+  let { markerName } = folder;
+  if (!alone) {
+    let sent = folder.type === 'sendreceive';
+    try {
+      sent = sent || await appsRuntimeState.cameBackFromSending(folderId);
+    } catch (error) {
+      log.warn(`Syncthing folder ${folderId}: whether it sent before its volume went away could not be read (${error.message}); it is left as it is`);
+      return SENT_UNREAD_REFUSAL;
+    }
+    markerName = INDEX_READ_MARKER_NAMES[sent ? 'sendreceive' : 'receiveonly'];
+  }
   if (!alone || folder.paused !== false) {
     const onlyThisNode = [{ deviceID: await syncthingService.getDeviceId() }];
     const recorded = await syncthingDroppedDevices.takenOutForIndexRead(devicesRemoved(await sharedDevices(), [{ id: folderId, devices: onlyThisNode }]))
@@ -862,6 +876,7 @@ async function comeBackOnOwnIndexNow(folderId, folder, fields = {}) {
   // a copy released as it stands is not coming back
   await appsRuntimeState.clearComingBack(folderId)
     .catch((error) => log.warn(`Syncthing folder ${folderId} is released, and that its copy was coming back could not be cleared: ${error.message}`));
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_OWN_INDEX_SET_BACK, folderId);
   const asItWas = {
     type: markerName === INDEX_READ_MARKER_NAMES.sendreceive || sentBeforeItsVolumeWent ? 'sendreceive' : 'receiveonly',
     // a folder found alone was unpaused by the write that brought it up
@@ -913,6 +928,11 @@ async function patchNow(folderId, fields, found) {
   if (lost?.indexUnread) return current ? comeBackOnOwnIndexNow(folderId, current, fields) : FOLDER_UNREAD_REFUSAL;
   const written = awaitsOwnIndexRead(current) ? { ...fields, markerName: SYNCTHING_FOLDER_MARKER } : fields;
   if (lost) return dropOwnIndexNow(folderId, written);
+  // One left alone that nothing holds was released as it stood: it is given back the
+  // type its marker name keeps, where it may send.
+  if (leftAlone && written.type === undefined && current.markerName === INDEX_READ_MARKER_NAMES.sendreceive && !(await sendRefusal(folderId))) {
+    written.type = 'sendreceive';
+  }
   const before = written.devices ? await sharedDevices() : null;
   if (written.devices) await syncthingDroppedDevices.dropped(devicesRemoved(before, [{ id: folderId, devices: written.devices }]));
   const added = devicesAdded(before, [{ id: folderId, devices: written.devices }]);
