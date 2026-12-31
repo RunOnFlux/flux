@@ -171,6 +171,12 @@ describe('a node asking for many messages at every block', function () {
       await waitFor(async () => since(from, 'hashSync:backoff').length > 0 || !(await messagesNotKept(SUBJECT, first)).length, { timeout: 300000, interval: 1000, label: 'the search ends' });
     }
 
+    // A search ends when answers stop arriving, and the node stores them after that: it says
+    // so of each message as it is stored.
+    const told = () => new Set(since(mark, 'app:specApplied').map((e) => e.data.hash));
+    await waitFor(() => { const stored = told(); return first.every((m) => stored.has(m.hash)); }, { timeout: 120000, interval: 500, label: 'the node says it stored every message' })
+      .catch(() => {});
+
     const notKept = await messagesNotKept(SUBJECT, first);
     expect(notKept, JSON.stringify(notKept.slice(0, 3))).to.deep.equal([]);
     expect(since(mark, 'hashSync:bulkFetched'), 'logs read').to.deep.equal([]);
