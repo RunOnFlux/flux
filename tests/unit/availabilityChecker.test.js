@@ -345,18 +345,16 @@ describe('availabilityChecker tests', () => {
       sinon.assert.calledWith(delayStub, 240_000);
     });
 
-    it('should skip if remote node in failed cache', async () => {
-      const apps = [];
-      mockFailedNodesCache.set('192.168.1.200:16127', '');
-
+    it('should leave the nodes that did not answer out of the draw, and wait for one to come back when there is no other', async () => {
+      mockFailedNodesCache.set('192.168.1.200:16127', '').set('192.168.1.201:16137', '');
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
         data: { synced: true },
       });
       sinon.stub(generalService, 'isNodeStatusConfirmed').resolves(true);
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('192.168.1.100:16127');
-      mockInstalledAppsFn.resolves({ status: 'success', data: apps });
+      mockInstalledAppsFn.resolves({ status: 'success', data: [] });
       sinon.stub(fluxNetworkHelper, 'isPortBanned').returns(false);
-      sinon.stub(networkStateService, 'getRandomExternalObserver').resolves('192.168.1.200:16127');
+      const draw = sinon.stub(networkStateService, 'getRandomExternalObserver').resolves(null);
 
       await availabilityChecker.checkMyAppsAvailability(
         mockInstalledAppsFn,
@@ -366,7 +364,8 @@ describe('availabilityChecker tests', () => {
         isArcane,
       );
 
-      sinon.assert.calledWith(delayStub, 15_000);
+      sinon.assert.calledOnceWithExactly(draw, '192.168.1.100:16127', { exclude: ['192.168.1.200:16127', '192.168.1.201:16137'] });
+      sinon.assert.calledWith(delayStub, 240_000);
     });
 
     describe('a node behind UPnP', () => {
@@ -1072,6 +1071,19 @@ describe('availabilityChecker tests', () => {
 
         expect(mockDosState.testingPort).to.equal(port);
         sinon.assert.calledWith(networkStateService.getRandomExternalObserver.secondCall, '192.168.1.100:16127', { exclude: [PEERS[0]] });
+      });
+
+      it('puts the port to another peer after one that does not answer, and leaves that one out', async () => {
+        portTestStub.onFirstCall().rejects(new Error('connect EHOSTUNREACH'));
+
+        await pass();
+        const port = mockDosState.testingPort;
+        sinon.assert.calledWith(delayStub.lastCall, 15_000);
+        await pass();
+
+        expect(mockDosState.testingPort).to.equal(port);
+        sinon.assert.calledWith(networkStateService.getRandomExternalObserver.secondCall, '192.168.1.100:16127', { exclude: [PEERS[0]] });
+        expect([...mockFailedNodesCache.keys()]).to.deep.equal([PEERS[0]]);
       });
 
       // A pass whose TCP passes is a passing pass for TCP, whatever UDP needs next.

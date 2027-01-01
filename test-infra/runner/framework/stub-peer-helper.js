@@ -127,6 +127,22 @@ export function stubPeerClient(ip) {
       return res.json();
     },
 
+    // A peer that is there and answers no port test, as one that hangs or restarts.
+    async dropPortProbes(drop = true) {
+      const res = await controlFetch(`${controlUrl}/port-probe-drops`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ drop }),
+      });
+      return res.json();
+    },
+
+    // How many port tests this peer has been asked for, answered or not.
+    async portProbesAsked() {
+      const res = await controlFetch(`${controlUrl}/port-probe-drops`);
+      return (await res.json()).asked;
+    },
+
     // A peer that cannot verify the asker, and so tests nothing: an error naming no port.
     async refusePortProbe(refuse = true) {
       const res = await controlFetch(`${controlUrl}/port-probe-refuse`, {

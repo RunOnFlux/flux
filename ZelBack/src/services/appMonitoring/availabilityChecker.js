@@ -290,7 +290,7 @@ function routerRefusedSinceLastPass(dosState) {
  * @param {Function} installedAppsFn - Function to get installed apps
  * @param {object} dosState - DOS state object with getters and setters
  * @param {Map<number, string>} portsNotWorking - Each port not working, to its PortFailure
- * @param {object} failedNodesTestPortsCache - Cache of failed nodes
+ * @param {Map<string, string>} failedNodesTestPortsCache - The nodes that did not answer, by socket address (portManager's)
  * @param {boolean} isArcane - Whether running on Arcane
  * @returns {Promise<void>}
  */
@@ -453,20 +453,14 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
     const udpSuspect = udpTested && dosState.udpSuspect?.port === dosState.testingPort ? dosState.udpSuspect : null;
 
     // An external observer: this asks a peer whether it can reach US, and a Flux
-    // node sharing our public address cannot answer that. Null when there is no
-    // such node, which the retry below already handles.
+    // node sharing our public address cannot answer that, nor can one that has just
+    // not answered. Null when there is no other node, which the retry below handles.
     const remoteSocketAddress = await networkStateService.getRandomExternalObserver(
       localSocketAddress,
-      { exclude: udpSuspect ? [udpSuspect.peer] : [] },
+      { exclude: [...failedNodesTestPortsCache.keys(), ...(udpSuspect ? [udpSuspect.peer] : [])] },
     );
     if (!remoteSocketAddress) {
       await waitForNextPass(timeouts.appError);
-      setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
-      return;
-    }
-
-    if (failedNodesTestPortsCache.has(remoteSocketAddress)) {
-      await waitForNextPass(timeouts.failure);
       setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
       return;
     }

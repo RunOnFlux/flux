@@ -461,7 +461,9 @@ module.exports = {
     // threshold, and after an app error. thresholds: once portsHighEdge ports
     // have failed, each further failure counts four toward dos, where the node is
     // held out of service; a pass while more than portsLowEdge ports stand failed
-    // retests another of them.
+    // retests another of them. failedPeerMs: how long a node that did not answer is
+    // left out of the draw, here and by the call that keeps UPnP ports open. Longer
+    // than a node takes to restart, so a run of retries asks others meanwhile.
     appsPortCheck: {
       timeoutsMs: {
         default: 3600000,
@@ -475,6 +477,7 @@ module.exports = {
         portsHighEdge: 100,
         portsLowEdge: 80,
       },
+      failedPeerMs: 15 * 60 * 1000,
     },
     appSyncPeerThreshold: net.fluxapps.appSyncPeerThreshold,
     appSyncDegradedThreshold: net.fluxapps.appSyncDegradedThreshold,

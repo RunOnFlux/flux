@@ -194,6 +194,52 @@ describe('the sibling ports ask, version 2', () => {
 
       sinon.assert.notCalled(post);
     });
+
+    describe('the peer that keeps the UPnP ports open', () => {
+      const ttl = 15 * 60 * 1000;
+      let draw;
+      let post;
+
+      beforeEach(() => {
+        draw = sinon.stub(networkStateService, 'getRandomExternalObserver').resolves(observer.ip);
+        sinon.stub(appQueryService, 'installedApps').resolves({ status: 'success', data: [] });
+        post = sinon.stub(axios, 'post').resolves({});
+      });
+
+      afterEach(() => portManager.failedNodesTestPortsCache.clear());
+
+      const leftOut = () => draw.lastCall.args[1].exclude;
+
+      it('is left out of the next draw, for fifteen minutes, when it does not answer', async () => {
+        post.rejects(new Error('timeout of 5000ms exceeded'));
+
+        await portManager.callOtherNodeToKeepUpnpPortsOpen();
+        expect(leftOut()).to.deep.equal([]);
+        await portManager.callOtherNodeToKeepUpnpPortsOpen();
+
+        expect(leftOut()).to.deep.equal([observer.ip]);
+        expect(portManager.failedNodesTestPortsCache.getRemainingTTL(observer.ip)).to.be.within(ttl - 60_000, ttl);
+      });
+
+      it('may be drawn again when it answered, whatever it said', async () => {
+        post.rejects(Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }));
+
+        await portManager.callOtherNodeToKeepUpnpPortsOpen();
+        await portManager.callOtherNodeToKeepUpnpPortsOpen();
+
+        expect(leftOut()).to.deep.equal([]);
+      });
+
+      it('is drawn once a call, where no node is left to ask', async () => {
+        portManager.failedNodesTestPortsCache.set(observer.ip, '');
+        draw.resolves(null);
+
+        await portManager.callOtherNodeToKeepUpnpPortsOpen();
+
+        sinon.assert.calledOnce(draw);
+        sinon.assert.notCalled(post);
+      });
+    });
   });
 
   describe('answering', () => {

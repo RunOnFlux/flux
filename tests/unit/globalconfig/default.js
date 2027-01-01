@@ -313,6 +313,7 @@ module.exports = {
         default: 3600000, error: 60000, failure: 15000, dos: 300000, appError: 240000,
       },
       thresholds: { dos: 100, portsHighEdge: 100, portsLowEdge: 80 },
+      failedPeerMs: 15 * 60 * 1000,
     },
     appSyncPeerThreshold: 12,
     appSyncDegradedThreshold: 4,

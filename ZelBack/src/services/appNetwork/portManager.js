@@ -32,8 +32,8 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
 const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
-// Global cache for failed nodes
-const failedNodesTestPortsCache = new Map();
+// The nodes that did not answer, left out of the draw while they are here.
+const failedNodesTestPortsCache = fluxCaching.default.testPortsCache;
 
 // One entry: this answers what THIS node holds, so there is nothing to key on.
 const PORTS_IN_USE_KEY = 'portsInUse';
@@ -1701,7 +1701,10 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     // one: a node behind our own router cannot tell us what our address looks
     // like from outside it. This used to redraw by hand on a same-IP match; the
     // picker guarantees it now, for every caller that asks this question.
-    const randomSocketAddress = await networkStateService.getRandomExternalObserver(localSocketAddr);
+    const randomSocketAddress = await networkStateService.getRandomExternalObserver(
+      localSocketAddr,
+      { exclude: [...failedNodesTestPortsCache.keys()] },
+    );
 
     if (!randomSocketAddress) return;
 
@@ -1711,10 +1714,6 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     // keep open. It is no longer used to reject a same-address peer - the
     // picker does that.
     const localIp = extractIp(localSocketAddr);
-    if (failedNodesTestPortsCache.has(askingIP)) {
-      callOtherNodeToKeepUpnpPortsOpen();
-      return;
-    }
 
     // Import locally to avoid circular dependency
     // eslint-disable-next-line global-require
@@ -1775,8 +1774,10 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     log.info(logMsg);
 
     const url = `http://${askingIP}:${askingIpPort}/flux/keepupnpportsopen`;
-    await axios.post(url, request, axiosConfig).catch(() => {
-      // callOtherNodeToKeepUpnpPortsOpen();
+    await axios.post(url, request, axiosConfig).catch((error) => {
+      log.warn(`callOtherNodeToKeepUpnpPortsOpen - ${randomSocketAddress} did not do it: ${error.message}`);
+      // One that answers is there: it refuses, or cannot reach this node.
+      if (!error.response) failedNodesTestPortsCache.set(randomSocketAddress, '');
     });
   } catch (error) {
     log.error(error);
