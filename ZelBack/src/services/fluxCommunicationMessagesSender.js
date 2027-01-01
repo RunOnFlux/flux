@@ -7,7 +7,7 @@ const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const { peerManager } = require('./utils/peerState');
 const cacheManager = require('./utils/cacheManager').default;
-const { serialiseAndSignFluxBroadcast, getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
+const { serialiseAndSignFluxBroadcast, signFluxBroadcast, getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
 const globalState = require('./utils/globalState');
 const appInstructionStore = require('./appInstructions/appInstructionStore');
@@ -23,10 +23,13 @@ const myMessageCache = cacheManager.tempMessageCache;
  * @param {object} [options]
  * @param {boolean} [options.awaitDrain] Resolve once the socket has taken the frame.
  * @param {function(object): Buffer} [options.encode] Puts the signed broadcast into a binary frame.
+ * @param {object} [options.signer] From utils/nodeSigner.js: what signs the message, otherwise this node as it signs now.
  */
 async function sendSignedMessage(message, peer, options = {}) {
   try {
-    const signed = await serialiseAndSignFluxBroadcast(message);
+    const signed = options.signer
+      ? await signFluxBroadcast(options.signer, message)
+      : await serialiseAndSignFluxBroadcast(message);
     if (!signed) return;
     const messageSigned = options.encode ? options.encode(JSON.parse(signed)) : signed;
     if (options.awaitDrain) {

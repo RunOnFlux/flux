@@ -63,9 +63,10 @@ function makeNode({
     },
     './utils/nodeSigner': { nodeSigner: async () => node.signer },
     './fluxCommunicationMessagesSender': {
-      sendSignedMessage: async (message, peer) => {
+      sendSignedMessage: async (message, peer, { signer = null } = {}) => {
         const deliver = node.routes.get(peer);
-        if (deliver) setImmediate(() => deliver({ ...node.signer, data: message }));
+        const signed = { ...(signer ?? node.signer), data: message };
+        if (deliver) setImmediate(() => deliver(signed));
       },
     },
     './networkStateService': {
@@ -305,6 +306,62 @@ describe('arcaneLink tests', () => {
       await settle();
 
       expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+    });
+  });
+
+  describe('a node that begins signing in version 2', () => {
+    const COLLATERAL_A = `${'aa'.repeat(32)}:1`;
+    const VERSION_2 = { version: 2, from: COLLATERAL_A, cert: 'certificate' };
+
+    // a's node list row names both its key and its collateral, as every node's does.
+    function makePair(encrypt = arcaneEncrypt) {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA', encrypt: (text) => encrypt(text, a) });
+      listAt('10.0.0.1', 'keyA', COLLATERAL_A);
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      return { a, b, peers: connect(a, b) };
+    }
+
+    it('should authenticate the handshake it begins to between its nonce and its confirm', async () => {
+      const { a, b, peers } = makePair((text, node) => {
+        // eslint-disable-next-line no-param-reassign
+        node.signer = VERSION_2;
+        return arcaneEncrypt(text);
+      });
+
+      await handshake(a, b, peers);
+
+      expect(a.signer, 'fixture: the node signs in version 2 now').to.equal(VERSION_2);
+      expect([peers.aPeer.link.failed, peers.bPeer.link.failed]).to.deep.equal([null, null]);
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+      expect(peers.bPeer.link.peerSigner).to.equal('keyA');
+    });
+
+    it('should tell its peer no under the name the peer holds its nonce by', async () => {
+      const { a, b, peers } = makePair((text, node) => {
+        // eslint-disable-next-line no-param-reassign
+        node.signer = VERSION_2;
+        return null;
+      });
+
+      await handshake(a, b, peers);
+
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.FLUXBENCH);
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.PEER_GAVE_UP);
+    });
+
+    it('should sign the handshakes it starts from then on in version 2', async () => {
+      const { a, b, peers } = makePair();
+      await handshake(a, b, peers);
+      expect(peers.bPeer.link.peerSigner).to.equal('keyA');
+
+      a.signer = VERSION_2;
+      const next = connect(a, b);
+      await handshake(a, b, next);
+
+      expect(next.bPeer.link.peerSigner).to.equal(COLLATERAL_A);
+      expect(a.mod.isAuthenticated(next.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(next.bPeer)).to.equal(true);
     });
   });
 
@@ -1123,7 +1180,7 @@ describe('arcaneLink tests', () => {
     });
 
     // b's side of a handshake whose every frame reaches a only after a's deadline.
-    async function answeredLate({ deadline }) {
+    async function answeredLate({ deadline, meanwhile = () => {} }) {
       const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
       const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
       const peers = connect(a, b);
@@ -1136,6 +1193,7 @@ describe('arcaneLink tests', () => {
       clock.tick(config.fluxapps.linkHandshakeDeadlineMs);
       await settle();
       expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.TIMEOUT);
+      meanwhile(a);
       b.routes.set(peers.bPeer, deliver);
       held.forEach(deliver);
       await settle();
@@ -1144,6 +1202,21 @@ describe('arcaneLink tests', () => {
 
     it('should authenticate on the answer, late, of a peer that still waits', async () => {
       const { a, b, peers } = await answeredLate({ deadline: false });
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should authenticate on such an answer where this node has begun signing in version 2 since', async () => {
+      const collateral = `${'aa'.repeat(32)}:1`;
+      const { a, b, peers } = await answeredLate({
+        deadline: false,
+        meanwhile: (node) => {
+          // eslint-disable-next-line no-param-reassign
+          node.signer = { version: 2, from: collateral, cert: 'certificate' };
+          listAt('10.0.0.1', 'keyA', collateral);
+        },
+      });
 
       expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
       expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
