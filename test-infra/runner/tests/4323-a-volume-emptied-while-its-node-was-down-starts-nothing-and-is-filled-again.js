@@ -132,6 +132,8 @@ describe('a volume emptied while its node was down', function () {
       return Object.entries(a.files).every(([file, content]) => now[file] === content);
     }))).every(Boolean), 'every file is back on the holder', 2 * SYNC_MS);
     await until(async () => (await Promise.all(APPS.map(up))).every(Boolean), 'every app runs again');
+    // A container runs a moment before the node publishes that it started it.
+    await until(() => WITH_DATA.every((a) => since(mark, 'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'started').length > 0), 'the start of every app whose volume was emptied is published');
     // Each app writes as it starts, so one started before its release would have written on the empty volume.
     WITH_DATA.forEach((a) => {
       const [released] = since(mark, 'dataHold:released', (d) => d.identifier === a.identifier);
