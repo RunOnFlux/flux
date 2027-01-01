@@ -441,154 +441,83 @@ describe('system Services tests', () => {
   describe('monitorSyncthingPackage tests', () => {
     let statStub;
     let runCmdStub;
-    let logSpy;
+    let renameStub;
+    const INSTALL = sinon.match({ params: sinon.match((params) => params.includes('install') && params.includes('syncthing')) });
 
     beforeEach(() => {
       systemService.resetTimers();
       statStub = sinon.stub(fs, 'stat');
+      sinon.stub(fs, 'access').resolves();
+      sinon.stub(fs, 'writeFile').resolves();
+      sinon.stub(fs, 'chmod').resolves();
+      sinon.stub(fs, 'rm').resolves();
+      renameStub = sinon.stub(fs, 'rename').resolves();
       runCmdStub = sinon.stub(serviceHelper, 'runCommand');
-      logSpy = sinon.spy(log, 'info');
     });
 
     afterEach(() => {
       sinon.restore();
     });
 
+    // The node's syncthing as dpkg-query prints it, '' for none, and what the key's host does.
+    function nodeWith(installed, { keyHostAnswers = true } = {}) {
+      sinon.stub(axios, 'get').callsFake(async (url) => {
+        if (url.includes('stats.runonflux.io')) return { data: { status: 'success', data: { syncthing: '2.0.10' } } };
+        if (!keyHostAnswers) throw new Error('key host down');
+        return { data: Buffer.from('keyring') };
+      });
+      runCmdStub.callsFake(async (cmd, options) => {
+        if (cmd === 'dpkg-query') return { error: null, stdout: installed };
+        if (cmd === 'dpkg') return fakeDpkgCompare(options);
+        return { error: null, stdout: '' };
+      });
+      // Every path exists, the source file among them, and the apt cache is current.
+      statStub.resolves({ mtimeMs: Date.now() });
+    }
+
+    // A node above every minimum: the check ends at the comparison.
+    async function minimumComparedWith(statsAnswer) {
+      const axiosStub = sinon.stub(axios, 'get').callsFake(statsAnswer);
+      runCmdStub.callsFake(async (cmd, options) => {
+        if (cmd === 'dpkg-query') return { error: null, stdout: "'99.0.0|install ok installed'" };
+        if (cmd === 'dpkg') return fakeDpkgCompare(options);
+        return { error: null, stdout: '' };
+      });
+
+      expect(await systemService.monitorSyncthingPackage()).to.equal(false);
+
+      sinon.assert.calledOnceWithExactly(axiosStub, 'https://stats.runonflux.io/getmodulesminimumversions', { timeout: 10000 });
+      return runCmdStub.withArgs('dpkg').firstCall.args[1].params;
+    }
+
     it('should use stats.runonflux.io over local minimum version', async () => {
-      const statsEndpoint = 'https://stats.runonflux.io/getmodulesminimumversions';
-      const statsVersion = '1.27.3';
+      const compared = await minimumComparedWith(async () => ({ data: { status: 'success', data: { syncthing: '1.27.3' } } }));
 
-      const axiosRes = { data: { status: 'success', data: { syncthing: statsVersion } } };
-
-      const axiosStub = sinon.stub(axios, 'get').resolves(axiosRes);
-
-      // for aptSource
-      statStub.resolves(true);
-
-      runCmdStub.resolves({ error: null, stdout: statsVersion });
-
-      await systemService.monitorSyncthingPackage();
-
-      sinon.assert.calledOnceWithExactly(axiosStub, statsEndpoint, { timeout: 10000 });
-      sinon.assert.calledWith(logSpy, `Checking package syncthing is updated to version ${statsVersion}`);
+      expect(compared).to.deep.equal(['--compare-versions', '99.0.0', 'ge', '1.27.3']);
     });
 
     it('should fallback to local syncthing version if there is an axios error', async () => {
-      const statsEndpoint = 'https://stats.runonflux.io/getmodulesminimumversions';
-      const localVersion = config.minimumSyncthingAllowedVersion;
+      const compared = await minimumComparedWith(async () => { throw new Error('Simulated Axios error'); });
 
-      const axiosStub = sinon.stub(axios, 'get').rejects(new Error('Simulated Axios error'));
-
-      // for aptSource
-      statStub.resolves(true);
-
-      runCmdStub.resolves({ error: null, stdout: localVersion });
-
-      await systemService.monitorSyncthingPackage();
-
-      sinon.assert.calledOnceWithExactly(axiosStub, statsEndpoint, { timeout: 10000 });
-      sinon.assert.calledWith(logSpy, `Checking package syncthing is updated to version ${localVersion}`);
+      expect(compared).to.deep.equal(['--compare-versions', '99.0.0', 'ge', config.minimumSyncthingAllowedVersion]);
     });
 
     it('should fallback to local syncthing version if there is a fluxstats error', async () => {
-      const statsEndpoint = 'https://stats.runonflux.io/getmodulesminimumversions';
-      const localVersion = config.minimumSyncthingAllowedVersion;
+      const compared = await minimumComparedWith(async () => ({ data: { status: 'error', data: { code: 123, error: 'Test error', message: 'Broken' } } }));
 
-      const axiosStub = sinon.stub(axios, 'get').resolves({ data: { status: 'error', data: { code: 123, error: 'Test error', message: 'Broken' } } });
-
-      // for aptSource
-      statStub.resolves(true);
-
-      runCmdStub.resolves({ error: null, stdout: localVersion });
-
-      await systemService.monitorSyncthingPackage();
-
-      sinon.assert.calledOnceWithExactly(axiosStub, statsEndpoint, { timeout: 10000 });
-      sinon.assert.calledWith(logSpy, `Checking package syncthing is updated to version ${localVersion}`);
+      expect(compared).to.deep.equal(['--compare-versions', '99.0.0', 'ge', config.minimumSyncthingAllowedVersion]);
     });
 
     it('should fallback to local syncthing version if fluxstats syncthing response is empty', async () => {
-      const statsEndpoint = 'https://stats.runonflux.io/getmodulesminimumversions';
-      const localVersion = config.minimumSyncthingAllowedVersion;
+      const compared = await minimumComparedWith(async () => ({ data: { status: 'success', data: { syncthing: null } } }));
 
-      const axiosStub = sinon.stub(axios, 'get').resolves({ data: { status: 'success', data: { syncthing: null } } });
-
-      // for aptSource
-      statStub.resolves(true);
-
-      runCmdStub.resolves({ error: null, stdout: localVersion });
-
-      await systemService.monitorSyncthingPackage();
-
-      sinon.assert.calledOnceWithExactly(axiosStub, statsEndpoint, { timeout: 10000 });
-      sinon.assert.calledWith(logSpy, `Checking package syncthing is updated to version ${localVersion}`);
-    });
-
-    it('should upgrade syncthing immediately if on lower version', async () => {
-      const now = 1713858779721;
-
-      const statsVersion = '2.2.2';
-
-      const axiosRes = { data: { status: 'success', data: { syncthing: statsVersion } } };
-
-      sinon.stub(axios, 'get').resolves(axiosRes);
-
-      const cmdRunner = sinon.fake((cmd, options) => {
-        if (cmd === 'dpkg-query') return { error: null, stdout: '1.27.3:install ok installed' };
-        if (cmd === 'dpkg') return fakeDpkgCompare(options);
-        if (cmd === 'env') return { error: null };
-        return null;
-      });
-
-      runCmdStub.callsFake(cmdRunner);
-
-      // don't update apt cache
-      statStub.resolves({ mtimeMs: now });
-
-      sinon.useFakeTimers({
-        now,
-      });
-
-      await systemService.monitorSyncthingPackage();
-
-      sinon.assert.calledWithExactly(runCmdStub, 'env', {
-        runAsRoot: true,
-        params: [
-          'DEBIAN_FRONTEND=noninteractive', 'apt-get', '-y', '--no-install-recommends',
-          '-o', 'DPkg::Lock::Timeout=180',
-          '-o', 'Dpkg::Options::=--force-confdef',
-          '-o', 'Dpkg::Options::=--force-confold',
-          'install', 'syncthing',
-        ],
-      });
+      expect(compared).to.deep.equal(['--compare-versions', '99.0.0', 'ge', config.minimumSyncthingAllowedVersion]);
     });
 
     it('should upgrade syncthing immediately if correct version present but uninstalled', async () => {
-      const now = 1713858779721;
+      nodeWith("'2.2.2|deinstall ok config-files'");
 
-      const statsVersion = '2.2.2';
-
-      const axiosRes = { data: { status: 'success', data: { syncthing: statsVersion } } };
-
-      sinon.stub(axios, 'get').resolves(axiosRes);
-
-      const cmdRunner = sinon.fake((cmd, options) => {
-        if (cmd === 'dpkg-query') return { error: null, stdout: '2.2.2:deinstall ok config-files' };
-        if (cmd === 'dpkg') return fakeDpkgCompare(options);
-        if (cmd === 'env') return { error: null };
-        return null;
-      });
-
-      runCmdStub.callsFake(cmdRunner);
-
-      // don't update apt cache
-      statStub.resolves({ mtimeMs: now });
-
-      sinon.useFakeTimers({
-        now,
-      });
-
-      await systemService.monitorSyncthingPackage();
+      expect(await systemService.monitorSyncthingPackage()).to.equal(true);
 
       sinon.assert.calledWithExactly(runCmdStub, 'env', {
         runAsRoot: true,
@@ -602,41 +531,50 @@ describe('system Services tests', () => {
       });
     });
 
-    it('creates the missing apt source before the sources update can give up', async () => {
-      // The node this exists for: syncthing 1.x installed and no
-      // /etc/apt/sources.list.d/syncthing.list at all - a key fetch failed in
-      // some earlier pass, or syncthing came from Ubuntu's archive. The
-      // sources rewrite cannot read a file that does not exist, and its
-      // failure must not stand between this node and the file being created:
-      // that ordering leaves the node warning once a day, forever.
-      const now = 1713858779721;
-      const statsVersion = '2.2.2';
+    it('writes the key and the source over the ones there, then upgrades', async () => {
+      nodeWith("'1.27.2|install ok installed'");
 
-      sinon.stub(axios, 'get').callsFake(async (url) => {
-        if (url.includes('stats.runonflux.io')) {
-          return { data: { status: 'success', data: { syncthing: statsVersion } } };
-        }
-        return { data: Buffer.from('fake-keyring') };
-      });
+      expect(await systemService.monitorSyncthingPackage()).to.equal(true);
 
-      const cmdRunner = sinon.fake((cmd, options) => {
-        if (cmd === 'dpkg-query') return { error: null, stdout: "'1.19.2|install ok installed'" };
-        if (cmd === 'dpkg') return fakeDpkgCompare(options);
-        if (cmd === 'cat') return { error: null, stdout: '' };
-        return { error: null, stdout: '' };
-      });
-      runCmdStub.callsFake(cmdRunner);
+      expect(renameStub.args.map(([, target]) => target)).to.deep.equal([
+        '/usr/share/keyrings/syncthing-archive-keyring.gpg',
+        '/etc/apt/sources.list.d/syncthing.list',
+      ]);
+      sinon.assert.calledWith(runCmdStub, 'env', INSTALL);
+      expect(renameStub.lastCall.calledBefore(runCmdStub.withArgs('env').firstCall)).to.equal(true);
+    });
 
-      statStub.withArgs('/etc/apt/sources.list.d/syncthing.list').rejects(new Error('ENOENT'));
-      statStub.resolves({ mtimeMs: now });
-      sinon.stub(fs, 'access').resolves();
-      const writeFileStub = sinon.stub(fs, 'writeFile').resolves();
+    it('writes neither file on a node at the minimum', async () => {
+      nodeWith("'2.0.10|install ok installed'");
 
-      sinon.useFakeTimers({ now });
+      expect(await systemService.monitorSyncthingPackage()).to.equal(false);
 
-      await systemService.monitorSyncthingPackage();
+      sinon.assert.notCalled(renameStub);
+      sinon.assert.neverCalledWith(runCmdStub, 'env');
+    });
 
-      sinon.assert.calledWith(writeFileStub, '/etc/apt/sources.list.d/syncthing.list', sinon.match('stable-v2'));
+    it('leaves an old syncthing and its source alone while the key cannot be fetched', async () => {
+      const clock = sinon.useFakeTimers({ now: 1713858779721 });
+      nodeWith("'1.27.2|install ok installed'", { keyHostAnswers: false });
+
+      const check = systemService.monitorSyncthingPackage();
+      await clock.tickAsync(3 * 30000);
+
+      expect(await check).to.equal(false);
+      sinon.assert.notCalled(renameStub);
+      sinon.assert.neverCalledWith(runCmdStub, 'env');
+    });
+
+    it('installs what apt offers on a node with no syncthing while the key cannot be fetched', async () => {
+      const clock = sinon.useFakeTimers({ now: 1713858779721 });
+      nodeWith('', { keyHostAnswers: false });
+
+      const check = systemService.monitorSyncthingPackage();
+      await clock.tickAsync(3 * 30000);
+      await check;
+
+      sinon.assert.notCalled(renameStub);
+      sinon.assert.calledWith(runCmdStub, 'env', INSTALL);
     });
 
     it('should not call upgradeSyncthing if on correct version', async () => {
@@ -936,12 +874,23 @@ describe('system Services tests', () => {
     let axiosStub;
     let accessStub;
     let writeStub;
+    let chmodStub;
+    let renameStub;
+    let rmStub;
+    const KEY = '/usr/share/keyrings/syncthing-archive-keyring.gpg';
+    const KEY_TEMP = '/usr/share/keyrings/.syncthing-archive-keyring.gpg.tmp';
+    const SOURCE = '/etc/apt/sources.list.d/syncthing.list';
+    const SOURCE_TEMP = '/etc/apt/sources.list.d/.syncthing.list.tmp';
+    const SOURCE_LINE = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n';
 
     beforeEach(() => {
       systemService.resetTimers();
       statStub = sinon.stub(fs, 'stat');
       accessStub = sinon.stub(fs, 'access');
       writeStub = sinon.stub(fs, 'writeFile');
+      chmodStub = sinon.stub(fs, 'chmod').resolves();
+      renameStub = sinon.stub(fs, 'rename').resolves();
+      rmStub = sinon.stub(fs, 'rm').resolves();
       axiosStub = sinon.stub(axios, 'get');
       runCmdStub = sinon.stub(serviceHelper, 'runCommand');
     });
@@ -950,20 +899,38 @@ describe('system Services tests', () => {
       sinon.restore();
     });
 
-    it('should bail out if the source already exists', async () => {
-      // for aptSource
-      statStub.resolves(true);
+    it('writes each file beside its place, readable by all, and moves it in', async () => {
+      statStub.resolves({ mtimeMs: 0 });
+      axiosStub.resolves({ data: 'Binary Data Blob' });
+      accessStub.resolves();
+      writeStub.resolves();
+      runCmdStub.resolves({ error: null });
 
-      await systemService.addSyncthingRepository();
+      expect(await systemService.addSyncthingRepository()).to.equal(true);
 
-      sinon.assert.calledOnceWithExactly(statStub, '/etc/apt/sources.list.d/syncthing.list');
-      sinon.assert.notCalled(axiosStub);
+      expect(writeStub.args).to.deep.equal([
+        [KEY_TEMP, Buffer.from('Binary Data Blob', 'binary'), { flush: true }],
+        [SOURCE_TEMP, SOURCE_LINE, { flush: true }],
+      ]);
+      expect(chmodStub.args).to.deep.equal([[KEY_TEMP, 0o644], [SOURCE_TEMP, 0o644]]);
+      expect(renameStub.args).to.deep.equal([[KEY_TEMP, KEY], [SOURCE_TEMP, SOURCE]]);
+    });
+
+    it('leaves the source in place when the new one cannot be written', async () => {
+      statStub.resolves({ mtimeMs: 0 });
+      axiosStub.resolves({ data: 'Binary Data Blob' });
+      accessStub.resolves();
+      writeStub.withArgs(KEY_TEMP).resolves();
+      writeStub.withArgs(SOURCE_TEMP).rejects(new Error('ENOSPC'));
+
+      expect(await systemService.addSyncthingRepository()).to.equal(false);
+
+      sinon.assert.calledOnceWithExactly(renameStub, KEY_TEMP, KEY);
+      sinon.assert.calledWithExactly(rmStub, SOURCE_TEMP, { force: true });
       sinon.assert.notCalled(runCmdStub);
     });
 
     it('should fetch and install keyfile in keyring', async () => {
-      const expectedPath = '/usr/share/keyrings/syncthing-archive-keyring.gpg';
-      // for aptSource - means we need to install
       statStub.resolves(false);
 
       const axiosRes = { data: 'Binary Data Blob' };
@@ -980,18 +947,14 @@ describe('system Services tests', () => {
 
       await systemService.addSyncthingRepository();
 
-      sinon.assert.calledWithExactly(statStub, '/etc/apt/sources.list.d/syncthing.list');
       sinon.assert.calledOnceWithExactly(axiosStub, 'https://syncthing.net/release-key.gpg', { responseType: 'arraybuffer', timeout: 10000 });
       sinon.assert.calledWithExactly(accessStub, '/usr/share/keyrings', 6);
-      sinon.assert.calledWithExactly(writeStub, expectedPath, Buffer.from(axiosRes.data, 'binary'));
+      sinon.assert.calledWithExactly(writeStub, KEY_TEMP, Buffer.from(axiosRes.data, 'binary'), { flush: true });
     });
 
     it('should retry fetching keyring file is there is an axios error', async () => {
       const clock = sinon.useFakeTimers();
 
-      const expectedPath = '/usr/share/keyrings/syncthing-archive-keyring.gpg';
-
-      // for aptSource - means we need to install
       statStub.resolves(false);
 
       let calls = 0;
@@ -1021,17 +984,15 @@ describe('system Services tests', () => {
 
       await promise;
 
-      sinon.assert.calledWithExactly(statStub, '/etc/apt/sources.list.d/syncthing.list');
       sinon.assert.calledWithExactly(axiosStub, 'https://syncthing.net/release-key.gpg', { responseType: 'arraybuffer', timeout: 10000 });
       expect(calls).to.equal(2);
       sinon.assert.calledWithExactly(accessStub, '/usr/share/keyrings', 6);
-      sinon.assert.calledWithExactly(writeStub, expectedPath, Buffer.from(axiosRes.data, 'binary'));
+      sinon.assert.calledWithExactly(writeStub, KEY_TEMP, Buffer.from(axiosRes.data, 'binary'), { flush: true });
     });
 
     it('should not add apt source if there is a problem with keyfile', async () => {
       const clock = sinon.useFakeTimers();
 
-      // for aptSource - means we need to install
       statStub.resolves(false);
 
       axiosStub.rejects('Test Axios Error');
@@ -1048,7 +1009,8 @@ describe('system Services tests', () => {
       const promise = systemService.addSyncthingRepository();
 
       await clock.tickAsync(3 * 30000);
-      await promise;
+
+      expect(await promise).to.equal(false);
 
       sinon.assert.calledThrice(axiosStub);
       sinon.assert.notCalled(accessStub);
@@ -1056,7 +1018,6 @@ describe('system Services tests', () => {
     });
 
     it('should add apt source if keyfile was added', async () => {
-      // for aptSource - means we need to install
       statStub.resolves(false);
 
       const axiosRes = { data: 'Binary Data Blob' };
@@ -1073,7 +1034,7 @@ describe('system Services tests', () => {
 
       await systemService.addSyncthingRepository();
 
-      sinon.assert.calledWithExactly(writeStub, '/etc/apt/sources.list.d/syncthing.list', 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n');
+      sinon.assert.calledWithExactly(writeStub, SOURCE_TEMP, SOURCE_LINE, { flush: true });
     });
 
     it('should force update cache if source added, even if cache was just updated', async () => {
@@ -1084,8 +1045,7 @@ describe('system Services tests', () => {
         now,
       });
 
-      const statFake = sinon.fake(async (cmd) => {
-        if (cmd === '/etc/apt/sources.list.d/syncthing.list') return false;
+      const statFake = sinon.fake(async () => {
         // 10 minutes ago
         return { mtimeMs: now - oneMinute * 10 };
       });
@@ -1106,7 +1066,7 @@ describe('system Services tests', () => {
 
       await systemService.addSyncthingRepository();
 
-      sinon.assert.calledWithExactly(writeStub, '/etc/apt/sources.list.d/syncthing.list', 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n');
+      sinon.assert.calledWithExactly(writeStub, SOURCE_TEMP, SOURCE_LINE, { flush: true });
       sinon.assert.calledWithExactly(runCmdStub, 'env', { runAsRoot: true, params: ['DEBIAN_FRONTEND=noninteractive', 'apt-get', '-y', '--no-install-recommends', '-o', 'DPkg::Lock::Timeout=180', '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'update'] });
     });
   });
@@ -1495,406 +1455,6 @@ describe('system Services tests', () => {
       expect(payload.commandOptions.command).to.equal('update');
       expect(payload.workerOptions.retries).to.equal(0);
       expect(payload.workerOptions.retainErrors).to.equal(false);
-    });
-  });
-
-  describe('updateSyncthingSourceComponent tests', () => {
-    describe('legacy format tests', () => {
-      it('should update normal legacy format with single space', () => {
-        const input = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable\n';
-        const expected = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should handle legacy format with extra spaces between fields', () => {
-        const input = 'deb    [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ]    https://apt.syncthing.net/    syncthing    stable\n';
-        const expected = 'deb    [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ]    https://apt.syncthing.net/    syncthing    stable-v2\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should handle legacy format with tabs', () => {
-        const input = 'deb\t[ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ]\thttps://apt.syncthing.net/\tsyncthing\tstable\n';
-        const expected = 'deb\t[ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ]\thttps://apt.syncthing.net/\tsyncthing\tstable-v2\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should handle deb-src (source packages)', () => {
-        const input = 'deb-src [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable\n';
-        const expected = 'deb-src [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should handle legacy format without options', () => {
-        const input = 'deb https://apt.syncthing.net/ syncthing stable\n';
-        const expected = 'deb https://apt.syncthing.net/ syncthing stable-v2\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should not update if already on stable-v2', () => {
-        const input = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should handle legacy format with trailing spaces', () => {
-        const input = 'deb https://apt.syncthing.net/ syncthing stable   \n';
-        const expected = 'deb https://apt.syncthing.net/ syncthing stable-v2   \n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-    });
-
-    describe('deb822 format tests', () => {
-      it('should update normal deb822 format', () => {
-        const input = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-        const expected = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable-v2
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should handle deb822 format with extra spaces after colon', () => {
-        const input = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components:   stable
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-        const expected = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components:   stable-v2
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should not update deb822 format already on stable-v2', () => {
-        const input = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable-v2
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should handle deb822 format with multiple components (only update stable)', () => {
-        const input = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable contrib
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-        const expected = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable-v2 contrib
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-
-      it('should handle deb822 format with trailing whitespace', () => {
-        const input = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-        const expected = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable-v2
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(expected);
-      });
-    });
-
-    describe('edge case tests', () => {
-      it('should return null for empty string', () => {
-        const result = systemService.updateSyncthingSourceComponent('');
-
-        expect(result).to.equal(null);
-      });
-
-      it('should return null for null input', () => {
-        const result = systemService.updateSyncthingSourceComponent(null);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should return null for non-string input', () => {
-        const result = systemService.updateSyncthingSourceComponent({ foo: 'bar' });
-
-        expect(result).to.equal(null);
-      });
-
-      it('should not match "stable" in comments', () => {
-        const input = `# This is for stable repository
-deb https://apt.syncthing.net/ syncthing testing
-`;
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should not match "stable" in URL field', () => {
-        const input = 'deb https://stable.example.com/ syncthing testing\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should return null if no stable component found', () => {
-        const input = 'deb https://apt.syncthing.net/ syncthing testing\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should not partially match "stable" in "unstable"', () => {
-        const input = 'deb https://apt.syncthing.net/ syncthing unstable\n';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-
-      it('should handle malformed content gracefully', () => {
-        const input = 'this is not a valid apt source line stable';
-
-        const result = systemService.updateSyncthingSourceComponent(input);
-
-        expect(result).to.equal(null);
-      });
-    });
-
-    describe('updateSyncthingRepository tests', () => {
-      let runCmdStub;
-      let writeStub;
-      let rmStub;
-      let logSpy;
-      // eslint-disable-next-line no-unused-vars
-      let cacheUpdateTimeStub;
-
-      beforeEach(() => {
-        runCmdStub = sinon.stub(serviceHelper, 'runCommand');
-        writeStub = sinon.stub(fs, 'writeFile');
-        rmStub = sinon.stub(fs, 'rm');
-        logSpy = sinon.spy(log, 'info');
-        // Stub cacheUpdateTime to avoid file system operations in updateAptCache
-        cacheUpdateTimeStub = sinon.stub(systemService, 'cacheUpdateTime').resolves(0);
-      });
-
-      afterEach(() => {
-        sinon.restore();
-        systemService.getQueue().clear();
-      });
-
-      it('should successfully update syncthing source from stable to stable-v2', async () => {
-        // Mock reading the source file as root
-        const sourceContent = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable\n';
-        runCmdStub.withArgs('cat', sinon.match.any).resolves({ stdout: sourceContent });
-
-        // Mock moving the temp file as root
-        runCmdStub.withArgs('mv', sinon.match.any).resolves({ error: null });
-
-        // Mock apt-get update (called by updateAptCache)
-        runCmdStub.withArgs('apt-get', sinon.match.any).resolves({ error: null });
-
-        // Mock temp file operations
-        writeStub.resolves();
-        rmStub.resolves();
-
-        const result = await systemService.updateSyncthingRepository();
-
-        // Should return true on success
-        expect(result).to.equal(true);
-
-        // Should have read the file as root
-        sinon.assert.calledWith(runCmdStub, 'cat', sinon.match({
-          runAsRoot: true,
-          params: ['/etc/apt/sources.list.d/syncthing.list'],
-        }));
-
-        // Should have written temp file
-        const expectedNewContent = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n';
-        sinon.assert.calledWith(writeStub, './syncthing.list.tmp', expectedNewContent, 'utf8');
-
-        // Should have moved temp file as root
-        sinon.assert.calledWith(runCmdStub, 'mv', sinon.match({
-          runAsRoot: true,
-          params: ['./syncthing.list.tmp', '/etc/apt/sources.list.d/syncthing.list'],
-        }));
-
-        // Should have cleaned up temp file
-        sinon.assert.calledWith(rmStub, './syncthing.list.tmp', { force: true });
-
-        // Should have logged success
-        sinon.assert.calledWith(logSpy, 'Switching syncthing apt source from stable to stable-v2...');
-        sinon.assert.calledWith(logSpy, 'Apt source updated to stable-v2');
-      });
-
-      it('should handle already migrated source (stable-v2)', async () => {
-        const sourceContent = 'deb [ signed-by=/usr/share/keyrings/syncthing-archive-keyring.gpg ] https://apt.syncthing.net/ syncthing stable-v2\n';
-        runCmdStub.withArgs('cat', sinon.match.any).resolves({ stdout: sourceContent });
-
-        const result = await systemService.updateSyncthingRepository();
-
-        // Should return true - sources are ready for v2
-        expect(result).to.equal(true);
-
-        // Should have read the file
-        sinon.assert.calledWith(runCmdStub, 'cat', sinon.match.any);
-
-        // Should NOT have written anything
-        sinon.assert.notCalled(writeStub);
-        sinon.assert.notCalled(rmStub);
-
-        // Should have logged already on v2
-        sinon.assert.calledWith(logSpy, 'Syncthing sources already on v2, nothing to do');
-      });
-
-      it('should handle file read failure gracefully', async () => {
-        runCmdStub.withArgs('cat', sinon.match.any).resolves({ stdout: '' });
-
-        const warnSpy = sinon.spy(log, 'warn');
-
-        const result = await systemService.updateSyncthingRepository();
-
-        // Should return false on failure
-        expect(result).to.equal(false);
-
-        // Should have warned about read failure
-        sinon.assert.calledWith(warnSpy, 'Unable to read syncthing sources, unable to update syncthing');
-
-        // Should NOT have written anything
-        sinon.assert.notCalled(writeStub);
-        sinon.assert.notCalled(rmStub);
-      });
-
-      it('should handle temp file write failure gracefully', async () => {
-        const sourceContent = 'deb https://apt.syncthing.net/ syncthing stable\n';
-        runCmdStub.withArgs('cat', sinon.match.any).resolves({ stdout: sourceContent });
-
-        // Mock write failure
-        writeStub.rejects(new Error('Write failed'));
-
-        const warnSpy = sinon.spy(log, 'warn');
-
-        const result = await systemService.updateSyncthingRepository();
-
-        // Should return false on failure
-        expect(result).to.equal(false);
-
-        // Should have warned about write failure
-        sinon.assert.calledWith(warnSpy, 'Unable to write to current directory, unable to update syncthing');
-
-        // Should NOT have tried to move the file
-        sinon.assert.neverCalledWith(runCmdStub, 'mv', sinon.match.any);
-      });
-
-      it('should handle move failure and log error', async () => {
-        const sourceContent = 'deb https://apt.syncthing.net/ syncthing stable\n';
-        runCmdStub.withArgs('cat', sinon.match.any).resolves({ stdout: sourceContent });
-        runCmdStub.withArgs('mv', sinon.match.any).resolves({ error: 'Permission denied' });
-
-        writeStub.resolves();
-        rmStub.resolves();
-
-        const errorSpy = sinon.spy(log, 'error');
-
-        const result = await systemService.updateSyncthingRepository();
-
-        // Should return false on failure
-        expect(result).to.equal(false);
-
-        // Should have logged the error
-        sinon.assert.calledWith(errorSpy, 'Failed to write syncthing apt source');
-
-        // Should still clean up temp file
-        sinon.assert.calledWith(rmStub, './syncthing.list.tmp', { force: true });
-      });
-
-      it('should handle deb822 format', async () => {
-        const sourceContent = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-        runCmdStub.withArgs('cat', sinon.match.any).resolves({ stdout: sourceContent });
-        runCmdStub.withArgs('mv', sinon.match.any).resolves({ error: null });
-        runCmdStub.withArgs('apt-get', sinon.match.any).resolves({ error: null });
-
-        writeStub.resolves();
-        rmStub.resolves();
-
-        const result = await systemService.updateSyncthingRepository();
-
-        // Should return true on success
-        expect(result).to.equal(true);
-
-        const expectedNewContent = `Types: deb
-URIs: https://apt.syncthing.net/
-Suites: syncthing
-Components: stable-v2
-Signed-By: /usr/share/keyrings/syncthing-archive-keyring.gpg
-`;
-
-        // Should have written the correct deb822 format
-        sinon.assert.calledWith(writeStub, './syncthing.list.tmp', expectedNewContent, 'utf8');
-
-        // Should have logged success
-        sinon.assert.calledWith(logSpy, 'Apt source updated to stable-v2');
-      });
     });
   });
 });

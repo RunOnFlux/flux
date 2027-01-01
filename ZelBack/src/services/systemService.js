@@ -322,6 +322,27 @@ async function upgradePackage(systemPackage) {
 }
 
 /**
+ * Replaces a file whole: a write cut short leaves the old content, never part of the new.
+ * The temporary file's leading dot keeps apt from reading it as a source.
+ * @param {string} filePath
+ * @param {string | Buffer} content
+ * @returns {Promise<void>}
+ */
+async function replaceFile(filePath, content) {
+  const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.tmp`);
+
+  try {
+    await fs.writeFile(tempPath, content, { flush: true });
+    // apt fetches as its own user, which has to read both files.
+    await fs.chmod(tempPath, 0o644);
+    await fs.rename(tempPath, filePath);
+  } catch (error) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/**
  * Downloads a gpg key and stores it in /usr/share/keyrings
  * @param {string} url  The url to fetch the key from
  * @param {string} keyringName The name of the keyring file
@@ -364,7 +385,7 @@ async function addGpgKey(url, keyringName) {
 
   let success = true;
   // as long as the directory exists, this shouldn't error
-  await fs.writeFile(filePath, keyring).catch((error) => {
+  await replaceFile(filePath, keyring).catch((error) => {
     log.error(error);
     success = false;
   });
@@ -401,7 +422,7 @@ async function addAptSource(packageName, url, dist, components, options = {}) {
 
   let success = true;
 
-  await fs.writeFile(filePath, target).catch((error) => {
+  await replaceFile(filePath, target).catch((error) => {
     log.error(error);
     success = false;
   });
@@ -410,13 +431,11 @@ async function addAptSource(packageName, url, dist, components, options = {}) {
 }
 
 /**
- * If the syncthing apt source doesn't exist, create it
- * @returns {Promise<void>}
+ * Writes syncthing's signing key and apt source, whatever either file holds, and has
+ * apt read them. Without the key, the source is left as it is.
+ * @returns {Promise<boolean>} Whether both were written
  */
 async function addSyncthingRepository() {
-  const sourceExists = await fs.stat('/etc/apt/sources.list.d/syncthing.list').catch(() => false);
-  if (sourceExists) return;
-
   // source vars
   const packageName = 'syncthing';
   // syncthing does this weird
@@ -432,133 +451,15 @@ async function addSyncthingRepository() {
   // this will log errors
   const keyAdded = await addGpgKey(keyUrl, keyringName);
 
-  if (!keyAdded) return;
+  if (!keyAdded) return false;
 
   const params = [packageName, sourceUrl, dist, components];
   // this will log errors
   const sourceAdded = await addAptSource(...params, { options: sourceOptions });
 
-  if (!sourceAdded) return;
+  if (!sourceAdded) return false;
 
   await updateAptCache({ force: true });
-}
-
-/**
- * Updates syncthing apt source component from 'stable' to 'stable-v2'
- * Supports both legacy (one-line) and deb822 format
- * @param {string} sourceContent The content of the apt source file
- * @returns {string|null} Updated content or null if update failed/not needed
- */
-function updateSyncthingSourceComponent(sourceContent) {
-  if (!sourceContent || typeof sourceContent !== 'string') {
-    return null;
-  }
-
-  // Already migrated?
-  if (sourceContent.includes('stable-v2')) {
-    return null;
-  }
-
-  // Detect format: deb822 has "Types:", "URIs:", or "Components:" fields
-  const isDeb822 = /^(?:Types|URIs|Components):/m.test(sourceContent);
-
-  let newContent;
-  if (isDeb822) {
-    // deb822 format: "Components: stable" -> "Components: stable-v2"
-    // Pattern explanation:
-    // ^Components:(?<spacing>\s*) - match "Components:" and capture whitespace after
-    // (?<prefix>.*?) - non-greedy match of any characters before stable
-    // \bstable\b(?!-v2) - match word "stable" but not "stable-v2" (negative lookahead)
-    // (?<suffix>.*?)$ - non-greedy match of everything after stable to end of line
-    newContent = sourceContent.replace(
-      /^Components:(?<spacing>\s*)(?<prefix>.*?)\bstable\b(?!-v2)(?<suffix>.*?)$/m,
-      'Components:$<spacing>$<prefix>stable-v2$<suffix>',
-    );
-  } else {
-    // Legacy format: "deb [...] url suite stable" -> "deb [...] url suite stable-v2"
-    // Pattern explanation:
-    // ^(?<prefix>deb(?:-src)?\s+(?:\[.*?\]\s+)?\S+\s+\S+\s+) - capture everything before stable:
-    //   - deb(?:-src)? - match "deb" or "deb-src" (non-capturing group for -src)
-    //   - \s+ - match one or more whitespace
-    //   - (?:\[.*?\]\s+)? - optionally match options like [signed-by=...] (non-capturing)
-    //   - \S+\s+\S+\s+ - match URL and suite with whitespace
-    // stable\b(?!-v2) - match word "stable" but not "stable-v2" (negative lookahead)
-    // (?<suffix>\s*)$ - capture optional trailing whitespace to end of line
-    newContent = sourceContent.replace(
-      /^(?<prefix>deb(?:-src)?\s+(?:\[.*?\]\s+)?\S+\s+\S+\s+)stable\b(?!-v2)(?<suffix>\s*)$/m,
-      '$<prefix>stable-v2$<suffix>',
-    );
-  }
-
-  // Validate that the replacement actually worked
-  if (newContent === sourceContent) {
-    log.error('Failed to update syncthing source: pattern did not match');
-    return null;
-  }
-
-  if (!newContent.includes('stable-v2')) {
-    log.error('Failed to update syncthing source: stable-v2 not found in result');
-    return null;
-  }
-
-  return newContent;
-}
-
-/**
- * Updates the syncthing apt source from v1 to v2
- * @returns {Promise<boolean>} True if sources are ready for v2 (updated or already on v2), false on failure
- */
-async function updateSyncthingRepository() {
-  const sourcePath = '/etc/apt/sources.list.d/syncthing.list';
-
-  // Securely read the file as root (file may only be root-readable)
-  const { stdout: sourceContent } = await serviceHelper
-    .runCommand('cat', { runAsRoot: true, params: [sourcePath], logError: false });
-
-  if (!sourceContent) {
-    log.warn('Unable to read syncthing sources, unable to update syncthing');
-    return false;
-  }
-
-  const newContent = updateSyncthingSourceComponent(sourceContent);
-
-  if (!newContent) {
-    // Already on v2 or failed to parse - function logs errors
-    if (sourceContent.includes('stable-v2')) {
-      log.info('Syncthing sources already on v2, nothing to do');
-      return true; // Sources are ready for v2 upgrade
-    }
-    return false; // Failed to parse
-  }
-
-  log.info('Switching syncthing apt source from stable to stable-v2...');
-
-  // Securely write the file: write to temp, then move as root
-  // (file may only be root-writeable)
-  const tempFile = './syncthing.list.tmp';
-  const writeError = await fs
-    .writeFile(tempFile, newContent, 'utf8')
-    .catch(() => true);
-
-  if (writeError) {
-    log.warn('Unable to write to current directory, unable to update syncthing');
-    return false;
-  }
-
-  const { error: moveError } = await serviceHelper.runCommand('mv', {
-    runAsRoot: true,
-    params: [tempFile, sourcePath],
-  });
-
-  if (moveError) {
-    log.error('Failed to write syncthing apt source');
-    await fs.rm(tempFile, { force: true }).catch(() => { });
-    return false;
-  }
-
-  await updateAptCache({ force: true });
-  log.info('Apt source updated to stable-v2');
-  await fs.rm(tempFile, { force: true }).catch(() => { });
   return true;
 }
 
@@ -628,7 +529,6 @@ async function monitorSyncthingPackage() {
 
       const currentSyncthingVersion = await getPackageVersion('syncthing');
 
-      // We only check if the package / sources are up to date if it's installed
       if (currentSyncthingVersion) {
         const upToDate = await packageVersionAtLeast(
           currentSyncthingVersion,
@@ -636,33 +536,15 @@ async function monitorSyncthingPackage() {
         );
 
         if (upToDate) return false;
-
-        // After the up-to-date return - a current node is not handed a keyring
-        // and a source it will never read - and BEFORE the sources rewrite: the
-        // rewrite fails on a node with no source file at all, and its failure
-        // must not stand between that node and the file being created, or the
-        // node warns once a day forever and never upgrades.
-        await addSyncthingRepository();
-
-        // The sources changed at version 2.0.0 from stable, to stable-v2
-        const hasNewSources = await packageVersionAtLeast(
-          currentSyncthingVersion,
-          '2.0.0',
-        );
-
-        if (!hasNewSources) {
-          const updated = await updateSyncthingRepository();
-          if (!updated) {
-            log.warn('Failed to update syncthing repository sources, skipping syncthing upgrade');
-            return false;
-          }
-        }
       }
 
-      // The uninstalled case: nothing on the system, so there is no version to
-      // judge and nothing to rewrite - the source is simply ensured before the
-      // install.
-      await addSyncthingRepository();
+      const repositoryAdded = await addSyncthingRepository();
+
+      // A node with no syncthing takes whichever version apt offers it.
+      if (!repositoryAdded && currentSyncthingVersion) {
+        log.warn('Syncthing apt source not written, skipping syncthing upgrade');
+        return false;
+      }
 
       const upgraded = await ensurePackageVersion(
         'syncthing',
@@ -1336,8 +1218,6 @@ module.exports = {
   queueAptGetCommand,
   resetTimers,
   updateAptCache,
-  updateSyncthingRepository,
-  updateSyncthingSourceComponent,
   upgradePackage,
   mongoDBConfig,
   mongodGpgKeyVeryfity,
