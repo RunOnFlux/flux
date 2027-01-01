@@ -1243,6 +1243,17 @@ describe('a folder found paused', () => {
       sinon.assert.notCalled(adjust);
     });
 
+    it('is not judged while what holds its data is held from memory alone, and is once that is stored', async () => {
+      appsRuntimeState.dataHold.withArgs(folder).resolves({ reason: 'volumeLostItsData', at: 1, scanned: false });
+      const stored = sinon.stub(appsRuntimeState, 'holdIsStored').withArgs(folder).returns(false);
+
+      expect(await syncthingFolderWrites.judgePausedVolume(folder)).to.equal(syncthingFolderWrites.Unpause.WAIT);
+      expect(await syncthingFolderWrites.judgePausedVolume(folder, { at: '/mnt/look/fluxjudged_app' })).to.equal(syncthingFolderWrites.Unpause.WAIT);
+
+      stored.returns(true);
+      expect(await syncthingFolderWrites.judgePausedVolume(folder)).to.equal(syncthingFolderWrites.Unpause.AS_RECEIVER);
+    });
+
     it('is judged again when found paused after an unpause written here', async () => {
       await syncthingFolderWrites.patchFolder(folder, { paused: false });
       adjust.resetHistory();

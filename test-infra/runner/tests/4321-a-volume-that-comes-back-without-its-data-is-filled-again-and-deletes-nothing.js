@@ -374,7 +374,10 @@ describe('a volume that comes back without its data', function () {
     await showFolderVolume(client(HOLDER).container, a.folderId);
     const leftUnmounted = () => client(HOLDER).getEventBuffer().some((e) => e.id > mark && e.event === 'reconciler:actuated'
       && e.data?.identifier === a.identifier && e.data.action === 'volumeUnavailable' && e.data.reason === NOT_ESTABLISHED);
-    await until(a, async () => leftUnmounted() || mounted(a), 'its volume is left unmounted for what cannot be stored, or is mounted');
+    // every look at the volume leaves it so, not the first alone: the hold is held from memory from the first on
+    const timesLeftUnmounted = () => client(HOLDER).getEventBuffer().filter((e) => e.id > mark && e.event === 'reconciler:actuated'
+      && e.data?.identifier === a.identifier && e.data.action === 'volumeUnavailable' && e.data.reason === NOT_ESTABLISHED).length;
+    await until(a, async () => timesLeftUnmounted() >= 3 || mounted(a), 'its volume is left unmounted three times for what cannot be stored, or is mounted');
     expect(await mounted(a), 'its volume is mounted').to.equal(false);
     expect(leftUnmounted(), 'canary: the volume was left unmounted for what cannot be stored').to.equal(true);
     expect(await stored(a), 'the hold as the node has it stored').to.equal(false);

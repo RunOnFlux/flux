@@ -516,7 +516,8 @@ async function judgePausedVolume(folderId, { at } = {}) {
   const verdict = await (async () => {
     const held = await dataHoldReason(folderId);
     if (held === null) return Unpause.WAIT;
-    if (held && !HOLDS[held].sends) return Unpause.AS_RECEIVER;
+    // one held from memory alone is not yet on record: a FluxOS restart would lose it
+    if (held && !HOLDS[held].sends) return appsRuntimeState.holdIsStored(folderId) ? Unpause.AS_RECEIVER : Unpause.WAIT;
     if (at === undefined && pausedHere.has(folderId)) return Unpause.AS_WRITTEN;
     const runs = await containerRuns(folderId);
     if (runs === null) return Unpause.WAIT;

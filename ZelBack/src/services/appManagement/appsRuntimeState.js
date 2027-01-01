@@ -487,6 +487,15 @@ async function holdData(rawIdentifier, reason, { indexUnread = false } = {}) {
 }
 
 /**
+ * @param {string} rawIdentifier
+ * @returns {boolean} Whether what holds the component's data, if anything, is stored:
+ *   false while it is held from memory alone (storeHoldsNotStored).
+ */
+function holdIsStored(rawIdentifier) {
+  return !holdsNotStored.has(canonical(rawIdentifier));
+}
+
+/**
  * Records that a component's volume was found without its data (holdData,
  * DataHold.VOLUME_LOST_ITS_DATA).
  * @param {string} rawIdentifier
@@ -1555,6 +1564,7 @@ module.exports = {
   setHoldUnscanned,
   setRestoreUnfinished,
   holdData,
+  holdIsStored,
   recordVolumeLostItsData,
   recordOwnIndexRead,
   storeHoldsNotStored,

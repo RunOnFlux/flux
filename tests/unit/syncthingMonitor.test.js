@@ -157,6 +157,7 @@ const appsRuntimeStateMock = {
   recordOwnIndexRead: sinon.stub().resolves(),
   releaseDataHold: sinon.stub().resolves('volumeLostItsData'),
   storeHoldsNotStored: sinon.stub().resolves(),
+  holdIsStored: sinon.stub().returns(true),
   isComingBack: sinon.stub().resolves(false),
   cameBackFromSending: sinon.stub().resolves(false),
   recordComingBack: sinon.stub().resolves(),
@@ -226,6 +227,8 @@ describe('syncthingMonitor tests', () => {
     });
     appsRuntimeStateMock.storeHoldsNotStored.reset();
     appsRuntimeStateMock.storeHoldsNotStored.resolves();
+    appsRuntimeStateMock.holdIsStored.reset();
+    appsRuntimeStateMock.holdIsStored.returns(true);
     appsRuntimeStateMock.isComingBack.reset();
     appsRuntimeStateMock.isComingBack.resolves(false);
     volumeContentsMock.volumeHoldsData.reset();

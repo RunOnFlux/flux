@@ -309,6 +309,19 @@ describe('appsRuntimeState tests', () => {
       expect(hold.scanned).to.equal(false);
     });
 
+    it('says a hold is not stored while it is held from memory alone, without trying to store it', async () => {
+      expect(appsRuntimeState.holdIsStored('www_App'), 'nothing held').to.equal(true);
+      writeFails = true;
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      writeFails = false;
+
+      expect(appsRuntimeState.holdIsStored('www_App')).to.equal(false);
+      expect(store.has('www_App'), 'the asking stored it').to.equal(false);
+
+      await appsRuntimeState.storeHoldsNotStored();
+      expect(appsRuntimeState.holdIsStored('www_App')).to.equal(true);
+    });
+
     it('stores a finding held from memory on a later call, with the time it was made', async () => {
       writeFails = true;
       await appsRuntimeState.recordVolumeLostItsData('www_App');
