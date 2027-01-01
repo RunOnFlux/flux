@@ -132,6 +132,10 @@ describe('a volume that comes back without its data', function () {
     await emptyHiddenVolume(client(HOLDER).container, a.folderId, { marker });
   }
 
+  // What the directory the volume is mounted on holds, read beside the mount: the filesystem that holds it is
+  // bound a second time, without the mounts on it, and `then` runs on the directory as it is found there.
+  const underTheMount = (a, then) => a.sh(HOLDER, `V=${a.volume}; T=$(findmnt -n -o TARGET --target $(dirname $V)); mkdir -p /run/under && mount --bind $T /run/under && D=/run/under/\${V#$T} && ${then}; umount /run/under`);
+
   const ownIndexDrops = (a, mark) => client(HOLDER).getEventBuffer()
     .filter((e) => e.id > mark && e.event === 'syncthing:ownIndexDropped' && e.data?.folder === a.folderId).length;
   const ownIndexReads = async (a) => (await Promise.all(['listsData', 'listsNothing', 'unread']
@@ -303,6 +307,10 @@ describe('a volume that comes back without its data', function () {
     await broughtBackByTheMonitor(a, mark);
     expect((await folder(a)).markerName, 'the marker name of its folder once it is back').to.equal('.stfolder');
     await filledAgain(a);
+    // The marker goes from the directory again: left there, it would have syncthing read the next volume
+    // that goes from under a folder that sends as a folder emptied, and send every deletion.
+    expect(await underTheMount(a, 'ls -A $D | tr "\\n" " "'), 'fixture: the directory under the volume, before it is cleared').to.equal('.stfolder');
+    expect(await underTheMount(a, 'F=$(lsattr -d $D | cut -c5); chattr -i $D; rmdir $D/.stfolder; [ "$F" = i ] && chattr +i $D; ls -A $D | wc -l'), 'fixture: entries left in the directory under the volume').to.equal('0');
   });
 
   it('is not mounted while syncthing does not answer, where one that holds its data is; and is filled again once it does', async function () {
