@@ -164,7 +164,6 @@ module.exports = [
   { method: 'get', path: '/daemon/getrawmempool/:verbose?', cache: { duration: '30 seconds', query: ['verbose'] }, limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getRawMemPool' },
   { method: 'get', path: '/daemon/gettxout/:txid?/:n?/:includemempool?', cache: { duration: '30 seconds', query: ['includemempool', 'n', 'txid'] }, limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOut' },
   { method: 'get', path: '/daemon/gettxoutproof/:txids?/:blockhash?', cache: { duration: '30 seconds', query: ['blockhash', 'txids'] }, limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutProof' }, // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
-  { method: 'get', path: '/daemon/gettxoutsetinfo', cache: '30 seconds', limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutSetInfo' },
   { method: 'get', path: '/daemon/verifytxoutproof/:proof?', cache: { duration: '30 seconds', query: ['proof'] }, limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'verifyTxOutProof' },
   { method: 'get', path: '/daemon/getspentinfo/:txid?/:index?', cache: { duration: '30 seconds', query: ['index', 'txid'] }, limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfo' },
   { method: 'get', path: '/daemon/getblocksubsidy/:height?', cache: { duration: '30 seconds', query: ['height'] }, limit: 'publicDaemonQuery', auth: ANYONE, module: daemonServiceMiningRpcs, fn: 'getBlockSubsidy' },
@@ -399,6 +398,7 @@ module.exports = [
   // });
   { method: 'get', path: '/explorer/fusion/coinbase/:address?', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'getAddressFusionCoinbase' }, // deprecated
   // GET PROTECTED API - Node operator or flux team level
+  { method: 'get', path: '/daemon/gettxoutsetinfo', auth: OPERATOR_OR_TEAM, module: daemonServiceBlockchainRpcs, fn: 'getTxOutSetInfo' },
   { method: 'get', path: '/daemon/prioritisetransaction/:txid?/:prioritydelta?/:feedelta?', auth: TEAM_CHANGE, module: daemonServiceMiningRpcs, fn: 'prioritiseTransaction' },
   // GET PROTECTED API - User level
   { method: 'get', path: '/id/loggedsessions', auth: SIGNED_IN, module: idService, fn: 'loggedSessions' },

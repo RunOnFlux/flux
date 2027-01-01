@@ -2,7 +2,6 @@ const sinon = require('sinon');
 const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
-const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const daemonServiceBlockchainRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceBlockchainRpcs');
 
@@ -864,83 +863,39 @@ describe('daemonServiceBlockchainRpcs tests', () => {
     });
   });
 
-  // A scan of the UTXO set is kept for the block it describes. The kept answer outlives a test, so
-  // each test reports a block height of its own.
   describe('getTxOutSetInfo tests', () => {
     let daemonServiceUtilsStub;
-    let heightStub;
-
-    const scanAt = (height) => ({ status: 'success', data: { height, transactions: height * 2 } });
 
     beforeEach(() => {
       daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
-      heightStub = sinon.stub(daemonServiceMiscRpcs, 'getCurrentDaemonHeight');
     });
 
     afterEach(() => {
       sinon.restore();
     });
 
-    it('scans once for a block and answers every later caller from that scan', async () => {
-      heightStub.returns(5001);
-      daemonServiceUtilsStub.resolves(scanAt(5001));
+    it('should trigger rpc, no response passed', async () => {
+      daemonServiceUtilsStub.returns('success');
 
-      const first = await daemonServiceBlockchainRpcs.getTxOutSetInfo();
-      const second = await daemonServiceBlockchainRpcs.getTxOutSetInfo();
+      const expectedResponse = 'success';
 
-      expect(first).to.eql(scanAt(5001));
-      expect(second).to.eql(scanAt(5001));
+      const result = await daemonServiceBlockchainRpcs.getTxOutSetInfo();
+
+      expect(result).to.equal(expectedResponse);
       sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getTxOutSetInfo');
     });
 
-    it('scans again once the daemon reports another block', async () => {
-      heightStub.returns(5101);
-      daemonServiceUtilsStub.resolves(scanAt(5101));
-      await daemonServiceBlockchainRpcs.getTxOutSetInfo();
+    it('should trigger rpc, response passed', async () => {
+      daemonServiceUtilsStub.returns('success');
 
-      heightStub.returns(5102);
-      daemonServiceUtilsStub.resolves(scanAt(5102));
-      const result = await daemonServiceBlockchainRpcs.getTxOutSetInfo();
-
-      expect(result).to.eql(scanAt(5102));
-      sinon.assert.calledTwice(daemonServiceUtilsStub);
-    });
-
-    it('gives callers that arrive during a scan the answer of that scan', async () => {
-      heightStub.returns(5201);
-      let finish;
-      daemonServiceUtilsStub.returns(new Promise((resolve) => { finish = resolve; }));
-
-      const first = daemonServiceBlockchainRpcs.getTxOutSetInfo();
-      const second = daemonServiceBlockchainRpcs.getTxOutSetInfo();
-      finish(scanAt(5201));
-
-      expect(await first).to.eql(scanAt(5201));
-      expect(await second).to.eql(scanAt(5201));
-      sinon.assert.calledOnce(daemonServiceUtilsStub);
-    });
-
-    it('keeps no failed scan', async () => {
-      heightStub.returns(5301);
-      daemonServiceUtilsStub.onFirstCall().resolves({ status: 'error', data: { message: 'busy' } });
-      daemonServiceUtilsStub.onSecondCall().resolves(scanAt(5301));
-
-      const failed = await daemonServiceBlockchainRpcs.getTxOutSetInfo();
-      const retried = await daemonServiceBlockchainRpcs.getTxOutSetInfo();
-
-      expect(failed.status).to.equal('error');
-      expect(retried).to.eql(scanAt(5301));
-      sinon.assert.calledTwice(daemonServiceUtilsStub);
-    });
-
-    it('answers through the response when one is passed', async () => {
-      heightStub.returns(5401);
-      daemonServiceUtilsStub.resolves(scanAt(5401));
       const res = generateResponse();
+      const expectedResponse = 'success';
 
-      await daemonServiceBlockchainRpcs.getTxOutSetInfo(undefined, res);
+      const result = await daemonServiceBlockchainRpcs.getTxOutSetInfo(undefined, res);
 
-      sinon.assert.calledOnceWithExactly(res.json, scanAt(5401));
+      expect(result).to.equal(`Response: ${expectedResponse}`);
+      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getTxOutSetInfo');
     });
   });
   describe('verifyTxOutProof tests', () => {
