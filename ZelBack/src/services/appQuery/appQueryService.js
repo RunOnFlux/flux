@@ -610,21 +610,24 @@ async function nodeHoldsFolder(req) {
 
 /**
  * This node's records of items of a folder, for a standby asking whether a delete of
- * ours ever reached it. A request per item into syncthing and the names of a tenant's
- * files, so a node that holds the folder's app is answered one request at a time, and
- * asks about FOLDER_RECORDS_LIMIT items at most.
+ * ours ever reached it, with this node's syncthing device and its position in its own
+ * index of the folder, for a node asking whether it holds all of that index. A request
+ * per item into syncthing and the names of a tenant's files, so a node that holds the
+ * folder's app is answered one request at a time, and asks about FOLDER_RECORDS_LIMIT
+ * items at most.
  *
- * @param {object} req Request. The body carries `folder` and `items`.
+ * @param {object} req Request. The body carries `folder` and `items`, which may be empty.
  * @param {object} res Response.
- * @returns {object} Message carrying { folder, records }, a record being { deleted, version }.
+ * @returns {object} Message carrying { folder, records, deviceID, sequence }, a record
+ *   being { deleted, version }.
  */
 async function folderRecords(req, res) {
   try {
     const body = serviceHelper.ensureObject(req?.body) || {};
     const { folder, items } = body;
-    if (typeof folder !== 'string' || !Array.isArray(items) || !items.length || items.length > FOLDER_RECORDS_LIMIT
+    if (typeof folder !== 'string' || !Array.isArray(items) || items.length > FOLDER_RECORDS_LIMIT
       || !items.every((item) => typeof item === 'string')) {
-      throw new Error('folder and between 1 and 101 items are required');
+      throw new Error('folder and at most 101 items are required');
     }
     const caller = req.admittedAs === Privilege.FLUX_NODE ? normalizeSocketAddress(nodeCallerOf(req)?.address) : null;
     if (caller && folderRecordsAnswering.has(caller)) {
@@ -648,8 +651,12 @@ async function folderRecords(req, res) {
           if (local) records[item] = { deleted: local.deleted === true, version: local.version };
         });
       }
+      const { sequence } = await syncthingService.getDbStatus(folder);
+      const deviceID = await syncthingService.getDeviceId();
       const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.FOLDER_RECORDS, body, nodeCallerOf(req)?.collateral);
-      const response = messageHelper.createDataMessage(await seal({ folder, records }));
+      const response = messageHelper.createDataMessage(await seal({
+        folder, records, deviceID, sequence,
+      }));
       return res ? res.json(response) : response;
     } finally {
       if (caller) folderRecordsAnswering.delete(caller);
