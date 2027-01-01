@@ -111,67 +111,6 @@ async function getBlockDeltas(req, res) {
 }
 
 /**
- * To get block hashes. High and low values and options object required as parameters for RPC call.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function getBlockHashes(req, res) {
-  let {
-    high, low, noOrphans, logicalTimes,
-  } = req.params;
-  high = high || req.query.high;
-  low = low || req.query.low;
-  noOrphans = noOrphans ?? req.query.noOrphans;
-  logicalTimes = logicalTimes ?? req.query.logicalTimes;
-
-  const rpccall = 'getblockhashes';
-  const rpcparameters = [];
-  if (high) {
-    high = serviceHelper.ensureNumber(high);
-    rpcparameters.push(high);
-  }
-  if (low) {
-    low = serviceHelper.ensureNumber(low);
-    rpcparameters.push(low);
-  }
-  const options = {};
-  if (noOrphans !== undefined && noOrphans !== null) {
-    options.noOrphans = serviceHelper.ensureBoolean(noOrphans);
-  }
-  if (logicalTimes !== undefined && logicalTimes !== null) {
-    options.logicalTimes = serviceHelper.ensureBoolean(logicalTimes);
-  }
-  if (options.noOrphans !== undefined || options.logicalTimes !== undefined) {
-    rpcparameters.push(options);
-  }
-
-  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
-  return res.json(response);
-}
-
-/**
- * To get block hashes after data is processed. High and low values required as parameters for RPC call.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function getBlockHashesPost(req, res) {
-  const processedBody = req.body;
-  const { high, low, options } = processedBody;
-
-  const rpccall = 'getblockhashes';
-  const rpcparameters = [high, low];
-
-  if (options) {
-    rpcparameters.push(options);
-  }
-  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
-  return res.json(response);
-}
-
-/**
  * To get block header. Hash and verbose (defaults to true) required as parameters for RPC call.
  * @param {object} req Request.
  * @param {object} [res] Response. Without one, the message is returned.
@@ -382,8 +321,6 @@ module.exports = {
   getBlockchainInfo,
   getBlockCount,
   getBlockDeltas, // experimental feataure, insight explorer
-  getBlockHashes, // experimental feataure, insight explorer
-  getBlockHashesPost, // experimental feataure, insight explorer
   getBlockHash,
   getBlockHeader,
   getDifficulty,

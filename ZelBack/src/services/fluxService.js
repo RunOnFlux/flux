@@ -1090,16 +1090,60 @@ async function fluxdChainDir(published, owner) {
  * Where fluxd keeps its debug log and its chain: where fluxd publishes them,
  * otherwise the network's directory of fluxd's data directory. The debug log is
  * checked when it is opened (fluxdFiles.openFluxdFile).
- * @returns {Promise<{debuglog: string, chain: string, owner: number|null}>} owner
- *   is fluxd's uid where fluxd publishes its directories.
+ * @returns {Promise<{debuglog: string, chain: string, layout: string, owner: number|null}>}
+ *   owner is fluxd's uid where fluxd publishes its directories.
  */
 async function fluxdDirs() {
   const dirs = await fluxdCredentials.readFluxdDirs();
   if (!dirs) {
     const chain = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir);
-    return { debuglog: path.join(chain, 'debug.log'), chain, owner: null };
+    return {
+      debuglog: path.join(chain, 'debug.log'), chain, layout: 'unsorted', owner: null,
+    };
   }
-  return { debuglog: dirs.debuglog, chain: await fluxdChainDir(dirs.chain, dirs.owner), owner: dirs.owner };
+  return {
+    debuglog: dirs.debuglog,
+    chain: await fluxdChainDir(dirs.chain, dirs.owner),
+    layout: dirs.layout,
+    owner: dirs.owner,
+  };
+}
+
+// A chain in an unsorted data directory, by name, beside the wallet and the keys: its
+// chainstate and blocks, and determ_zelnodes beside a chainstate an earlier fluxd wrote.
+const UNSORTED_CHAIN_FOLDERS = ['chainstate', 'blocks'];
+const UNSORTED_CHAIN_FOLDERS_WHEN_PRESENT = ['determ_zelnodes'];
+// The order the chain's folders are sent in: the LevelDBs that change fastest first.
+const CHAIN_FOLDER_ORDER = ['determ_zelnodes', 'chainstate', 'blocks'];
+
+/**
+ * The folders of fluxd's chain under `base`, in the order they are sent; null when
+ * there is no chain. On the sorted layout fluxd's chain directory holds the chain and
+ * nothing else, so every directory in it is the chain's.
+ * @param {string} base
+ * @param {string} layout
+ * @param {function(string): Promise<boolean>} isChainDirectory - whether a name under
+ *   `base` is a directory of fluxd's to send
+ * @returns {Promise<string[]|null>}
+ */
+async function chainFolders(base, layout, isChainDirectory) {
+  const order = (name) => (CHAIN_FOLDER_ORDER.includes(name) ? CHAIN_FOLDER_ORDER.indexOf(name) : CHAIN_FOLDER_ORDER.length);
+  const byOrder = (a, b) => order(a) - order(b) || a.localeCompare(b);
+  if (layout === 'sorted') {
+    const names = await fs.readdir(base).catch(() => []);
+    const found = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const name of names) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await isChainDirectory(name)) found.push(name);
+    }
+    return found.length ? found.sort(byOrder) : null;
+  }
+  const required = await Promise.all(UNSORTED_CHAIN_FOLDERS.map(isChainDirectory));
+  if (!required.every((x) => x)) return null;
+  const present = await Promise.all(UNSORTED_CHAIN_FOLDERS_WHEN_PRESENT.map(isChainDirectory));
+  const optional = UNSORTED_CHAIN_FOLDERS_WHEN_PRESENT.filter((_, i) => present[i]);
+  return [...optional, ...UNSORTED_CHAIN_FOLDERS].sort(byOrder);
 }
 
 /**
@@ -1940,31 +1984,22 @@ async function streamChain(req, res) {
 
     log.info(`Stream chain request received from: ${ip}`);
 
-    const { chain: base, owner } = await fluxdDirs();
+    const { chain: base, layout, owner } = await fluxdDirs();
     // Where fluxd publishes its chain only fluxd's own files are streamed, a link
     // never followed: FluxOS may read what fluxd may not.
     const fluxdOwns = (stats) => owner === null || (!stats.isSymbolicLink() && stats.uid === owner);
-
-    // the order can matter when doing the stream live, the level db's can be volatile
-    const folders = [
-      'determ_zelnodes',
-      'chainstate',
-      'blocks',
-    ];
-
-    const folderPromises = folders.map(async (f) => {
+    const isChainDirectory = async (f) => {
       try {
         const stats = owner === null ? await fs.stat(path.join(base, f)) : await fs.lstat(path.join(base, f));
         return stats.isDirectory() && fluxdOwns(stats);
       } catch {
         return false;
       }
-    });
+    };
 
-    const foldersExist = await Promise.all(folderPromises);
-    const chainExists = foldersExist.every((x) => x);
+    const folders = await chainFolders(base, layout, isChainDirectory);
 
-    if (!chainExists) {
+    if (!folders) {
       safeSetResponseStatus(res, 500, 'Unable to find chain');
       return;
     }
