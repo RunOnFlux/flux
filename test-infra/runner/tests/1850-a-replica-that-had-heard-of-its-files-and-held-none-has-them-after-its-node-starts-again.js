@@ -29,7 +29,7 @@ import { isAppContainerRunning, crashFluxos, releaseFluxos } from '../framework/
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, getDaemonVersion, getFolderConfig, getFolderStatus, scanFolder, setReceiveLimit, stopDaemon, startDaemon,
+  isDaemonUp, getDaemonVersion, getFolderConfig, getFolderStatus, scanFolder, setReceiveLimit, stopDaemon, startDaemon, hearsADeviceAgain,
 } from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { lostVolumes } from '../framework/lost-volume.js';
@@ -45,13 +45,6 @@ const SAVE_BYTES = 30 * 1024 * 1024;
 const SLOW_KIB_PER_SECOND = 100;
 // Locations outlive the time the node is down.
 const LOCATION_TTL_S = 30 * 60;
-
-// Whether a syncthing release hears a device's whole list again once the device has
-// left a folder and come back: from v2.1.2.
-const hearsADeviceAgain = (version) => {
-  const [major, minor, patch] = version.split('.').map((part) => parseInt(part, 10));
-  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 2)));
-};
 
 describe('a replica that had heard of its files and held none', function () {
   let env;

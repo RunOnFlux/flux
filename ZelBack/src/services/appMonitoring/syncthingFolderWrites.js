@@ -625,28 +625,25 @@ async function removeNow(folderId) {
 const INDEX_KEPT_UNMOUNTED_REFUSAL = Object.freeze({ status: 'error', data: { message: 'its volume is not mounted: its index is kept' } });
 const FOLDER_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'its folder could not be read from syncthing: its index is kept' } });
 const ADD_BACK_UNREAD_REFUSAL = Object.freeze({ status: 'error', data: { message: 'how its devices may be added back could not be read: the folder is left as it is' } });
-const TAKEN_OUT_UNRECORDED_REFUSAL = Object.freeze({ status: 'error', data: { message: 'that its devices are taken out for an index read could not be recorded: the folder is left as it is' } });
 
 /**
- * Whether a write that adds devices to a folder has to put the folder anew
- * (putAnewNow): it adds back a device that was taken out so that the folder's own
- * index could be read alone, on a syncthing that does not hear a device's whole list
- * again once the device has left a folder (syncthingService.refetchesDroppedDevices).
- * Such a daemon dropped that device's records with it, and neither a patch nor a
- * reconnect brings them back.
- * @param {string[]} folderIds
- * @param {Map<string, string[]>} added devicesAdded()
- * @returns {Promise<Set<string>|null>} Those of `folderIds` to put anew; null when the
- *   record of the devices taken out, or syncthing's release, cannot be read
+ * Whether a write that takes a folder off the marker name of an index read
+ * (awaitsOwnIndexRead) has to remove the folder and put it (putAnewNow), in place of
+ * patching it. The folder was shared with no other device under that name, and a
+ * syncthing that does not hear a device's whole list again once the device has left a
+ * folder (syncthingService.refetchesDroppedDevices) dropped every other device's
+ * records with it: neither a patch nor a reconnect brings them back, whenever the
+ * device is added. Removing the folder ends what syncthing remembers of every device.
+ *
+ * Syncthing below 2.1.2 only: it goes, with putAnewNow and removeForPutAnew, once no
+ * node runs such a release.
+ * @returns {Promise<boolean|null>} null when syncthing's release cannot be read
  */
-async function comingBackAnew(folderIds, added) {
+async function leavesIndexReadAnew() {
   try {
-    const afterIndexRead = await syncthingDroppedDevices.addedBackAfterIndexRead(added);
-    const named = folderIds.filter((folderId) => afterIndexRead.has(folderId));
-    if (!named.length || await syncthingService.refetchesDroppedDevices()) return new Set();
-    return new Set(named);
+    return !(await syncthingService.refetchesDroppedDevices());
   } catch (error) {
-    log.warn(`Syncthing folders ${folderIds.join(', ')}: how their devices may be added back could not be read (${error.message})`);
+    log.warn(`Syncthing: whether a folder brought up alone is put anew could not be read (${error.message})`);
     return null;
   }
 }
@@ -794,7 +791,7 @@ async function ownIndexLists(folderId) {
  *                     | had is the one it sent with where it was set to receive only
  *                     | because its volume was away (pauseForVolumeAway). On a
  *                     | syncthing that does not hear a device's whole list again
- *                     | (comingBackAnew) it is removed and put so instead: it comes
+ *                     | (leavesIndexReadAnew) it is removed and put so instead: it comes
  *                     | back without the deletions it had recorded
  *   it is not read    | the folder stays alone and held, and the next write asks again
  *
@@ -832,12 +829,6 @@ async function comeBackOnOwnIndexNow(folderId, folder, fields = {}) {
   }
   if (!alone || folder.paused !== false) {
     const onlyThisNode = [{ deviceID: await syncthingService.getDeviceId() }];
-    const recorded = await syncthingDroppedDevices.takenOutForIndexRead(devicesRemoved(await sharedDevices(), [{ id: folderId, devices: onlyThisNode }]))
-      .then(() => true, (error) => {
-        log.warn(`Syncthing folder ${folderId}: that its devices are taken out for an index read could not be recorded (${error.message}); it is left as it is`);
-        return false;
-      });
-    if (!recorded) return TAKEN_OUT_UNRECORDED_REFUSAL;
     const up = await syncthingService.adjustConfigFolders('patch', {
       paused: false, type: 'receiveonly', devices: onlyThisNode, markerName,
     }, folderId);
@@ -862,8 +853,8 @@ async function comeBackOnOwnIndexNow(folderId, folder, fields = {}) {
   // decided before the hold is released: unread, the folder stays alone and held
   const before = await sharedDevices();
   const added = devicesAdded(before, [{ id: folderId, devices: back.devices }]);
-  const anew = await comingBackAnew([folderId], added);
-  if (!anew) {
+  const anew = await leavesIndexReadAnew();
+  if (anew === null) {
     fluxEventBus.count('syncthing:ownIndexRead', folderId, 'unread');
     return ADD_BACK_UNREAD_REFUSAL;
   }
@@ -883,7 +874,7 @@ async function comeBackOnOwnIndexNow(folderId, folder, fields = {}) {
     paused: !alone && folder.paused === true,
     ...back,
   };
-  const response = anew.has(folderId)
+  const response = anew
     ? await putAnewNow(folderId, { ...folder, ...asItWas })
     : await syncthingService.adjustConfigFolders('patch', asItWas, folderId);
   if (response?.status === 'success') {
@@ -926,7 +917,9 @@ async function patchNow(folderId, fields, found) {
   const lost = unpauses || leftAlone ? await lostVolumeHold(folderId) : false;
   if (lost === null) return DATA_HOLD_UNREAD_REFUSAL;
   if (lost?.indexUnread) return current ? comeBackOnOwnIndexNow(folderId, current, fields) : FOLDER_UNREAD_REFUSAL;
-  const written = awaitsOwnIndexRead(current) ? { ...fields, markerName: SYNCTHING_FOLDER_MARKER } : fields;
+  // The marker name of an index read is left only by a write that has read the hold.
+  const leavesIndexRead = awaitsOwnIndexRead(current) && (unpauses || leftAlone);
+  const written = leavesIndexRead ? { ...fields, markerName: SYNCTHING_FOLDER_MARKER } : fields;
   if (lost) return dropOwnIndexNow(folderId, written);
   // One left alone that nothing holds was released as it stood: it is given back the
   // type its marker name keeps, where it may send.
@@ -936,13 +929,11 @@ async function patchNow(folderId, fields, found) {
   const before = written.devices ? await sharedDevices() : null;
   if (written.devices) await syncthingDroppedDevices.dropped(devicesRemoved(before, [{ id: folderId, devices: written.devices }]));
   const added = devicesAdded(before, [{ id: folderId, devices: written.devices }]);
-  const anew = await comingBackAnew([folderId], added);
-  if (!anew) return ADD_BACK_UNREAD_REFUSAL;
+  const anew = leavesIndexRead ? await leavesIndexReadAnew() : false;
+  if (anew === null) return ADD_BACK_UNREAD_REFUSAL;
   let response;
-  if (anew.has(folderId)) {
-    const held = current ?? await folderById(folderId);
-    if (!held) return FOLDER_UNREAD_REFUSAL;
-    response = await putAnewNow(folderId, { ...held, ...written });
+  if (anew) {
+    response = await putAnewNow(folderId, { ...current, ...written });
   } else {
     response = await syncthingService.adjustConfigFolders('patch', written, folderId);
   }
@@ -1054,9 +1045,18 @@ async function putFolders(folders) {
         }
       }
     }
-    // a folder the put adds a device back to that was taken out for an index read
-    const anew = await comingBackAnew(folders.map((folder) => folder.id), devicesAdded(await sharedDevices(), folders));
-    if (!anew) return ADD_BACK_UNREAD_REFUSAL;
+    // A folder the put takes off the marker name of an index read, whatever its pause,
+    // is removed first where the rule asks it (leavesIndexReadAnew): read now, after
+    // the writes above. Under that rule a put over folders that cannot be read is
+    // refused, since any of them may be under the name.
+    const now = await Promise.resolve().then(() => syncthingService.getConfigFolders()).catch(() => null);
+    const leaving = Array.isArray(now)
+      ? folders.filter((folder) => awaitsOwnIndexRead(now.find((known) => known.id === folder.id)) && !awaitsOwnIndexRead(folder)).map((folder) => folder.id)
+      : [];
+    const rule = !Array.isArray(now) || leaving.length ? await leavesIndexReadAnew() : false;
+    if (rule === null) return ADD_BACK_UNREAD_REFUSAL;
+    if (rule && !Array.isArray(now)) return FOLDER_UNREAD_REFUSAL;
+    const anew = rule ? leaving : [];
     // eslint-disable-next-line no-restricted-syntax
     for (const folderId of anew) {
       // eslint-disable-next-line no-await-in-loop

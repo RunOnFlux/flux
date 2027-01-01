@@ -157,6 +157,13 @@ export async function getDaemonVersion(client) {
   return (await api(client, '/rest/system/version')).version.replace(/^v/, '');
 }
 
+// Whether a syncthing release hears a device's whole list again once the device has
+// left a folder and come back: from v2.1.2.
+export function hearsADeviceAgain(version) {
+  const [major, minor, patch] = version.split('.').map((part) => parseInt(part, 10));
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 2)));
+}
+
 // The syncthing release the node's image installed.
 export async function installedSyncthingVersion(client) {
   const r = await execInContainer(client.container, "dpkg-query -W -f='${Version}' syncthing");
