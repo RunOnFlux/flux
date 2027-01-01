@@ -45,7 +45,7 @@ import {
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, getDeviceId, getFolderConfig, getRemoteState, holdsEveryFile, patchFolderConfig, scanFolder, stopDaemon, startDaemon,
+  isDaemonUp, getDeviceId, getFolderConfig, getRemoteState, holdsEveryFile, patchFolderConfig, scanFolder, stopDaemon, startDaemon, indexReadMarkerName,
 } from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { strayEntries } from '../framework/stray-entries.js';
@@ -58,7 +58,6 @@ const OTHER = 2;
 const HOLDERS = [HOLDER, OTHER];
 const SYNC_MS = 240000;
 const BEFORE_OWN_INDEX_READ = 'syncthing:beforeOwnIndexRead';
-const INDEX_READ_MARKER_NAMES = ['.stfolder/own-index-read/sendreceive', '.stfolder/own-index-read/receiveonly'];
 // Locations outlive the time the node is down.
 const LOCATION_TTL_S = 30 * 60;
 
@@ -267,7 +266,8 @@ describe('a folder found paused', function () {
     const alone = await getFolderConfig(client(HOLDER), between.folderId);
     expect({ paused: alone.paused, type: alone.type, devices: alone.devices.map(({ deviceID }) => deviceID) }, `${between.name}: the folder as syncthing holds it while its index is unread`)
       .to.deep.equal({ paused: false, type: 'receiveonly', devices: [holderDevice] });
-    expect(INDEX_READ_MARKER_NAMES, `${between.name}: the marker names of an index read`).to.include(alone.markerName);
+    const names = await Promise.all(['sendreceive', 'receiveonly'].map((type) => indexReadMarkerName(client(HOLDER), type)));
+    expect(names, `${between.name}: the marker names of an index read`).to.include(alone.markerName);
     await until(async () => (await getRemoteState(client(OTHER), between.folderId, holderDevice)) === 'notSharing', `${between.name}: the other holder reads the copy as not shared with it`);
 
     await crashFluxos(container, { hold: true });

@@ -164,6 +164,13 @@ export function hearsADeviceAgain(version) {
   return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 2)));
 }
 
+// The marker name FluxOS gives a folder while its own index is read, for the type the
+// folder had, on the node's own syncthing: under `anew` where that daemon does not hear
+// a device's whole list again.
+export async function indexReadMarkerName(client, type) {
+  return `.stfolder/own-index-read/${hearsADeviceAgain(await getDaemonVersion(client)) ? '' : 'anew/'}${type}`;
+}
+
 // The syncthing release the node's image installed.
 export async function installedSyncthingVersion(client) {
   const r = await execInContainer(client.container, "dpkg-query -W -f='${Version}' syncthing");

@@ -10,9 +10,10 @@
  * stopped where it is held. The FluxOS that starts next finds the folder under the
  * marker name of an index read, held by nothing, with no other holder to name.
  *
- * It sets the folder back by the route its syncthing needs: removed and put on a
- * syncthing that does not hear a device's whole list again (below 2.1.2), patched on
- * one that does. Either way nothing is left for a later write to act on. The component
+ * It sets the folder back by the route the folder's marker name keeps: removed and put
+ * where a syncthing that does not hear a device's whole list again (below 2.1.2)
+ * brought it up, patched otherwise. Either way nothing is left for a later write to
+ * act on. The component
  * then runs, writes two files and deletes one. When the app is installed on the other
  * holder again, the folder is patched: it is not removed under the running component,
  * the record of the deletion stays, and the returning holder takes the file that is left.
@@ -32,7 +33,7 @@ import {
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  isDaemonUp, getDaemonVersion, getFolderConfig, getFolderStatus, stopDaemon, startDaemon, hearsADeviceAgain,
+  isDaemonUp, getDaemonVersion, getFolderConfig, getFolderStatus, stopDaemon, startDaemon, hearsADeviceAgain, indexReadMarkerName,
 } from '../framework/syncthing-real.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -108,7 +109,7 @@ describe('a folder set back from an index read with no other holder', function (
     expect(parked.data.key, 'fixture: the folder held before it is set back').to.equal(app.folderId);
     const alone = await folder(STAYS);
     expect({ paused: alone.paused, devices: alone.devices.length, marker: alone.markerName }, 'fixture: the folder brought up alone').to.deep.equal({
-      paused: false, devices: 1, marker: '.stfolder/own-index-read/sendreceive',
+      paused: false, devices: 1, marker: await indexReadMarkerName(client(STAYS), 'sendreceive'),
     });
 
     // The other holder leaves, and the held FluxOS stops where it is.

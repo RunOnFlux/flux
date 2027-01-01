@@ -39,7 +39,9 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { upgradeBase } from '../framework/upgrade-base.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
-import { getFolderConfig, startDaemon, stopDaemon } from '../framework/syncthing-real.js';
+import {
+  getFolderConfig, startDaemon, stopDaemon, indexReadMarkerName,
+} from '../framework/syncthing-real.js';
 import { lostVolumes } from '../framework/lost-volume.js';
 import {
   bootReleaseHolders, releaseVolume, RING, HOLDER, SYNC_MS,
@@ -50,7 +52,6 @@ const LOCATION_TTL_S = 30 * 60;
 // Passes of the heal that leave the data held for want of another holder's word.
 const HELD_PASSES = 5;
 const BEFORE_OWN_INDEX_SET_BACK = 'syncthing:beforeOwnIndexSetBack';
-const SENT_MARKER_NAME = '.stfolder/own-index-read/sendreceive';
 
 describe('an app whose volume holds no file, beside a holder on the release', function () {
   let env;
@@ -135,7 +136,7 @@ describe('an app whose volume holds no file, beside a holder on the release', fu
     expect({
       paused: alone.paused, type: alone.type, devices: alone.devices.length, markerName: alone.markerName,
     }, 'fixture: the folder as syncthing holds it, its data released and not yet set back').to.deep.equal({
-      paused: false, type: 'receiveonly', devices: 1, markerName: SENT_MARKER_NAME,
+      paused: false, type: 'receiveonly', devices: 1, markerName: await indexReadMarkerName(client(HOLDER), 'sendreceive'),
     });
     expect(await volumes.outcome(elected, HOLDER, 'nothingListed'), 'fixture: releases for an index that lists nothing, since this FluxOS started').to.equal(1);
 
