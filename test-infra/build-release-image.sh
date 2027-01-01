@@ -3,7 +3,10 @@
 # harness - the stubs, entrypoint and runner a fleet of this tree boots with - so a
 # suite can boot a node on a released FluxOS and upgrade it in place to this tree's.
 #
-#   FLUX_E2E_TAG=<tag> ./test-infra/build-release-image.sh <git ref>
+#   FLUX_E2E_TAG=<tag> [SYNCTHING_VERSION=<release>] ./test-infra/build-release-image.sh <git ref>
+#
+# SYNCTHING_VERSION is build-images.sh's: the syncthing the image carries, which is the
+# one the run's own node image carries (runner/ensure-upgrade-bases.sh passes it).
 #
 # The ref must be in this clone. Builds fluxos-01 only, stamped like any other
 # (build-images.sh), from a temporary worktree of HEAD with the product paths

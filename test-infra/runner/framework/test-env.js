@@ -272,6 +272,29 @@ async function assertNodeImageStamped(tag) {
   return label;
 }
 
+/**
+ * The syncthing release a built node image carries (build-images.sh's label).
+ * @param {string} tag
+ * @returns {Promise<string>}
+ */
+async function nodeImageSyncthing(tag) {
+  const res = await dockerCli(['image', 'inspect', nodeImageRef(tag), '--format', '{{index .Config.Labels "flux.e2e.syncthing"}}']);
+  return res.ok ? res.stdout.trim() : '';
+}
+
+/**
+ * Refuses a node image that carries another syncthing than the run's own: every node of
+ * a fleet runs one syncthing, so a result names the release it was had on.
+ * @param {string} tag
+ * @returns {Promise<void>}
+ */
+async function assertNodeImageCarriesTheRunsSyncthing(tag) {
+  const [carried, runs] = await Promise.all([nodeImageSyncthing(tag), nodeImageSyncthing(IMAGE_TAG)]);
+  if (carried !== runs) {
+    throw new Error(`node image ${nodeImageRef(tag)} carries syncthing ${carried || 'unknown'} and this run's images ${runs || 'unknown'}: build it with SYNCTHING_VERSION=${runs}`);
+  }
+}
+
 // The FluxOS code of one built node image, copied into a running node: the
 // parts of the tree the process loads. Its data, its containers and its
 // database stay.
@@ -1960,7 +1983,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   const deferredBuilders = new Map();
   const firstDeferred = nodes - deferredNodes;
   // A node booting another commit's image needs that image here, stamped.
-  await Promise.all([...new Set(Object.values(nodeImageTags))].filter((t) => t !== IMAGE_TAG).map(assertNodeImageStamped));
+  const otherImages = [...new Set(Object.values(nodeImageTags))].filter((t) => t !== IMAGE_TAG);
+  await Promise.all(otherImages.map(assertNodeImageStamped));
+  await Promise.all(otherImages.map(assertNodeImageCarriesTheRunsSyncthing));
 
   for (let i = 0; i < nodes; i++) {
     if (stubPeerSet.has(i)) continue;

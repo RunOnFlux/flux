@@ -8,11 +8,13 @@
 //                                while nodes run that release
 //
 // The node image of that release is built by build-release-image.sh under a tag named
-// for the release's commit and this clone's harness, so an image built under another
-// harness is never taken for it. ensure-upgrade-bases.sh builds the ones a host lacks.
+// for the release's commit, this clone's harness and the syncthing release the run's own
+// node image carries, so an image built under another harness, or with another
+// syncthing than the fleet's, is never taken for it. ensure-upgrade-bases.sh builds the
+// ones a host lacks.
 //
 //   node framework/upgrade-base.js <suite>...   one line per declaring suite:
-//                                               file, declared, ref, image tag
+//                                               file, declared, ref, image tag, syncthing
 //   node framework/upgrade-base.js --list       every declaring suite in tests/, the
 //                                               transitional ones marked
 import { execFileSync } from 'node:child_process';
@@ -40,6 +42,23 @@ export function upgradesFrom(file) {
 }
 
 /**
+ * The syncthing release the run's node image carries (build-images.sh's label): every
+ * node of a fleet runs it, the ones started on a release among them.
+ * @returns {string}
+ */
+export function runSyncthing() {
+  const image = `flux-e2e-fluxos-01:${process.env.FLUX_E2E_TAG || 'latest'}`;
+  let label;
+  try {
+    label = execFileSync('docker', ['image', 'inspect', image, '--format', '{{index .Config.Labels "flux.e2e.syncthing"}}'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    throw new Error(`${image} is not built on this host: build the run's images before its release images`);
+  }
+  if (!/^\d+\.\d+\.\d+$/.test(label)) throw new Error(`${image} does not say which syncthing it carries: build it with build-images.sh`);
+  return label;
+}
+
+/**
  * The latest release tag in this clone.
  * @returns {string}
  */
@@ -52,7 +71,7 @@ export function latestRelease() {
 /**
  * The node image a suite starts its upgraded nodes on.
  * @param {string} file the suite's path
- * @returns {{declared: string, ref: string, commit: string, tag: string}}
+ * @returns {{declared: string, ref: string, commit: string, tag: string, syncthing: string}}
  */
 export function upgradeBase(file) {
   const declared = upgradesFrom(file);
@@ -65,8 +84,9 @@ export function upgradeBase(file) {
     throw new Error(`${ref} is not in ${CLONE}: push the release tags to this clone`);
   }
   const harness = git('rev-parse', 'HEAD:test-infra');
+  const syncthing = runSyncthing();
   return {
-    declared, ref, commit, tag: `base-${commit.slice(0, 12)}-${harness.slice(0, 12)}`,
+    declared, ref, commit, syncthing, tag: `base-${commit.slice(0, 12)}-${harness.slice(0, 12)}-st${syncthing}`,
   };
 }
 
@@ -80,8 +100,10 @@ function main(args) {
     return;
   }
   args.filter((file) => upgradesFrom(file)).forEach((file) => {
-    const { declared, ref, tag } = upgradeBase(file);
-    console.log([file, declared, ref, tag].join('\t'));
+    const {
+      declared, ref, tag, syncthing,
+    } = upgradeBase(file);
+    console.log([file, declared, ref, tag, syncthing].join('\t'));
   });
 }
 
