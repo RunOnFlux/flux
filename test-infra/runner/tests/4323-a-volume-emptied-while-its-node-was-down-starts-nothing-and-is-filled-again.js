@@ -48,10 +48,13 @@ const FILE_MOUNT = 'f:settings.conf:/etc/settings.conf';
 const LOCATION_TTL_S = 30 * 60;
 const STARTED = 'appdata/started.sav';
 // Apps that end when they are asked to, as one stopped with its node does: one killed would count as
-// a crash, and be started later each time. The first writes into its data as it starts.
+// a crash, and be started later each time. The first writes into its data as it starts, and adds a
+// line to a file of its container's own, outside its volume, each time it does: every start of the
+// app is counted there, whoever made it.
+const STARTS = '/starts';
 const UNTIL_STOPPED = 'trap "exit 0" TERM; while true; do /bin/busybox sleep 1; done';
 const RUNS = ['/bin/busybox', 'sh', '-c', UNTIL_STOPPED];
-const WRITES_AT_START = ['/bin/busybox', 'sh', '-c', `echo started > /appdata/started.sav; ${UNTIL_STOPPED}`];
+const WRITES_AT_START = ['/bin/busybox', 'sh', '-c', `echo started >> ${STARTS}; echo started > /appdata/started.sav; ${UNTIL_STOPPED}`];
 
 describe('a volume emptied while its node was down', function () {
   let env;
@@ -87,6 +90,13 @@ describe('a volume emptied while its node was down', function () {
     return condition();
   }, { timeout, interval: 1000, label });
   const up = (a) => isAppContainerRunning(client(HOLDER).container, a.name);
+  // how often the app has started in the container it has, by its own count, and which container that is
+  const ownStarts = async (a) => ({
+    container: await a.sh(HOLDER, `docker inspect -f "{{.Id}}" ${a.container}`),
+    starts: Number(await a.sh(HOLDER, `docker cp ${a.container}:${STARTS} - | tar -xO | wc -l`)),
+  });
+  // each app's count before its node went down
+  const startsBefore = new Map();
   const since = (mark, event, matches) => client(HOLDER).getEventBuffer().filter((e) => e.id > mark && e.event === event && matches(e.data ?? {}));
 
   // the node's last event before the FluxOS that nodeGoesAndComesBack starts
@@ -101,6 +111,7 @@ describe('a volume emptied while its node was down', function () {
     const mark = client(HOLDER).getLastEventId();
     await crashFluxos(container, { hold: true });
     if (!syncthingStays) await stopDaemon(client(HOLDER));
+    await Promise.all(WITH_DATA.map(async (a) => startsBefore.set(a, await ownStarts(a))));
     await Promise.all(APPS.map((a) => a.sh(HOLDER, `docker stop -t 10 ${a.container}`)));
     expect(await Promise.all(APPS.map((a) => a.sh(HOLDER, `docker inspect -f "{{.State.Running}} {{.State.ExitCode}}" ${a.container}`))), 'fixture: each app ended by itself').to.deep.equal(APPS.map(() => 'false 0'));
     // eslint-disable-next-line no-restricted-syntax
@@ -132,8 +143,14 @@ describe('a volume emptied while its node was down', function () {
       return Object.entries(a.files).every(([file, content]) => now[file] === content);
     }))).every(Boolean), 'every file is back on the holder', 2 * SYNC_MS);
     await until(async () => (await Promise.all(APPS.map(up))).every(Boolean), 'every app runs again');
-    // A container runs a moment before the node publishes that it started it.
-    await until(() => WITH_DATA.every((a) => since(mark, 'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'started').length > 0), 'the start of every app whose volume was emptied is published');
+    // A start the node made is published a moment after the container runs; one it did not make never is.
+    await until(async () => (await Promise.all(WITH_DATA.map(async (a) => {
+      const before = startsBefore.get(a);
+      const now = await ownStarts(a);
+      expect(now.container, `fixture: ${a.name}: the container its app started in before`).to.equal(before.container);
+      const published = since(mark, 'reconciler:actuated', (d) => d.identifier === a.identifier && d.action === 'started').length;
+      return published > 0 && now.starts - before.starts === published;
+    }))).every(Boolean), 'each app has started as often as the node published that it started it');
     // Each app writes as it starts, so one started before its release would have written on the empty volume.
     WITH_DATA.forEach((a) => {
       const [released] = since(mark, 'dataHold:released', (d) => d.identifier === a.identifier);
