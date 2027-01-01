@@ -39,6 +39,9 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 |---|---:|---:|---:|
 | `confirmation.daemonStaleMs` | 7500000 | 300000 | 25.0x |
 | `confirmation.pollIntervalMs` | 30000 | 5000 | 6.0x |
+| `cpuVerify.badIntervalMs` | 600000 | 10000 | 60.0x |
+| `cpuVerify.goodIntervalMs` | 21600000 | 360000 | 60.0x |
+| `cpuVerify.watchMs` | 3600000 | 60000 | 60.0x |
 | `daemon.subscriptions.silenceThresholdMs` | 120000 | 20000 | 6.0x |
 | `dosRecurrence.heldQuarantineBlocks` | 720 | 30 | 24.0x |
 | `dosRecurrence.longHoldBlocks` | 2880 | 120 | 24.0x |
