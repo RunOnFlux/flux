@@ -20,6 +20,10 @@
 //   3. each side sends `fluxlinkconfirm` {mac}, a MAC under its own direction's
 //      key, and the link is authenticated when the peer's checks out.
 //
+// Everything a handshake sends is signed by the signer its nonce went under. The
+// peer takes a confirm from no other name, and a node's name changes at the block
+// it begins signing in version 2.
+//
 // From then on FluxPeerSocket MACs and numbers every text frame on the link
 // under the sender's key, and marks what arrives under a valid MAC and a number
 // past the last it took (arrivedAuthenticated).
@@ -176,8 +180,8 @@ async function withNodeAuthSlot(call) {
   }
 }
 
-function sendLinkFrame(data, peer) {
-  return sendSignedMessage(data, peer, { encode: peerCodec.encodeLinkFrame });
+function sendLinkFrame(data, peer, link) {
+  return sendSignedMessage(data, peer, { encode: peerCodec.encodeLinkFrame, signer: link.signer });
 }
 
 function isLive(peer, link) {
@@ -223,9 +227,9 @@ function fail(peer, link, reason) {
   // peer to its deadline.
   const nonce = peer.linkRetry.peerNonce;
   if (reason !== FAILURE.NO_KEY && reason !== FAILURE.PEER_GAVE_UP && linkCrypto.isHex32(nonce)) {
-    sendLinkFrame({
+    link.ready.then(() => sendLinkFrame({
       type: CONFIRM_TYPE, version: 1, mac: null, nonce,
-    }, peer).catch((error) => log.error(error));
+    }, peer, link)).catch((error) => log.error(error));
   }
 }
 
@@ -311,7 +315,7 @@ async function deriveKeys(peer, link) {
     return;
   }
   Object.assign(link, linkCrypto.directionKeys(secret, link.localNonce, link.peerNonce));
-  await sendLinkFrame({ type: CONFIRM_TYPE, version: 1, mac: linkCrypto.confirmMac(link.sendKey) }, peer);
+  await sendLinkFrame({ type: CONFIRM_TYPE, version: 1, mac: linkCrypto.confirmMac(link.sendKey) }, peer, link);
   if (link.peerConfirm) checkConfirm(peer, link);
 }
 
@@ -339,13 +343,14 @@ function begin(peer, link) {
   const { settle } = link;
   link.settle = () => { clearTimeout(deadline); settle(); };
   link.ready = (async () => {
-    const signer = await nodeSigner();
-    link.localSigner = signer ? signerName(signer) : null;
-    if (!link.localSigner) {
+    // Kept where the nonce is sent again: the peer may hold it under this name already.
+    link.signer ??= await nodeSigner();
+    if (!link.signer) {
       fail(peer, link, FAILURE.NO_KEY);
       return;
     }
-    await sendLinkFrame({ type: NONCE_TYPE, version: 1, nonce: link.localNonce }, peer);
+    link.localSigner = signerName(link.signer);
+    await sendLinkFrame({ type: NONCE_TYPE, version: 1, nonce: link.localNonce }, peer, link);
   })().catch((error) => log.error(error));
 }
 
@@ -359,6 +364,8 @@ function openLink(peer, ownAddress) {
   const link = {
     localNonce: crypto.randomBytes(32).toString('hex'),
     localIp: ownAddress.split(':')[0],
+    // What signs everything this handshake sends, and the name it signs under.
+    signer: null,
     localSigner: null,
     peerIp: peer.ip,
     peerNonce: null,

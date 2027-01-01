@@ -286,6 +286,16 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match.string);
     });
 
+    it('should sign with the signer it is given, and not ask how this node signs now', async () => {
+      const websocket = generateWebsocket();
+      const signer = { version: 1, pubKey: 'a-key', sign: async () => 'a-signature' };
+
+      await fluxCommunicationMessagesSender.sendSignedMessage({ title: 'test' }, websocket, { signer });
+
+      expect(JSON.parse(websocket.send.firstCall.args[0])).to.include({ pubKey: 'a-key', signature: 'a-signature' });
+      sinon.assert.notCalled(fluxNetworkHelperPrivateKeyStub);
+    });
+
     it('should use sendAsync when awaitDrain option is true', async () => {
       fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
       fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
