@@ -204,6 +204,16 @@ export async function setDaemonBehind(node, height) {
   return post(`/daemon-behind/${String(node).split(':')[0]}`, { height });
 }
 
+/**
+ * Have the chain's identity upgrade activate at `height`. Each node's daemon reports
+ * it active once that daemon has the block, so one held behind (setDaemonBehind)
+ * reports it pending while the others report it active.
+ * @param {number} height
+ */
+export async function setIdentityActivation(height) {
+  return post('/identity-activation', { height });
+}
+
 /** Have a node's daemon follow the chain's tip again. */
 export async function clearDaemonBehind(node) {
   return post(`/daemon-behind/${String(node).split(':')[0]}`, {});

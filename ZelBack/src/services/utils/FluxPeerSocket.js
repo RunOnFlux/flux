@@ -218,6 +218,8 @@ class FluxPeerSocket {
     // This connection's Arcane link handshake (services/arcaneLink.js): null
     // until it opens, and never carried to another connection.
     this.link = null;
+    // When that handshake is tried again, and how often it has been (arcaneLink.js).
+    this.linkRetry = null;
     // Whether this connection's link handshake is still running: it has not
     // joined the peer set yet (FluxPeerManager.add).
     this.handshaking = false;

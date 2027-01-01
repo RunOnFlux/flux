@@ -18,14 +18,14 @@ const portBlockheightChange = 0;
 module.exports = {
   daemon: {
     chainValidHeight: 0,
-    port: 36125,
-    rpcport: 36124,
+    port: 26135,
+    rpcport: 26134,
     initialHeaderFloor: 0,
-    chainSubdir: 'labnet',
+    chainSubdir: 'devnet',
   },
   benchmark: {
-    port: 36225,
-    rpcport: 36224,
+    port: 26235,
+    rpcport: 26234,
   },
   // A floor above mainnet's, at the release that signs with a runtime key.
   minimumFluxOSAllowedVersion: '8.26.0',
@@ -54,7 +54,7 @@ module.exports = {
     teamSupportAddress: [{ height: 0, address: LAB_TEAM_FLUXID }],
     usersToExtend: [LAB_TEAM_FLUXID],
     appSpecsEnforcementHeights,
-    // Storage links must be https at this host. labnet runs no storage service.
+    // Storage links must be https at this host. devnet runs no storage service.
     storageHost: 'network.invalid',
     // Every receiver is the one lab address, so the receiver a deployment is
     // told to pay is that address at every height, and a node

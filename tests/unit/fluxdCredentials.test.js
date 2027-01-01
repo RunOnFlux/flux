@@ -113,16 +113,16 @@ describe('fluxdCredentials tests', () => {
     };
     const sorted = {
       layout: 'sorted',
-      data: '/dat/var/lib/fluxd/labnet',
-      chain: '/dat/var/lib/fluxd/chain/labnet',
-      debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
+      data: '/dat/var/lib/fluxd/devnet',
+      chain: '/dat/var/lib/fluxd/chain/devnet',
+      debuglog: '/dat/var/lib/fluxd/log/devnet/debug.log',
     };
 
     it('reads the debug log and the chain directory fluxd published, and fluxd as the file\'s owner', async () => {
       await write(JSON.stringify(sorted));
       expect(await fluxdCredentials.readFluxdDirs(file())).to.eql({
-        debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
-        chain: '/dat/var/lib/fluxd/chain/labnet',
+        debuglog: '/dat/var/lib/fluxd/log/devnet/debug.log',
+        chain: '/dat/var/lib/fluxd/chain/devnet',
         owner: (await fs.stat(file())).uid,
       });
     });
@@ -209,8 +209,8 @@ describe('fluxdCredentials tests', () => {
 
   describe('fluxosSocket', () => {
     it('is the socket fluxd serves to FluxOS, in the directory fluxd publishes', async () => {
-      await fs.writeFile(path.join(dir, 'fluxos.sock'), '');
-      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(path.join(dir, 'fluxos.sock'));
+      await fs.writeFile(path.join(dir, 'node.sock'), '');
+      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(path.join(dir, 'node.sock'));
     });
 
     it('is nothing beside a fluxd that publishes no sockets', async () => {
@@ -224,7 +224,7 @@ describe('fluxdCredentials tests', () => {
 
     it('is nothing where the socket is not this process\'s to open', async function () {
       if (process.getuid() === 0) this.skip();
-      const socket = path.join(dir, 'fluxos.sock');
+      const socket = path.join(dir, 'node.sock');
       await fs.writeFile(socket, '');
       await fs.chmod(socket, 0o000);
       expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(null);

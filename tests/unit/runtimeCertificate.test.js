@@ -3,23 +3,23 @@ const runtimeCertificate = require('../../ZelBack/src/services/utils/runtimeCert
 
 describe('runtimeCertificate', () => {
   // fluxd's identity vectors, made by its test suite's own signer (RFC 6979, low s):
-  // a node key certifies a runtime key for a collateral on regtest and on labnet.
+  // a node key certifies a runtime key for a collateral on regtest and on devnet.
   const COLLATERAL = `${'11'.repeat(31)}22:3`;
   const RUNTIME = '0345c3f88a89affafa9312a13edefccbe67651b0f8253154cf92f0f399190edb8e';
   const NOT_AFTER = 1800000000;
   const NODE_KEY = '031ff0a491ef23ecfe33e31c7658fbb16c16c275c0de6478478d37f5724aaa932f';
   const NODE_KEY_UNCOMPRESSED = '041ff0a491ef23ecfe33e31c7658fbb16c16c275c0de6478478d37f5724aaa932f28efbd6f1fb2fc68834993d0db68fd4e8ed70a0bd2d4018fa794d1c52ad4c9f7';
   const REGTEST = 'cee0d18d04f3af9e09d942226104b6e0901d8cf1d2695f71b5c28da860879901';
-  const LABNET = '0cfc528b0493b7000b3d5f843079246d5a77c6e6ceb61c19ac27bda21d28c2f0';
+  const DEVNET = '0cfc528b0493b7000b3d5f843079246d5a77c6e6ceb61c19ac27bda21d28c2f0';
   const MAINNET = '440490b04957a28debc304562d91075669082a9948ce743b2e6c00a561240500';
   const ON_REGTEST = 'ANJJayAPD5BdjoPE8nAGVrDktJIBfOn6nRV4TrJriT+ng6h94nI0Fhq+i3IZnrBHjX1YpcpV9VpxghhDq6rxzMaSDWev';
   // The same signature, its header declaring an uncompressed key.
   const ON_REGTEST_UNCOMPRESSED = 'ANJJaxwPD5BdjoPE8nAGVrDktJIBfOn6nRV4TrJriT+ng6h94nI0Fhq+i3IZnrBHjX1YpcpV9VpxghhDq6rxzMaSDWev';
-  const ON_LABNET = 'ANJJayA+936ucPnIYDsed6wlBYpkNVRYlIlIiirvRx+xXYaTbgeg7BQP51ybYo2GmbB1PywbDGkWz0vTT/e4HfMnTXA5';
+  const ON_DEVNET = 'ANJJayA+936ucPnIYDsed6wlBYpkNVRYlIlIiirvRx+xXYaTbgeg7BQP51ybYo2GmbB1PywbDGkWz0vTT/e4HfMnTXA5';
   const certificate = ON_REGTEST;
 
   describe('signer', () => {
-    for (const [chain, chainId, vector] of [['regtest', REGTEST, ON_REGTEST], ['labnet', LABNET, ON_LABNET]]) {
+    for (const [chain, chainId, vector] of [['regtest', REGTEST, ON_REGTEST], ['devnet', DEVNET, ON_DEVNET]]) {
       it(`is the node key that signed on ${chain}`, () => {
         expect(runtimeCertificate.signer(vector, COLLATERAL, RUNTIME, chainId)).to.eql({ nodeKey: NODE_KEY, notAfter: NOT_AFTER });
       });
@@ -32,7 +32,7 @@ describe('runtimeCertificate', () => {
     // Each part is under the signature: change one and another key, or none, signed it.
     const others = {
       'another chain': [certificate, COLLATERAL, RUNTIME, MAINNET],
-      'the chain another certificate was signed on': [ON_LABNET, COLLATERAL, RUNTIME, REGTEST],
+      'the chain another certificate was signed on': [ON_DEVNET, COLLATERAL, RUNTIME, REGTEST],
       'another collateral txid': [certificate, `${'11'.repeat(31)}23:3`, RUNTIME, REGTEST],
       'another collateral index': [certificate, `${'11'.repeat(31)}22:4`, RUNTIME, REGTEST],
       'another runtime key': [certificate, COLLATERAL, NODE_KEY, REGTEST],

@@ -167,11 +167,11 @@ describe('configManager tests', () => {
       // Simulate config update with new values
       const updatedConfig = JSON.parse(JSON.stringify(mockUserConfig));
       updatedConfig.initial.apiport = 16137;
-      updatedConfig.initial.network = 'labnet';
+      updatedConfig.initial.network = 'devnet';
       globalThis.userconfig = updatedConfig;
 
       expect(configManager.getConfigValue('initial.apiport')).to.equal(16137);
-      expect(configManager.getConfigValue('initial.network')).to.equal('labnet');
+      expect(configManager.getConfigValue('initial.network')).to.equal('devnet');
     });
   });
 
@@ -263,7 +263,7 @@ describe('configManager tests', () => {
           ipaddress: '10.0.0.1',
           zelid: 'GlobalConfigTest',
           kadena: '',
-          network: 'labnet',
+          network: 'devnet',
           apiport: 16147,
           routerIP: '',
           pgpPrivateKey: '',

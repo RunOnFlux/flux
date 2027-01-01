@@ -15,21 +15,12 @@ async function getFluxMessageSignature(message, privatekey) {
 }
 
 /**
- * A broadcast, serialised and signed as this node - or null when it cannot sign.
- *
- * Null rather than a message carrying null where the key and signature go.
- * Every peer refuses such a message without a word, so sending it costs each
- * of them a signature check for nothing and tells this node nothing the
- * signer's own warning did not. A caller handed null sends nothing.
- *
+ * A broadcast, serialised and signed by `signer` - or null when the signature fails.
+ * @param {object} signer From utils/nodeSigner.js.
  * @param {object|string} dataToBroadcast
- * @param {string} [privatekey] - an explicit node key, otherwise this node's
  * @returns {Promise<string|null>} the message to put on the wire
  */
-async function serialiseAndSignFluxBroadcast(dataToBroadcast, privatekey) {
-  const signer = await nodeSigner(privatekey);
-  if (!signer) return null;
-
+async function signFluxBroadcast(signer, dataToBroadcast) {
   const { version } = signer;
   const timestamp = Date.now();
   const message = serviceHelper.ensureString(dataToBroadcast);
@@ -43,6 +34,23 @@ async function serialiseAndSignFluxBroadcast(dataToBroadcast, privatekey) {
     signature,
     data: dataToBroadcast,
   });
+}
+
+/**
+ * A broadcast, serialised and signed as this node - or null when it cannot sign.
+ *
+ * Null rather than a message carrying null where the key and signature go.
+ * Every peer refuses such a message without a word, so sending it costs each
+ * of them a signature check for nothing and tells this node nothing the
+ * signer's own warning did not. A caller handed null sends nothing.
+ *
+ * @param {object|string} dataToBroadcast
+ * @param {string} [privatekey] - an explicit node key, otherwise this node's
+ * @returns {Promise<string|null>} the message to put on the wire
+ */
+async function serialiseAndSignFluxBroadcast(dataToBroadcast, privatekey) {
+  const signer = await nodeSigner(privatekey);
+  return signer ? signFluxBroadcast(signer, dataToBroadcast) : null;
 }
 
 /**
@@ -91,5 +99,6 @@ module.exports = {
   signerName,
   signedBroadcast,
   serialiseAndSignFluxBroadcast,
+  signFluxBroadcast,
   getFluxMessageSignature,
 };

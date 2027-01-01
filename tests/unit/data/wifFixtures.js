@@ -12,10 +12,10 @@ const sameKey = [
     network: 'mainnet', wif: 'Kz4dHc95uHGwqxwMipCRZ23C9Vqhti4ffyZ8e7S4aLiJSq5gPFQb', compressed: true, pubKey: compressedPubKey,
   },
   {
-    network: 'testnet and labnet', wif: '92EHFqyB3a58FbJb1WEGPWMDs1V7vWGG82X3SGcFHsP3enyuEX9', compressed: false, pubKey: uncompressedPubKey,
+    network: 'testnet and devnet', wif: '92EHFqyB3a58FbJb1WEGPWMDs1V7vWGG82X3SGcFHsP3enyuEX9', compressed: false, pubKey: uncompressedPubKey,
   },
   {
-    network: 'testnet and labnet', wif: 'cQRckX8wLLyD1QQd7E1YvLYFmj97ZAAMk1hbkXta5TNJhaAv22hX', compressed: true, pubKey: compressedPubKey,
+    network: 'testnet and devnet', wif: 'cQRckX8wLLyD1QQd7E1YvLYFmj97ZAAMk1hbkXta5TNJhaAv22hX', compressed: true, pubKey: compressedPubKey,
   },
 ];
 

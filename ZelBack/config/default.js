@@ -638,6 +638,9 @@ module.exports = {
     // A connection between two Arcane nodes joins the peer set when its link
     // handshake settles, or unauthenticated at this deadline.
     linkHandshakeDeadlineMs: 10000,
+    // The waits before a link that failed for a reason that can pass is handshaken
+    // again, each after the handshake before it failed.
+    linkRetryDelaysMs: [60000, 120000, 240000, 480000, 900000, 900000],
     // Admitting an unpaid app message (services/appMessaging/admissionQuorum.js).
     // Only an ArcaneOS node admits one, only while it holds admissionQuorum
     // authenticated links on distinct IPs, and answers success only once peers on

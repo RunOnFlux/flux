@@ -69,6 +69,7 @@ async function fluxDaemonBlockchainInfo() {
       log.error(daemonBlockChainInfo.data.message || daemonBlockChainInfo.data);
       return false;
     }
+    if (daemonBlockChainInfo.data.blocks !== currentDaemonHeight) daemonServiceUtils.chainTipMoved();
     currentDaemonHeight = daemonBlockChainInfo.data.blocks;
     // `features` holds every upgrade by name; `upgrades` holds one a branch id, and every
     // Flux upgrade shares one, so it names only the latest in force.

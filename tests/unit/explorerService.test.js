@@ -673,7 +673,7 @@ describe('explorerService tests', () => {
 
       it('scans every height on a network with no range', async () => {
         const labExplorer = proxyquire('../../ZelBack/src/services/explorerService', {
-          config: configWith({ fluxapps: { explorerInsightSkipRanges: networks.labnet.fluxapps.explorerInsightSkipRanges } }),
+          config: configWith({ fluxapps: { explorerInsightSkipRanges: networks.devnet.fluxapps.explorerInsightSkipRanges } }),
         });
 
         const step = await labExplorer.processBlock(700000);

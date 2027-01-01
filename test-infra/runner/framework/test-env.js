@@ -1201,6 +1201,9 @@ export async function createTestEnv({
   // not signs with its configured key. Each node's certificate is its listed node
   // key's (framework/daemon-control.js setPendingNodeKey, bringNodeKeyIntoForce).
   certifyingNodes = [],
+  // The height the chain's identity upgrade activates at; unset, it is active from the
+  // start. setIdentityActivation (framework/daemon-control.js) moves it.
+  identityActivationHeight = null,
   // By node index: the chain that node's fluxd is on, where not the stub's - a
   // fluxd on a fork. The node must be a certifying node, and is apart from the
   // fleet (env.apartNodes).
@@ -1321,6 +1324,7 @@ export async function createTestEnv({
   for (const index of certifyingNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: certifyingNodes names node ${index}, which is not a node of the fleet`);
   }
+  if (identityActivationHeight !== null && !certifyingNodes.length) throw new Error('createTestEnv: identityActivationHeight is set with no certifying node to report it');
   for (const index of Object.keys(nodeChains).map(Number)) {
     if (!certifyingNodes.includes(index)) throw new Error(`createTestEnv: nodeChains names node ${index}, which is not a certifying node`);
   }
@@ -1568,7 +1572,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts, appDiskGib);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, identityActivationHeight, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts, appDiskGib);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1606,7 +1610,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}, appDiskGib = {}) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], identityActivationHeight = null, certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}, appDiskGib = {}) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1721,6 +1725,13 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ips: certifyingNodes.map((index) => subnet.nodeIp(index + 1)) }),
     });
+    if (identityActivationHeight !== null) {
+      await controlFetch(`http://${DAEMON_IP}:18232/identity-activation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ height: identityActivationHeight }),
+      });
+    }
   }
   await Promise.all(Object.entries(nodeChains).map(([index, chainId]) => controlFetch(`http://${DAEMON_IP}:18232/node-chain/${subnet.nodeIp(Number(index) + 1)}`, {
     method: 'POST',

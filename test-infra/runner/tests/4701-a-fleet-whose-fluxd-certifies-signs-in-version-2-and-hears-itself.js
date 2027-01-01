@@ -19,7 +19,7 @@
  * only at the certificate's signer, the check this property rests on. It arrives
  * from a stub peer the subject holds unsigned (no link), as a relay would send it.
  *
- * Out of reach: fluxd answers certifyruntimekey on fluxos.sock alone, and the stub
+ * Out of reach: fluxd answers certifyruntimekey on node.sock alone, and the stub
  * answers it on the RPC port a harness node reaches it on; the socket path is the
  * image's (flux_iso) to prove.
  */

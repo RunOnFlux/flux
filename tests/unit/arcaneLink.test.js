@@ -40,7 +40,7 @@ const settle = async () => {
  * `send(message, peer)` is wired by `connect`.
  */
 function makeNode({
-  ip, pubKey, collateral, encrypt = arcaneEncrypt, arcane = true, list = true,
+  ip, pubKey, collateral, encrypt = arcaneEncrypt, arcane = true, list = true, modulePath = MODULE_PATH,
 }) {
   // A node with a collateral signs in version 2, under a certificate; one without, in
   // version 1, under its public key.
@@ -54,7 +54,7 @@ function makeNode({
   const before = process.env.FLUXOS_PATH;
   if (arcane) process.env.FLUXOS_PATH = '/flux';
   else delete process.env.FLUXOS_PATH;
-  node.mod = proxyquire(MODULE_PATH, {
+  node.mod = proxyquire(modulePath, {
     './benchmarkService': {
       nodeAuthEncrypt: async (text) => {
         node.encryptCalls += 1;
@@ -63,9 +63,10 @@ function makeNode({
     },
     './utils/nodeSigner': { nodeSigner: async () => node.signer },
     './fluxCommunicationMessagesSender': {
-      sendSignedMessage: async (message, peer) => {
+      sendSignedMessage: async (message, peer, { signer = null } = {}) => {
         const deliver = node.routes.get(peer);
-        if (deliver) setImmediate(() => deliver({ ...node.signer, data: message }));
+        const signed = { ...(signer ?? node.signer), data: message };
+        if (deliver) setImmediate(() => deliver(signed));
       },
     },
     './networkStateService': {
@@ -87,10 +88,23 @@ function makeNode({
   return node;
 }
 
+const peersMade = [];
+
 function makePeer(ip, capabilities = ['arcaneLink']) {
-  return {
-    ip, port: '16127', key: `${ip}:16127`, isAlive: true, remoteCapabilities: new Set(capabilities), link: null,
+  const peer = {
+    ip, port: '16127', key: `${ip}:16127`, isAlive: true, remoteCapabilities: new Set(capabilities), link: null, linkRetry: null,
   };
+  peersMade.push(peer);
+  return peer;
+}
+
+/** Close every connection a test made, with the timers it left. */
+function closePeers() {
+  peersMade.splice(0).forEach((peer) => {
+    peer.isAlive = false;
+    clearTimeout(peer.linkRetry?.timer);
+    peer.link?.settle();
+  });
 }
 
 function dispatchTo(node, peer) {
@@ -127,7 +141,9 @@ describe('arcaneLink tests', () => {
   });
 
   afterEach(() => {
+    // The clock first: a test may have faked it with timers already running.
     sinon.restore();
+    closePeers();
   });
 
   it('should stub only names the real modules export', () => {
@@ -290,6 +306,62 @@ describe('arcaneLink tests', () => {
       await settle();
 
       expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+    });
+  });
+
+  describe('a node that begins signing in version 2', () => {
+    const COLLATERAL_A = `${'aa'.repeat(32)}:1`;
+    const VERSION_2 = { version: 2, from: COLLATERAL_A, cert: 'certificate' };
+
+    // a's node list row names both its key and its collateral, as every node's does.
+    function makePair(encrypt = arcaneEncrypt) {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA', encrypt: (text) => encrypt(text, a) });
+      listAt('10.0.0.1', 'keyA', COLLATERAL_A);
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      return { a, b, peers: connect(a, b) };
+    }
+
+    it('should authenticate the handshake it begins to between its nonce and its confirm', async () => {
+      const { a, b, peers } = makePair((text, node) => {
+        // eslint-disable-next-line no-param-reassign
+        node.signer = VERSION_2;
+        return arcaneEncrypt(text);
+      });
+
+      await handshake(a, b, peers);
+
+      expect(a.signer, 'fixture: the node signs in version 2 now').to.equal(VERSION_2);
+      expect([peers.aPeer.link.failed, peers.bPeer.link.failed]).to.deep.equal([null, null]);
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+      expect(peers.bPeer.link.peerSigner).to.equal('keyA');
+    });
+
+    it('should tell its peer no under the name the peer holds its nonce by', async () => {
+      const { a, b, peers } = makePair((text, node) => {
+        // eslint-disable-next-line no-param-reassign
+        node.signer = VERSION_2;
+        return null;
+      });
+
+      await handshake(a, b, peers);
+
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.FLUXBENCH);
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.PEER_GAVE_UP);
+    });
+
+    it('should sign the handshakes it starts from then on in version 2', async () => {
+      const { a, b, peers } = makePair();
+      await handshake(a, b, peers);
+      expect(peers.bPeer.link.peerSigner).to.equal('keyA');
+
+      a.signer = VERSION_2;
+      const next = connect(a, b);
+      await handshake(a, b, next);
+
+      expect(next.bPeer.link.peerSigner).to.equal(COLLATERAL_A);
+      expect(a.mod.isAuthenticated(next.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(next.bPeer)).to.equal(true);
     });
   });
 
@@ -850,6 +922,313 @@ describe('arcaneLink tests', () => {
 
       expect(peers.aPeer.link).to.equal(link);
       expect(a.encryptCalls).to.equal(1);
+    });
+  });
+
+  describe('a link that did not authenticate', () => {
+    const MINUTE = 60_000;
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      // Each wait exactly as configured.
+      sinon.stub(Math, 'random').returns(0.5);
+    });
+
+    // What `from` sends its peer, by type, while `carries` says it arrives.
+    function tap(from, peer, carries = () => true) {
+      const deliver = from.routes.get(peer);
+      const sent = [];
+      from.routes.set(peer, (msg) => {
+        sent.push({ type: msg.data.type, mac: msg.data.mac, at: Date.now() });
+        if (carries(msg)) deliver(msg);
+      });
+      return sent;
+    }
+
+    const nonces = (sent) => sent.filter(({ type }) => type === 'fluxlinknonce');
+
+    async function pass(ms, step = 5_000) {
+      for (let left = ms; left > 0; left -= step) {
+        clock.tick(Math.min(left, step));
+        // eslint-disable-next-line no-await-in-loop
+        await settle();
+      }
+    }
+
+    // a has seen the identity upgrade and b has not: b refuses what a signs for it.
+    async function upgradeApart(b) {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const peers = connect(a, b);
+      const upgrade = { seen: false };
+      const deliver = a.routes.get(peers.aPeer);
+      a.routes.set(peers.aPeer, (msg) => {
+        if (upgrade.seen) deliver(msg);
+        else if (msg.data.type === a.mod.NONCE_TYPE) b.mod.refuseUnread?.(msg, peers.bPeer);
+      });
+      await handshake(a, b, peers);
+      return { a, peers, upgrade };
+    }
+
+    it('should authenticate a minute on where one end saw the identity upgrade after the other', async () => {
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const { a, peers, upgrade } = await upgradeApart(b);
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.NOT_YET);
+      expect(peers.aPeer.link.failed, 'told at once').to.equal(a.mod.FAILURE.PEER_GAVE_UP);
+      upgrade.seen = true;
+
+      await pass(MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+      expect(a.linksGained).to.deep.equal([peers.aPeer.key]);
+    });
+
+    it('should authenticate within two tries with a later end that says nothing of what it refused and waits on', async () => {
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      // A FluxOS with no deadline of its own, no schedule and no answer to what it cannot read.
+      b.mod.refuseUnread = undefined;
+      const { a, peers, upgrade } = await upgradeApart(b);
+      peers.bPeer.link.settle();
+      await pass(config.fluxapps.linkHandshakeDeadlineMs);
+      upgrade.seen = true;
+
+      await pass(4 * MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should tell a peer no once it can sign, for a nonce it could not read while it could not', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const { signer } = b;
+      b.signer = null;
+      const peers = connect(a, b);
+      const upgrade = { seen: false };
+      const deliver = a.routes.get(peers.aPeer);
+      a.routes.set(peers.aPeer, (msg) => {
+        if (upgrade.seen) deliver(msg);
+        else if (msg.data.type === a.mod.NONCE_TYPE) b.mod.refuseUnread(msg, peers.bPeer);
+      });
+      await handshake(a, b, peers);
+      // a waits on without a deadline or a schedule of its own.
+      peers.aPeer.link.settle();
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.NO_KEY);
+      b.signer = signer;
+      upgrade.seen = true;
+
+      await pass(5 * MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should try a peer that never answers once after each wait, and then no more', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const peers = connect(a, b);
+      const sent = tap(a, peers.aPeer, () => false);
+      a.mod.startLink(peers.aPeer);
+      await settle();
+
+      await pass(60 * MINUTE, 10_000);
+      await pass(3 * 60 * MINUTE, MINUTE);
+
+      const gaps = nonces(sent).map(({ at }, i, all) => (i ? Math.round((at - all[i - 1].at) / MINUTE) : 0));
+      expect(gaps).to.deep.equal([0, 1, 2, 4, 8, 15, 15]);
+      expect(sent).to.have.length(7);
+    });
+
+    it('should answer a peer it has stopped trying, once that peer asks', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const peers = connect(a, b);
+      let silent = true;
+      tap(a, peers.aPeer, () => !silent);
+      a.mod.startLink(peers.aPeer);
+      await pass(3 * 60 * MINUTE, MINUTE / 2);
+      silent = false;
+
+      b.mod.startLink(peers.bPeer);
+      await settle();
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should send nothing, ever, to a legacy node', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB', arcane: false });
+      const peers = connect(a, b);
+      peers.aPeer.remoteCapabilities = new Set(['policyBundle']);
+      const sent = tap(a, peers.aPeer);
+
+      expect(a.mod.startLink(peers.aPeer)).to.equal(null);
+      await pass(3 * 60 * MINUTE, MINUTE / 2);
+
+      expect(sent).to.deep.equal([]);
+      expect(peers.aPeer.linkRetry).to.equal(null);
+    });
+
+    it('should try a link whatever other links the node holds', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      for (let i = 10; i < 20; i += 1) {
+        const other = makeNode({ ip: `10.0.0.${i}`, pubKey: `key${i}` });
+        // eslint-disable-next-line no-await-in-loop
+        await handshake(a, other, connect(a, other));
+      }
+      expect(a.encryptCalls, 'fixture: ten links authenticated').to.equal(10);
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const peers = connect(a, b);
+      let carries = false;
+      tap(a, peers.aPeer, () => carries);
+      await handshake(a, b, peers);
+      await pass(config.fluxapps.linkHandshakeDeadlineMs);
+      carries = true;
+
+      await pass(MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+    });
+
+    it('should say no at once when its own fluxbench does not answer, send nothing while it does not, and ask once it does', async () => {
+      let working = false;
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA', encrypt: async (text) => (working ? arcaneEncrypt(text) : null) });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const peers = connect(a, b);
+      const sent = tap(a, peers.aPeer);
+      await handshake(a, b, peers);
+      expect(sent.map(({ type, mac }) => [type, mac])).to.deep.equal([['fluxlinknonce', undefined], ['fluxlinkconfirm', null]]);
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.PEER_GAVE_UP);
+      // b asks nothing of its own here, so what a sends is a's doing.
+      clearTimeout(peers.bPeer.linkRetry.timer);
+
+      await pass(3 * 60 * MINUTE, MINUTE / 2);
+      expect(sent).to.have.length(2);
+      working = true;
+      await pass(20 * MINUTE, MINUTE / 2);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should send nothing while it has no key to sign with, and ask once it has', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const { signer } = a;
+      a.signer = null;
+      const peers = connect(a, b);
+      a.mod.startLink(peers.aPeer);
+      await settle();
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.NO_KEY);
+      const sent = tap(a, peers.aPeer);
+      await pass(3 * 60 * MINUTE, MINUTE / 2);
+      expect(sent).to.deep.equal([]);
+      b.mod.startLink(peers.bPeer);
+      a.signer = signer;
+
+      await pass(20 * MINUTE, MINUTE / 2);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+    });
+
+    it('should not try again a peer that did not prove the secret', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB', encrypt: async () => 'not the secret' });
+      const peers = connect(a, b);
+      const sent = tap(a, peers.aPeer);
+      await handshake(a, b, peers);
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.CONFIRM);
+      clearTimeout(peers.bPeer.linkRetry.timer);
+
+      await pass(3 * 60 * MINUTE, MINUTE / 2);
+
+      expect(nonces(sent)).to.have.length(1);
+    });
+
+    it('should count a handshake its peer begins as its own next one', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB', encrypt: async () => null });
+      const peers = connect(a, b);
+      await handshake(a, b, peers);
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.PEER_GAVE_UP);
+
+      await a.mod.handleNonce({ pubKey: 'keyB', data: { type: 'fluxlinknonce', nonce: 'ab'.repeat(32) } }, peers.aPeer);
+
+      expect(peers.aPeer.linkRetry.handshakes).to.equal(1);
+    });
+
+    it('should start the schedule again for a link that had authenticated', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const peers = connect(a, b);
+      let carries = false;
+      tap(a, peers.aPeer, () => carries);
+      await handshake(a, b, peers);
+      await pass(5 * MINUTE);
+      carries = true;
+      await pass(5 * MINUTE);
+      expect(a.mod.isAuthenticated(peers.aPeer), 'fixture: authenticated on a later try').to.equal(true);
+
+      a.mod.handleConfirm({ pubKey: 'keyB', data: { type: a.mod.CONFIRM_TYPE, mac: null, nonce: peers.aPeer.link.localNonce } }, peers.aPeer);
+      peers.bPeer.link.authenticated = false;
+      peers.bPeer.link.failed = b.mod.FAILURE.PEER_GAVE_UP;
+      await pass(MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+    });
+
+    // b's side of a handshake whose every frame reaches a only after a's deadline.
+    async function answeredLate({ deadline, meanwhile = () => {} }) {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const peers = connect(a, b);
+      const deliver = b.routes.get(peers.bPeer);
+      const held = [];
+      b.routes.set(peers.bPeer, (msg) => held.push(msg));
+      await handshake(a, b, peers);
+      // A FluxOS that sets no deadline of its own on a first handshake.
+      if (!deadline) peers.bPeer.link.settle();
+      clock.tick(config.fluxapps.linkHandshakeDeadlineMs);
+      await settle();
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.TIMEOUT);
+      meanwhile(a);
+      b.routes.set(peers.bPeer, deliver);
+      held.forEach(deliver);
+      await settle();
+      return { a, b, peers };
+    }
+
+    it('should authenticate on the answer, late, of a peer that still waits', async () => {
+      const { a, b, peers } = await answeredLate({ deadline: false });
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should authenticate on such an answer where this node has begun signing in version 2 since', async () => {
+      const collateral = `${'aa'.repeat(32)}:1`;
+      const { a, b, peers } = await answeredLate({
+        deadline: false,
+        meanwhile: (node) => {
+          // eslint-disable-next-line no-param-reassign
+          node.signer = { version: 2, from: collateral, cert: 'certificate' };
+          listAt('10.0.0.1', 'keyA', collateral);
+        },
+      });
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should authenticate a minute after the answer, late, of a peer that had given up', async () => {
+      const { a, b, peers } = await answeredLate({ deadline: true });
+
+      await pass(MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
     });
   });
 });

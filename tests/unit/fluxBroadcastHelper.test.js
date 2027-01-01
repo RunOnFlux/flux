@@ -85,6 +85,16 @@ describe('fluxBroadcastHelper', () => {
     });
   });
 
+  it('is signed by the signer it is given, whatever this node signs as now', async () => {
+    signer = { version: 2, from: FROM, cert: 'a-certificate', sign };
+
+    const frame = JSON.parse(await fluxBroadcastHelper.signFluxBroadcast({ version: 1, pubKey: 'a-key', sign }, data));
+
+    expect(frame).to.have.all.keys('version', 'timestamp', 'pubKey', 'signature', 'data');
+    expect(frame).to.include({ version: 1, pubKey: 'a-key' });
+    expect(bitcoinMessage.verify(`1${JSON.stringify(data)}${NOW}`, address, frame.signature)).to.equal(true);
+  });
+
   it('answers nothing when this node cannot sign as itself', async () => {
     signer = null;
 

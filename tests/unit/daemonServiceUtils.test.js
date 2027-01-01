@@ -5,6 +5,7 @@ const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 
 const { FluxTTLCache, default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
+const cacheGroups = require('../../ZelBack/src/services/utils/cacheGroups');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 
 const proxyquire = require('proxyquire').noCallThru();
@@ -208,7 +209,7 @@ describe('daemonServiceUtils tests', () => {
             return rpcport === null ? null : { rpcport, rpccookie: '/run/fluxd/rpc.cookie', rpcsockets: state.sockets ?? null };
           },
           // The socket fluxd serves to FluxOS, where this process may open it.
-          fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/fluxos.sock` : null),
+          fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/node.sock` : null),
         },
       });
       return {
@@ -311,7 +312,7 @@ describe('daemonServiceUtils tests', () => {
       it('calls over the socket, with no login', async () => {
         const { module, state } = served();
         await module.buildFluxdClient();
-        expect(state.clients[0].socketPath).to.equal('/run/fluxd/fluxos.sock');
+        expect(state.clients[0].socketPath).to.equal('/run/fluxd/node.sock');
         expect(state.clients[0].auth).to.equal(undefined);
         expect(state.cookieReads).to.equal(0);
         expect(module.socketsShut()).to.equal(null);
@@ -337,7 +338,7 @@ describe('daemonServiceUtils tests', () => {
         state.sockets = '/run/fluxd';
         await module.followFluxd();
         expect(state.clients).to.have.length(2);
-        expect(module.getFluxdClient().socketPath).to.equal('/run/fluxd/fluxos.sock');
+        expect(module.getFluxdClient().socketPath).to.equal('/run/fluxd/node.sock');
 
         await module.followFluxd();
         expect(state.clients).to.have.length(2);
@@ -402,6 +403,46 @@ describe('daemonServiceUtils tests', () => {
       release();
       await module.waitForFluxd();
       expect(state.batches).to.have.length(2);
+    });
+
+    describe('an answer kept from the chain\'s tip', () => {
+      it('is given again until the tip moves, and asked of fluxd again after', async () => {
+        const { module, state } = node({ publishes: true, cookies: [cookieA] });
+        await module.waitForFluxd();
+        module.chainTipMoved();
+        let asked = 0;
+        state.refuse = () => { asked += 1; return false; };
+
+        await module.executeCall('getmempoolinfo');
+        await module.executeCall('getmempoolinfo');
+        expect(asked).to.equal(1);
+
+        module.chainTipMoved();
+        await module.executeCall('getmempoolinfo');
+        expect(asked).to.equal(2);
+      });
+
+      it('is not kept when the tip moved while fluxd was answering', async () => {
+        const { module, state } = node({ publishes: true, cookies: [cookieA] });
+        await module.waitForFluxd();
+        module.chainTipMoved();
+        let release;
+        state.runGate = new Promise((resolve) => { release = resolve; });
+        const answer = module.executeCall('getbestblockhash');
+        await new Promise((resolve) => { setImmediate(resolve); });
+        module.chainTipMoved();
+        release();
+        expect((await answer).status).to.equal('success');
+        expect(module.getStandardCache('getbestblockhash')).to.equal(undefined);
+      });
+
+      it('leaves the routes that give it as well', () => {
+        const { module } = node();
+        const changed = sinon.spy(cacheGroups, 'changed');
+        module.chainTipMoved();
+        sinon.assert.calledOnceWithExactly(changed, module.CHAIN_TIP_CACHE_GROUP);
+        changed.restore();
+      });
     });
 
     it('does not log in again for a call refused after another call already has', async () => {
