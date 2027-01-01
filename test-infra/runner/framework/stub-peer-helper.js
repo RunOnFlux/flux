@@ -127,6 +127,16 @@ export function stubPeerClient(ip) {
       return res.json();
     },
 
+    // A peer that cannot verify the asker, and so tests nothing: an error naming no port.
+    async refusePortProbe(refuse = true) {
+      const res = await controlFetch(`${controlUrl}/port-probe-refuse`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refuse }),
+      });
+      return res.json();
+    },
+
     // A peer that reads the port and finds somebody ELSE on it - which is what
     // the asker receives when the router forwarded that port to a neighbour.
     async answerPortProbeForeign(foreign = true) {

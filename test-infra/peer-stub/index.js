@@ -131,6 +131,8 @@ let availabilityAsks = 0;
 // receives when the router forwarded that port to a neighbour and a different
 // application replied. The stub cannot reproduce the NAT; it reproduces what
 // comes back through it, which is the only part the asker can act on.
+// Refuse a port test as a node that cannot verify the asker does: an error that names no port.
+let portProbeRefused = false;
 let portProbeAnswersForeign = false;
 
 // The nodes currently connected to this peer. Held so the stub can SAY things
@@ -617,6 +619,11 @@ const wsServer = http.createServer(async (req, res) => {
       // one timeout, and a serial walk of several ports spends that budget before
       // it can answer.
       const ports = Array.isArray(asked.ports) ? asked.ports : [];
+      if (portProbeRefused) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'error', data: { code: 401, name: 'Unauthorized', message: 'Unauthorized. Access denied.' } }));
+        return;
+      }
       if (portProbeAnswersBlind) {
         // Passed without connecting: see portProbeAnswersBlind.
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1048,6 +1055,14 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && req.url === '/port-probe-refuse') {
+      const body = await readBody(req);
+      portProbeRefused = JSON.parse(body).refuse !== false;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', portProbeRefused }));
+      return;
+    }
+
     if (req.method === 'POST' && req.url === '/port-probe-blind') {
       const body = await readBody(req);
       portProbeAnswersBlind = JSON.parse(body).blind !== false;
@@ -1100,6 +1115,7 @@ const controlServer = http.createServer(async (req, res) => {
       promotedFoldersRefuse = false;
       portProbeAnswersBlind = false;
       portProbeAnswersForeign = false;
+      portProbeRefused = false;
       broadcastsSent = 0;
       policyAnswer = { answers: false, seq: null };
       policyAsksAnswered = 0;
