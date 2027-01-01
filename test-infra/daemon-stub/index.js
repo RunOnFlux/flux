@@ -745,6 +745,16 @@ const rpcHandlers = {
     return { status: 'Successfully Sent', txid, raw: 'stub-confirmation-tx-hex' };
   },
 
+  // A confirmation handed to the node's fluxd again. fluxd announces a transaction its
+  // mempool already holds to its peers once more and answers its txid; one it does not
+  // hold it would have to take afresh, which this stub does not do.
+  sendrawtransaction: (params, sourceIp) => {
+    const node = nodeBySourceIp(sourceIp);
+    const txid = node ? pooledConfirmationTxids.get(node.ip.split(':')[0]) : null;
+    if (params[0] !== 'stub-confirmation-tx-hex' || !txid) throw rpcError(-25, 'Missing inputs');
+    return txid;
+  },
+
   getaddressbalance: () => ({ balance: 0, received: 0 }),
   getaddressutxos: () => [],
   getaddresstxids: () => (seededAddressTxids.length > 0 ? seededAddressTxids : []),
