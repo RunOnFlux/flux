@@ -81,8 +81,10 @@ const FAILURE = Object.freeze({
   // The key is not listed at the socket's address, and no move of it there
   // has been taken.
   NOT_LISTED_HERE: 'notListedHere',
-  // A handshake on a joined socket was not answered in linkHandshakeDeadlineMs.
+  // A handshake was not answered in linkHandshakeDeadlineMs.
   TIMEOUT: 'timeout',
+  // The peer signs in a version this node does not take yet.
+  NOT_YET: 'notYet',
 });
 
 // The failures that are the peer's doing, and so back its IP off.
@@ -93,7 +95,7 @@ const OWN = new Set([FAILURE.NO_KEY, FAILURE.FLUXBENCH]);
 
 // The failures that can pass, and so are tried again. A peer that did not prove the
 // secret is not, and one not listed here is when the list or a move shows it.
-const RETRIED = new Set([...OWN, FAILURE.BUDGET, FAILURE.BUSY, FAILURE.PEER_GAVE_UP, FAILURE.TIMEOUT]);
+const RETRIED = new Set([...OWN, FAILURE.BUDGET, FAILURE.BUSY, FAILURE.PEER_GAVE_UP, FAILURE.TIMEOUT, FAILURE.NOT_YET]);
 
 // What fluxbench is asked to see whether it answers the node-auth identity.
 const FLUXBENCH_PROBE = 'arcaneLink fluxbench probe';
@@ -214,14 +216,35 @@ function fail(peer, link, reason) {
   });
   // A handshake settles at both ends together: a confirm with no MAC tells the
   // peer this end will not authenticate, so it settles now rather than at its
-  // deadline. It names the peer's nonce, so it speaks for this handshake alone.
-  // Unsent when this node cannot sign, when the peer gave up first, or when the
-  // peer sent no nonce to name, which leaves the peer to its deadline.
-  if (reason !== FAILURE.NO_KEY && reason !== FAILURE.PEER_GAVE_UP && linkCrypto.isHex32(link.peerNonce)) {
+  // deadline. It names the peer's last nonce, so it speaks for that handshake alone;
+  // the nonce may have come before this link, from a peer that waits on it still and
+  // would answer every later one under it. Unsent when this node cannot sign, when
+  // the peer gave up first, or when the peer sent no nonce to name, which leaves the
+  // peer to its deadline.
+  const nonce = peer.linkRetry.peerNonce;
+  if (reason !== FAILURE.NO_KEY && reason !== FAILURE.PEER_GAVE_UP && linkCrypto.isHex32(nonce)) {
     sendLinkFrame({
-      type: CONFIRM_TYPE, version: 1, mac: null, nonce: link.peerNonce,
+      type: CONFIRM_TYPE, version: 1, mac: null, nonce,
     }, peer).catch((error) => log.error(error));
   }
+}
+
+/**
+ * A peer's nonce in a version this node does not take yet, as where the peer saw an
+ * upgrade first: this end tells it no, and tries again on the link's schedule. The
+ * nonce is not verified, and says nothing but which handshake the no is for.
+ * @param {object} msg
+ * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
+ * @returns {Promise<void>}
+ */
+async function refuseUnread(msg, peer) {
+  const { link } = peer;
+  if (!link || link.authenticated || link.peerNonce || !linkCrypto.isHex32(msg.data?.nonce)) return;
+  // eslint-disable-next-line no-param-reassign
+  peer.linkRetry.peerNonce = msg.data.nonce;
+  // After this end's own nonce, without which the peer takes no answer.
+  await link.ready;
+  if (isLive(peer, link)) fail(peer, link, FAILURE.NOT_YET);
 }
 
 /**
@@ -292,9 +315,14 @@ async function deriveKeys(peer, link) {
   if (link.peerConfirm) checkConfirm(peer, link);
 }
 
-/** A link's schedule at its start: the waits taken, and the handshakes begun after the first. */
+/**
+ * A link's schedule at its start: the waits taken, the handshakes begun after the
+ * first, and the last nonce of the peer's to arrive, read or not.
+ */
 function newRetry() {
-  return { waits: 0, handshakes: 0, timer: null };
+  return {
+    waits: 0, handshakes: 0, timer: null, peerNonce: null,
+  };
 }
 
 /**
@@ -479,6 +507,7 @@ async function handleNonce(msg, peer) {
     link.admitted = true;
   }
   link.peerNonce = typeof nonce === 'string' ? nonce : '';
+  peer.linkRetry.peerNonce = link.peerNonce;
   link.peerSigner = signerName(msg);
   if (!linkCrypto.isHex32(link.peerNonce)) {
     fail(peer, link, FAILURE.MALFORMED);
@@ -538,6 +567,7 @@ module.exports = {
   startLink,
   noteMoveTaken,
   handleNonce,
+  refuseUnread,
   handleConfirm,
   isAuthenticated,
   resetState,
