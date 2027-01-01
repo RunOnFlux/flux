@@ -899,24 +899,72 @@ describe('arcaneLink tests', () => {
       }
     }
 
-    it('should authenticate a minute on where one end took the identity upgrade after the other', async () => {
+    // a has seen the identity upgrade and b has not: b refuses what a signs for it.
+    async function upgradeApart(b) {
       const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
-      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
       const peers = connect(a, b);
-      let upgraded = false;
-      // b refuses every frame a signs in version 2 until it sees the upgrade.
-      tap(a, peers.aPeer, () => upgraded);
+      const upgrade = { seen: false };
+      const deliver = a.routes.get(peers.aPeer);
+      a.routes.set(peers.aPeer, (msg) => {
+        if (upgrade.seen) deliver(msg);
+        else if (msg.data.type === a.mod.NONCE_TYPE) b.mod.refuseUnread?.(msg, peers.bPeer);
+      });
       await handshake(a, b, peers);
-      await pass(config.fluxapps.linkHandshakeDeadlineMs);
-      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.TIMEOUT);
-      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.TIMEOUT);
-      upgraded = true;
+      return { a, peers, upgrade };
+    }
+
+    it('should authenticate a minute on where one end saw the identity upgrade after the other', async () => {
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const { a, peers, upgrade } = await upgradeApart(b);
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.NOT_YET);
+      expect(peers.aPeer.link.failed, 'told at once').to.equal(a.mod.FAILURE.PEER_GAVE_UP);
+      upgrade.seen = true;
 
       await pass(MINUTE);
 
       expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
       expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
       expect(a.linksGained).to.deep.equal([peers.aPeer.key]);
+    });
+
+    it('should authenticate within two tries with a later end that says nothing of what it refused and waits on', async () => {
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      // A FluxOS with no deadline of its own, no schedule and no answer to what it cannot read.
+      b.mod.refuseUnread = undefined;
+      const { a, peers, upgrade } = await upgradeApart(b);
+      peers.bPeer.link.settle();
+      await pass(config.fluxapps.linkHandshakeDeadlineMs);
+      upgrade.seen = true;
+
+      await pass(4 * MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+
+    it('should tell a peer no once it can sign, for a nonce it could not read while it could not', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA' });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB' });
+      const { signer } = b;
+      b.signer = null;
+      const peers = connect(a, b);
+      const upgrade = { seen: false };
+      const deliver = a.routes.get(peers.aPeer);
+      a.routes.set(peers.aPeer, (msg) => {
+        if (upgrade.seen) deliver(msg);
+        else if (msg.data.type === a.mod.NONCE_TYPE) b.mod.refuseUnread(msg, peers.bPeer);
+      });
+      await handshake(a, b, peers);
+      // a waits on without a deadline or a schedule of its own.
+      peers.aPeer.link.settle();
+      expect(peers.bPeer.link.failed).to.equal(b.mod.FAILURE.NO_KEY);
+      b.signer = signer;
+      upgrade.seen = true;
+
+      await pass(5 * MINUTE);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
     });
 
     it('should try a peer that never answers once after each wait, and then no more', async () => {

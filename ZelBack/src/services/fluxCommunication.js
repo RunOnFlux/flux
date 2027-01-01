@@ -1315,6 +1315,9 @@ async function verifyHandshakeFrame(msgObj, peerSocket) {
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
+  if (verifyResult === VerifyResult.VERSION_NOT_IN_FORCE && msgObj.data.type === arcaneLink.NONCE_TYPE) {
+    arcaneLink.refuseUnread(msgObj, peerSocket).catch((error) => log.error(error));
+  }
   if (chargeable(verifyResult, msgObj.version)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
