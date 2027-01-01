@@ -203,6 +203,31 @@ async function portHeldAtThisAddress(port, localSocketAddress) {
 }
 
 /**
+ * Whether a passing pass proved the port it lists working again: a UDP failure
+ * only by our token heard over UDP, any other failure by a TCP test that passed.
+ * @param {string|undefined} failure - the port's PortFailure
+ * @param {boolean} tcpProven
+ * @param {boolean} udpProven
+ * @returns {boolean}
+ */
+function passDisproves(failure, tcpProven, udpProven) {
+  return failure === PortFailure.UDP ? udpProven : tcpProven;
+}
+
+/**
+ * Removes every failed port a passing pass proved working again.
+ * @param {Map<number, string>} portsNotWorking - Each port not working, to its PortFailure
+ * @param {boolean} tcpProven
+ * @param {boolean} udpProven
+ */
+function clearDisprovedFailures(portsNotWorking, tcpProven, udpProven) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const [port, failure] of portsNotWorking) {
+    if (passDisproves(failure, tcpProven, udpProven)) portsNotWorking.delete(port);
+  }
+}
+
+/**
  * What one peer's UDP answer for the port under test says.
  * @param {object|undefined} udpAnswered - from the peer
  * @param {number} port
@@ -265,7 +290,7 @@ function routerRefusedSinceLastPass(dosState) {
  * @param {Function} installedAppsFn - Function to get installed apps
  * @param {object} dosState - DOS state object with getters and setters
  * @param {Map<number, string>} portsNotWorking - Each port not working, to its PortFailure
- * @param {object} failedNodesTestPortsCache - Cache of failed nodes
+ * @param {Map<string, string>} failedNodesTestPortsCache - The nodes that did not answer, by socket address (portManager's)
  * @param {boolean} isArcane - Whether running on Arcane
  * @returns {Promise<void>}
  */
@@ -428,20 +453,14 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
     const udpSuspect = udpTested && dosState.udpSuspect?.port === dosState.testingPort ? dosState.udpSuspect : null;
 
     // An external observer: this asks a peer whether it can reach US, and a Flux
-    // node sharing our public address cannot answer that. Null when there is no
-    // such node, which the retry below already handles.
+    // node sharing our public address cannot answer that, nor can one that has just
+    // not answered. Null when there is no other node, which the retry below handles.
     const remoteSocketAddress = await networkStateService.getRandomExternalObserver(
       localSocketAddress,
-      { exclude: udpSuspect ? [udpSuspect.peer] : [] },
+      { exclude: [...failedNodesTestPortsCache.keys(), ...(udpSuspect ? [udpSuspect.peer] : [])] },
     );
     if (!remoteSocketAddress) {
       await waitForNextPass(timeouts.appError);
-      setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
-      return;
-    }
-
-    if (failedNodesTestPortsCache.has(remoteSocketAddress)) {
-      await waitForNextPass(timeouts.failure);
       setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
       return;
     }
@@ -603,6 +622,18 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       return;
     }
 
+    // An error that names no port is the peer's refusal of the request: no port
+    // was tested, so none is counted, and the same one is put to another peer.
+    if (responseStatus === 'error' && portManager.reportedShutPort(responseMessage) === null) {
+      log.warn(`checkMyAppsAvailability - ${remoteIp}:${remotePort} did not test port ${dosState.testingPort} (${responseMessage}); asking another peer`);
+      fluxEventBus.count('availability:pass', 'refused', udpTested ? 'unknown' : 'notTested');
+      // eslint-disable-next-line no-param-reassign
+      dosState.nextTestingPort = dosState.testingPort;
+      await waitForNextPass(timeouts.failure);
+      setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
+      return;
+    }
+
     const { answered, udpAnswered } = resMyAppAvailability.data.data || {};
     // A pass that does not test TCP reads nothing from the peer's TCP answer: a
     // peer that does not know `protocols` tests TCP anyway, and finds it unmapped.
@@ -694,19 +725,28 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       countPortFailure(dosState, thresholds.dos, portsDosMessage(portsNotWorking));
       waitMs = dosState.portFailureScore >= thresholds.dos ? timeouts.dos : timeouts.failure;
     } else if (!portTestFailed && portsNotWorking.size > thresholds.portsLowEdge) {
-      portsNotWorking.delete(dosState.testingPort);
+      if (passDisproves(portsNotWorking.get(dosState.testingPort), tcpTested, udp === 'proven')) {
+        portsNotWorking.delete(dosState.testingPort);
+      }
       setRandomPort();
       waitMs = timeouts.failure;
     } else {
       passed = true;
-      portsNotWorking.clear();
-      // eslint-disable-next-line no-param-reassign
-      dosState.nextTestingPort = null;
-      // eslint-disable-next-line no-param-reassign
-      dosState.originalPortFailed = null;
-      // a router refusing others' mappings is not cleared by one that took this test's
-      if (!routerRefused) releaseOwnDos(dosState);
-      waitMs = timeouts.default;
+      // A pass clears only what it proved: a UDP failure stands until our token
+      // is heard over UDP.
+      clearDisprovedFailures(portsNotWorking, tcpTested, udp === 'proven');
+      if (portsNotWorking.size) {
+        setRandomPort();
+        waitMs = timeouts.failure;
+      } else {
+        // eslint-disable-next-line no-param-reassign
+        dosState.nextTestingPort = null;
+        // eslint-disable-next-line no-param-reassign
+        dosState.originalPortFailed = null;
+        // a router refusing others' mappings is not cleared by one that took this test's
+        if (!routerRefused) releaseOwnDos(dosState);
+        waitMs = timeouts.default;
+      }
     }
 
     if (portTestFailed) {

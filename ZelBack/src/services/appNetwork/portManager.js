@@ -32,8 +32,8 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
 const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
-// Global cache for failed nodes
-const failedNodesTestPortsCache = new Map();
+// The nodes that did not answer, left out of the draw while they are here.
+const failedNodesTestPortsCache = fluxCaching.default.testPortsCache;
 
 // One entry: this answers what THIS node holds, so there is nothing to key on.
 const PORTS_IN_USE_KEY = 'portsInUse';
@@ -1043,6 +1043,20 @@ function refusedPort(disagreements, corroboration) {
 }
 
 /**
+ * The port a peer says it could not reach, from the message of its error. A peer
+ * that tested a port names it; an error that names none, as a refusal of the
+ * request does, says nothing about any port.
+ *
+ * @param {*} message - the error message of the peer's answer
+ * @returns {number|null}
+ */
+function reportedShutPort(message) {
+  if (typeof message !== 'string' || !message.includes('Failed port: ')) return null;
+  const port = serviceHelper.ensureNumber(message.split('Failed port: ')[1]);
+  return port > 0 ? port : null;
+}
+
+/**
  * The first port whose answer was not ours, or null when every one of them was.
  *
  * The peer read each port and handed back what it found; the comparison is
@@ -1420,11 +1434,9 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
         // told us nothing, and taking that for "your port is closed" refuses an
         // install that was fine and records a cause that never happened.
         const failure = resMyAppAvailability.data.data && resMyAppAvailability.data.data.message;
-        const failedPort = typeof failure === 'string' && failure.includes('Failed port: ')
-          ? serviceHelper.ensureNumber(failure.split('Failed port: ')[1])
-          : null;
+        const failedPort = reportedShutPort(failure);
 
-        if (!(failedPort > 0)) {
+        if (!failedPort) {
           log.warn(`checkInstallingAppPortAvailable - ${askingIP} would not answer the question (${failure || 'no reason given'}); asking another peer`);
           sawSilentPeer = true;
           // eslint-disable-next-line no-continue
@@ -1689,7 +1701,10 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     // one: a node behind our own router cannot tell us what our address looks
     // like from outside it. This used to redraw by hand on a same-IP match; the
     // picker guarantees it now, for every caller that asks this question.
-    const randomSocketAddress = await networkStateService.getRandomExternalObserver(localSocketAddr);
+    const randomSocketAddress = await networkStateService.getRandomExternalObserver(
+      localSocketAddr,
+      { exclude: [...failedNodesTestPortsCache.keys()] },
+    );
 
     if (!randomSocketAddress) return;
 
@@ -1699,10 +1714,6 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     // keep open. It is no longer used to reject a same-address peer - the
     // picker does that.
     const localIp = extractIp(localSocketAddr);
-    if (failedNodesTestPortsCache.has(askingIP)) {
-      callOtherNodeToKeepUpnpPortsOpen();
-      return;
-    }
 
     // Import locally to avoid circular dependency
     // eslint-disable-next-line global-require
@@ -1763,8 +1774,10 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     log.info(logMsg);
 
     const url = `http://${askingIP}:${askingIpPort}/flux/keepupnpportsopen`;
-    await axios.post(url, request, axiosConfig).catch(() => {
-      // callOtherNodeToKeepUpnpPortsOpen();
+    await axios.post(url, request, axiosConfig).catch((error) => {
+      log.warn(`callOtherNodeToKeepUpnpPortsOpen - ${randomSocketAddress} did not do it: ${error.message}`);
+      // One that answers is there: it refuses, or cannot reach this node.
+      if (!error.response) failedNodesTestPortsCache.set(randomSocketAddress, '');
     });
   } catch (error) {
     log.error(error);
@@ -1791,6 +1804,7 @@ module.exports = {
   portsInUse,
   portsInUseApi,
   portNotOurs,
+  reportedShutPort,
   udpPortsNotOurs,
   udpReadingOf,
   udpDisputes,

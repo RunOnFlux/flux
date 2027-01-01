@@ -1,5 +1,6 @@
 /* eslint max-classes-per-file: ["error", 2] */
 
+const config = require('config');
 const TTLCache = require('@isaacs/ttlcache');
 const log = require('../../lib/log');
 const { FluxController } = require('./fluxController');
@@ -107,9 +108,12 @@ class FluxCacheManager {
       max: 50,
       ttl: 3 * FluxCacheManager.oneHour,
     },
+    // portManager, availabilityChecker - the nodes, by socket address, that did not
+    // answer a request to reach this one. A check that fails asks another every
+    // 15 seconds, 60 of them in the time one is left out.
     testPortsCache: {
       max: 60,
-      ttl: 3 * FluxCacheManager.oneHour,
+      ttl: config.fluxapps.appsPortCheck.failedPeerMs,
     },
     // One answer per node - this asks what ports THIS node holds, so there is
     // nothing to key on and exactly one entry. It changes only when this node
