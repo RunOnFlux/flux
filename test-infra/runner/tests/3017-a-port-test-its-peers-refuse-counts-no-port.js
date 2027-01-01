@@ -8,7 +8,9 @@
  * shut ports would; the node is refused twice as often. The same peers then find
  * something else on the port, and the same thresholds take the node out of service.
  *
- * Every peer is a stub, so every peer the node can draw refuses.
+ * Every peer is a stub, so every peer the node can draw refuses. The node asks no peer
+ * again that it once failed to reach, and its first port test comes before the stubs
+ * answer, so that test is held until they do.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -18,6 +20,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
+const AVAILABILITY_LISTENING = 'availability:listening';
 const PORTS_DOS_PREFIX = 'Ports tested from outside failed';
 const THRESHOLDS = { dos: 8, portsHighEdge: 3, portsLowEdge: 1 };
 // countPortFailure in ZelBack/src/services/appMonitoring/availabilityChecker.js.
@@ -44,6 +47,7 @@ describe('a port test its peers refuse counts no port', function () {
       nodes: 1 + PEERS.length,
       stubPeers: PEERS,
       configOverrides: {
+        testCheckpointsHeldAtStart: [AVAILABILITY_LISTENING],
         fluxapps: {
           minOutgoing: 1,
           minIncoming: 1,
@@ -58,6 +62,7 @@ describe('a port test its peers refuse counts no port', function () {
     });
     await eachPeer((peer) => peer.refusePortProbe());
     await bootAndPeer(env);
+    await env.clients[NODE].releaseCheckpoint(AVAILABILITY_LISTENING);
   });
 
   afterTeardown(async function () {
@@ -66,8 +71,8 @@ describe('a port test its peers refuse counts no port', function () {
 
   it('keeps the node in service through twice the refusals that shut ports would need', async function () {
     this.timeout(540000);
-    await waitFor(async () => (await passes('refused')) >= 2 * FAILURES_TO_DOS, {
-      timeout: 480000, interval: 1000, label: `${2 * FAILURES_TO_DOS} refused port tests`,
+    await waitFor(async () => (await passes('refused')) + (await passes('unreachable')) >= 2 * FAILURES_TO_DOS, {
+      timeout: 480000, interval: 1000, label: `${2 * FAILURES_TO_DOS} port tests a peer answered`,
     });
 
     expect(await passes('unreachable'), 'refusals read as shut ports').to.equal(0);
