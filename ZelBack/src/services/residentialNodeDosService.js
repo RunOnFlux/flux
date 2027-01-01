@@ -402,18 +402,6 @@ function turnOf(timeMs) {
 }
 
 /**
- * Whether this node has owned a whole turn strictly between two turns.
- * @param {Array<{collateral: string, key: string}>} holders The app's holders.
- * @param {{collateral: string, key: string}} own This node's collateral and signing key.
- * @param {number} sinceTurn
- * @param {number} atTurn
- * @returns {boolean}
- */
-function ownedTurnSince(holders, own, sinceTurn, atTurn) {
-  return handbackTurns.ownedTurnSince(holders, own, sinceTurn, atTurn);
-}
-
-/**
  * How far this node is through being staged out of service, for /flux/info.
  *
  *   null       nothing is being enforced against this node
@@ -793,7 +781,6 @@ module.exports = {
   isDosActive,
   turnOf,
   ownsTurn: handbackTurns.ownsTurn,
-  ownedTurnSince,
   listInstalledApps,
   isEvacuating,
   getDosStaging,
