@@ -35,6 +35,15 @@
 // whose link has not authenticated takes a fresh nonce on a joined socket as
 // the start of a new handshake; an authenticated link is never handshaken
 // again.
+//
+// Every link that fails for a reason that can pass is handshaken again on its own
+// schedule (linkRetryDelaysMs), whatever other links the node holds. Either end
+// may begin, and a handshake the peer begins stands for this end's next one. After
+// linkRetryDelaysMs.length handshakes that did not authenticate the connection is
+// left unauthenticated, and only the peer's own nonce starts another. While this
+// node itself cannot take part (no key, or a fluxbench that does not answer) it
+// sends nothing and looks again on the same schedule without end. A legacy node
+// does not advertise the capability, so it has no link and none of this.
 
 const crypto = require('node:crypto');
 const config = require('config');
@@ -78,6 +87,16 @@ const FAILURE = Object.freeze({
 
 // The failures that are the peer's doing, and so back its IP off.
 const BACKS_OFF = new Set([FAILURE.REFLECTED, FAILURE.MALFORMED, FAILURE.KEY_CHANGED, FAILURE.CONFIRM]);
+
+// The failures that are this node's own: no handshake is begun until they have passed.
+const OWN = new Set([FAILURE.NO_KEY, FAILURE.FLUXBENCH]);
+
+// The failures that can pass, and so are tried again. A peer that did not prove the
+// secret is not, and one not listed here is when the list or a move shows it.
+const RETRIED = new Set([...OWN, FAILURE.BUDGET, FAILURE.BUSY, FAILURE.PEER_GAVE_UP, FAILURE.TIMEOUT]);
+
+// What fluxbench is asked to see whether it answers the node-auth identity.
+const FLUXBENCH_PROBE = 'arcaneLink fluxbench probe';
 
 // Per peer IP: { windowStart, count, backoffUntil }. Entries are made only for
 // a peer whose nonce arrived under a listed key, so the map is bounded by the
@@ -163,10 +182,31 @@ function isLive(peer, link) {
   return peer.link === link && peer.isAlive;
 }
 
+/**
+ * Handshake `peer` again after the next wait of its schedule, where its link failed
+ * for a reason that can pass and the schedule is not over.
+ * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
+ */
+function scheduleRetry(peer) {
+  const { linkRetryDelaysMs } = config.fluxapps;
+  const reason = peer.link.failed;
+  const retry = peer.linkRetry;
+  clearTimeout(retry.timer);
+  if (!peer.isAlive || !RETRIED.has(reason)) return;
+  if (!OWN.has(reason) && retry.handshakes >= linkRetryDelaysMs.length) return;
+  const wait = linkRetryDelaysMs[Math.min(retry.waits, linkRetryDelaysMs.length - 1)];
+  retry.waits += 1;
+  // Spread by a quarter either way, so links that failed together are not tried together.
+  // eslint-disable-next-line no-use-before-define
+  retry.timer = setTimeout(() => retryLink(peer).catch((error) => log.error(error)), wait * (0.75 + Math.random() / 2));
+  retry.timer.unref();
+}
+
 function fail(peer, link, reason) {
   if (link.authenticated || link.failed) return;
   link.failed = reason;
   link.settle();
+  scheduleRetry(peer);
   if (BACKS_OFF.has(reason)) backOff(peer.ip, Date.now());
   log.warn(`arcaneLink - link with ${peer.key} not authenticated: ${reason}`);
   fluxEventBus.publish('peers:linkFailed', {
@@ -198,6 +238,7 @@ function peerGaveUp(peer, link) {
   }
   link.authenticated = false;
   link.failed = FAILURE.PEER_GAVE_UP;
+  scheduleRetry(peer);
   log.warn(`arcaneLink - link with ${peer.key} no longer authenticated: ${FAILURE.PEER_GAVE_UP}`);
   fluxEventBus.publish('peers:linkFailed', {
     ip: peer.ip, port: peer.port, connectionId: peer.connectionId, reason: FAILURE.PEER_GAVE_UP,
@@ -217,6 +258,7 @@ function checkConfirm(peer, link) {
   }
   link.authenticated = true;
   link.settle();
+  peer.linkRetry = newRetry();
   log.info(`arcaneLink - link with ${peer.key} authenticated`);
   fluxEventBus.publish('peers:linkAuthenticated', {
     ip: peer.ip, port: peer.port, connectionId: peer.connectionId, joined: !peer.handshaking,
@@ -250,6 +292,35 @@ async function deriveKeys(peer, link) {
   if (link.peerConfirm) checkConfirm(peer, link);
 }
 
+/** A link's schedule at its start: the waits taken, and the handshakes begun after the first. */
+function newRetry() {
+  return { waits: 0, handshakes: 0, timer: null };
+}
+
+/**
+ * Send this end's nonce, and fail the link if it has not settled in
+ * linkHandshakeDeadlineMs.
+ * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
+ * @param {object} link
+ */
+function begin(peer, link) {
+  clearTimeout(peer.linkRetry.timer);
+  const deadline = setTimeout(() => {
+    if (isLive(peer, link)) fail(peer, link, FAILURE.TIMEOUT);
+  }, config.fluxapps.linkHandshakeDeadlineMs);
+  const { settle } = link;
+  link.settle = () => { clearTimeout(deadline); settle(); };
+  link.ready = (async () => {
+    const signer = await nodeSigner();
+    link.localSigner = signer ? signerName(signer) : null;
+    if (!link.localSigner) {
+      fail(peer, link, FAILURE.NO_KEY);
+      return;
+    }
+    await sendLinkFrame({ type: NONCE_TYPE, version: 1, nonce: link.localNonce }, peer);
+  })().catch((error) => log.error(error));
+}
+
 /**
  * A fresh handshake on `peer`, replacing any link it held, with its nonce sent.
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
@@ -279,15 +350,7 @@ function openLink(peer, ownAddress) {
   };
   const settled = new Promise((resolve) => { link.settle = resolve; });
   peer.link = link;
-  link.ready = (async () => {
-    const signer = await nodeSigner();
-    link.localSigner = signer ? signerName(signer) : null;
-    if (!link.localSigner) {
-      fail(peer, link, FAILURE.NO_KEY);
-      return;
-    }
-    await sendLinkFrame({ type: NONCE_TYPE, version: 1, nonce: link.localNonce }, peer);
-  })().catch((error) => log.error(error));
+  begin(peer, link);
   return { link, settled };
 }
 
@@ -303,6 +366,7 @@ function startLink(peer) {
   if (!isArcane || peer.link || !peer.remoteCapabilities.has(CAPABILITY)) return null;
   const ownAddress = peerManager.getOwnSocketAddress();
   if (!ownAddress) return null;
+  peer.linkRetry = newRetry();
   return openLink(peer, ownAddress).settled;
 }
 
@@ -319,17 +383,33 @@ function mayRestart(peer) {
 }
 
 /**
- * Handshake a connection mayRestart allows again, on the same socket. Fails
- * `timeout` if it has not settled in linkHandshakeDeadlineMs.
+ * Handshake a connection mayRestart allows again, on the same socket.
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
  * @returns {object} The new link.
  */
 function restartLink(peer) {
-  const { link } = openLink(peer, peerManager.getOwnSocketAddress());
-  const deadline = setTimeout(() => fail(peer, link, FAILURE.TIMEOUT), config.fluxapps.linkHandshakeDeadlineMs);
-  const { settle } = link;
-  link.settle = () => { clearTimeout(deadline); settle(); };
-  return link;
+  peer.linkRetry.handshakes += 1;
+  return openLink(peer, peerManager.getOwnSocketAddress()).link;
+}
+
+/**
+ * A wait of the schedule is over: handshake the connection again, or wait on while
+ * the reason is this node's own and has not passed.
+ * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
+ * @returns {Promise<void>}
+ */
+async function retryLink(peer) {
+  const { link } = peer;
+  const passed = async () => {
+    if (link.failed === FAILURE.NO_KEY) return Boolean(await nodeSigner());
+    if (link.failed !== FAILURE.FLUXBENCH) return true;
+    return Boolean((await withNodeAuthSlot(() => benchmarkService.nodeAuthEncrypt(FLUXBENCH_PROBE))).result);
+  };
+  const ready = await passed().catch(() => false);
+  // The peer began one meanwhile, or the connection closed.
+  if (peer.link !== link || !peer.isAlive) return;
+  if (ready && mayRestart(peer)) restartLink(peer);
+  else scheduleRetry(peer);
 }
 
 /**
@@ -373,19 +453,31 @@ if (isArcane) {
 /**
  * A peer's nonce. A link takes one. A later one starts a new handshake where
  * mayRestart allows, counted against the peer IP's handshake budget when it
- * starts, and is ignored otherwise or past the budget.
+ * starts, and is ignored otherwise or past the budget. The first to reach a link
+ * that timed out without one takes that handshake up again.
  * @param {object} msg Verified envelope.
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
  */
 async function handleNonce(msg, peer) {
   let { link } = peer;
   if (!link) return;
+  const nonce = msg.data?.nonce;
+  // One this link has taken already begins nothing: the peer sent it again for an end that had not.
+  if (link.peerNonce && nonce === link.peerNonce) return;
   if (link.peerNonce || link.failed) {
     if (!mayRestart(peer) || !admitHandshake(peer.ip, Date.now())) return;
-    link = restartLink(peer);
+    if (link.failed === FAILURE.TIMEOUT && !link.peerNonce) {
+      // The peer's first word on this link. It may hold this end's nonce already, and
+      // answer that one: the handshake goes on under it, and it is sent again for a
+      // peer that does not.
+      link.failed = null;
+      peer.linkRetry.handshakes += 1;
+      begin(peer, link);
+    } else {
+      link = restartLink(peer);
+    }
     link.admitted = true;
   }
-  const nonce = msg.data?.nonce;
   link.peerNonce = typeof nonce === 'string' ? nonce : '';
   link.peerSigner = signerName(msg);
   if (!linkCrypto.isHex32(link.peerNonce)) {
