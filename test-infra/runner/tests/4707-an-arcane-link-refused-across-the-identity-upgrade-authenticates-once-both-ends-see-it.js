@@ -9,8 +9,9 @@
  * held a block short of it, and that node's FluxOS starts again, so every handshake
  * it takes part in is between an end that has seen the upgrade and one that has not.
  *
- * The retry schedule is production's, a twelfth as long: 5, 10, 20, 40, 75 and 75 s.
- * The handshake's own deadline stays at production's 10 s.
+ * The retry schedule is production's, a twelfth as long: 5, 10, 20, 40, 75 and 75 s,
+ * and the window of the per-IP handshake budget with it. The handshake's own deadline
+ * stays at production's 10 s.
  *
  * What this does not show: a peer on a release without the schedule. The unit suite
  * runs the two against each other.
@@ -40,10 +41,13 @@ describe('a link refused across the identity upgrade', function () {
   const LATE = 2;
   const EARLY = REAL.filter((i) => i !== LATE);
   const RETRY_MS = [5000, 10000, 20000, 40000, 75000, 75000];
+  const BUDGET_WINDOW_MS = 50000;
   let env;
   dumpLogsOnFailure(() => env);
   const client = (i) => env.clients[i];
   const signedV2 = async (i) => (await client(i).getTestCounters())['signer:version']?.['2'] ?? 0;
+  // A node holds the upgrade as its fluxd last reported it, at the height it last read.
+  const sees = (i, height, afterId) => client(i).waitForEvent('daemon:polled', (d) => d.height >= height, 60000, { afterId });
   // The late node's connections, by peer, once every handshake has settled.
   let refused;
 
@@ -53,9 +57,13 @@ describe('a link refused across the identity upgrade', function () {
       hookCtx: this,
       nodes: REAL.length,
       certifyingNodes: REAL,
-      configOverrides: { runtimeKeySignsFrom: FLOOR, fluxapps: { linkRetryDelaysMs: RETRY_MS } },
+      // Out of reach until the case below brings it near.
+      identityActivationHeight: 99999999,
+      configOverrides: {
+        runtimeKeySignsFrom: FLOOR,
+        fluxapps: { linkRetryDelaysMs: RETRY_MS, linkHandshakeWindowMs: BUDGET_WINDOW_MS, linkHandshakeBackoffMs: BUDGET_WINDOW_MS },
+      },
     });
-    await setIdentityActivation(env.initialHeight + 100000);
     await bootAndPeer(env);
     await stopTicker();
   });
@@ -69,8 +77,10 @@ describe('a link refused across the identity upgrade', function () {
     const { currentHeight: height } = await getState();
     await setDaemonBehind(client(LATE).ip, height);
     await setIdentityActivation(height + 1);
-    const before = await Promise.all(EARLY.map(signedV2));
+    const marks = EARLY.map((i) => client(i).getLastEventId());
     await advanceBlock();
+    await Promise.all(EARLY.map((i, n) => sees(i, height + 1, marks[n])));
+    const before = await Promise.all(EARLY.map(signedV2));
     const anchors = new Map(EARLY.map((i) => [i, client(i).getLastEventId()]));
     const lateAnchor = client(LATE).getLastEventId();
     await restartFluxos(client(LATE).container);
