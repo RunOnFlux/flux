@@ -44,6 +44,7 @@ import {
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
   isDaemonUp, getFolderConfig, getFolderStatus, holdsEveryFile, scanFolder, stopDaemon, startDaemon, dropConnections, getConnectedDevices, getDeviceId,
+  indexReadMarkerName,
 } from '../framework/syncthing-real.js';
 import { hideFolderVolume, showFolderVolume, emptyHiddenVolume } from '../framework/volume-fixture.js';
 import { fileMountHolders } from '../framework/file-mount-replication.js';
@@ -54,7 +55,6 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const BEFORE_OWN_INDEX_READ = 'syncthing:beforeOwnIndexRead';
-const INDEX_READ_MARKER_NAMES = ['.stfolder/own-index-read/sendreceive', '.stfolder/own-index-read/receiveonly'];
 const HOLDER = 1; // its volume goes
 const OTHER = 2;
 const HOLDERS = [HOLDER, OTHER];
@@ -294,7 +294,8 @@ describe('a volume that comes back without its data', function () {
     await client(HOLDER).waitForEvent('checkpoint:held', (d) => d.name === BEFORE_OWN_INDEX_READ && d.key === a.folderId, SYNC_MS, { afterId: mark });
     const alone = await folder(a);
     expect({ paused: alone.paused, type: alone.type, devices: alone.devices.length }, 'its folder while its own index is read').to.deep.equal({ paused: false, type: 'receiveonly', devices: 1 });
-    expect(INDEX_READ_MARKER_NAMES, 'the marker name its folder is halted under').to.include(alone.markerName);
+    const names = await Promise.all(['sendreceive', 'receiveonly'].map((type) => indexReadMarkerName(client(HOLDER), type)));
+    expect(names, 'the marker name its folder is halted under').to.include(alone.markerName);
     const halted = await getFolderStatus(client(HOLDER), a.folderId);
     expect({ state: halted.state, deletions: halted.receiveOnlyChangedDeletes }, 'what syncthing has of the folder alone').to.deep.equal({ state: 'error', deletions: 0 });
     await client(HOLDER).releaseCheckpoint(BEFORE_OWN_INDEX_READ, a.folderId);
