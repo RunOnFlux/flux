@@ -9,7 +9,7 @@ const { resolveDefaultConfig } = require('./fixtures/resolvedConfig');
 const NETWORKS_INDEX = require.resolve('../../ZelBack/config/networks');
 const networks = require('../../ZelBack/config/networks');
 const mainnet = require('../../ZelBack/config/networks/mainnet');
-const labnet = require('./fixtures/otherNetwork');
+const devnet = require('./fixtures/otherNetwork');
 
 const { keyPaths } = networks;
 
@@ -30,7 +30,7 @@ function resolveFor(initial) {
   };
   const cached = require.cache[NETWORKS_INDEX];
   const saved = cached.exports;
-  const known = { labnet };
+  const known = { devnet };
   cached.exports = {
     ...saved,
     profileFor: (name) => (Object.hasOwn(known, name) ? known[name] : saved.profileFor(name)),
@@ -58,7 +58,7 @@ describe('network profiles', () => {
     });
 
     it('every profile carries the same key paths', () => {
-      expect(keyPaths(labnet)).to.eql(keyPaths(mainnet));
+      expect(keyPaths(devnet)).to.eql(keyPaths(mainnet));
     });
 
     it('is frozen all the way down', () => {
@@ -69,7 +69,7 @@ describe('network profiles', () => {
   });
 
   describe('a profile file', () => {
-    const NAME = 'labnet';
+    const NAME = 'devnet';
     let dir;
 
     const write = (profile) => fs.writeFileSync(path.join(dir, `${NAME}.json`), JSON.stringify(profile));
@@ -84,9 +84,9 @@ describe('network profiles', () => {
     });
 
     it('loads frozen', () => {
-      write(labnet);
+      write(devnet);
       const loaded = profile();
-      expect(loaded.daemon.port).to.equal(labnet.daemon.port);
+      expect(loaded.daemon.port).to.equal(devnet.daemon.port);
       expect(Object.isFrozen(loaded.daemon)).to.equal(true);
     });
 
@@ -107,14 +107,14 @@ describe('network profiles', () => {
     });
 
     it('stops at a profile missing one of mainnet\'s keys', () => {
-      const { fluxTeamFluxID, ...short } = labnet;
+      const { fluxTeamFluxID, ...short } = devnet;
       expect(fluxTeamFluxID).to.be.a('string');
       write(short);
       expect(profile).to.throw(/does not carry the keys/);
     });
 
     it('never reads a path from the name', () => {
-      expect(() => networks.profileFor('../labnet', { dir })).to.throw(/not a network name/);
+      expect(() => networks.profileFor('../devnet', { dir })).to.throw(/not a network name/);
       expect(() => networks.profileFor('Object', { dir })).to.throw(/not a network name/);
       expect(() => networks.profileFor(1, { dir })).to.throw(/not a network name/);
     });
@@ -138,13 +138,13 @@ describe('network profiles', () => {
       expect(main.network).to.equal('mainnet');
       expect(main.daemon.rpcport).to.equal(mainnet.daemon.rpcport);
 
-      const lab = resolveFor({ network: 'labnet' });
-      expect(lab.network).to.equal('labnet');
+      const lab = resolveFor({ network: 'devnet' });
+      expect(lab.network).to.equal('devnet');
       expect(lab.daemon).to.include({
-        port: 36125, rpcport: 36124, chainValidHeight: 0, initialHeaderFloor: 0, chainSubdir: 'labnet',
+        port: 26135, rpcport: 26134, chainValidHeight: 0, initialHeaderFloor: 0, chainSubdir: 'devnet',
       });
-      expect(lab.benchmark).to.include({ port: 36225, rpcport: 36224 });
-      expect(lab.fluxTeamFluxID).to.equal(labnet.fluxTeamFluxID);
+      expect(lab.benchmark).to.include({ port: 26235, rpcport: 26234 });
+      expect(lab.fluxTeamFluxID).to.equal(devnet.fluxTeamFluxID);
       expect(lab.fluxapps.daemonPONFork).to.equal(2);
       expect(lab.fluxapps).to.include({
         address: 'tmRj9rspfGbyuhVZvupXNttvP4j9YmzWbkv',
@@ -152,23 +152,23 @@ describe('network profiles', () => {
         addressMultisigB: 'tmRj9rspfGbyuhVZvupXNttvP4j9YmzWbkv',
         multisigAddressChange: 0,
       });
-      expect(lab.policy.publicKeys).to.eql(labnet.policy.publicKeys);
+      expect(lab.policy.publicKeys).to.eql(devnet.policy.publicKeys);
       expect(lab.policy.minConfirmingPeers).to.equal(1);
       expect(lab.analytics.url).to.equal('');
     });
 
     it('holds each network at the FluxOS floor its profile names', () => {
       expect(resolveFor({}).minimumFluxOSAllowedVersion).to.equal('8.25.0');
-      expect(resolveFor({ network: 'labnet' }).minimumFluxOSAllowedVersion).to.equal(labnet.minimumFluxOSAllowedVersion);
-      expect(labnet.minimumFluxOSAllowedVersion).to.not.equal(mainnet.minimumFluxOSAllowedVersion);
+      expect(resolveFor({ network: 'devnet' }).minimumFluxOSAllowedVersion).to.equal(devnet.minimumFluxOSAllowedVersion);
+      expect(devnet.minimumFluxOSAllowedVersion).to.not.equal(mainnet.minimumFluxOSAllowedVersion);
     });
 
     it('holds the inbound limit at a network\'s floor, and leaves mainnet\'s calculation alone', () => {
       expect(resolveFor({}).fluxapps.incomingCapFloor).to.equal(0);
-      expect(resolveFor({ network: 'labnet' }).fluxapps.incomingCapFloor).to.equal(32);
+      expect(resolveFor({ network: 'devnet' }).fluxapps.incomingCapFloor).to.equal(32);
     });
 
-    it('applies every app rule from labnet\'s first block, at mainnet\'s heights on mainnet', () => {
+    it('applies every app rule from devnet\'s first block, at mainnet\'s heights on mainnet', () => {
       const ruleHeights = {
         minimumInstancesV8Block: 2176519,
         newMinBlocksAllowanceBlock: 1630040,
@@ -178,7 +178,7 @@ describe('network profiles', () => {
         applyMinimumForExtraInstances: 1890000,
       };
       const main = resolveFor({ network: 'mainnet' });
-      const lab = resolveFor({ network: 'labnet' });
+      const lab = resolveFor({ network: 'devnet' });
       Object.entries(ruleHeights).forEach(([key, height]) => {
         expect(main.fluxapps[key], key).to.equal(height);
         expect(lab.fluxapps[key], key).to.equal(0);
@@ -193,7 +193,7 @@ describe('network profiles', () => {
     it('scans from a height the explorer cursor can hold on every network', () => {
       // The bootstrap fallback sets the cursor to epochstart - 1, and the cursor
       // is read back only from heights of 0 and above.
-      [mainnet, labnet].forEach((profile) => {
+      [mainnet, devnet].forEach((profile) => {
         expect(profile.fluxapps.epochstart - 1).to.be.at.least(0);
       });
     });
@@ -203,7 +203,7 @@ describe('network profiles', () => {
     it('never names a network: code reads profile values, not the name', () => {
       const offenders = sourceFiles(SRC_DIR).flatMap((file) => fs.readFileSync(file, 'utf8').split('\n')
         .map((line, index) => ({ line, at: `${path.relative(SRC_DIR, file)}:${index + 1}` }))
-        .filter(({ line }) => /mainnet|labnet/i.test(line))
+        .filter(({ line }) => /mainnet|devnet/i.test(line))
         .map(({ at }) => at));
       expect(offenders).to.eql([]);
     });

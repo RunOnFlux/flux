@@ -490,7 +490,7 @@ describe('daemonServiceMiscRpcs tests', () => {
     });
 
     it('starts from the network\'s header floor until the daemon reports one', () => {
-      expect(loadFor(networks.labnet).getCurrentDaemonHeader()).to.equal(0);
+      expect(loadFor(networks.devnet).getCurrentDaemonHeader()).to.equal(0);
       expect(loadFor(networks.mainnet).getCurrentDaemonHeader()).to.equal(1136836);
     });
   });

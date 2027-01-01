@@ -4182,14 +4182,14 @@ describe('fluxNetworkHelper tests', () => {
 
     it('opens the network\'s daemon port', async () => {
       const labHelper = proxyquire('../../ZelBack/src/services/fluxNetworkHelper', {
-        config: configWith({ daemon: { port: networks.labnet.daemon.port } }),
+        config: configWith({ daemon: { port: networks.devnet.daemon.port } }),
       });
       firewallEnabled(true);
       answered({ removed: 0, applied: true });
 
       await labHelper.adjustFirewall();
 
-      expect(appliedRules()).to.deep.include(['allow', String(networks.labnet.daemon.port)]);
+      expect(appliedRules()).to.deep.include(['allow', String(networks.devnet.daemon.port)]);
       expect(appliedRules()).to.not.deep.include(['allow', String(networks.mainnet.daemon.port)]);
     });
 

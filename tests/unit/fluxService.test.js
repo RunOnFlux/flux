@@ -89,15 +89,15 @@ const fluxServiceOnArcane = proxyquire(
 if (fluxPathOutsideArcane === undefined) delete process.env.FLUXOS_PATH;
 else process.env.FLUXOS_PATH = fluxPathOutsideArcane;
 
-// The same module on a labnet node.
+// The same module on a devnet node.
 const labFluxService = proxyquire(
   '../../ZelBack/src/services/fluxService',
   {
     '../../../config/userconfig': adminConfig,
     'node:fs/promises': fsPromisesStubs,
     config: configWith({
-      daemon: { chainSubdir: networks.labnet.daemon.chainSubdir },
-      fluxapps: { epochstart: networks.labnet.fluxapps.epochstart },
+      daemon: { chainSubdir: networks.devnet.daemon.chainSubdir },
+      fluxapps: { epochstart: networks.devnet.fluxapps.epochstart },
     }),
   },
 );
@@ -1482,14 +1482,14 @@ describe('fluxService tests', () => {
     it('downloads the debug.log fluxd keeps for the network', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
-      const debugLog = await stubDebugLog('labnet\n');
+      const debugLog = await stubDebugLog('devnet\n');
       try {
         const res = downloadResponse();
 
         await labFluxService.daemonDebug(undefined, res);
 
-        sinon.assert.calledOnceWithExactly(debugLog.open, '/home/flux/.flux/labnet/debug.log', null);
-        expect(res.body()).to.equal('labnet\n');
+        sinon.assert.calledOnceWithExactly(debugLog.open, '/home/flux/.flux/devnet/debug.log', null);
+        expect(res.body()).to.equal('devnet\n');
       } finally {
         await debugLog.remove();
       }
@@ -1665,11 +1665,11 @@ describe('fluxService tests', () => {
 
     it('tails the debug.log fluxd keeps for the network', async () => {
       verifyPrivilegeStub.returns(true);
-      const debugLog = await stubDebugLog('labnet\n');
+      const debugLog = await stubDebugLog('devnet\n');
       try {
         await labFluxService.tailDaemonDebug(undefined, generateResponse());
 
-        sinon.assert.calledOnceWithExactly(debugLog.open, '/dat/var/lib/fluxd/labnet/debug.log', null);
+        sinon.assert.calledOnceWithExactly(debugLog.open, '/dat/var/lib/fluxd/devnet/debug.log', null);
       } finally {
         await debugLog.remove();
       }
@@ -3432,7 +3432,7 @@ describe('fluxService tests', () => {
       delete process.env.FLUXD_PATH;
       osStub.returns('/home/testuser');
       fsPromisesStubs.stat.callsFake(async (dir) => {
-        if (dir.startsWith('/home/testuser/.flux/labnet/')) return { isDirectory: () => true };
+        if (dir.startsWith('/home/testuser/.flux/devnet/')) return { isDirectory: () => true };
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
       });
 
@@ -3445,7 +3445,7 @@ describe('fluxService tests', () => {
       // Past the chain check: the next refusal is the unsafe-compression one.
       expect(res.statusMessage).to.equal('Unable to compress blockchain in unsafe mode, it will corrupt new db.');
       ['determ_zelnodes', 'chainstate', 'blocks'].forEach((folder) => {
-        sinon.assert.calledWith(fsPromisesStubs.stat, `/home/testuser/.flux/labnet/${folder}`);
+        sinon.assert.calledWith(fsPromisesStubs.stat, `/home/testuser/.flux/devnet/${folder}`);
       });
     });
 
