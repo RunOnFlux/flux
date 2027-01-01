@@ -6,7 +6,8 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { setSynced, resetSyncState } from '../framework/syncthing-control.js';
-import { stageArtifact, artifactUrl } from '../framework/external-http-control.js';
+import { artifactUrl } from '../framework/external-http-control.js';
+import { publishArchive } from '../framework/restore-fixture.js';
 import { waitForFolderTakenOn } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { authenticate } from '../auth.js';
@@ -57,24 +58,10 @@ describe('a restore fetches its archive from where it was told', function () {
   let nodeIp;
   let client;
 
-  // Build a real tar.gz inside the node, then hand its bytes to the HTTP stub so
-  // the node fetches them back over a real socket. Building it on the node keeps
-  // the archive's tar flavour identical to one the node would have written.
-  // `inflateBy` declares a content-length longer than the body without changing
-  // what is sent, which is how a download that stops short is reproduced.
-  async function publishArchive(name, marker, { inflateBy = 0 } = {}) {
-    const r = await execInContainer(client.container,
-      `rm -rf /tmp/pub && mkdir -p /tmp/pub && printf '${marker}\\n' > /tmp/pub/restored.txt `
-      + '&& tar -czf - -C /tmp/pub . | base64 -w0');
-    expect(r.exitCode, `building the archive failed: ${r.output}`).to.equal(0);
-    const base64 = r.stdout.trim();
-    expect(base64.length, 'archive bytes').to.be.greaterThan(0);
-    const bytes = Buffer.from(base64, 'base64').length;
-    const declaredLength = inflateBy ? bytes + inflateBy : null;
-    const staged = await stageArtifact(name, base64, { declaredLength });
-    expect(staged.ok, `staging the artifact failed: ${JSON.stringify(staged)}`).to.equal(true);
-    return { bytes, declaredLength };
-  }
+  // The archive a restore is told to fetch: one file holding `marker`. `inflateBy`
+  // declares a content-length longer than the body, which is how a download that
+  // stops short is reproduced.
+  const publish = (name, marker, { inflateBy = 0 } = {}) => publishArchive(client, name, { files: { 'restored.txt': `${marker}\n` }, inflateBy });
 
   async function seedAppdata() {
     const r = await execInContainer(client.container,
@@ -134,7 +121,7 @@ describe('a restore fetches its archive from where it was told', function () {
   it('downloads the archive over http and replaces appdata with what arrived', async function () {
     this.timeout(300000);
     await seedAppdata();
-    await publishArchive(`${appName}-good`, 'from-the-wire');
+    await publish(`${appName}-good`, 'from-the-wire');
 
     const body = await client.appendRestoreTask(
       appName,
@@ -154,7 +141,7 @@ describe('a restore fetches its archive from where it was told', function () {
   it('removes the archive it downloaded, because that copy is its own', async function () {
     this.timeout(300000);
     await seedAppdata();
-    await publishArchive(`${appName}-cleanup`, 'cleanup-run');
+    await publish(`${appName}-cleanup`, 'cleanup-run');
 
     await client.appendRestoreTask(
       appName,
@@ -174,7 +161,7 @@ describe('a restore fetches its archive from where it was told', function () {
     await seedAppdata();
     // the header promises more than the body carries - what a dropped
     // connection, or an error page served as 200, looks like to a downloader
-    await publishArchive(`${appName}-short`, 'never-lands', { inflateBy: 4096 });
+    await publish(`${appName}-short`, 'never-lands', { inflateBy: 4096 });
 
     const body = await client.appendRestoreTask(
       appName,

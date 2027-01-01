@@ -19,6 +19,13 @@
 // one app's wait never holds another. A step of an operation - a redeploy's
 // removal and install - runs under that operation, passed as `parent`. In memory
 // only: after a restart no operation is in progress.
+//
+// What acts on an app without being an operation - a pass of the syncthing monitor
+// or of the primary election - acts through pass(): not while an operation holds
+// the app, nor on what it read before an operation took or released the app, and an
+// operation that takes the app down waits for the passes in flight on it. So an
+// operation and a pass never act on one app at once, and a pass never acts on a
+// reading made before or while an operation changed the app.
 
 const fluxEventBus = require('./fluxEventBus');
 
@@ -64,6 +71,21 @@ const releasedListeners = [];
 // awaited once an operation has taken its app, before the operation runs
 let beforeRun = null;
 let nextToken = 0;
+// key -> the count of takes and releases, over every app, when the app was last
+// taken or released
+const lastTaken = new Map();
+let takes = 0;
+// key -> the passes in flight on the app
+const passesInFlight = new Map();
+
+// A heal is taken by the syncthing monitor inside its own pass on the app, so it
+// leaves that pass's reading standing.
+const TAKEN_WITHIN_A_PASS = new Set(['heal']);
+// The operations that take down what a pass acts on. A rebuild is not one of them:
+// it is the reconciler's, run inside a pass of its own that a pass here may be
+// waiting for (a start the election asked for and waits on), so the two would wait
+// for each other.
+const WAITS_FOR_PASSES = new Set(['install', 'remove', 'redeploy']);
 
 /**
  * Takes the app's lease for an operation.
@@ -75,6 +97,10 @@ let nextToken = 0;
 function acquire(key, type, owner) {
   if (leases.has(key)) return null;
   nextToken += 1;
+  if (!TAKEN_WITHIN_A_PASS.has(type)) {
+    takes += 1;
+    lastTaken.set(key, takes);
+  }
   const token = `lease-${nextToken}`;
   leases.set(key, {
     type, owner, token, controller: new AbortController(),
@@ -94,6 +120,12 @@ function release(key, token) {
   const lease = leases.get(key);
   if (!lease || !token || lease.token !== token) return false;
   leases.delete(key);
+  // What a pass read of the app while the operation ran describes it no better
+  // than what it read before the operation began.
+  if (!TAKEN_WITHIN_A_PASS.has(lease.type)) {
+    takes += 1;
+    lastTaken.set(key, takes);
+  }
   fluxEventBus.publish('app:operationEnded', { appName: key, operation: lease.type });
   releasedListeners.forEach((listener) => listener(key));
   // eslint-disable-next-line no-use-before-define
@@ -125,6 +157,62 @@ function setBeforeRun(wait) {
   const replaced = beforeRun;
   beforeRun = wait;
   return replaced;
+}
+
+/**
+ * A mark for pass(): taken before reading whatever the pass decides from.
+ * @returns {number}
+ */
+function mark() {
+  return takes;
+}
+
+/**
+ * @param {string} key
+ * @param {number} since A mark().
+ * @returns {boolean} Whether no operation holds the app, or has taken or released it since the mark.
+ */
+function freeSince(key, since) {
+  return !leases.has(key) && (lastTaken.get(key) ?? 0) <= since;
+}
+
+/**
+ * Acts on an app for something that is not an operation. `fn` is not called while
+ * an operation holds the app, or when one has taken or released it since `since`: what the
+ * caller read of the app before then no longer describes it. While `fn` runs, an
+ * install, a redeploy or a removal that takes the app waits for it, so `fn` must
+ * not wait for one of those on its own app.
+ * @param {string} key The app's name.
+ * @param {number} since A mark() taken before the caller read what `fn` decides from.
+ * @param {function(): Promise<*>} fn
+ * @returns {Promise<{acted: boolean, result?: *}>} `acted` false when `fn` was not called.
+ */
+async function pass(key, since, fn) {
+  if (!freeSince(key, since)) return { acted: false };
+  const acting = Promise.resolve().then(fn);
+  const settled = acting.catch(() => {});
+  const inFlight = passesInFlight.get(key) ?? new Set();
+  passesInFlight.set(key, inFlight.add(settled));
+  try {
+    return { acted: true, result: await acting };
+  } finally {
+    inFlight.delete(settled);
+    if (!inFlight.size) passesInFlight.delete(key);
+  }
+}
+
+/**
+ * What an operation that has taken an app waits for before it runs: the passes in
+ * flight on the app, for an operation that takes down what they act on.
+ * @param {string} key
+ * @param {string} type The operation's type.
+ * @returns {Promise<*>|null} null when there is nothing to wait for.
+ */
+function passesActingOn(key, type) {
+  const inFlight = passesInFlight.get(key);
+  if (!inFlight?.size || !WAITS_FOR_PASSES.has(type)) return null;
+  fluxEventBus.publish('app:operationWaiting', { appName: key, operation: type, for: 'pass' });
+  return Promise.all(inFlight);
 }
 
 /**
@@ -218,7 +306,8 @@ function throwIfPreempted(signal) {
 /**
  * Runs `entry` holding the app: takes the app now, calls the entry's newest `fn`
  * once the take is done and what it waits for before running has ended, and
- * settles the entry with what it returns.
+ * settles the entry with what it returns. Publishes app:operationStarted as `fn`
+ * is called.
  * @param {string} key
  * @param {object} entry
  */
@@ -230,7 +319,10 @@ function start(key, entry) {
   (async () => {
     try {
       await null;
+      const passes = passesActingOn(key, entry.type);
+      if (passes) await passes;
       if (beforeRun) await beforeRun(key, entry.type);
+      fluxEventBus.publish('app:operationStarted', { appName: key, operation: entry.type });
       entry.resolve(await entry.fn(op));
     } catch (error) {
       entry.reject(error);
@@ -360,6 +452,8 @@ function clear() {
   removals.clear();
   queues.clear();
   leases.clear();
+  lastTaken.clear();
+  passesInFlight.clear();
 }
 
 module.exports = {
@@ -371,6 +465,9 @@ module.exports = {
   release,
   onReleased,
   setBeforeRun,
+  mark,
+  freeSince,
+  pass,
   get,
   isHeld,
   isRemoving,

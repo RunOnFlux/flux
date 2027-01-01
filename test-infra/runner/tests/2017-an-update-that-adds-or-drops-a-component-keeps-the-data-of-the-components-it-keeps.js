@@ -46,7 +46,8 @@ const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
 const UPDATE_MS = 180000;
 const BEFORE_UPDATE = 'reinstall:beforeUpdate';
-const MARKER = 'marker';
+// in backup, beside appdata: the top folder of a volume takes no new entry
+const MARKER = 'backup/marker';
 
 describe('an update that adds or drops a component keeps the components it keeps', function () {
   let env;

@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const {
-  SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE, syncthingIgnoreLines,
+  SYNCTHING_FOLDER_MARKER, SYNCTHING_IGNORE_FILE, FILE_MOUNTS_FOLDER, syncthingIgnoreLines,
 } = require('../appSystem/volumeReservedNames');
 const dbHelper = require('../dbHelper');
 const log = require('../../lib/log');
@@ -24,6 +24,7 @@ const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/add
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
 const volumeResizes = require('./volumeResizes');
+const sharedVolumes = require('./sharedVolumes');
 const shrinkCopies = require('./shrinkCopies');
 const imageReaper = require('./imageReaper');
 const appSwapPoolService = require('./appSwapPoolService');
@@ -46,6 +47,10 @@ const { checkAndDecryptAppSpecs, withoutEnterpriseSecrets } = require('../utils/
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const volumeService = require('../utils/volumeService');
 const { requirePlainDirectories, requireRegularFile } = require('../utils/plainPaths');
+const volumeTopLevel = require('../appSystem/volumeTopLevel');
+const fileMounts = require('../appSystem/fileMounts');
+const volumeExecutor = require('../appSystem/volumeExecutor');
+const volumeArchive = require('../appSystem/volumeArchive');
 const { isInForce, registeredByAnotherAfterTerm } = require('../utils/appMessageChain');
 const { sameSigningIdentity } = require('../signatureVerifier');
 const mountParser = require('../utils/mountParser');
@@ -66,6 +71,7 @@ const syncthingServiceModule = require('../syncthingService');
 const registryManagerModule = require('../appDatabase/registryManager');
 const { getContainerDataFlags, requiresSyncing } = require('../appMonitoring/syncthingMonitorHelpers');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { HOLDS } = require('../appManagement/dataHolds');
 const { stopAppMonitoring } = require('../appManagement/appInspector');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const globalState = require('../utils/globalState');
@@ -73,6 +79,7 @@ const operationRegistry = require('../utils/operationRegistry');
 const installedSpecRecord = require('./installedSpecRecord');
 const fluxosTrial = require('../utils/fluxosTrial');
 const folderStates = require('../appMonitoring/folderStates');
+const mountCheckOwed = require('../appMonitoring/mountCheckOwed');
 const appNetworkLinker = require('./appNetworkLinker');
 const { Privilege, authOf } = require('../utils/privileges');
 const { AsyncLock } = require('../utils/asyncLock');
@@ -560,13 +567,17 @@ async function checkAndRemoveEnterpriseAppsOnNonArcane() {
  * Prepares in a folder what a component's new volume holds: appdata, the
  * directories and files its other mounts name, every one of them open to any
  * container user, and for a synced component syncthing's folder marker and the
- * ignore file its first scan reads.
+ * ignore file its first scan reads. A volume that catches up from another holder has
+ * every folder its app names at its top, and no file mount: syncthing cannot make an
+ * entry there, and a file made here would stand in the way of the one on its way.
  * @param {object} appSpecifications - The component's specification.
+ * @param {string} appId - Its identifier.
  * @param {string} contentsDir - The folder, which must not exist.
  * @param {object} res - Response object for streaming
+ * @param {object} [fullAppSpecs] - The app's specification, whose other components' mounts from this volume replicate with it.
  * @returns {Promise<void>}
  */
-async function stageVolumeContents(appSpecifications, contentsDir, res) {
+async function stageVolumeContents(appSpecifications, appId, contentsDir, res, fullAppSpecs = null) {
   const tell = (status) => {
     log.info({ status });
     if (res) {
@@ -578,16 +589,29 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
   // eslint-disable-next-line global-require
   const mountParser = require('../utils/mountParser');
   const parsedMounts = mountParser.parseContainerData(appSpecifications.containerData);
-  const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
+  const catchesUp = sharedVolumes.volumeIsCatchingUp(appSpecifications, appId);
+  const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts).filter(({ isFile }) => !(isFile && catchesUp));
 
   await execAsRoot('mkdir', ['-p', path.join(contentsDir, 'appdata')]);
   await execAsRoot('chmod', ['777', contentsDir, path.join(contentsDir, 'appdata')]);
+  // the node's own folders, there before the volume's top folder is fixed
+  await volumeTopLevel.makeNodeFolders(contentsDir);
   // eslint-disable-next-line no-restricted-syntax
   for (const pathInfo of requiredPaths) {
-    if (pathInfo.name !== 'appdata') {
+    if (pathInfo.isFile) {
+      // A file mount's file, in the file-mounts folder. Its name at the volume's
+      // top is made when the mount is first settled (fileMounts).
+      const folder = path.join(contentsDir, FILE_MOUNTS_FOLDER);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('mkdir', ['-p', folder]);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('touch', [path.join(folder, pathInfo.name)]);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('chmod', ['777', folder, path.join(folder, pathInfo.name)]);
+    } else if (pathInfo.name !== 'appdata') {
       const localPath = path.join(contentsDir, pathInfo.name);
       // eslint-disable-next-line no-await-in-loop
-      await execAsRoot(pathInfo.isFile ? 'touch' : 'mkdir', pathInfo.isFile ? [localPath] : ['-p', localPath]);
+      await execAsRoot('mkdir', ['-p', localPath]);
       // eslint-disable-next-line no-await-in-loop
       await execAsRoot('chmod', ['777', localPath]);
     }
@@ -595,6 +619,14 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
 
   // Syncthing is configured once for the whole volume, from the primary mount's flags.
   const primaryFlags = mountParser.getPrimaryFlags(parsedMounts);
+  if (catchesUp) {
+    const named = mountParser.volumeMountsOf(fullAppSpecs || appSpecifications, appSpecifications);
+    const folders = [...named.folders, ...(named.files.length ? [FILE_MOUNTS_FOLDER] : [])].map((name) => path.join(contentsDir, name));
+    if (folders.length) {
+      await execAsRoot('mkdir', ['-p', ...folders]);
+      await execAsRoot('chmod', ['777', ...folders]);
+    }
+  }
   if (primaryFlags.includes('r') || primaryFlags.includes('g') || primaryFlags.includes('s')) {
     // The marker is inside the volume, never on the bare mountpoint: it is
     // syncthing's guard against syncing an unmounted folder.
@@ -603,7 +635,7 @@ async function stageVolumeContents(appSpecifications, contentsDir, res) {
     // scan indexes whatever it finds: an ml: directory populated before the
     // first converge pass would be replicated once, and unwinding that costs a
     // db/revert.
-    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts));
+    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts), fileMounts.replicatedTopNames(mountParser.volumeMountsOf(fullAppSpecs || appSpecifications, appSpecifications)));
     await fs.promises.writeFile(path.join(contentsDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
   }
   tell('Application data directories and files created');
@@ -633,11 +665,17 @@ async function openVolumeRoot(imageFile) {
  * @param {string} appName - Application name
  * @param {boolean} isComponent - Whether this is a component
  * @param {object} res - Response object for streaming
- * @returns {Promise<void>}
+ * @param {object} [fullAppSpecs] - The app's specification
+ * @returns {Promise<void>} Rejects, making nothing, while a container that mounts the
+ *   component's volume cannot be stopped.
  */
-async function createAppVolume(appSpecifications, appName, isComponent, res) {
+async function createAppVolume(appSpecifications, appName, isComponent, res, fullAppSpecs = null) {
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const appId = dockerService.getAppIdentifier(identifier);
+
+  // Before the disk is measured: a container still on the volume this one replaces
+  // keeps that volume's space taken.
+  await sharedVolumes.stopContainersSharing(appId);
 
   const searchSpace = {
     status: 'Searching available space...',
@@ -728,6 +766,9 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // second-encounter chain, which clears it. The allocation below is the
     // first act that cannot be undone.
     globalState.receiveOnlySyncthingAppsCache.delete(appId);
+    // So does a decider's word that the component should run: it was said of the
+    // volume being replaced, and would start it on this one before its data comes.
+    appReconciler.clearControllerDesired(identifier);
     // Same dead incarnation, and this claim is published: peers rank a seed on what
     // each node says it holds, so the old volume's figures describe the one being
     // replaced and can win the election for a volume that is about to be empty.
@@ -754,7 +795,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       if (res.flush) res.flush();
     }
 
-    await stageVolumeContents(appSpecifications, contentsDir, res);
+    await stageVolumeContents(appSpecifications, appId, contentsDir, res, fullAppSpecs);
 
     const makeFilesystem = {
       status: 'Creating filesystem...',
@@ -786,8 +827,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
     unfinishedFile = null;
     await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
-    // an unfinished restore describes the data on the volume this one replaces
-    if (await appsRuntimeState.isRestoreUnfinished(appId)) await appsRuntimeState.setRestoreUnfinished(appId, false);
+    // a hold on its data describes the volume this one replaces
+    await appsRuntimeState.releaseDataHold(appId);
 
     const makeDirectory = {
       status: 'Making directory...',
@@ -835,6 +876,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     });
     if (mounted.error) throw mounted.error;
     await volumeService.useDirectIo(appDir);
+    await volumeService.settleMountedVolume(appDir);
     const mountingStatus2 = {
       status: 'Volume mounted',
     };
@@ -843,6 +885,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(mountingStatus2));
       if (res.flush) res.flush();
     }
+
+    await sharedVolumes.recheckContainersSharing(appId);
 
     // No @reboot crontab entry: remounting after reboot is owned by FluxOS
     // itself (startup mount pass + reconciler), which re-asserts the mount as
@@ -2366,6 +2410,7 @@ async function appendBackupTask(req, res) {
   // The components this task has asked the reconciler to hold stopped; lifted on
   // every exit, so a backup that fails part way never leaves the app held down.
   let heldIds = [];
+  let releaseVolumes = null;
   // The app's lease, and its signal: a removal of the app stops the backup at its
   // next step.
   let leaseToken = null;
@@ -2412,19 +2457,22 @@ async function appendBackupTask(req, res) {
         throw new Error(`Refused: no specifications found for ${appname}`);
       }
       const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
-      // A component an unfinished restore holds is not the app's data, and its
-      // archive would replace the last good one: no backup of it, forced or not.
-      const unfinished = [];
+      // A component whose data is held is not the app's data, and its archive
+      // would replace the last good one: no backup of it, forced or not.
+      const held = new Map();
       // eslint-disable-next-line no-restricted-syntax
       for (const component of requested) {
         // eslint-disable-next-line no-await-in-loop
-        if (await appsRuntimeState.isRestoreUnfinished(syncthingFolderIdForComponent(appname, component))) unfinished.push(component);
+        const reason = (await appsRuntimeState.dataHold(syncthingFolderIdForComponent(appname, component)))?.reason;
+        if (reason) held.set(reason, [...(held.get(reason) ?? []), component]);
       }
-      if (unfinished.length > 0) {
-        throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
+      if (held.size > 0) {
+        const [reason, components] = [...held][0];
+        throw new Error(HOLDS[reason].backup(components.join(', ')));
       }
       const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
       const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));
+      releaseVolumes = await takeVolumesForArchive(appname, [...requested].map((component) => syncthingFolderIdForComponent(appname, component)), 'backup');
 
       // An archive is only worth keeping if this instance holds a complete copy.
       // A synced app's data lives on every instance, and a backup is deliberately
@@ -2448,6 +2496,8 @@ async function appendBackupTask(req, res) {
           // looks fine now and loses data when it is restored months later -
           // but the reason given has to be the one that actually happened.
           incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
+        } else if (reason === 'paused') {
+          incomplete.push(`${componentName}: its syncthing folder is paused - sync state cannot be read until it is resumed`);
         } else if (syncStatus.globalBytes === 0) {
           // With nothing in the global index there is nothing to be a fraction
           // of, and the percentage defaults to 100 - which would tell an operator
@@ -2501,6 +2551,8 @@ async function appendBackupTask(req, res) {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BACKUP_BEFORE_ARCHIVE, appname);
       // eslint-disable-next-line global-require
       const IOUtils = require('../IOUtils');
+      // eslint-disable-next-line global-require
+      const backupRestoreService = require('../backupRestoreService');
       // eslint-disable-next-line no-restricted-syntax
       for (const component of backup) {
         operationRegistry.throwIfPreempted(signal);
@@ -2510,33 +2562,22 @@ async function appendBackupTask(req, res) {
           if (mountError || !mounts.length) {
             throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
           }
-          const targetPath = `${mounts[0].mount}/appdata`;
-          const tarGzPath = `${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`;
+          // the node's folders are there, made by the node, before the archive is written into one
+          // eslint-disable-next-line no-await-in-loop
+          await volumeTopLevel.requireNodeFolders(mounts[0].mount);
           // eslint-disable-next-line no-await-in-loop
           await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const existStatus = await IOUtils.checkFileExists(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          if (existStatus === true) {
-            // eslint-disable-next-line no-await-in-loop
-            await sendChunk(res, `Removing exists backup archive for ${component.component.toLowerCase()}...\n`);
-            // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          }
           // eslint-disable-next-line no-await-in-loop
           await sendChunk(res, `Creating backup archive for ${component.component.toLowerCase()}...\n`);
-          // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const tarStatus = await IOUtils.createTarGz(targetPath, tarGzPath, { signal });
-          if (tarStatus.status === false) {
+          try {
             // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+            await volumeArchive.pack(mounts[0].mount, component.component, { signal });
+          } catch (error) {
+            // what the run was writing is no archive, and a container that was killed removed nothing
+            // eslint-disable-next-line no-await-in-loop
+            await backupRestoreService.removeUnfinishedArchives(mounts[0].mount).catch((failure) => log.warn(`appendBackupTask - ${failure.message}`));
             operationRegistry.throwIfPreempted(signal);
-            throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${tarStatus.error}`);
+            throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${error.message}`);
           }
         }
       }
@@ -2582,6 +2623,8 @@ async function appendBackupTask(req, res) {
     res.end();
     return false;
   } finally {
+    // every container of the run is gone by here: the volumes are the app's again
+    if (releaseVolumes) releaseVolumes();
     if (heldIds.length) await startApplication(heldIds);
     // The one release, reached by every exit the claim can survive to: success,
     // unauthorized, and error alike. The claim is made in the block above this
@@ -2625,6 +2668,7 @@ async function appendRestoreTask(req, res) {
   // every exit. A component the restore left half-replaced stays down by its own
   // record (restoreUnfinished, or its election's stop), not by this hold.
   let heldIds = [];
+  let releaseVolumes = null;
   // The app's lease, and its signal: a removal of the app stops the restore at
   // its next step.
   let leaseToken = null;
@@ -2720,6 +2764,8 @@ async function appendRestoreTask(req, res) {
       }
     }
 
+    releaseVolumes = await takeVolumesForArchive(appname, targets.map((target) => target.folderId), 'restore');
+
     // Hold the data still by pausing the folders being replaced. Deleting them
     // instead (as this once did, by an app-level identifier that matched no
     // composed app's folder and so did nothing at all) loses the folder config,
@@ -2767,6 +2813,9 @@ async function appendRestoreTask(req, res) {
       target.mount = mounts[0].mount;
       target.appDataPath = `${mounts[0].mount}/appdata`;
       target.archivePath = `${mounts[0].mount}/backup/${type}/backup_${target.name.toLowerCase()}.tar.gz`;
+      // the node's folders are there, made by the node, before an archive is read from one
+      // eslint-disable-next-line no-await-in-loop
+      await volumeTopLevel.requireNodeFolders(target.mount);
       // eslint-disable-next-line no-await-in-loop
       await requirePlainDirectories(target.mount, ['appdata', 'backup', `backup/${type}`]);
     }
@@ -2778,10 +2827,13 @@ async function appendRestoreTask(req, res) {
         if (!target.url) {
           throw new Error(`Refused: no url given for ${target.name}`);
         }
+        // the node's folders are there, made by the node, before the download is written into one
+        // eslint-disable-next-line no-await-in-loop
+        await volumeTopLevel.requireNodeFolders(target.mount);
         // eslint-disable-next-line no-await-in-loop
         await requirePlainDirectories(target.mount, ['appdata', 'backup', 'backup/remote']);
         // eslint-disable-next-line no-await-in-loop
-        await IOUtils.removeDirectory(`${target.mount}/backup/remote`, true);
+        await volumeArchive.clearBackupFolder(target.mount, 'remote', { signal });
         // eslint-disable-next-line no-await-in-loop
         await sendChunk(res, `Downloading ${target.url}...\n`);
         // eslint-disable-next-line no-await-in-loop
@@ -2833,10 +2885,10 @@ async function appendRestoreTask(req, res) {
       // eslint-disable-next-line no-await-in-loop
       await sendChunk(res, `Checking archive for ${target.name.toLowerCase()}...\n`);
       // eslint-disable-next-line no-await-in-loop
-      const archive = await IOUtils.inspectTarGz(target.archivePath);
-      if (!archive.status) {
-        throw new Error(`Error: archive for ${target.name.toLowerCase()} is unreadable, ${archive.error}`);
-      }
+      const archive = await volumeArchive.inspect(target.mount, type, target.name, { signal }).catch((error) => {
+        operationRegistry.throwIfPreempted(signal);
+        throw new Error(`Error: archive for ${target.name.toLowerCase()} is unreadable, ${error.message}`);
+      });
       if (archive.entries === 0) {
         throw new Error(`Error: archive for ${target.name.toLowerCase()} is empty`);
       }
@@ -2860,8 +2912,8 @@ async function appendRestoreTask(req, res) {
         throw new Error(`Refused: ${target.name} volume is not mounted`);
       }
       // eslint-disable-next-line no-await-in-loop
-      const appDataBytes = await IOUtils.getDirectorySizeBytes(target.appDataPath);
-      const room = mounts[0].available + (appDataBytes ?? 0);
+      const appDataBytes = await volumeArchive.appdataBytes(target.mount, { signal });
+      const room = mounts[0].available + appDataBytes;
       if (archive.bytes > room) {
         const needed = IOUtils.convertFileSize(archive.bytes, 'GB', 2);
         const have = IOUtils.convertFileSize(room, 'GB', 2);
@@ -2900,22 +2952,16 @@ async function appendRestoreTask(req, res) {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RESTORE_BEFORE_CLEAR, target.folderId);
       operationRegistry.throwIfPreempted(signal);
       // eslint-disable-next-line no-await-in-loop
-      const cleared = await IOUtils.removeDirectory(target.appDataPath, true);
-      if (cleared !== true) {
-        throw new Error(`Error: could not clear ${target.name.toLowerCase()} appdata before unpacking`);
-      }
-      // Clearing takes as long as the data is large, and the volume is the owner's to
-      // change meanwhile: what the unpack reads and writes is checked once the clear is done
-      // eslint-disable-next-line no-await-in-loop
-      await requirePlainDirectories(target.mount, ['appdata', 'backup', `backup/${type}`]);
-      // eslint-disable-next-line no-await-in-loop
-      await requireRegularFile(target.archivePath);
-      // eslint-disable-next-line no-await-in-loop
-      const tarStatus = await IOUtils.untarFile(target.appDataPath, target.archivePath, { signal });
-      if (tarStatus.status === false) {
+      await volumeArchive.clear(target.mount, { signal }).catch((error) => {
         operationRegistry.throwIfPreempted(signal);
-        throw new Error(`Error: Failed to unpack archive file for ${target.name.toLowerCase()}, ${tarStatus.error}`);
-      }
+        log.error(`appendRestoreTask - ${appname} ${target.name} appdata not cleared: ${error.message}`);
+        throw new Error(`Error: could not clear ${target.name.toLowerCase()} appdata before unpacking`);
+      });
+      // eslint-disable-next-line no-await-in-loop
+      await volumeArchive.unpack(target.mount, type, target.name, { signal }).catch((error) => {
+        operationRegistry.throwIfPreempted(signal);
+        throw new Error(`Error: Failed to unpack archive file for ${target.name.toLowerCase()}, ${error.message}`);
+      });
       // A component is restored once its record is cleared: until then it fails as
       // any other component left mid-replacement does.
       // eslint-disable-next-line no-await-in-loop
@@ -3044,6 +3090,8 @@ async function appendRestoreTask(req, res) {
     res.end();
     return false;
   } finally {
+    // every container of the run is gone by here: the volumes are the app's again
+    if (releaseVolumes) releaseVolumes();
     if (heldIds.length) await startApplication(heldIds);
     // The one release, reached by every exit the claim can survive to: success,
     // unauthorized, and error alike. The claim is made in the block above this
@@ -4049,9 +4097,9 @@ async function checkAndRemoveApplicationInstance({
           // since announced its shutdown and a backup are all a moment old by then.
           attempted = safety.stop;
           const exclude = await shuttingDownDevices();
-          const attempt = await leavingCopy.stopAndProve(attempted, async ({ folderId, unsyncedSubdirs }) => (
+          const attempt = await leavingCopy.stopAndProve(attempted, async ({ folderId }) => (
             Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
-            || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs)
+            || syncthingFolderStateMachine.folderHoldsNothing(folderId)
           ));
           fluxEventBus.publish('giveUp:attempt', {
             appName: installedApp.name, reason: decision.reason, proven: attempt.proven, code: attempt.code, detail: attempt.reason,
@@ -4276,25 +4324,50 @@ async function mayReplace(appSpecifications, { images, resizes = [] }, op) {
 }
 
 /**
- * Holds the volumes an update shrinks against file operations, all of them or none.
+ * Holds volumes against file operations, all of them or none.
  * @param {string} appName
  * @param {string[]} appIds
+ * @param {string} [what] What of the app is asking, for the log.
  * @returns {(function(): void)|null} release, or null while a file operation runs on one.
  */
-function reserveVolumes(appName, appIds) {
-  // eslint-disable-next-line global-require
-  const volumeExecutor = require('../appSystem/volumeExecutor');
+function reserveVolumes(appName, appIds, what = 'update') {
   const releases = [];
   const releaseAll = () => releases.splice(0).forEach((release) => release());
   const taken = appIds.every((appId) => {
     const release = volumeExecutor.reserveVolume(appId);
     if (release) releases.push(release);
-    else log.info(`${appName} - its update waits for the file operation running on the volume of ${appId}`);
+    else log.info(`${appName} - its ${what} waits for the file operation running on the volume of ${appId}`);
     return Boolean(release);
   });
   if (taken) return releaseAll;
   releaseAll();
   return null;
+}
+
+/**
+ * Takes the volumes a backup or a restore works on, for the whole of its run: the
+ * image its containers run from is held, nothing an earlier FluxOS left working on
+ * a volume is still there, and no file operation runs on one until the release.
+ * Asked before anything of the app is paused or stopped, so a refusal changes
+ * nothing.
+ * @param {string} appName
+ * @param {string[]} appIds The component identifiers of the volumes.
+ * @param {string} what 'backup' or 'restore'.
+ * @returns {Promise<function(): void>} release
+ * @throws {Error} When the image is not held yet, or a file operation is running on a volume.
+ */
+async function takeVolumesForArchive(appName, appIds, what) {
+  await volumeExecutor.ensureImage();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const appId of appIds) {
+    // eslint-disable-next-line no-await-in-loop
+    await volumeExecutor.removeLeftoverContainers(appId);
+  }
+  const release = reserveVolumes(appName, appIds, what);
+  if (!release) {
+    throw new Error(`Refused: a file operation is running on a volume of ${appName}. Try again when it has finished.`);
+  }
+  return release;
 }
 
 async function reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op, { prepareOnly = false } = {}) {
@@ -5095,6 +5168,538 @@ function withdrawSeedMarks(members, outcome) {
 }
 
 /**
+ * Decides one app's primary for this pass of the election: starts its g: components
+ * here, stands them down, or leaves them as they are.
+ * @param {object} installedApp
+ * @param {{globalStateParam: object, axiosOptions: object, liveness: object}} pass What the
+ *   pass decides every app with.
+ * @returns {Promise<void>}
+ */
+async function electApp(installedApp, { globalStateParam, axiosOptions, liveness }) {
+  let fdmOk = true;
+  // An app this node is removing, or has not yet confirmed it still holds, is
+  // neither promoted nor stood down: either would set its folder's type, and
+  // the reconciler starts none of its components.
+  if (globalStateParam.departingApps.has(installedApp.name)) {
+    fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedDeparting');
+    return;
+  }
+  if (globalStateParam.unconfirmedApps.has(installedApp.name)) {
+    fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedUnconfirmed');
+    return;
+  }
+  // Every g: component of the app. The election decides the app: its primary
+  // runs all of them on one node, and every other holder runs none. Checked
+  // for all g: mode apps, not just those in cache with restarted flag - the
+  // cache tracks sync state, but shouldn't gate primary selection.
+  let members;
+  try {
+    // eslint-disable-next-line no-await-in-loop
+    members = await electedMembers(installedApp);
+  } catch (error) {
+    // An unread stop lock is not a lifted one: not a candidate this pass.
+    log.warn(`masterSlaveApps: ${installedApp.name}: a stop lock could not be read - excluded from primary election this pass: ${error.message}`);
+    return;
+  }
+  if (members.length) {
+    // The anchor keys this app's election records and names it in the counters.
+    const { identifier } = members[0];
+    // One per pass per g: app, whatever the pass decides. Every start
+    // counts 'started', so passes counted from an event with no new start
+    // is a decision not to start, taken that many times.
+    fluxEventBus.count('masterSlave:decision', identifier, 'evaluated');
+    // This node stopped the app in order to hand it back, so it is not a
+    // candidate. Without this the election restores it within one cycle: the
+    // components are not running here, this node's own stale primary record
+    // is cleared below, no peer has picked it up yet, and the index-0 branch
+    // starts it again - every 30s, forever. Checked in the same place and for
+    // the same reason as operator-stopped, which is the other way a
+    // component this node holds is deliberately not running.
+    const handedBack = members.find((member) => standingDown.has(member.identifier));
+    if (handedBack) {
+      log.info(`masterSlaveApps: ${handedBack.identifier} is standing down to be handed back - excluded from primary election`);
+      return;
+    }
+    // operator explicitly stopped every g: component of the app; don't elect
+    // or act on it until they start one. A component stopped on its own stays
+    // down by its lock, and the election decides the rest.
+    if (!members.some((member) => member.free)) {
+      // Outside the once-guard below on purpose: the log line reports the
+      // state change, the counter reports every pass that honoured it, which
+      // is what a test asserting "the election kept skipping it" needs.
+      fluxEventBus.count('masterSlave:decision', identifier, 'operatorStopped');
+      if (!operatorStoppedNoted.has(identifier)) {
+        operatorStoppedNoted.add(identifier);
+        log.info(`masterSlaveApps: ${members.map((member) => member.identifier).join(', ')} is operator-stopped - excluded from primary election until it is started`);
+      }
+      return;
+    }
+    operatorStoppedNoted.delete(identifier);
+    // Started by its operator, and still locked: this pass decides it, and
+    // the lock - which is what keeps this node holding the component - is
+    // lifted only by a decision. Starting it here, or finding the app runs
+    // elsewhere, lifts it; a pass that cannot tell leaves it for the next.
+    const resumingMembers = members.filter((member) => member.stop.startRequested);
+    const resuming = resumingMembers.length > 0;
+    if (resuming) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'operatorStartPending');
+      log.info(`masterSlaveApps: ${resumingMembers.map((member) => member.identifier).join(', ')} was started by its operator - deciding it with the stop lock held`);
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.MASTERSLAVE_BEFORE_DECISION, identifier);
+    // Get master IP from FDM using the new /appips endpoint
+    // eslint-disable-next-line no-await-in-loop
+    const fdmResult = await getMasterIpFromFdm(installedApp.name, axiosOptions);
+    let { ip } = fdmResult;
+    ({ fdmOk } = fdmResult);
+
+    if (!fdmOk) {
+      log.warn(`masterSlaveApps: All FDM services failed for app:${installedApp.name}, skipping primary selection for this cycle`);
+      return;
+    }
+    // Read for this app once FDM has answered, where its decisions are made -
+    // never once for the whole pass.
+    // eslint-disable-next-line no-await-in-loop
+    const runHere = await runningHere(members);
+    if (runHere === null) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'runStateUnknown');
+      log.warn(`masterSlaveApps: docker cannot answer for app:${installedApp.name}, skipping it this cycle`);
+      return;
+    }
+    const runsHere = members.some((member) => runHere.includes(member.identifier));
+    const start = () => startMembers(members, runHere);
+    if (fdmOk) {
+      // no ip means there was no row with ip on fdm
+      // down means there was a row ip with status down
+      // eslint-disable-next-line no-await-in-loop
+      let localSocketAddr;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
+      } catch (error) {
+        log.error(`masterSlaveApps: Failed to get my IP for app:${installedApp.name}, error: ${error.message}`);
+        return;
+      }
+      if (localSocketAddr) {
+        // Validate ip is a string if it exists
+        if (ip && typeof ip !== 'string') {
+          log.error(`masterSlaveApps: Invalid IP type from FDM for app:${installedApp.name}, got: ${typeof ip}`);
+          return;
+        }
+        // From here the primary is the full address it answers on: FDM's IP
+        // after a move is still that node, at its new address. It and this
+        // node's own address are read on the same side of a move of this
+        // node's own, and once FDM's answer is in, so a move recorded while it
+        // was asked counts for both.
+        // eslint-disable-next-line no-await-in-loop, no-loop-func
+        [ip, localSocketAddr] = await fluxNetworkHelper.withSteadyOwnAddress(async (own) => [
+          ip ? await fdmPrimaryAddress(installedApp.name, ip) : ip,
+          own,
+        ]);
+        // FDM answered and `ip` is either a primary's address or null for
+        // none. Both are verdicts, and it is the verdict rather than the
+        // table entry that isElectedPrimaryHere reads - a null ip writes
+        // nothing to mastersRunningGSyncthingApps, so without this line the
+        // two ways of having no entry stay indistinguishable.
+        primaryElectionCheckedAt.set(identifier, Date.now());
+        if ((!ip)) {
+          log.info(`masterSlaveApps: app:${installedApp.name} has currently no primary set`);
+          if (!runsHere) {
+            // Check every g: component's copy is ready (syncthing data is
+            // synced) before allowing this node to become primary: the
+            // primary runs them all, and one started on a partial copy
+            // publishes it as the truth.
+            // eslint-disable-next-line no-await-in-loop
+            const unready = await unreadyMembers(installedApp.name, members.filter((member) => member.free), globalStateParam.receiveOnlySyncthingAppsCache);
+            if (unready.length) {
+              fluxEventBus.count('masterSlave:decision', identifier, 'notReady');
+              log.info(`masterSlaveApps: app:${installedApp.name} is not ready yet (syncthing not synced${members.length > 1 ? ` for ${unready.join(', ')}` : ''}), skipping primary selection for this cycle`);
+              return;
+            }
+            // eslint-disable-next-line no-await-in-loop
+            // eslint-disable-next-line global-require
+            const registryManager = require('../appDatabase/registryManager');
+            // eslint-disable-next-line no-await-in-loop
+            const runningAppList = await registryManager.appLocation(installedApp.name);
+            runningAppList.sort(compareInstanceSeniority);
+            const index = runningAppList.findIndex((x) => ipsMatch(x.ip, localSocketAddr));
+
+            // The remembered primary is this node, but the component is not
+            // running here - so the memory is stale: we were stopped, or the
+            // FluxOS process outlived the container. Keeping it disqualifies
+            // this node twice over: the no-history start below requires no
+            // remembered primary, and the previous-primary branch requires the
+            // remembered primary to be a DIFFERENT node. The last primary is
+            // therefore permanently unelectable, and when every instance is in
+            // that state the app can never come back at all without a restart
+            // to clear this map. Drop it and let the normal paths decide.
+            if (mastersRunningGSyncthingApps.has(identifier)
+              && ipsMatch(mastersRunningGSyncthingApps.get(identifier), localSocketAddr)
+              && !runsHere) {
+              mastersRunningGSyncthingApps.delete(identifier);
+              log.info(`masterSlaveApps: cleared this node's own stale primary record for ${identifier} - it is not running here`);
+            }
+
+            // Probe every other holder to see whether any g: component of the
+            // app is already running, committed or held somewhere else. Every start
+            // path asks all of them, whatever this node's place in the order:
+            // the order decides who goes first, not who can have started. A
+            // node further down can hold a booking made before the one ahead
+            // was released, so its turn can come first, and a start that asked
+            // only the nodes ahead would put a second writer beside it. FDM
+            // registration lags a node actually starting (measured at ~110s in
+            // production), so "FDM names no primary" is no proxy for "nobody
+            // is running it" either.
+            // A peer that does not answer is UNKNOWN, not free. FluxOS and the
+            // container fail independently: a node whose API is down for a
+            // restart still holds the volume and still writes to it, so its
+            // silence is the strongest reason to suspect it is running the
+            // component - not a clearance to start beside it. Silence is acted
+            // on only with evidence: this node's own syncthing showing the
+            // peer's connection to the folder gone, read on a node that can
+            // still see the fleet. That is the same proof the election demands
+            // before it drops a holder, asked here one step later.
+            // Holding strands nothing indefinitely. A peer that has genuinely
+            // died loses its sync connection on its own, which releases the
+            // start; and if it stays dead it stops broadcasting, so it drops
+            // out of the location list this probes and stops being asked about
+            // at all.
+            // Probed CONCURRENTLY, not in sequence. Each probe is bounded at
+            // 10s, and an unreachable peer burns the whole budget, so a
+            // sequential walk costs 10s x peers - paid on the promotion path,
+            // repeatedly (the component is not running locally for the whole
+            // duration of the permissions fix, so every 30s pass re-enters
+            // here), and ahead of every later g: app in the same pass. Running
+            // them together bounds the wait at one timeout regardless of peer
+            // count.
+            const probeCtx = {
+              appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
+            };
+
+            const checkPeersRunning = async () => {
+              const peers = [];
+              for (let i = 0; i < runningAppList.length; i += 1) {
+                if (i === index) continue; // never probe ourselves
+                if (runningAppList[i]) peers.push({ ip: runningAppList[i].ip, label: `index ${i}` });
+              }
+              const state = await componentStateOnPeers(peers, probeCtx);
+              if (state === PeerComponent.RUNNING) {
+                withdrawSeedMarks(members, 'a peer holds it');
+                if (resuming) await settleOperatorStarts(members, 'a peer holds it');
+              }
+              return state;
+            };
+
+            if (resumingMembers.some((member) => member.stop.asPrimary)) {
+              // Its owner started an app this node was the primary of when it
+              // was stopped. The start returns it here, whatever this node's
+              // place in the order: every other node that was stopped with it
+              // reads this one as holding it, and stands aside.
+              // eslint-disable-next-line no-await-in-loop
+              const peerState = await checkPeersRunning();
+              if (peerState !== PeerComponent.NOT_RUNNING) {
+                log.info(`masterSlaveApps: not resuming app:${installedApp.name} as its primary - a peer ${peerState === PeerComponent.RUNNING ? 'holds it' : 'could not be ruled out'}`);
+              } else {
+                // eslint-disable-next-line no-await-in-loop
+                if (await start()) {
+                  fluxEventBus.count('masterSlave:decision', identifier, 'primaryResumed');
+                  log.info(`masterSlaveApps: resuming docker component:${identifier} as its primary, index: ${index}`);
+                }
+              }
+              timeTostartNewMasterApp.delete(identifier);
+            } else if (index === 0 && !mastersRunningGSyncthingApps.has(identifier)) {
+              // Index 0 with no history starts - but only once no peer is
+              // already running it. Without this probe the start is issued
+              // blind, and FDM's registration lag makes "FDM says no primary"
+              // an unreliable proxy for "nobody is running it".
+              // eslint-disable-next-line no-await-in-loop
+              const peerState = await checkPeersRunning();
+              if (peerState !== PeerComponent.NOT_RUNNING) {
+                log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is already running it' : 'could not be ruled out'}`);
+              } else {
+                // eslint-disable-next-line no-await-in-loop
+                if (await start()) {
+                  log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
+                }
+              }
+            } else if (!timeTostartNewMasterApp.has(identifier) && mastersRunningGSyncthingApps.has(identifier) && !ipsMatch(mastersRunningGSyncthingApps.get(identifier), localSocketAddr)) {
+              // There was a previous master (not me), and it's no longer on FDM
+              const previousMasterIp = mastersRunningGSyncthingApps.get(identifier);
+              // Remembered with its port; a listed holder at the same IP gives it
+              // for a primary remembered by IP alone.
+              const previousMasterNode = runningAppList.find((x) => ipsMatch(x.ip, previousMasterIp));
+              const askedAt = previousMasterNode ? previousMasterNode.ip : previousMasterIp;
+              const previousMasterAddr = `${extractIp(askedAt)}:${extractPort(askedAt)}`;
+              // Asked the same way, and released on the same terms, as any other
+              // peer. FDM dropping a primary is not evidence that it stopped -
+              // its registration lags reality in both directions - so a previous
+              // primary this node cannot read keeps the component. It is the
+              // instance most likely to still hold the volume, and electing over
+              // it is exactly the split-brain this branch is reached to avoid.
+              // eslint-disable-next-line no-await-in-loop
+              const previousMasterState = await peerComponentState(previousMasterAddr, { ...probeCtx, label: 'previous primary' });
+              if (previousMasterState !== PeerComponent.NOT_RUNNING) {
+                if (previousMasterState === PeerComponent.RUNNING) withdrawSeedMarks(members, 'the previous primary runs it');
+                if (resuming && previousMasterState === PeerComponent.RUNNING) {
+                  // eslint-disable-next-line no-await-in-loop
+                  await settleOperatorStarts(members, 'the previous primary runs it');
+                }
+                // Only THIS app is settled - the previous master still holds it,
+                // so there is nothing to elect. Returning here would abandon the
+                // whole pass and silently skip every remaining g: app, for as
+                // long as FDM keeps failing to report a primary that is in fact
+                // running (its registration lag makes that a routine state, not
+                // an exotic one).
+                return;
+              }
+              // Previous master is not running, determine next primary
+              if (index === 0) {
+                // The previous primary letting go says nothing about the other
+                // holders. One of them may already have taken over - FDM has not
+                // registered it yet, its registration lags a start by ~110s - or
+                // be part-way through its own start, so index 0 asks all of them
+                // like every other start path does.
+                // eslint-disable-next-line no-await-in-loop
+                const peerState = await checkPeersRunning();
+                if (peerState !== PeerComponent.NOT_RUNNING) {
+                  log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is already running it' : 'could not be ruled out'}`);
+                } else {
+                  // eslint-disable-next-line no-await-in-loop
+                  if (await start()) {
+                    log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
+                  }
+                }
+              } else if (index < 0) {
+                // Not in the location list at all, so there is no place in the
+                // order to wait for - staggerMs of a negative index is negative,
+                // and this node would start at once ahead of every listed holder.
+                log.info(`masterSlaveApps: not starting app:${installedApp.name} - this node holds no location for it yet`);
+              } else {
+                const previousMasterIndex = runningAppList.findIndex((x) => ipsMatch(x.ip, previousMasterIp));
+                let timetoStartApp = Date.now();
+                if (previousMasterIndex >= 0) {
+                  log.info(`masterSlaveApps: app:${installedApp.name} had primary running at index: ${previousMasterIndex}`);
+                  if (index > previousMasterIndex) {
+                    timetoStartApp += staggerMs(index - 1);
+                  } else {
+                    timetoStartApp += staggerMs(index);
+                  }
+                } else {
+                  timetoStartApp += staggerMs(index);
+                }
+                if (timetoStartApp <= Date.now()) {
+                  // Time to start, once no peer is running it
+                  // eslint-disable-next-line no-await-in-loop
+                  const peerState = await checkPeersRunning();
+                  if (peerState === PeerComponent.NOT_RUNNING) {
+                    // eslint-disable-next-line no-await-in-loop
+                    if (await start()) {
+                      fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
+                      log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
+                    }
+                  } else {
+                    log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is already running it' : 'could not be ruled out'}`);
+                  }
+                } else {
+                  fluxEventBus.count('masterSlave:decision', identifier, 'staggerBooked');
+                  log.info(`masterSlaveApps: will start docker app:${installedApp.name} at ${timetoStartApp.toString()}`);
+                  timeTostartNewMasterApp.set(identifier, timetoStartApp);
+                }
+              }
+            } else if (timeTostartNewMasterApp.has(identifier) && timeTostartNewMasterApp.get(identifier) <= Date.now()) {
+              // Scheduled start time has arrived, once no peer is running it
+              // eslint-disable-next-line no-await-in-loop
+              const peerState = await checkPeersRunning();
+              if (peerState === PeerComponent.NOT_RUNNING) {
+                // eslint-disable-next-line no-await-in-loop
+                if (await start()) {
+                  fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
+                  log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index} that was scheduled to start at ${timeTostartNewMasterApp.get(identifier).toString()}`);
+                }
+                timeTostartNewMasterApp.delete(identifier);
+              } else if (peerState === PeerComponent.RUNNING) {
+                log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer is already running it`);
+                timeTostartNewMasterApp.delete(identifier);
+              } else {
+                // The schedule is KEPT. Its due time has passed, so the next pass
+                // re-probes and starts the moment the peer can be ruled out -
+                // whereas dropping it sends this node back through a fresh
+                // index * 3min wait for a peer it may be able to read in seconds.
+                log.info(`masterSlaveApps: holding the scheduled start of app:${installedApp.name} index: ${index} - a peer could not be ruled out`);
+              }
+            } else if (index > 0 && !mastersRunningGSyncthingApps.has(identifier)
+              && members.some((member) => globalStateParam.receiveOnlySyncthingAppsCache.get(member.appId)?.designatedLeader)) {
+              // The state machine's confirmed designated leader is the only
+              // instance that can seed a newborn app: at genesis every other
+              // instance is receiveonly with nothing to sync from, so serving
+              // the index stagger would wait on nodes that provably cannot
+              // become ready.
+              // eslint-disable-next-line no-await-in-loop
+              const peerState = await checkPeersRunning();
+              if (peerState === PeerComponent.UNKNOWN) {
+                // The claim is NOT spent. It is what this decision is made from,
+                // and no decision was reached - a peer this node could not read
+                // is not a peer that took the seed. Spending it here would drop
+                // the node to the index stagger on no evidence, which is the
+                // shape of failure this branch was added to remove.
+                log.info(`masterSlaveApps: holding the seed of app:${installedApp.name} index: ${index} - a peer could not be ruled out`);
+              } else {
+                if (peerState === PeerComponent.RUNNING) {
+                  log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer is already running it`);
+                } else {
+                  // eslint-disable-next-line no-await-in-loop
+                  if (await start()) {
+                    log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index} - designated leader seeds without the index stagger`);
+                  }
+                }
+                // Any stagger already scheduled for this node is moot: the seed has
+                // just been handled here, and leaving the entry lets the scheduled
+                // branch start it a second time when that time arrives. Whether the
+                // schedule was set before the election confirmed the leader - which
+                // is a race this branch has to win, not defer to - or after, the
+                // answer is the same.
+                timeTostartNewMasterApp.delete(identifier);
+                // The claim covers genesis only, and nothing else retracts it:
+                // once the folder is sendreceive the state machine returns on its
+                // already-syncing branch and never reaches the election again.
+                // Spent here, so it cannot take this node out of the stagger on
+                // later primary losses.
+                members.forEach((member) => {
+                  const seedCache = globalStateParam.receiveOnlySyncthingAppsCache.get(member.appId);
+                  if (seedCache) seedCache.designatedLeader = false;
+                });
+              }
+            } else if (index > 0 && !mastersRunningGSyncthingApps.has(identifier) && !timeTostartNewMasterApp.has(identifier)) {
+              // Non-primary node with no history - schedule start based on
+              // index, counted from the pass that finds no holder running it.
+              // A turn booked while a holder runs comes due at a time set by
+              // when this node last looked rather than by the holder stopping,
+              // and a node further down the order can then come due first.
+              // eslint-disable-next-line no-await-in-loop
+              const peerState = await checkPeersRunning();
+              if (peerState === PeerComponent.NOT_RUNNING) {
+                const timetoStartApp = Date.now() + staggerMs(index);
+                fluxEventBus.count('masterSlave:decision', identifier, 'staggerBooked');
+                log.info(`masterSlaveApps: scheduling app:${installedApp.name} index: ${index} to start at ${timetoStartApp.toString()}`);
+                timeTostartNewMasterApp.set(identifier, timetoStartApp);
+              } else {
+                log.info(`masterSlaveApps: not scheduling app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is running it' : 'could not be ruled out'}`);
+              }
+            } else {
+              // All other cases: don't start
+              log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - conditions not met for primary selection`);
+            }
+          } else {
+            // Running here with no primary named: this node holds the app, and
+            // the election leaves it running. A named primary elsewhere moves
+            // it to stopped through the standby branch below.
+            // eslint-disable-next-line no-restricted-syntax
+            for (const member of members) {
+              if (runHere.includes(member.identifier) && !appReconciler.hasControllerOpinion(member.identifier)) {
+                // eslint-disable-next-line no-await-in-loop
+                if (await appReconciler.adoptControllerDesired(member.identifier, 'running', 'masterSlave holder, no primary named')) {
+                  fluxEventBus.count('masterSlave:decision', member.identifier, 'adopted');
+                }
+              }
+            }
+            // eslint-disable-next-line no-await-in-loop
+            await startMissingMembers(installedApp.name, members, runHere, globalStateParam.receiveOnlySyncthingAppsCache, {
+              othersHold: () => componentStateOnOtherHolders(
+                (name) => registryManagerModule.appLocation(name),
+                localSocketAddr,
+                {
+                  appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
+                },
+              ),
+            });
+          }
+        } else {
+          // This pass read a primary off FDM. Counted rather than published:
+          // it is the loop's cadence, not an event - see the rule at the top
+          // of fluxEventBus.js.
+          fluxEventBus.count('masterSlave:decision', identifier, 'primaryObserved');
+          mastersRunningGSyncthingApps.set(identifier, ip);
+          if (timeTostartNewMasterApp.has(identifier)) {
+            log.info(`masterSlaveApps: app:${installedApp.name} removed from timeTostartNewMasterApp cache, already started on another standby node`);
+            timeTostartNewMasterApp.delete(identifier);
+          }
+          // Every other holder, and the node FDM names as well: what a node that
+          // has not decided its role asks before it does.
+          const probeCtx = {
+            appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
+          };
+          const othersHold = () => componentStateOnOtherHolders(
+            (name) => registryManagerModule.appLocation(name),
+            localSocketAddr,
+            probeCtx,
+            { also: [ip] },
+          );
+          const holdsHere = members.some((member) => holdsMemberHere(member, runHere));
+          if (!ipsMatch(localSocketAddr, ip)) {
+            withdrawSeedMarks(members, `FDM names ${ip} its primary`);
+            if (resuming) {
+              // eslint-disable-next-line no-await-in-loop
+              await settleOperatorStarts(members, `FDM names ${ip} its primary`);
+            }
+            // FDM names a node that runs the app, and also one that only
+            // holds it - by a stop lock, a promotion, or a sending folder - while
+            // nothing runs it anywhere. This node stands down for a node that has
+            // decided it holds the app, or that cannot be shown not to have.
+            // One that has not decided gives way to a node that has, and FDM
+            // names this one once it runs.
+            // eslint-disable-next-line no-await-in-loop
+            if (holdsHere && await peerUndecided(`${extractIp(ip)}:${extractPort(ip)}`, { ...probeCtx, label: 'FDM primary' })) {
+              log.info(`masterSlaveApps: keeping app:${installedApp.name} - FDM names ip:${ip}, which has not decided it holds it`);
+            } else {
+              // Stands down every g: component on this node, and only those.
+              // Non-g siblings (e.g. a DB cluster component that needs all
+              // instances running) keep running. One held down by its operator
+              // stays as its lock keeps it.
+              // eslint-disable-next-line no-restricted-syntax
+              for (const member of members.filter((each) => each.free)) {
+                if (primaryRole.standDown(member.identifier, member.appId, { running: runHere.includes(member.identifier) })) {
+                  log.info(`masterSlaveApps: standing down as primary of component:${member.identifier} - FDM names ip:${ip}, localSocketAddr is: ${localSocketAddr}`);
+                } else {
+                  // A standby's folder receives and never sends: what it holds is
+                  // the primary's, and anything written here is a local change for
+                  // the primary's copy to overwrite. A folder that returned paused
+                  // asks every other holder whether it runs the app, as the
+                  // monitor does, and the node FDM names as well.
+                  // eslint-disable-next-line no-await-in-loop
+                  await primaryRole.holdAsStandby(member.identifier, member.appId, { othersHold });
+                }
+              }
+            }
+          } else {
+            // FDM names this node, so it is the app's primary. Each g:
+            // component that runs here keeps its folder sending - whatever
+            // demoted it while the container was down - and each that does
+            // not is started.
+            // eslint-disable-next-line no-restricted-syntax
+            for (const member of members.filter((each) => runHere.includes(each.identifier))) {
+              // eslint-disable-next-line no-await-in-loop
+              await primaryRole.holdAsPrimary(member.identifier, member.appId);
+            }
+            // FDM also names a node that only holds the app while another has
+            // taken it over and is not running it yet, so a start here asks
+            // every other holder first and does not start beside one that
+            // holds it. A holder this node cannot rule out does not stop it:
+            // FDM found nothing running it from where FDM stands, and a holder
+            // that was taking it over stands down for a node FDM names that has
+            // decided it holds it.
+            // eslint-disable-next-line no-await-in-loop
+            await startMissingMembers(installedApp.name, members, runHere, globalStateParam.receiveOnlySyncthingAppsCache, {
+              othersHold,
+              namedPrimary: true,
+            });
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
  * One pass of the syncthing master/slave election, using FDM services. It
  * returns when the pass is done and schedules nothing; startMasterSlaveApps
  * runs it for the life of the process.
@@ -5115,12 +5720,14 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
       return;
     }
 
-    // Wait for the syncthing monitor's first run to complete before electing any g:
-    // primary. That first run performs the startup mount-safety check - switching any
-    // sendreceive folder whose volume is unsafe/unmounted (e.g. loop devices not ready
-    // after a reboot) to receiveonly. Electing before it runs could start a master on a
-    // sendreceive-but-unmounted folder and lose data. The monitor clears this flag only
-    // after a fully successful cycle, so it is the real readiness signal (not a timer).
+    // No g: primary is elected before the syncthing monitor's first pass has ended.
+    // That pass records every installed component as owed a mount check and gives
+    // the verdicts it can - switching any sendreceive folder whose volume is
+    // unsafe/unmounted (e.g. loop devices not ready after a reboot) to receiveonly.
+    // Electing before it could start a master on a sendreceive-but-unmounted folder
+    // and lose data. The monitor clears this flag only after a fully successful
+    // cycle, so it is the real readiness signal (not a timer). An app the pass gave
+    // no verdict is held back below, by itself.
     if (globalStateParam.syncthingAppsFirstRun) {
       log.info('masterSlaveApps: syncthing first-run mount-safety not complete yet, skipping this cycle');
       return;
@@ -5143,6 +5750,9 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
       log.warn(`masterSlaveApps: Failed to check syncthing health: ${syncthingError.message}, skipping this cycle`);
       return;
     }
+    // Taken before the installed apps are read: an app an operation holds, or has
+    // taken since, is left for the next pass.
+    const readAt = operationRegistry.mark();
     // get list of all installed apps
     const appsInstalled = await installedApps();
     if (appsInstalled.status === 'error') {
@@ -5223,545 +5833,23 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
 
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled.data) {
-      let fdmOk = true;
-      // An app an operation holds is passed over: the operation builds, stops or
-      // tears down what the election would start or stand down.
-      if (globalStateParam.heldApps.includes(installedApp.name)) {
-        log.info(`masterSlaveApps: an operation holds ${installedApp.name}; not elected this pass`);
+      // An app with a component still owed its mount check since start is not
+      // elected: nothing has yet said its volume is safe to start a primary on.
+      const components = installedApp.version <= 3 ? [installedApp.name] : (installedApp.compose || []).map((component) => `${component.name}_${installedApp.name}`);
+      if (components.some((identifier) => mountCheckOwed.isOwed(dockerService.getAppIdentifier(identifier)))) {
+        log.info(`masterSlaveApps: ${installedApp.name} is still owed its mount check since start; not elected this pass`);
+        fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedMountCheckOwed');
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+      // An app an operation holds, or has taken since this pass began, is passed
+      // over: the operation builds, stops or tears down what the election would
+      // start or stand down, and what the pass read of it no longer describes it.
+      // eslint-disable-next-line no-await-in-loop
+      const { acted } = await operationRegistry.pass(installedApp.name, readAt, () => electApp(installedApp, { globalStateParam, axiosOptions, liveness }));
+      if (!acted) {
+        log.info(`masterSlaveApps: an operation holds ${installedApp.name}, or has since this pass began; not elected this pass`);
         fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedBusy');
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-      // An app this node is removing, or has not yet confirmed it still holds, is
-      // neither promoted nor stood down: either would set its folder's type, and
-      // the reconciler starts none of its components.
-      if (globalStateParam.departingApps.has(installedApp.name)) {
-        fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedDeparting');
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-      if (globalStateParam.unconfirmedApps.has(installedApp.name)) {
-        fluxEventBus.count('masterSlave:decision', installedApp.name, 'skippedUnconfirmed');
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-      // Every g: component of the app. The election decides the app: its primary
-      // runs all of them on one node, and every other holder runs none. Checked
-      // for all g: mode apps, not just those in cache with restarted flag - the
-      // cache tracks sync state, but shouldn't gate primary selection.
-      let members;
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        members = await electedMembers(installedApp);
-      } catch (error) {
-        // An unread stop lock is not a lifted one: not a candidate this pass.
-        log.warn(`masterSlaveApps: ${installedApp.name}: a stop lock could not be read - excluded from primary election this pass: ${error.message}`);
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-      if (members.length) {
-        // The anchor keys this app's election records and names it in the counters.
-        const { identifier } = members[0];
-        // One per pass per g: app, whatever the pass decides. Every start
-        // counts 'started', so passes counted from an event with no new start
-        // is a decision not to start, taken that many times.
-        fluxEventBus.count('masterSlave:decision', identifier, 'evaluated');
-        // This node stopped the app in order to hand it back, so it is not a
-        // candidate. Without this the election restores it within one cycle: the
-        // components are not running here, this node's own stale primary record
-        // is cleared below, no peer has picked it up yet, and the index-0 branch
-        // starts it again - every 30s, forever. Checked in the same place and for
-        // the same reason as operator-stopped, which is the other way a
-        // component this node holds is deliberately not running.
-        const handedBack = members.find((member) => standingDown.has(member.identifier));
-        if (handedBack) {
-          log.info(`masterSlaveApps: ${handedBack.identifier} is standing down to be handed back - excluded from primary election`);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        // operator explicitly stopped every g: component of the app; don't elect
-        // or act on it until they start one. A component stopped on its own stays
-        // down by its lock, and the election decides the rest.
-        if (!members.some((member) => member.free)) {
-          // Outside the once-guard below on purpose: the log line reports the
-          // state change, the counter reports every pass that honoured it, which
-          // is what a test asserting "the election kept skipping it" needs.
-          fluxEventBus.count('masterSlave:decision', identifier, 'operatorStopped');
-          if (!operatorStoppedNoted.has(identifier)) {
-            operatorStoppedNoted.add(identifier);
-            log.info(`masterSlaveApps: ${members.map((member) => member.identifier).join(', ')} is operator-stopped - excluded from primary election until it is started`);
-          }
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        operatorStoppedNoted.delete(identifier);
-        // Started by its operator, and still locked: this pass decides it, and
-        // the lock - which is what keeps this node holding the component - is
-        // lifted only by a decision. Starting it here, or finding the app runs
-        // elsewhere, lifts it; a pass that cannot tell leaves it for the next.
-        const resumingMembers = members.filter((member) => member.stop.startRequested);
-        const resuming = resumingMembers.length > 0;
-        if (resuming) {
-          fluxEventBus.count('masterSlave:decision', identifier, 'operatorStartPending');
-          log.info(`masterSlaveApps: ${resumingMembers.map((member) => member.identifier).join(', ')} was started by its operator - deciding it with the stop lock held`);
-        }
-        // eslint-disable-next-line no-await-in-loop
-        await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.MASTERSLAVE_BEFORE_DECISION, identifier);
-        // Get master IP from FDM using the new /appips endpoint
-        // eslint-disable-next-line no-await-in-loop
-        const fdmResult = await getMasterIpFromFdm(installedApp.name, axiosOptions);
-        let { ip } = fdmResult;
-        ({ fdmOk } = fdmResult);
-
-        if (!fdmOk) {
-          log.warn(`masterSlaveApps: All FDM services failed for app:${installedApp.name}, skipping primary selection for this cycle`);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        // Read for this app once FDM has answered, where its decisions are made -
-        // never once for the whole pass.
-        // eslint-disable-next-line no-await-in-loop
-        const runHere = await runningHere(members);
-        if (runHere === null) {
-          fluxEventBus.count('masterSlave:decision', identifier, 'runStateUnknown');
-          log.warn(`masterSlaveApps: docker cannot answer for app:${installedApp.name}, skipping it this cycle`);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        const runsHere = members.some((member) => runHere.includes(member.identifier));
-        const start = () => startMembers(members, runHere);
-        if (fdmOk) {
-          // no ip means there was no row with ip on fdm
-          // down means there was a row ip with status down
-          // eslint-disable-next-line no-await-in-loop
-          let localSocketAddr;
-          try {
-            // eslint-disable-next-line no-await-in-loop
-            localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
-          } catch (error) {
-            log.error(`masterSlaveApps: Failed to get my IP for app:${installedApp.name}, error: ${error.message}`);
-            // eslint-disable-next-line no-continue
-            continue;
-          }
-          if (localSocketAddr) {
-            // Validate ip is a string if it exists
-            if (ip && typeof ip !== 'string') {
-              log.error(`masterSlaveApps: Invalid IP type from FDM for app:${installedApp.name}, got: ${typeof ip}`);
-              // eslint-disable-next-line no-continue
-              continue;
-            }
-            // From here the primary is the full address it answers on: FDM's IP
-            // after a move is still that node, at its new address. It and this
-            // node's own address are read on the same side of a move of this
-            // node's own, and once FDM's answer is in, so a move recorded while it
-            // was asked counts for both.
-            // eslint-disable-next-line no-await-in-loop, no-loop-func
-            [ip, localSocketAddr] = await fluxNetworkHelper.withSteadyOwnAddress(async (own) => [
-              ip ? await fdmPrimaryAddress(installedApp.name, ip) : ip,
-              own,
-            ]);
-            // FDM answered and `ip` is either a primary's address or null for
-            // none. Both are verdicts, and it is the verdict rather than the
-            // table entry that isElectedPrimaryHere reads - a null ip writes
-            // nothing to mastersRunningGSyncthingApps, so without this line the
-            // two ways of having no entry stay indistinguishable.
-            primaryElectionCheckedAt.set(identifier, Date.now());
-            if ((!ip)) {
-              log.info(`masterSlaveApps: app:${installedApp.name} has currently no primary set`);
-              if (!runsHere) {
-                // Check every g: component's copy is ready (syncthing data is
-                // synced) before allowing this node to become primary: the
-                // primary runs them all, and one started on a partial copy
-                // publishes it as the truth.
-                // eslint-disable-next-line no-await-in-loop
-                const unready = await unreadyMembers(installedApp.name, members.filter((member) => member.free), globalStateParam.receiveOnlySyncthingAppsCache);
-                if (unready.length) {
-                  fluxEventBus.count('masterSlave:decision', identifier, 'notReady');
-                  log.info(`masterSlaveApps: app:${installedApp.name} is not ready yet (syncthing not synced${members.length > 1 ? ` for ${unready.join(', ')}` : ''}), skipping primary selection for this cycle`);
-                  // eslint-disable-next-line no-continue
-                  continue;
-                }
-                // eslint-disable-next-line no-await-in-loop
-                // eslint-disable-next-line global-require
-                const registryManager = require('../appDatabase/registryManager');
-                // eslint-disable-next-line no-await-in-loop
-                const runningAppList = await registryManager.appLocation(installedApp.name);
-                runningAppList.sort(compareInstanceSeniority);
-                const index = runningAppList.findIndex((x) => ipsMatch(x.ip, localSocketAddr));
-
-                // The remembered primary is this node, but the component is not
-                // running here - so the memory is stale: we were stopped, or the
-                // FluxOS process outlived the container. Keeping it disqualifies
-                // this node twice over: the no-history start below requires no
-                // remembered primary, and the previous-primary branch requires the
-                // remembered primary to be a DIFFERENT node. The last primary is
-                // therefore permanently unelectable, and when every instance is in
-                // that state the app can never come back at all without a restart
-                // to clear this map. Drop it and let the normal paths decide.
-                if (mastersRunningGSyncthingApps.has(identifier)
-                  && ipsMatch(mastersRunningGSyncthingApps.get(identifier), localSocketAddr)
-                  && !runsHere) {
-                  mastersRunningGSyncthingApps.delete(identifier);
-                  log.info(`masterSlaveApps: cleared this node's own stale primary record for ${identifier} - it is not running here`);
-                }
-
-                // Probe every other holder to see whether any g: component of the
-                // app is already running, committed or held somewhere else. Every start
-                // path asks all of them, whatever this node's place in the order:
-                // the order decides who goes first, not who can have started. A
-                // node further down can hold a booking made before the one ahead
-                // was released, so its turn can come first, and a start that asked
-                // only the nodes ahead would put a second writer beside it. FDM
-                // registration lags a node actually starting (measured at ~110s in
-                // production), so "FDM names no primary" is no proxy for "nobody
-                // is running it" either.
-                // A peer that does not answer is UNKNOWN, not free. FluxOS and the
-                // container fail independently: a node whose API is down for a
-                // restart still holds the volume and still writes to it, so its
-                // silence is the strongest reason to suspect it is running the
-                // component - not a clearance to start beside it. Silence is acted
-                // on only with evidence: this node's own syncthing showing the
-                // peer's connection to the folder gone, read on a node that can
-                // still see the fleet. That is the same proof the election demands
-                // before it drops a holder, asked here one step later.
-                // Holding strands nothing indefinitely. A peer that has genuinely
-                // died loses its sync connection on its own, which releases the
-                // start; and if it stays dead it stops broadcasting, so it drops
-                // out of the location list this probes and stops being asked about
-                // at all.
-                // Probed CONCURRENTLY, not in sequence. Each probe is bounded at
-                // 10s, and an unreachable peer burns the whole budget, so a
-                // sequential walk costs 10s x peers - paid on the promotion path,
-                // repeatedly (the component is not running locally for the whole
-                // duration of the permissions fix, so every 30s pass re-enters
-                // here), and ahead of every later g: app in the same pass. Running
-                // them together bounds the wait at one timeout regardless of peer
-                // count.
-                const probeCtx = {
-                  appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
-                };
-
-                const checkPeersRunning = async () => {
-                  const peers = [];
-                  for (let i = 0; i < runningAppList.length; i += 1) {
-                    if (i === index) continue; // never probe ourselves
-                    if (runningAppList[i]) peers.push({ ip: runningAppList[i].ip, label: `index ${i}` });
-                  }
-                  const state = await componentStateOnPeers(peers, probeCtx);
-                  if (state === PeerComponent.RUNNING) {
-                    withdrawSeedMarks(members, 'a peer holds it');
-                    if (resuming) await settleOperatorStarts(members, 'a peer holds it');
-                  }
-                  return state;
-                };
-
-                if (resumingMembers.some((member) => member.stop.asPrimary)) {
-                  // Its owner started an app this node was the primary of when it
-                  // was stopped. The start returns it here, whatever this node's
-                  // place in the order: every other node that was stopped with it
-                  // reads this one as holding it, and stands aside.
-                  // eslint-disable-next-line no-await-in-loop
-                  const peerState = await checkPeersRunning();
-                  if (peerState !== PeerComponent.NOT_RUNNING) {
-                    log.info(`masterSlaveApps: not resuming app:${installedApp.name} as its primary - a peer ${peerState === PeerComponent.RUNNING ? 'holds it' : 'could not be ruled out'}`);
-                  } else {
-                    // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
-                      fluxEventBus.count('masterSlave:decision', identifier, 'primaryResumed');
-                      log.info(`masterSlaveApps: resuming docker component:${identifier} as its primary, index: ${index}`);
-                    }
-                  }
-                  timeTostartNewMasterApp.delete(identifier);
-                } else if (index === 0 && !mastersRunningGSyncthingApps.has(identifier)) {
-                  // Index 0 with no history starts - but only once no peer is
-                  // already running it. Without this probe the start is issued
-                  // blind, and FDM's registration lag makes "FDM says no primary"
-                  // an unreliable proxy for "nobody is running it".
-                  // eslint-disable-next-line no-await-in-loop
-                  const peerState = await checkPeersRunning();
-                  if (peerState !== PeerComponent.NOT_RUNNING) {
-                    log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is already running it' : 'could not be ruled out'}`);
-                  } else {
-                    // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
-                      log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
-                    }
-                  }
-                } else if (!timeTostartNewMasterApp.has(identifier) && mastersRunningGSyncthingApps.has(identifier) && !ipsMatch(mastersRunningGSyncthingApps.get(identifier), localSocketAddr)) {
-                  // There was a previous master (not me), and it's no longer on FDM
-                  const previousMasterIp = mastersRunningGSyncthingApps.get(identifier);
-                  // Remembered with its port; a listed holder at the same IP gives it
-                  // for a primary remembered by IP alone.
-                  const previousMasterNode = runningAppList.find((x) => ipsMatch(x.ip, previousMasterIp));
-                  const askedAt = previousMasterNode ? previousMasterNode.ip : previousMasterIp;
-                  const previousMasterAddr = `${extractIp(askedAt)}:${extractPort(askedAt)}`;
-                  // Asked the same way, and released on the same terms, as any other
-                  // peer. FDM dropping a primary is not evidence that it stopped -
-                  // its registration lags reality in both directions - so a previous
-                  // primary this node cannot read keeps the component. It is the
-                  // instance most likely to still hold the volume, and electing over
-                  // it is exactly the split-brain this branch is reached to avoid.
-                  // eslint-disable-next-line no-await-in-loop
-                  const previousMasterState = await peerComponentState(previousMasterAddr, { ...probeCtx, label: 'previous primary' });
-                  if (previousMasterState !== PeerComponent.NOT_RUNNING) {
-                    if (previousMasterState === PeerComponent.RUNNING) withdrawSeedMarks(members, 'the previous primary runs it');
-                    if (resuming && previousMasterState === PeerComponent.RUNNING) {
-                      // eslint-disable-next-line no-await-in-loop
-                      await settleOperatorStarts(members, 'the previous primary runs it');
-                    }
-                    // Only THIS app is settled - the previous master still holds it,
-                    // so there is nothing to elect. Returning here would abandon the
-                    // whole pass and silently skip every remaining g: app, for as
-                    // long as FDM keeps failing to report a primary that is in fact
-                    // running (its registration lag makes that a routine state, not
-                    // an exotic one).
-                    // eslint-disable-next-line no-continue
-                    continue;
-                  }
-                  // Previous master is not running, determine next primary
-                  if (index === 0) {
-                    // The previous primary letting go says nothing about the other
-                    // holders. One of them may already have taken over - FDM has not
-                    // registered it yet, its registration lags a start by ~110s - or
-                    // be part-way through its own start, so index 0 asks all of them
-                    // like every other start path does.
-                    // eslint-disable-next-line no-await-in-loop
-                    const peerState = await checkPeersRunning();
-                    if (peerState !== PeerComponent.NOT_RUNNING) {
-                      log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is already running it' : 'could not be ruled out'}`);
-                    } else {
-                      // eslint-disable-next-line no-await-in-loop
-                      if (await start()) {
-                        log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
-                      }
-                    }
-                  } else if (index < 0) {
-                    // Not in the location list at all, so there is no place in the
-                    // order to wait for - staggerMs of a negative index is negative,
-                    // and this node would start at once ahead of every listed holder.
-                    log.info(`masterSlaveApps: not starting app:${installedApp.name} - this node holds no location for it yet`);
-                  } else {
-                    const previousMasterIndex = runningAppList.findIndex((x) => ipsMatch(x.ip, previousMasterIp));
-                    let timetoStartApp = Date.now();
-                    if (previousMasterIndex >= 0) {
-                      log.info(`masterSlaveApps: app:${installedApp.name} had primary running at index: ${previousMasterIndex}`);
-                      if (index > previousMasterIndex) {
-                        timetoStartApp += staggerMs(index - 1);
-                      } else {
-                        timetoStartApp += staggerMs(index);
-                      }
-                    } else {
-                      timetoStartApp += staggerMs(index);
-                    }
-                    if (timetoStartApp <= Date.now()) {
-                      // Time to start, once no peer is running it
-                      // eslint-disable-next-line no-await-in-loop
-                      const peerState = await checkPeersRunning();
-                      if (peerState === PeerComponent.NOT_RUNNING) {
-                        // eslint-disable-next-line no-await-in-loop
-                        if (await start()) {
-                          fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
-                          log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
-                        }
-                      } else {
-                        log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is already running it' : 'could not be ruled out'}`);
-                      }
-                    } else {
-                      fluxEventBus.count('masterSlave:decision', identifier, 'staggerBooked');
-                      log.info(`masterSlaveApps: will start docker app:${installedApp.name} at ${timetoStartApp.toString()}`);
-                      timeTostartNewMasterApp.set(identifier, timetoStartApp);
-                    }
-                  }
-                } else if (timeTostartNewMasterApp.has(identifier) && timeTostartNewMasterApp.get(identifier) <= Date.now()) {
-                  // Scheduled start time has arrived, once no peer is running it
-                  // eslint-disable-next-line no-await-in-loop
-                  const peerState = await checkPeersRunning();
-                  if (peerState === PeerComponent.NOT_RUNNING) {
-                    // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
-                      fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
-                      log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index} that was scheduled to start at ${timeTostartNewMasterApp.get(identifier).toString()}`);
-                    }
-                    timeTostartNewMasterApp.delete(identifier);
-                  } else if (peerState === PeerComponent.RUNNING) {
-                    log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer is already running it`);
-                    timeTostartNewMasterApp.delete(identifier);
-                  } else {
-                    // The schedule is KEPT. Its due time has passed, so the next pass
-                    // re-probes and starts the moment the peer can be ruled out -
-                    // whereas dropping it sends this node back through a fresh
-                    // index * 3min wait for a peer it may be able to read in seconds.
-                    log.info(`masterSlaveApps: holding the scheduled start of app:${installedApp.name} index: ${index} - a peer could not be ruled out`);
-                  }
-                } else if (index > 0 && !mastersRunningGSyncthingApps.has(identifier)
-                  && members.some((member) => globalStateParam.receiveOnlySyncthingAppsCache.get(member.appId)?.designatedLeader)) {
-                  // The state machine's confirmed designated leader is the only
-                  // instance that can seed a newborn app: at genesis every other
-                  // instance is receiveonly with nothing to sync from, so serving
-                  // the index stagger would wait on nodes that provably cannot
-                  // become ready.
-                  // eslint-disable-next-line no-await-in-loop
-                  const peerState = await checkPeersRunning();
-                  if (peerState === PeerComponent.UNKNOWN) {
-                    // The claim is NOT spent. It is what this decision is made from,
-                    // and no decision was reached - a peer this node could not read
-                    // is not a peer that took the seed. Spending it here would drop
-                    // the node to the index stagger on no evidence, which is the
-                    // shape of failure this branch was added to remove.
-                    log.info(`masterSlaveApps: holding the seed of app:${installedApp.name} index: ${index} - a peer could not be ruled out`);
-                  } else {
-                    if (peerState === PeerComponent.RUNNING) {
-                      log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - a peer is already running it`);
-                    } else {
-                      // eslint-disable-next-line no-await-in-loop
-                      if (await start()) {
-                        log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index} - designated leader seeds without the index stagger`);
-                      }
-                    }
-                    // Any stagger already scheduled for this node is moot: the seed has
-                    // just been handled here, and leaving the entry lets the scheduled
-                    // branch start it a second time when that time arrives. Whether the
-                    // schedule was set before the election confirmed the leader - which
-                    // is a race this branch has to win, not defer to - or after, the
-                    // answer is the same.
-                    timeTostartNewMasterApp.delete(identifier);
-                    // The claim covers genesis only, and nothing else retracts it:
-                    // once the folder is sendreceive the state machine returns on its
-                    // already-syncing branch and never reaches the election again.
-                    // Spent here, so it cannot take this node out of the stagger on
-                    // later primary losses.
-                    members.forEach((member) => {
-                      const seedCache = globalStateParam.receiveOnlySyncthingAppsCache.get(member.appId);
-                      if (seedCache) seedCache.designatedLeader = false;
-                    });
-                  }
-                } else if (index > 0 && !mastersRunningGSyncthingApps.has(identifier) && !timeTostartNewMasterApp.has(identifier)) {
-                  // Non-primary node with no history - schedule start based on
-                  // index, counted from the pass that finds no holder running it.
-                  // A turn booked while a holder runs comes due at a time set by
-                  // when this node last looked rather than by the holder stopping,
-                  // and a node further down the order can then come due first.
-                  // eslint-disable-next-line no-await-in-loop
-                  const peerState = await checkPeersRunning();
-                  if (peerState === PeerComponent.NOT_RUNNING) {
-                    const timetoStartApp = Date.now() + staggerMs(index);
-                    fluxEventBus.count('masterSlave:decision', identifier, 'staggerBooked');
-                    log.info(`masterSlaveApps: scheduling app:${installedApp.name} index: ${index} to start at ${timetoStartApp.toString()}`);
-                    timeTostartNewMasterApp.set(identifier, timetoStartApp);
-                  } else {
-                    log.info(`masterSlaveApps: not scheduling app:${installedApp.name} index: ${index} - a peer ${peerState === PeerComponent.RUNNING ? 'is running it' : 'could not be ruled out'}`);
-                  }
-                } else {
-                  // All other cases: don't start
-                  log.info(`masterSlaveApps: not starting app:${installedApp.name} index: ${index} - conditions not met for primary selection`);
-                }
-              } else {
-                // Running here with no primary named: this node holds the app, and
-                // the election leaves it running. A named primary elsewhere moves
-                // it to stopped through the standby branch below.
-                // eslint-disable-next-line no-restricted-syntax
-                for (const member of members) {
-                  if (runHere.includes(member.identifier) && !appReconciler.hasControllerOpinion(member.identifier)) {
-                    // eslint-disable-next-line no-await-in-loop
-                    if (await appReconciler.adoptControllerDesired(member.identifier, 'running', 'masterSlave holder, no primary named')) {
-                      fluxEventBus.count('masterSlave:decision', member.identifier, 'adopted');
-                    }
-                  }
-                }
-                // eslint-disable-next-line no-await-in-loop
-                await startMissingMembers(installedApp.name, members, runHere, globalStateParam.receiveOnlySyncthingAppsCache, {
-                  othersHold: () => componentStateOnOtherHolders(
-                    (name) => registryManagerModule.appLocation(name),
-                    localSocketAddr,
-                    {
-                      appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
-                    },
-                  ),
-                });
-              }
-            } else {
-              // This pass read a primary off FDM. Counted rather than published:
-              // it is the loop's cadence, not an event - see the rule at the top
-              // of fluxEventBus.js.
-              fluxEventBus.count('masterSlave:decision', identifier, 'primaryObserved');
-              mastersRunningGSyncthingApps.set(identifier, ip);
-              if (timeTostartNewMasterApp.has(identifier)) {
-                log.info(`masterSlaveApps: app:${installedApp.name} removed from timeTostartNewMasterApp cache, already started on another standby node`);
-                timeTostartNewMasterApp.delete(identifier);
-              }
-              // Every other holder, and the node FDM names as well: what a node that
-              // has not decided its role asks before it does.
-              const probeCtx = {
-                appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
-              };
-              const othersHold = () => componentStateOnOtherHolders(
-                (name) => registryManagerModule.appLocation(name),
-                localSocketAddr,
-                probeCtx,
-                { also: [ip] },
-              );
-              const holdsHere = members.some((member) => holdsMemberHere(member, runHere));
-              if (!ipsMatch(localSocketAddr, ip)) {
-                withdrawSeedMarks(members, `FDM names ${ip} its primary`);
-                if (resuming) {
-                  // eslint-disable-next-line no-await-in-loop
-                  await settleOperatorStarts(members, `FDM names ${ip} its primary`);
-                }
-                // FDM names a node that runs the app, and also one that only
-                // holds it - by a stop lock, a promotion, or a sending folder - while
-                // nothing runs it anywhere. This node stands down for a node that has
-                // decided it holds the app, or that cannot be shown not to have.
-                // One that has not decided gives way to a node that has, and FDM
-                // names this one once it runs.
-                // eslint-disable-next-line no-await-in-loop
-                if (holdsHere && await peerUndecided(`${extractIp(ip)}:${extractPort(ip)}`, { ...probeCtx, label: 'FDM primary' })) {
-                  log.info(`masterSlaveApps: keeping app:${installedApp.name} - FDM names ip:${ip}, which has not decided it holds it`);
-                } else {
-                  // Stands down every g: component on this node, and only those.
-                  // Non-g siblings (e.g. a DB cluster component that needs all
-                  // instances running) keep running. One held down by its operator
-                  // stays as its lock keeps it.
-                  // eslint-disable-next-line no-restricted-syntax
-                  for (const member of members.filter((each) => each.free)) {
-                    if (primaryRole.standDown(member.identifier, member.appId, { running: runHere.includes(member.identifier) })) {
-                      log.info(`masterSlaveApps: standing down as primary of component:${member.identifier} - FDM names ip:${ip}, localSocketAddr is: ${localSocketAddr}`);
-                    } else {
-                      // A standby's folder receives and never sends: what it holds is
-                      // the primary's, and anything written here is a local change for
-                      // the primary's copy to overwrite. A folder that returned paused
-                      // asks every other holder whether it runs the app, as the
-                      // monitor does, and the node FDM names as well.
-                      // eslint-disable-next-line no-await-in-loop
-                      await primaryRole.holdAsStandby(member.identifier, member.appId, { othersHold });
-                    }
-                  }
-                }
-              } else {
-                // FDM names this node, so it is the app's primary. Each g:
-                // component that runs here keeps its folder sending - whatever
-                // demoted it while the container was down - and each that does
-                // not is started.
-                // eslint-disable-next-line no-restricted-syntax
-                for (const member of members.filter((each) => runHere.includes(each.identifier))) {
-                  // eslint-disable-next-line no-await-in-loop
-                  await primaryRole.holdAsPrimary(member.identifier, member.appId);
-                }
-                // FDM also names a node that only holds the app while another has
-                // taken it over and is not running it yet, so a start here asks
-                // every other holder first and does not start beside one that
-                // holds it. A holder this node cannot rule out does not stop it:
-                // FDM found nothing running it from where FDM stands, and a holder
-                // that was taking it over stands down for a node FDM names that has
-                // decided it holds it.
-                // eslint-disable-next-line no-await-in-loop
-                await startMissingMembers(installedApp.name, members, runHere, globalStateParam.receiveOnlySyncthingAppsCache, {
-                  othersHold,
-                  namedPrimary: true,
-                });
-              }
-            }
-          }
-        }
       }
     }
   } catch (error) {

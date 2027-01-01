@@ -70,7 +70,9 @@ describe('fileSystemManager tests', () => {
       // A copy this node may write to; 'a copy that follows another node' below flips it.
       refuseReadOnlyWrite: sinon.stub().resolves(),
       refuseReadOnlyRemoval: sinon.stub().resolves(),
-      refuseLinkAtRoot: sinon.stub().resolves(),
+      refuseTopLevelWrite: sinon.stub().resolves(),
+      refuseTopLevelRemoval: sinon.stub().resolves(),
+      refuseNotPlainAsFileMount: sinon.stub().resolves(),
       parent: sinon.stub().callsFake((p) => {
         const at = p.relative.lastIndexOf('/');
         return volumePath(at === -1 ? '' : p.relative.slice(0, at));
@@ -1097,33 +1099,62 @@ describe('fileSystemManager tests', () => {
     });
   });
 
-  // Rename, move and copy place their source at the destination, so a link may
-  // not be published at the volume root by them. An archive stores what it is
-  // given and an extraction writes what the archive holds: neither places its
-  // source, so neither asks.
-  describe('a link placed at the volume root', () => {
-    // [handler, set-up, whether it places its source]
+  // The top folder of a volume is fixed: every handler that writes asks whether
+  // it would change an entry there, and the ones that take an entry away ask
+  // that of the entry too.
+  describe('an entry of the volume\'s top folder', () => {
+    // [handler, set-up, whether it takes an entry away]
     const cases = [
-      ['renameAppsObject', () => { req.params.oldpath = 'stash/lnk'; req.params.newname = 'appdata2'; }, true],
-      ['moveAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata2' }; }, true],
-      ['copyAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata2' }; }, true],
-      ['compressAppsObject', () => { req.body = { source: ['ordinary.txt', 'evil'], destination: 'listed.zip' }; }, false],
+      ['createAppsFolder', () => { req.params.folder = 'new'; }, false],
+      ['renameAppsObject', () => { req.params.oldpath = 'appdata'; req.params.newname = 'old'; }, true],
+      ['removeAppsObject', () => { req.params.object = 'appdata'; }, true],
+      ['moveAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata' }; }, true],
+      ['copyAppsObject', () => { req.body = { source: 'stash/lnk', destination: 'appdata2' }; }, false],
+      ['compressAppsObject', () => { req.body = { source: ['ordinary.txt'], destination: 'listed.zip' }; }, false],
       ['extractAppsObject', () => { req.body = { source: 'a.tar.gz', destination: 'out' }; }, false],
     ];
 
-    cases.forEach(([handler, setUp, places]) => {
-      it(`${handler} ${places ? 'asks' : 'does not ask'} whether it would place a link at the root`, async () => {
+    cases.forEach(([handler, setUp, takesAway]) => {
+      const asked = () => (handler === 'removeAppsObject' ? sessionStub.refuseTopLevelRemoval : sessionStub.refuseTopLevelWrite);
+
+      it(`${handler} asks whether it would change the top folder`, async () => {
         setUp();
         await fileSystemManager[handler](req, res);
         await settle();
 
-        expect(sessionStub.refuseLinkAtRoot.called).to.equal(places);
+        expect(asked().called).to.equal(true);
+        expect(sessionStub.refuseTopLevelRemoval.called).to.equal(takesAway);
+      });
+
+      it(`${handler} starts nothing when it would change the top folder`, async () => {
+        asked().rejects(new Error('The top level of the volume is fixed.'));
+        setUp();
+        await fileSystemManager[handler](req, res);
+        await settle();
+
+        expect(executorStub.run.called).to.equal(false);
       });
     });
+  });
 
-    cases.filter(([, , places]) => places).forEach(([handler, setUp]) => {
-      it(`${handler} starts nothing when it would place a link at the root`, async () => {
-        sessionStub.refuseLinkAtRoot.rejects(new Error('stash/lnk is a link and cannot be placed at the root of the volume'));
+  // A move and a copy place their source where the destination is, so each asks
+  // whether that would put something other than a plain file where a file mount is.
+  describe('a file mount\'s file', () => {
+    [
+      ['moveAppsObject', () => { req.body = { source: 'mods/new.json', destination: 'settings.json', overwrite: true }; }],
+      ['copyAppsObject', () => { req.body = { source: 'mods/new.json', destination: 'settings.json', overwrite: true }; }],
+    ].forEach(([handler, setUp]) => {
+      it(`${handler} asks whether a plain file is what it places`, async () => {
+        setUp();
+        await fileSystemManager[handler](req, res);
+        await settle();
+
+        sinon.assert.calledOnce(sessionStub.refuseNotPlainAsFileMount);
+        expect(Object.keys(sessionStub.refuseNotPlainAsFileMount.firstCall.args[0]).sort()).to.deep.equal(['destination', 'source']);
+      });
+
+      it(`${handler} starts nothing when it would place a link or a folder there`, async () => {
+        sessionStub.refuseNotPlainAsFileMount.rejects(Object.assign(new Error('only a plain file can replace it'), { name: 'NotAPlainFile', code: 409 }));
         setUp();
         await fileSystemManager[handler](req, res);
         await settle();
@@ -1287,12 +1318,28 @@ describe('fileSystemManager tests', () => {
 
       await subject.downloadAppsFolder({ params: {}, query: { appname: 'myapp', component: 'comp', folder: '.' } }, validatingRes());
 
-      const [folder, keep] = zipFolder.firstCall.args;
+      const [folder, containedIn, keep] = zipFolder.firstCall.args;
       expect(folder).to.equal(MOUNT);
+      expect(containedIn).to.equal(MOUNT);
       expect(keep, 'a root download passed no filter').to.be.a('function');
       expect(keep('.stfolder')).to.equal(false);
       expect(keep('.stfolder/config.xml')).to.equal(false);
       expect(keep('keep.txt')).to.equal(true);
+    });
+
+    // The app goes on changing its volume after the path is checked, so a file is
+    // sent only if where it was opened is inside the volume.
+    it('sends a file judged by where it was opened', async () => {
+      const sendFile = sinon.stub().resolves();
+      const subject = subjectWith({
+        '../utils/fileTransfer': { sendFile },
+        '../utils/pathSecurity': { sanitizePath: () => `${MOUNT}/appdata/a.txt`, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
+      });
+      const res = validatingRes();
+
+      await subject.downloadAppsFile({ params: {}, query: { appname: 'myapp', component: 'comp', file: 'appdata/a.txt' } }, res);
+
+      sinon.assert.calledOnceWithExactly(sendFile, res, `${MOUNT}/appdata/a.txt`, 'a.txt', MOUNT);
     });
 
     // Reserved at the root only: a file with one of these names inside a
@@ -1307,7 +1354,7 @@ describe('fileSystemManager tests', () => {
 
       await subject.downloadAppsFolder({ params: {}, query: { appname: 'myapp', component: 'comp', folder: 'photos' } }, validatingRes());
 
-      sinon.assert.calledOnceWithExactly(zipFolder, `${MOUNT}/photos`, undefined);
+      sinon.assert.calledOnceWithExactly(zipFolder, `${MOUNT}/photos`, MOUNT, undefined);
     });
   });
 });

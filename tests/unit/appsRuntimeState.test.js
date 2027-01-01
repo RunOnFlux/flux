@@ -9,11 +9,13 @@ describe('appsRuntimeState tests', () => {
   let logStub;
   let readFails;
   let removeFails;
+  let writeFails;
 
   beforeEach(() => {
     store = new Map();
     readFails = false;
     removeFails = false;
+    writeFails = false;
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
 
     const dbHelperStub = {
@@ -58,6 +60,7 @@ describe('appsRuntimeState tests', () => {
       // does not match - missing, or differing in any field the query names - is
       // left as it is, and $max keeps the larger of what is there and what is given.
       updateOneInDatabase: async (_db, _coll, query, update, options = {}) => {
+        if (writeFails) throw new Error('connection pool closed');
         const found = store.get(query.identifier);
         const matched = found && Object.entries(query).every(([field, value]) => found[field] === value);
         if (!matched && options.upsert !== true) return { matchedCount: 0 };
@@ -85,7 +88,7 @@ describe('appsRuntimeState tests', () => {
     appsRuntimeState = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
       '../../lib/log': logStub,
       '../dbHelper': dbHelperStub,
-      '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, '') },
+      '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, ''), getAppIdentifier: (id) => `flux${id}` },
     });
   });
 
@@ -137,59 +140,77 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.isRestoreUnfinished('nope_App')).to.be.false;
     });
 
+    ['www_App', 'fluxwww_App'].forEach((identifier) => {
+      it(`is followed by what this node claims of the folder to its peers, named as ${identifier}`, async () => {
+        // eslint-disable-next-line global-require
+        const { folderStates } = require('../../ZelBack/src/services/utils/globalState');
+        folderStates.set('fluxwww_App', { state: 'measured', bytes: 5, newestModified: 1 });
+        try {
+          await appsRuntimeState.setRestoreUnfinished(identifier, true);
+          expect(folderStates.get('fluxwww_App')).to.deep.equal({ state: 'restoring' });
+          await appsRuntimeState.setRestoreUnfinished(identifier, false);
+          expect(folderStates.get('fluxwww_App')).to.deep.equal({ state: 'notLookedAt' });
+        } finally {
+          folderStates.delete('fluxwww_App');
+        }
+      });
+    });
+
     it('says when the record was set, and nothing once it is cleared', async () => {
       const before = Date.now();
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
-      const record = await appsRuntimeState.unfinishedRestore('www_App');
+      const record = await appsRuntimeState.dataHold('www_App');
       expect(record.at).to.be.within(before, Date.now());
       expect(record.scanned).to.equal(false);
 
       await appsRuntimeState.setRestoreUnfinished('www_App', false);
-      expect(await appsRuntimeState.unfinishedRestore('www_App')).to.equal(null);
-      expect(await appsRuntimeState.unfinishedRestore('nope_App')).to.equal(null);
+      expect(await appsRuntimeState.dataHold('www_App')).to.equal(null);
+      expect(await appsRuntimeState.dataHold('nope_App')).to.equal(null);
     });
 
     it('marks the record it was asked for scanned, and a new record starts unscanned', async () => {
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
-      const { at } = await appsRuntimeState.unfinishedRestore('www_App');
-      await appsRuntimeState.setRestoreScanned('www_App', at);
-      expect(await appsRuntimeState.unfinishedRestore('www_App')).to.deep.equal({ at, scanned: true });
+      const { at } = await appsRuntimeState.dataHold('www_App');
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'restoreUnfinished', at });
+      expect(await appsRuntimeState.dataHold('www_App')).to.deep.equal({
+        reason: 'restoreUnfinished', at, scanned: true, indexUnread: false,
+      });
 
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
-      expect((await appsRuntimeState.unfinishedRestore('www_App')).scanned).to.equal(false);
+      expect((await appsRuntimeState.dataHold('www_App')).scanned).to.equal(false);
     });
 
     it('says when it marked a record scanned, and only then', async () => {
       const publish = sinon.stub(fluxEventBus, 'publish');
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
-      const { at } = await appsRuntimeState.unfinishedRestore('www_App');
+      const { at } = await appsRuntimeState.dataHold('www_App');
       publish.resetHistory();
 
-      await appsRuntimeState.setRestoreScanned('www_App', at - 1);
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'restoreUnfinished', at: at - 1 });
       sinon.assert.notCalled(publish);
-      await appsRuntimeState.setRestoreScanned('www_App', at);
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'restoreUnfinished', at });
       sinon.assert.calledOnceWithExactly(publish, 'restore:scanned', { identifier: 'www_App' });
     });
 
     it('leaves a record set again since the scan was asked for unscanned', async () => {
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
-      const { at } = await appsRuntimeState.unfinishedRestore('www_App');
-      await appsRuntimeState.setRestoreScanned('www_App', at - 1);
-      expect((await appsRuntimeState.unfinishedRestore('www_App')).scanned).to.equal(false);
+      const { at } = await appsRuntimeState.dataHold('www_App');
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'restoreUnfinished', at: at - 1 });
+      expect((await appsRuntimeState.dataHold('www_App')).scanned).to.equal(false);
     });
 
     it('leaves a cleared record cleared', async () => {
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
-      const { at } = await appsRuntimeState.unfinishedRestore('www_App');
+      const { at } = await appsRuntimeState.dataHold('www_App');
       await appsRuntimeState.setRestoreUnfinished('www_App', false);
-      await appsRuntimeState.setRestoreScanned('www_App', at);
-      expect(await appsRuntimeState.unfinishedRestore('www_App')).to.equal(null);
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'restoreUnfinished', at });
+      expect(await appsRuntimeState.dataHold('www_App')).to.equal(null);
       expect(store.get('www_App').restoreScanned).to.equal(false);
     });
 
     it('rejects when the record\'s time cannot be read', async () => {
       readFails = true;
-      const error = await appsRuntimeState.unfinishedRestore('www_App').catch((caught) => caught);
+      const error = await appsRuntimeState.dataHold('www_App').catch((caught) => caught);
       expect(error).to.be.an('error');
     });
 
@@ -203,6 +224,252 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setRestoreUnfinished('www_App', true);
       await appsRuntimeState.setOperatorStopped('www_App', false);
       expect(await appsRuntimeState.isRestoreUnfinished('www_App')).to.be.true;
+    });
+  });
+
+  describe('a volume that lost its data', () => {
+    const lost = async (identifier = 'www_App') => (await appsRuntimeState.dataHold(identifier))?.reason ?? null;
+
+    it('holds the component from the finding on, stored, with its time and unscanned', async () => {
+      const before = Date.now();
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
+
+      const hold = await appsRuntimeState.dataHold('www_App');
+      expect(hold.reason).to.equal('volumeLostItsData');
+      expect(hold.at).to.be.within(before, Date.now());
+      expect(hold.scanned).to.equal(false);
+      expect(store.get('www_App').dataHoldReason).to.equal('volumeLostItsData');
+      expect(await appsRuntimeState.isRestoreUnfinished('www_App'), 'it is no unfinished restore').to.equal(false);
+    });
+
+    it('carries that it was set while the folder\'s index could not be read, until that index is read', async () => {
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App', { indexUnread: true })).to.equal(true);
+      expect((await appsRuntimeState.dataHold('www_App')).indexUnread).to.equal(true);
+      expect(store.get('www_App').dataHoldIndexUnread).to.equal(true);
+
+      await appsRuntimeState.recordOwnIndexRead('www_App');
+
+      const hold = await appsRuntimeState.dataHold('www_App');
+      expect(hold.reason).to.equal('volumeLostItsData');
+      expect(hold.indexUnread).to.equal(false);
+    });
+
+    it('set from a finding made against its index has that index as read', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+
+      expect((await appsRuntimeState.dataHold('www_App')).indexUnread).to.equal(false);
+      expect(store.get('www_App').dataHoldIndexUnread).to.equal(false);
+    });
+
+    it('keeps its index as unread when the finding is made again from one that was read', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App', { indexUnread: true });
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+
+      expect((await appsRuntimeState.dataHold('www_App')).indexUnread).to.equal(true);
+    });
+
+    it('released, leaves a later hold with its index as read', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App', { indexUnread: true });
+      await appsRuntimeState.releaseDataHold('www_App');
+      expect(store.get('www_App').dataHoldIndexUnread).to.equal(false);
+
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+
+      expect((await appsRuntimeState.dataHold('www_App')).indexUnread).to.equal(false);
+    });
+
+    it('is the same hold whether named by the component or by its folder', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('fluxwww_App');
+      expect(await lost('www_App')).to.equal('volumeLostItsData');
+      expect(await lost('fluxwww_App')).to.equal('volumeLostItsData');
+    });
+
+    it('says the finding once, and keeps the time of the first', async () => {
+      const publish = sinon.stub(fluxEventBus, 'publish');
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      const { at } = await appsRuntimeState.dataHold('www_App');
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'volumeLostItsData', at });
+
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
+
+      expect(await appsRuntimeState.dataHold('www_App')).to.deep.equal({
+        reason: 'volumeLostItsData', at, scanned: true, indexUnread: false,
+      });
+      expect(publish.args.filter(([name]) => name === 'dataHold:set')).to.deep.equal([['dataHold:set', { identifier: 'www_App', reason: 'volumeLostItsData' }]]);
+    });
+
+    it('holds from memory while the finding cannot be stored, and says it is not stored', async () => {
+      writeFails = true;
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(false);
+
+      expect(store.has('www_App')).to.equal(false);
+      const hold = await appsRuntimeState.dataHold('www_App');
+      expect(hold.reason).to.equal('volumeLostItsData');
+      expect(hold.scanned).to.equal(false);
+    });
+
+    it('stores a finding held from memory on a later call, with the time it was made', async () => {
+      writeFails = true;
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      const { at } = await appsRuntimeState.dataHold('www_App');
+      await appsRuntimeState.storeHoldsNotStored();
+      expect(store.has('www_App'), 'a store that failed again wrote something').to.equal(false);
+      expect(await lost()).to.equal('volumeLostItsData');
+
+      writeFails = false;
+      await appsRuntimeState.storeHoldsNotStored();
+
+      expect(store.get('www_App')).to.include({ dataHoldReason: 'volumeLostItsData', dataHoldAt: at, dataHoldScanned: false });
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App'), 'stored now').to.equal(true);
+    });
+
+    it('held from memory carries that its index is unread, and is stored with it', async () => {
+      writeFails = true;
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App', { indexUnread: true })).to.equal(false);
+      expect((await appsRuntimeState.dataHold('www_App')).indexUnread).to.equal(true);
+
+      writeFails = false;
+      await appsRuntimeState.storeHoldsNotStored();
+
+      expect(store.get('www_App').dataHoldIndexUnread).to.equal(true);
+    });
+
+    it('answers stored once a second ask lands the write', async () => {
+      writeFails = true;
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(false);
+      writeFails = false;
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
+      expect(store.get('www_App').dataHoldReason).to.equal('volumeLostItsData');
+    });
+
+    it('marks the hold it was asked for scanned, says so, and leaves any other as it is', async () => {
+      const publish = sinon.stub(fluxEventBus, 'publish');
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      const { at } = await appsRuntimeState.dataHold('www_App');
+      publish.resetHistory();
+
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'volumeLostItsData', at: at - 1 });
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'restoreUnfinished', at });
+      sinon.assert.notCalled(publish);
+      expect((await appsRuntimeState.dataHold('www_App')).scanned).to.equal(false);
+
+      await appsRuntimeState.setHoldScanned('www_App', { reason: 'volumeLostItsData', at });
+      sinon.assert.calledOnceWithExactly(publish, 'dataHold:scanned', { identifier: 'www_App', reason: 'volumeLostItsData' });
+      expect((await appsRuntimeState.dataHold('www_App')).scanned).to.equal(true);
+    });
+
+    it('is not released by what releases an unfinished restore for its owner', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      await appsRuntimeState.setRestoreUnfinished('www_App', false);
+      expect(await lost()).to.equal('volumeLostItsData');
+    });
+
+    it('is taken over by a restore that begins, whose end leaves nothing held', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      await appsRuntimeState.setRestoreUnfinished('www_App', true);
+      expect(await lost()).to.equal('restoreUnfinished');
+      expect(store.get('www_App').dataHoldReason).to.equal(null);
+
+      await appsRuntimeState.setRestoreUnfinished('www_App', false);
+      expect(await lost()).to.equal(null);
+    });
+
+    it('is taken over by a restore that begins while the finding is still only in memory', async () => {
+      writeFails = true;
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      writeFails = false;
+      await appsRuntimeState.setRestoreUnfinished('www_App', true);
+      await appsRuntimeState.setRestoreUnfinished('www_App', false);
+      expect(await lost()).to.equal(null);
+    });
+
+    it('leaves a component an unfinished restore holds as it is', async () => {
+      await appsRuntimeState.setRestoreUnfinished('www_App', true);
+      expect(await appsRuntimeState.recordVolumeLostItsData('www_App')).to.equal(true);
+      expect(await lost()).to.equal('restoreUnfinished');
+      expect(store.get('www_App').dataHoldReason ?? null).to.equal(null);
+    });
+
+    it('rejects when the hold cannot be read, rather than reading as none', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      readFails = true;
+      const error = await appsRuntimeState.dataHold('www_App').catch((caught) => caught);
+      expect(error).to.be.an('error');
+    });
+
+    it('goes with the component\'s record when it is removed, stored or not', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      writeFails = true;
+      await appsRuntimeState.recordVolumeLostItsData('db_App');
+      writeFails = false;
+
+      await appsRuntimeState.remove('www_App');
+      await appsRuntimeState.remove('db_App');
+
+      expect(await lost('www_App')).to.equal(null);
+      expect(await lost('db_App')).to.equal(null);
+    });
+
+    ['www_App', 'fluxwww_App'].forEach((identifier) => {
+      it(`is followed by what this node claims of the folder to its peers, named as ${identifier}`, async () => {
+        // eslint-disable-next-line global-require
+        const { folderStates } = require('../../ZelBack/src/services/utils/globalState');
+        folderStates.set('fluxwww_App', { state: 'measured', bytes: 5, newestModified: 1 });
+        try {
+          await appsRuntimeState.recordVolumeLostItsData(identifier);
+          expect(folderStates.get('fluxwww_App')).to.deep.equal({ state: 'restoring' });
+          await appsRuntimeState.releaseDataHold(identifier);
+          expect(folderStates.get('fluxwww_App')).to.deep.equal({ state: 'notLookedAt' });
+        } finally {
+          folderStates.delete('fluxwww_App');
+        }
+      });
+    });
+  });
+
+  describe('releaseDataHold', () => {
+    it('releases a lost volume, says so, and answers what it released', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      const publish = sinon.stub(fluxEventBus, 'publish');
+
+      expect(await appsRuntimeState.releaseDataHold('www_App')).to.equal('volumeLostItsData');
+
+      expect(await appsRuntimeState.dataHold('www_App')).to.equal(null);
+      sinon.assert.calledOnceWithExactly(publish, 'dataHold:released', { identifier: 'www_App', reason: 'volumeLostItsData' });
+    });
+
+    it('releases an unfinished restore, and says so as the restore\'s record does', async () => {
+      await appsRuntimeState.setRestoreUnfinished('www_App', true);
+      const publish = sinon.stub(fluxEventBus, 'publish');
+
+      expect(await appsRuntimeState.releaseDataHold('www_App')).to.equal('restoreUnfinished');
+
+      expect(await appsRuntimeState.isRestoreUnfinished('www_App')).to.equal(false);
+      sinon.assert.calledOnceWithExactly(publish, 'restore:record', { identifier: 'www_App', unfinished: false });
+    });
+
+    it('releases a finding held from memory alone', async () => {
+      writeFails = true;
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      writeFails = false;
+      expect(await appsRuntimeState.releaseDataHold('www_App')).to.equal('volumeLostItsData');
+      expect(await appsRuntimeState.dataHold('www_App')).to.equal(null);
+    });
+
+    it('writes and says nothing when nothing holds the component', async () => {
+      const publish = sinon.stub(fluxEventBus, 'publish');
+      expect(await appsRuntimeState.releaseDataHold('www_App')).to.equal(null);
+      expect(store.has('www_App')).to.equal(false);
+      sinon.assert.notCalled(publish);
+    });
+
+    it('rejects, the hold standing, when it cannot be written', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      writeFails = true;
+      const error = await appsRuntimeState.releaseDataHold('www_App').catch((caught) => caught);
+      writeFails = false;
+      expect(error).to.be.an('error');
+      expect((await appsRuntimeState.dataHold('www_App')).reason).to.equal('volumeLostItsData');
     });
   });
 
@@ -1020,6 +1287,77 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('a copy that is coming back', () => {
+    it('is coming back once recorded, by the component or by its folder, and not before', async () => {
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(false);
+
+      await appsRuntimeState.recordComingBack('fluxwww_App');
+
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(true);
+      expect(await appsRuntimeState.isComingBack('fluxwww_App')).to.equal(true);
+    });
+
+    it('is no longer coming back once cleared', async () => {
+      await appsRuntimeState.recordComingBack('www_App');
+
+      await appsRuntimeState.clearComingBack('fluxwww_App');
+
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(false);
+    });
+
+    it('is no longer coming back once an image is recorded for the component', async () => {
+      await appsRuntimeState.recordComingBack('www_App');
+
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+
+      expect(await appsRuntimeState.isComingBack('www_App')).to.equal(false);
+    });
+
+    it('clearing makes no record for a component that has none', async () => {
+      await appsRuntimeState.clearComingBack('www_App');
+
+      expect(store.has('www_App')).to.equal(false);
+    });
+
+    it('keeps that the folder sent before, once said, until the record is cleared', async () => {
+      expect(await appsRuntimeState.cameBackFromSending('www_App')).to.equal(false);
+      await appsRuntimeState.recordComingBack('www_App');
+      expect(await appsRuntimeState.cameBackFromSending('www_App'), 'a copy that received already').to.equal(false);
+
+      await appsRuntimeState.recordComingBack('www_App', { fromSending: true });
+      expect(await appsRuntimeState.cameBackFromSending('fluxwww_App')).to.equal(true);
+      await appsRuntimeState.recordComingBack('www_App');
+      expect(await appsRuntimeState.cameBackFromSending('www_App'), 'recorded again as a copy that received').to.equal(true);
+
+      await appsRuntimeState.clearComingBack('www_App');
+      expect(await appsRuntimeState.cameBackFromSending('www_App')).to.equal(false);
+      await appsRuntimeState.recordComingBack('www_App');
+      expect(await appsRuntimeState.cameBackFromSending('www_App'), 'a later record, of a copy that received').to.equal(false);
+    });
+
+    it('a new volume\'s record clears that the folder sent before', async () => {
+      await appsRuntimeState.recordComingBack('www_App', { fromSending: true });
+      await appsRuntimeState.setVolumeImage('www_App', '/mnt/appdata/fluxwww_AppFLUXFSVOL', 'uuid-1');
+      await appsRuntimeState.recordComingBack('www_App');
+
+      expect(await appsRuntimeState.cameBackFromSending('www_App')).to.equal(false);
+    });
+
+    it('leaves a hold on the component\'s data as it is', async () => {
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      await appsRuntimeState.recordComingBack('www_App');
+      await appsRuntimeState.clearComingBack('www_App');
+
+      expect((await appsRuntimeState.dataHold('www_App')).reason).to.equal('volumeLostItsData');
+    });
+
+    it('a read failure rejects rather than answering "not coming back"', async () => {
+      readFails = true;
+      const outcome = await appsRuntimeState.isComingBack('www_App').then(() => null, (error) => error);
+      expect(outcome, 'an unread record answered false').to.be.an('error');
+    });
+  });
+
   describe('a volume FluxOS owes a component', () => {
     it('is owed once recorded, and not before', async () => {
       expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
@@ -1264,6 +1602,32 @@ describe('appsRuntimeState tests', () => {
       await prepState.prepareCollection();
 
       expect(upserts[0].set.restoreUnfinished).to.equal(true);
+    });
+
+    it('keeps a volume found without its data that any twin holds, with that twin\'s time and scan state', async () => {
+      docs = [
+        {
+          _id: 'older', identifier: 'www_App', dataHoldReason: 'volumeLostItsData', dataHoldAt: 5000, dataHoldScanned: true, updatedAt: 1000,
+        },
+        {
+          _id: 'newer', identifier: 'www_App', dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, updatedAt: 9000,
+        },
+      ];
+
+      await prepState.prepareCollection();
+
+      expect(upserts[0].set).to.include({ dataHoldReason: 'volumeLostItsData', dataHoldAt: 5000, dataHoldScanned: true });
+    });
+
+    it('merges twins none of which holds a lost volume to none', async () => {
+      docs = [
+        { _id: 'older', identifier: 'www_App', restartHistory: [1], updatedAt: 1000 },
+        { _id: 'newer', identifier: 'www_App', dataHoldReason: null, updatedAt: 9000 },
+      ];
+
+      await prepState.prepareCollection();
+
+      expect(upserts[0].set.dataHoldReason).to.equal(null);
     });
 
     it('writes the merge onto the newest twin before removing the others, and removes nothing when that write fails', async () => {

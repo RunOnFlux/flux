@@ -20,8 +20,8 @@ const FOLDER = 'fluxn8n_n8napp';
  * to one shared log.
  */
 function loadRole({
-  primary = false, changeType, folder = null, operatorStopped = false, superseded = false, restoreUnfinished = false,
-  inSlot = async () => {}, afterRun = () => {},
+  primary = false, changeType, folder = null, operatorStopped = false, superseded = false, heldFor = false,
+  inSlot = async () => {}, afterRun = () => {}, holdStored = true, dropAnswers = { status: 'success' },
 } = {}) {
   const calls = [];
   const note = (name) => (...args) => { calls.push([name, ...args]); };
@@ -37,7 +37,7 @@ function loadRole({
       await inSlot();
       if (unless()) return RunRequest.STOOD_DOWN;
       if (operatorStopped) return RunRequest.OPERATOR_STOPPED;
-      if (restoreUnfinished) return RunRequest.RESTORE_UNFINISHED;
+      if (heldFor) return heldFor;
       if (superseded) return RunRequest.SUPERSEDED;
       reconciler.committed = [id];
       afterRun();
@@ -52,6 +52,10 @@ function loadRole({
     // Records a verdict where none is held; what it answers is the reconciler's.
     adoptControllerDesired: sinon.stub().resolves(true),
     hasControllerOpinion: sinon.stub().returns(false),
+    enqueue: sinon.spy((id) => { note('enqueue')(id); }),
+  };
+  const runtimeState = {
+    recordVolumeLostItsData: sinon.spy(async (id) => { note('hold')(id); return holdStored; }),
   };
   // Records each type change with the options that shape it; `changeType` decides
   // what the write answers.
@@ -63,8 +67,16 @@ function loadRole({
       return changeType ? changeType(id, type) : Promise.resolve(true);
     }),
     patchFolder: sinon.spy(async (id, fields) => { note('patch')(id, fields); return { status: 'success' }; }),
+    pauseForVolumeAway: sinon.spy(async (id) => { note('pauseForVolumeAway')(id); return { status: 'success' }; }),
+    dropOwnIndex: sinon.spy(async (id) => {
+      note('dropOwnIndex')(id);
+      if (dropAnswers instanceof Error) throw dropAnswers;
+      return typeof dropAnswers === 'function' ? dropAnswers() : dropAnswers;
+    }),
+    oweIndexDrop: sinon.spy((id) => { note('oweIndexDrop')(id); }),
+    owesIndexDrop: sinon.stub().returns(false),
     folderConfig: sinon.stub().resolves(folder),
-    restoreHolds: sinon.stub().resolves(restoreUnfinished),
+    dataHoldReason: sinon.stub().resolves(heldFor),
     FOLDER_TYPE_SETTLE_MS: 60000,
   };
   const bus = {
@@ -79,12 +91,13 @@ function loadRole({
     '../utils/fluxEventBus': bus,
     '../appMonitoring/appReconciler': reconciler,
     '../appMonitoring/syncthingFolderWrites': folderWrites,
+    '../appManagement/appsRuntimeState': runtimeState,
     './primaryRoleChanges': changes,
     '../appMonitoring/peerComponent': peerComponent,
   });
   const roleEvents = () => bus.publish.getCalls().filter((c) => c.args[0] === 'primaryRole:changed').map((c) => c.args[1]);
   return {
-    role, changes, calls, reconciler, folderWrites, bus, roleEvents,
+    role, changes, calls, reconciler, folderWrites, bus, roleEvents, runtimeState,
   };
 }
 
@@ -171,20 +184,23 @@ describe('primaryRole', () => {
 
       expect(t.calls.filter(([name]) => name === 'folder')).to.deep.equal([['folder', FOLDER, 'sendreceive'], ['folder', FOLDER, 'receiveonly']]);
       expect(t.roleEvents().at(-1)).to.deep.equal({
-        identifier: APP, from: 'promoting', to: 'standby', reason: 'its operator lock or restore record could not be read',
+        identifier: APP, from: 'promoting', to: 'standby', reason: 'its operator lock or the hold on its data could not be read',
       });
     });
 
-    it('makes the folder receive again when an unfinished restore holds the component', async () => {
-      const t = loadRole({ restoreUnfinished: true });
+    [['an unfinished restore holds the component', RunRequest.RESTORE_UNFINISHED, 'a restore of its data did not finish'],
+      ['its volume holds none of its data', RunRequest.VOLUME_LOST_ITS_DATA, 'its volume holds none of its data']].forEach(([which, heldFor, reason]) => {
+      it(`makes the folder receive again when ${which}`, async () => {
+        const t = loadRole({ heldFor });
 
-      expect(t.role.promote(APP, FOLDER)).to.equal(true);
-      await t.role.whenSettled(APP);
+        expect(t.role.promote(APP, FOLDER)).to.equal(true);
+        await t.role.whenSettled(APP);
 
-      expect(t.calls.filter(([name]) => name === 'folder')).to.deep.equal([['folder', FOLDER, 'sendreceive'], ['folder', FOLDER, 'receiveonly']]);
-      expect(t.reconciler.committed).to.deep.equal([]);
-      expect(t.roleEvents().at(-1)).to.deep.equal({
-        identifier: APP, from: 'promoting', to: 'standby', reason: 'a restore of its data did not finish',
+        expect(t.calls.filter(([name]) => name === 'folder')).to.deep.equal([['folder', FOLDER, 'sendreceive'], ['folder', FOLDER, 'receiveonly']]);
+        expect(t.reconciler.committed).to.deep.equal([]);
+        expect(t.roleEvents().at(-1)).to.deep.equal({
+          identifier: APP, from: 'promoting', to: 'standby', reason,
+        });
       });
     });
 
@@ -542,14 +558,18 @@ describe('primaryRole', () => {
       expect(returned(t)).to.deep.equal([{ identifier: APP, outcome: 'kept' }]);
     });
 
-    it('stays paused, sending nothing, while an unfinished restore holds the component', async () => {
-      const t = loadRole({ folder: PAUSED_SENDING, restoreUnfinished: true });
+    [['an unfinished restore holds the component', RunRequest.RESTORE_UNFINISHED, 'restoreUnfinished'],
+      ['its volume lost its data', RunRequest.VOLUME_LOST_ITS_DATA, 'volumeLostItsData'],
+      ['the hold on its data cannot be read', null, 'holdUnread']].forEach(([which, heldFor, counted]) => {
+      it(`stays paused, sending nothing, while ${which}`, async () => {
+        const t = loadRole({ folder: PAUSED_SENDING, heldFor });
 
-      await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
+        await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
 
-      expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder' || c[0] === 'setRunningUnlessOperatorStopped')).to.deep.equal([]);
-      expect(returned(t)).to.deep.equal([]);
-      sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'restoreUnfinished');
+        expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder' || c[0] === 'setRunningUnlessOperatorStopped')).to.deep.equal([]);
+        expect(returned(t)).to.deep.equal([]);
+        sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, counted);
+      });
     });
 
     it('stays paused while a holder cannot be ruled out', async () => {
@@ -654,6 +674,78 @@ describe('primaryRole', () => {
       expect(t.roleEvents().at(-1)).to.deep.equal({
         identifier: APP, from: 'promoting', to: 'standby', reason: 'stood down before it ran',
       });
+    });
+  });
+
+  describe('a folder whose volume has gone away', () => {
+    it('is paused as one whose volume is away', async () => {
+      const t = loadRole();
+
+      const response = await t.role.pauseForVolumeAway(FOLDER);
+
+      expect(response.status).to.equal('success');
+      expect(t.calls).to.deep.equal([['pauseForVolumeAway', FOLDER]]);
+    });
+
+    it('abandons a promotion in progress, which then never runs the component', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      await t.role.pauseForVolumeAway(FOLDER);
+      held.answer(true);
+      await t.role.whenSettled(APP);
+
+      sinon.assert.notCalled(t.reconciler.setRunningUnlessOperatorStopped);
+    });
+  });
+
+  describe('a folder whose volume was found without its data', () => {
+    it('has its data held, the reconciler look, and then its own index dropped, in that order', async () => {
+      const t = loadRole();
+
+      expect(await t.role.holdForLostVolume(FOLDER)).to.equal(true);
+
+      expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER], ['dropOwnIndex', FOLDER]]);
+    });
+
+    it('keeps its index while the hold is not stored, and says the drop is owed', async () => {
+      const t = loadRole({ holdStored: false });
+
+      expect(await t.role.holdForLostVolume(FOLDER)).to.equal(false);
+
+      expect(t.calls).to.deep.equal([['hold', FOLDER], ['enqueue', FOLDER], ['oweIndexDrop', FOLDER]]);
+    });
+
+    [['syncthing refuses the drop', { status: 'error', data: { message: 'refused' } }],
+      ['the drop throws', new Error('socket hang up')]].forEach(([when, dropAnswers]) => {
+      it(`answers that the index was not dropped when ${when}`, async () => {
+        const t = loadRole({ dropAnswers });
+
+        expect(await t.role.holdForLostVolume(FOLDER)).to.equal(false);
+      });
+    });
+
+    it('owes the drop for as long as the folder\'s writes say it is owed', () => {
+      const t = loadRole();
+      t.folderWrites.owesIndexDrop.withArgs(FOLDER).returns(true);
+
+      expect(t.role.owesIndexDrop(FOLDER)).to.equal(true);
+      expect(t.role.owesIndexDrop('fluxother_app')).to.equal(false);
+    });
+
+    it('abandons a promotion in progress as its index is dropped', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      await t.role.dropOwnIndex(FOLDER);
+      held.answer(true);
+      await t.role.whenSettled(APP);
+
+      sinon.assert.notCalled(t.reconciler.setRunningUnlessOperatorStopped);
     });
   });
 });

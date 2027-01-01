@@ -12,11 +12,15 @@ const { senderTo, signedRequestTo, version1Signer } = require('./nodeSignerTestD
 const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo, signedRequestTo };
 const peerIdentityMock = makePeerIdentityDouble({ post: axiosMock.post });
 
+// the folders this node asks its peers about: none unless a test names one
+const askedFoldersMock = { named: sinon.stub() };
+
 const { createPeerFolderLiveness } = proxyquire('../../ZelBack/src/services/appMonitoring/peerFolderLiveness', {
   axios: axiosMock,
   '../fluxCommunication': fluxCommunicationMock,
   '../utils/nodeSigner': nodeSignerMock,
   '../peerIdentityService': peerIdentityMock,
+  './askedFolders': askedFoldersMock,
 });
 
 const holding = (folders) => ({ data: { data: { ready: true, folders } } });
@@ -42,6 +46,8 @@ describe('peerFolderLiveness', () => {
     nodeSignerMock.nodeSigner.resolves(version1Signer('PUB', () => 'SIG'));
     fluxCommunicationMock.peerResponsiveness.reset();
     fluxCommunicationMock.peerResponsiveness.returns({ responding: 8, total: 8 });
+    askedFoldersMock.named.reset();
+    askedFoldersMock.named.returns({});
   });
 
   describe('a peer whose address another node answers', () => {
@@ -417,8 +423,34 @@ describe('peerFolderLiveness', () => {
       const answer = await liveness.read('10.0.0.2:16127');
 
       expect(answer).to.deep.equal({
-        reachable: true, answerable: true, ready: false, folders: [], holding: {}, seeding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {},
+        reachable: true, answerable: true, ready: false, folders: [], holding: {}, seeding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {}, asked: {}, answersNamedFolders: false,
       });
+    });
+
+    it('tells a peer that answers for named folders, with none answered, from one whose answer carries none at all', async () => {
+      answers({ data: { data: { ready: true, folders: [], asked: {} } } });
+      expect((await createPeerFolderLiveness().read('10.0.0.2:16127')).answersNamedFolders).to.equal(true);
+
+      answers({ data: { data: { ready: true, folders: ['fluxa_a'] } } });
+      expect((await createPeerFolderLiveness().read('10.0.0.2:16127')).answersNamedFolders).to.equal(false);
+    });
+
+    it('carries what the peer says of the folders this node named', async () => {
+      const said = { own: { running: true }, asker: { remoteState: 'valid', needItems: 0, needDeletes: 0 } };
+      answers({ data: { data: { ready: true, folders: [], asked: { fluxa_a: said } } } });
+      const liveness = createPeerFolderLiveness();
+
+      const answer = await liveness.read('10.0.0.2:16127');
+
+      expect(answer.asked).to.deep.equal({ fluxa_a: said });
+    });
+
+    it('reads a peer that answers for no named folder as saying nothing of any', async () => {
+      answers({ data: { data: { ready: true, folders: [], asked: 'fluxa_a' } } });
+      const liveness = createPeerFolderLiveness();
+
+      expect((await liveness.read('10.0.0.2:16127')).asked).to.deep.equal({});
+      expect((await createPeerFolderLiveness().read('10.0.0.3:16127')).asked).to.deep.equal({});
     });
 
     it('treats a non-array folder list as no folders', async () => {
@@ -428,6 +460,45 @@ describe('peerFolderLiveness', () => {
       const answer = await liveness.read('10.0.0.2:16127');
 
       expect(answer.folders).to.deep.equal([]);
+    });
+  });
+
+  // The folders this node asks about go in the question it already puts to each peer.
+  describe('the folders this node names in its question', () => {
+    const LOCAL = '10.0.0.1:16127';
+    const asked = () => axiosMock.post.firstCall.args[1];
+
+    it('are sent with since when, and this node\'s own address, under its signature', async () => {
+      askedFoldersMock.named.returns({ fluxa_a: 5000 });
+
+      await createPeerFolderLiveness(LOCAL).read('10.0.0.2:16127');
+
+      expect(asked()).to.include({ from: LOCAL, signature: 'SIG' });
+      expect(asked().asked).to.deep.equal({ fluxa_a: 5000 });
+    });
+
+    it('are sent to a peer that is asked again in the same pass', async () => {
+      askedFoldersMock.named.returns({ fluxa_a: 5000 });
+      const liveness = createPeerFolderLiveness(LOCAL);
+      await liveness.read('10.0.0.2:16127');
+
+      await liveness.reread('10.0.0.2:16127');
+
+      expect(axiosMock.post.secondCall.args[1].asked).to.deep.equal({ fluxa_a: 5000 });
+    });
+
+    it('leave the question as it is while none is named', async () => {
+      await createPeerFolderLiveness(LOCAL).read('10.0.0.2:16127');
+
+      expect(asked()).to.not.have.any.keys('asked', 'from', 'asker');
+    });
+
+    it('are not sent by a view that was not given this node\'s address', async () => {
+      askedFoldersMock.named.returns({ fluxa_a: 5000 });
+
+      await createPeerFolderLiveness().read('10.0.0.2:16127');
+
+      expect(asked()).to.not.have.any.keys('asked', 'from', 'asker');
     });
   });
 

@@ -10,7 +10,7 @@ import {
   assertNoEvent,
 } from '../framework/wait.js';
 import {
-  setSynced, resetSyncState, injectSyncthingEvent, getSyncthingState,
+  setSynced, resetSyncState, injectSyncthingEvent, folderType,
 } from '../framework/syncthing-control.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes, seedSyncScopedData } from '../framework/reconciler-suite.js';
@@ -34,13 +34,6 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const subnet = getSubnetConfig();
 const BEFORE_ADOPT = 'reconciler:beforeAdopt';
 
-
-// the folder type as the (stub) syncthing daemon has it configured for a node
-async function folderType(nodeIp, folderId) {
-  const state = await getSyncthingState();
-  const node = state.nodes.find((n) => n.ip === nodeIp);
-  return node?.folders?.find((f) => f.id === folderId)?.type ?? null;
-}
 
 async function isUp(client, appName) {
   const status = await getAppContainerStatus(client.container, appName);

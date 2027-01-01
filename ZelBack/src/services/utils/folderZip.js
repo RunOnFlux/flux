@@ -4,7 +4,7 @@ const { Readable } = require('node:stream');
 const zlib = require('node:zlib');
 
 const log = require('../../lib/log');
-const { isValidPathComponent } = require('./pathSecurity');
+const { isValidPathComponent, openDirectoryIn } = require('./pathSecurity');
 const { ZipWriter, zipEntry } = require('./zipFormat');
 
 // Never through a link, and never waiting for a pipe's writer, whatever took the
@@ -35,33 +35,47 @@ async function unlessChanged(read) {
   }
 }
 
+// A folder's own descriptor names what it holds, whatever is done to its path.
+// eslint-disable-next-line no-bitwise
+const FOLDER = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
 /**
- * Every entry under a folder, each directory before what it holds. Names are
- * read as bytes, so that one that is not UTF-8 still opens.
- * @param {Buffer} folder
- * @param {import('node:fs').Dirent[]} entries what the folder holds.
+ * Every entry under an open folder, each directory before what it holds. Each
+ * folder on the way down is opened as an entry of the one above it and read
+ * through its own descriptor, so a folder an application swaps for a link while
+ * the walk is in it leads the walk nowhere: the open refuses the link, and what
+ * was already open is still the folder it was. Names are read as bytes, so that
+ * one that is not UTF-8 still opens.
+ * @param {string|Buffer} folder the open folder, named by its descriptor.
+ * @param {Buffer} shown the folder's path as the caller gave it, for the log and for a link's target.
  * @param {string} prefix the folder's name inside the zip, empty or ending in a slash.
  * @param {(name: string) => boolean} keep
- * @returns {AsyncGenerator<{file: Buffer, name: string, stats: import('node:fs').Stats}>}
+ * @returns {AsyncGenerator<{file: Buffer, shown: Buffer, name: string, stats: import('node:fs').Stats}>}
+ *   `file` names the entry for as long as the consumer holds this result.
  */
-async function* entriesUnder(folder, entries, prefix, keep) {
-  for (const entry of entries) {
-    const file = Buffer.concat([folder, Buffer.from('/'), entry.name]);
+async function* entriesUnder(folder, shown, prefix, keep) {
+  const entries = await unlessChanged(fs.readdir(folder, { withFileTypes: true, encoding: 'buffer' }));
+  for (const entry of entries ?? []) {
+    const file = Buffer.concat([Buffer.from(folder), Buffer.from('/'), entry.name]);
+    const shownFile = Buffer.concat([shown, Buffer.from('/'), entry.name]);
     const name = `${prefix}${entry.name}`;
-    const kept = keep(name) && handled(entry.name.toString(), file);
+    const kept = keep(name) && handled(entry.name.toString(), shownFile);
     // eslint-disable-next-line no-await-in-loop
     const stats = kept ? await unlessChanged(fs.lstat(file)) : null;
-    if (stats) yield { file, name, stats };
+    if (stats) yield { file, shown: shownFile, name, stats };
     if (stats?.isDirectory()) {
       // eslint-disable-next-line no-await-in-loop
-      const held = await unlessChanged(list(file));
-      if (held) yield* entriesUnder(file, held, `${name}/`, keep);
+      const held = await unlessChanged(fs.open(file, FOLDER));
+      if (held) {
+        try {
+          yield* entriesUnder(`/proc/self/fd/${held.fd}`, shownFile, `${name}/`, keep);
+        } finally {
+          // eslint-disable-next-line no-await-in-loop
+          await held.close();
+        }
+      }
     }
   }
-}
-
-function list(folder) {
-  return fs.readdir(folder, { withFileTypes: true, encoding: 'buffer' });
 }
 
 // The fastest deflate: a zip is sent while it is made.
@@ -113,25 +127,32 @@ function* storedEntry(zip, name, type, stats, content) {
   zip.finish(entry);
 }
 
-async function* linkEntry(zip, file, name, stats) {
+async function* linkEntry(zip, file, shown, name, stats) {
   const target = await unlessChanged(fs.readlink(file));
   if (target === null) return;
-  const from = path.dirname(file.toString());
+  const from = path.dirname(shown.toString());
   yield* storedEntry(zip, name, 'symlink', stats, Buffer.from(path.relative(from, path.resolve(from, target))));
 }
 
-async function* zipOf(folder, keep) {
+async function* zipOf(folder, containedIn, keep) {
   const zip = new ZipWriter();
-  const root = Buffer.from(folder);
-  const held = await list(root).catch((error) => {
-    if (error.code === 'ENOENT') return [];
+  const root = await openDirectoryIn(folder, containedIn).catch((error) => {
+    if (error.code === 'ENOENT') return null;
     throw error;
   });
-  for await (const { file, name, stats } of entriesUnder(root, held, '', keep)) {
-    if (stats.isFile()) yield* fileEntry(zip, file, name);
-    else if (stats.isSymbolicLink()) yield* linkEntry(zip, file, name, stats);
-    else if (stats.isDirectory()) yield* storedEntry(zip, name, 'directory', stats, Buffer.alloc(0));
-    else log.warn(`Folder zip leaves out ${file}: not a file, a directory or a link`);
+  if (root) {
+    try {
+      for await (const {
+        file, shown, name, stats,
+      } of entriesUnder(root.entries, Buffer.from(folder), '', keep)) {
+        if (stats.isFile()) yield* fileEntry(zip, file, name);
+        else if (stats.isSymbolicLink()) yield* linkEntry(zip, file, shown, name, stats);
+        else if (stats.isDirectory()) yield* storedEntry(zip, name, 'directory', stats, Buffer.alloc(0));
+        else log.warn(`Folder zip leaves out ${shown}: not a file, a directory or a link`);
+      }
+    } finally {
+      await root.handle.close();
+    }
   }
   yield* zip.end();
 }
@@ -145,12 +166,17 @@ async function* zipOf(folder, keep) {
  * out, and so is one that is not a file, a directory or a link, or whose name
  * the file manager does not handle, with everything under it; these are
  * logged. Every name kept is stored as it is.
+ *
+ * The folder is opened and the open is judged: it must really be `containedIn`
+ * or inside it, and the stream ends in an error when it is not. Everything
+ * below is read through the folder's own descriptor (entriesUnder).
  * @param {string} folder
+ * @param {string} containedIn the directory the folder must really be inside.
  * @param {(name: string) => boolean} [keep] given a name inside the zip.
  * @returns {import('node:stream').Readable}
  */
-function zipFolder(folder, keep = () => true) {
-  return Readable.from(zipOf(folder, keep), { objectMode: false });
+function zipFolder(folder, containedIn, keep = () => true) {
+  return Readable.from(zipOf(folder, containedIn, keep), { objectMode: false });
 }
 
 module.exports = { zipFolder };

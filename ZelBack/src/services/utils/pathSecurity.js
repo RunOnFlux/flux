@@ -546,8 +546,46 @@ async function openNoFollow(filePath, containedIn = null) {
   }
 }
 
+/**
+ * Opens a directory and judges the open, as openNoFollow does for a file: where
+ * the descriptor really is must be `containedIn` or inside it.
+ *
+ * What the directory holds is then named through the descriptor (`entries`). That
+ * names the directory that was opened whatever is done to its path afterwards, so
+ * a parent swapped for a link cannot move it; and a name appended to `entries` and
+ * used without following (lstat, unlink, an open with O_NOFOLLOW) is an entry of
+ * that directory and nothing else.
+ *
+ * The caller closes the handle, and `entries` names nothing once it has.
+ * @param {string|Buffer} dirPath
+ * @param {string} containedIn - directory the opened one must really be, or be inside
+ * @param {{follow?: boolean}} [options] - follow false refuses a link at dirPath itself
+ * @returns {Promise<{handle: import('node:fs/promises').FileHandle, entries: string, real: string}>}
+ *   `real` is where the directory really is.
+ * @throws {Error} if the path is not a directory, or opened outside `containedIn`
+ */
+async function openDirectoryIn(dirPath, containedIn, { follow = true } = {}) {
+  const handle = await fs.promises.open(
+    dirPath,
+    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NONBLOCK | (follow ? 0 : fs.constants.O_NOFOLLOW),
+  );
+  try {
+    const entries = `/proc/self/fd/${handle.fd}`;
+    const [real, base] = await Promise.all([fs.promises.realpath(entries), fs.promises.realpath(containedIn)]);
+    const within = path.relative(base, real);
+    if (within.startsWith('..') || path.isAbsolute(within)) {
+      throw new Error('Invalid path: access outside allowed directory denied');
+    }
+    return { handle, entries, real };
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+}
+
 module.exports = {
   openNoFollow,
+  openDirectoryIn,
   sanitizePath,
   validateFilename,
   validatePathAllowlist,

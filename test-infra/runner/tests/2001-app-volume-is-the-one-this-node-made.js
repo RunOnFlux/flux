@@ -90,7 +90,8 @@ describe('an app volume is the image this node made, not the one under its name'
 
     // a file inside the app's own volume, so a swapped image is visible as the
     // absence of data rather than having to be inferred
-    await execInContainer(container, `sh -c 'echo ours > ${appDir(name)}/${MARKER}'`);
+    const wrote = await execInContainer(container, `sh -c 'echo ours > ${appDir(name)}/appdata/${MARKER}'`);
+    expect(wrote.exitCode, `the marker was not written: ${wrote.output}`).to.equal(0);
   });
 
   afterTeardown(async function () {
@@ -160,7 +161,7 @@ describe('an app volume is the image this node made, not the one under its name'
       120000,
       'the genuine image was never remounted',
     );
-    const marker = await execInContainer(container, `test -e ${appDir(name)}/${MARKER}`);
+    const marker = await execInContainer(container, `test -e ${appDir(name)}/appdata/${MARKER}`);
     expect(marker.exitCode, "the app's own data did not come back with it").to.equal(0);
   });
 });

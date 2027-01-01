@@ -3,6 +3,8 @@ const fs = require('fs');
 const sinon = require('sinon');
 const backupRestoreService = require('../../ZelBack/src/services/backupRestoreService');
 const IOUtils = require('../../ZelBack/src/services/IOUtils');
+const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
+const volumeExecutor = require('../../ZelBack/src/services/appSystem/volumeExecutor');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
@@ -27,6 +29,16 @@ function messageOf(res) {
 describe('backupRestoreService tests', () => {
   afterEach(() => {
     sinon.restore();
+  });
+
+  // The folder a request names is opened and judged by where it really is, and read
+  // through its descriptor. Here it opens as itself, where its path resolves to.
+  beforeEach(() => {
+    sinon.stub(pathSecurity, 'openDirectoryIn').callsFake(async (dir) => ({
+      handle: { close: async () => {} },
+      entries: dir,
+      real: await pathSecurity.verifyRealPath(dir, dir),
+    }));
   });
 
   // Every endpoint here is app-scoped, and the node operator is admitted to none
@@ -211,13 +223,57 @@ describe('backupRestoreService tests', () => {
       sinon.assert.notCalled(getPathFileList);
     });
 
-    it('refuses to remove a file that resolves into another volume', async () => {
+    it('removes a link by its own name in the folder that was opened, never what it leads to', async () => {
       const filepath = `${volume}/backup/local/link.tar.gz`;
       resolvesOutward(filepath);
       const removeFile = sinon.stub(IOUtils, 'removeFile').resolves('removed');
 
       await backupRestoreService.removeBackupFile({ params: { appname, filepath }, query: {} }, responseRecorder());
 
+      // unlink acts on the entry itself, and the entry is named through the opened folder
+      sinon.assert.calledOnceWithExactly(removeFile, `${volume}/backup/local/link.tar.gz`);
+      sinon.assert.calledOnceWithExactly(pathSecurity.openDirectoryIn, `${volume}/backup/local`, volume);
+    });
+
+    it('refuses to remove from a backup folder that really is somewhere else', async () => {
+      const filepath = `${volume}/backup/local/a.tar.gz`;
+      pathSecurity.openDirectoryIn.callsFake(async () => ({ handle: { close: async () => {} }, entries: '/proc/self/fd/9', real: `${volume}/appdata/mine` }));
+      const removeFile = sinon.stub(IOUtils, 'removeFile').resolves('removed');
+      const res = responseRecorder();
+
+      await backupRestoreService.removeBackupFile({ params: { appname, filepath }, query: {} }, res);
+
+      sinon.assert.notCalled(removeFile);
+      expect(messageOf(res)).to.include('not a plain directory');
+    });
+
+    it('refuses to remove an archive while the node holds the volume', async () => {
+      const filepath = `${volume}/backup/local/a.tar.gz`;
+      sinon.stub(volumeExecutor, 'isVolumeReserved').withArgs('fluxmyapp').returns(true);
+      const removeFile = sinon.stub(IOUtils, 'removeFile').resolves('removed');
+      const res = responseRecorder();
+
+      await backupRestoreService.removeBackupFile({ params: { appname, filepath }, query: {} }, res);
+
+      sinon.assert.notCalled(removeFile);
+      expect(messageOf(res)).to.include('a backup or a restore is running on this volume');
+    });
+
+    it('takes a path into one of the volume\'s own backup folders and no deeper', async () => {
+      const removeFile = sinon.stub(IOUtils, 'removeFile').resolves('removed');
+      const refused = [
+        `${volume}/appdata/backup/upload/x.tar.gz`,
+        `${volume}/backup/upload/sub/x.tar.gz`,
+        `${volume}/backup/other/x.tar.gz`,
+        `${volume}/backup/x.tar.gz`,
+      ];
+      // eslint-disable-next-line no-restricted-syntax
+      for (const filepath of refused) {
+        const res = responseRecorder();
+        // eslint-disable-next-line no-await-in-loop
+        await backupRestoreService.removeBackupFile({ params: { appname, filepath }, query: {} }, res);
+        expect(messageOf(res), filepath).to.equal('Path validation failed..');
+      }
       sinon.assert.notCalled(removeFile);
     });
 
@@ -287,6 +343,55 @@ describe('backupRestoreService tests', () => {
       await backupRestoreService.getLocalBackupList(req, responseRecorder());
 
       sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
+    });
+  });
+
+  describe('removeUnfinishedArchives', () => {
+    const os = require('os');
+    const path = require('path');
+    let volume;
+    let local;
+
+    beforeEach(() => {
+      fs.mkdirSync(appsFolder, { recursive: true });
+      volume = fs.mkdtempSync(path.join(appsFolder, 'fluxunfinished-'));
+      local = path.join(volume, 'backup', 'local');
+    });
+
+    afterEach(() => fs.rmSync(volume, { recursive: true, force: true }));
+
+    it('removes the file an archive was being written as, and nothing else in the folder', async () => {
+      fs.mkdirSync(local, { recursive: true });
+      fs.writeFileSync(path.join(local, 'backup_web.tar.gz.partial'), 'half');
+      fs.writeFileSync(path.join(local, 'backup_web.tar.gz'), 'whole');
+      fs.writeFileSync(path.join(local, 'notes.partial'), 'the owner\'s');
+      fs.symlinkSync('/etc/hostname', path.join(local, 'link.tar.gz.partial'));
+      fs.mkdirSync(path.join(local, 'folder.tar.gz.partial'));
+
+      expect(await backupRestoreService.removeUnfinishedArchives(volume)).to.equal(1);
+
+      expect(fs.readdirSync(local).sort()).to.deep.equal(['backup_web.tar.gz', 'folder.tar.gz.partial', 'link.tar.gz.partial', 'notes.partial']);
+    });
+
+    it('finds none in a volume without the folder', async () => {
+      expect(await backupRestoreService.removeUnfinishedArchives(volume)).to.equal(0);
+    });
+
+    it('removes nothing through a link at backup/local', async () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'unfinished-outside-'));
+      try {
+        fs.writeFileSync(path.join(outside, 'backup_web.tar.gz.partial'), 'x');
+        fs.mkdirSync(path.join(volume, 'backup'));
+        fs.symlinkSync(outside, local);
+
+        const refusal = await backupRestoreService.removeUnfinishedArchives(volume).then(() => null, (error) => error);
+
+        expect(refusal).to.be.an('error');
+
+        expect(fs.existsSync(path.join(outside, 'backup_web.tar.gz.partial'))).to.equal(true);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
     });
   });
 

@@ -139,6 +139,33 @@ describe('the pre-install port test over UDP, end to end', () => {
     expect(await fluxNetworkHelper.portAnsweredUdp('127.0.0.1', port, QUICK)).to.equal(null);
   });
 
+  // The system gives a socket the port another has just released about one time
+  // in five. Given the port it is asked about, the probe takes another socket.
+  it('never probes a port from that port, which would hear its own probe as the answer', async () => {
+    server.close();
+    const make = dgram.createSocket.bind(dgram);
+    const bound = [];
+    sinon.stub(dgram, 'createSocket').callsFake((type) => {
+      const socket = make(type);
+      const bind = socket.bind.bind(socket);
+      // the first socket the probe asks for is given the port probed
+      socket.bind = (asked, done) => bind(bound.length ? asked : port, '127.0.0.1', () => {
+        bound.push(socket.address().port);
+        done();
+      });
+      return socket;
+    });
+
+    try {
+      expect(await fluxNetworkHelper.portAnsweredUdp('127.0.0.1', port, QUICK)).to.equal(null);
+    } finally {
+      dgram.createSocket.restore();
+    }
+    expect(bound[0], 'the first socket was given the port probed').to.equal(port);
+    expect(bound, 'the probe was sent from another socket').to.have.lengthOf(2);
+    expect(bound[1]).to.not.equal(port);
+  });
+
   // A datagram lost on the way is the normal case for UDP, not a closed port.
   it('is answered by a later datagram when the first is lost', async () => {
     const lossy = dgram.createSocket('udp4');

@@ -5,6 +5,7 @@ const path = require('node:path');
 const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const volumeService = require('../utils/volumeService');
+const volumeTopLevel = require('../appSystem/volumeTopLevel');
 const peerIdentityService = require('../peerIdentityService');
 const fluxEventBus = require('../utils/fluxEventBus');
 const {
@@ -372,13 +373,23 @@ function createSyncthingFolderConfig(id, label, path, devices) {
 }
 
 /**
+ * Whether syncthing's marker is in a folder.
+ * @param {string} folder - Folder path
+ * @returns {Promise<boolean>}
+ */
+async function hasStfolder(folder) {
+  return fs.stat(path.join(folder, '.stfolder')).then((stats) => stats.isDirectory()).catch(() => false);
+}
+
+/**
  * Ensure the .stfolder marker exists - ONLY inside the mounted volume. The
  * marker is syncthing's own guard against syncing a missing folder: creating
  * it on the bare mountpoint re-arms syncthing onto the host filesystem and
  * defeats that guard (this exact leak re-armed a sync onto the rootfs in the
  * 2026-07-01 data-loss incident).
+ *
  * @param {string} folder - Folder path
- * @returns {Promise<boolean>} True if the marker exists in a mounted volume
+ * @returns {Promise<false|'there'|'made'>} Whether the marker is in a mounted volume, and whether this call made it
  */
 async function ensureStfolderExists(folder) {
   const mounted = await volumeService.isPathMounted(folder);
@@ -388,17 +399,16 @@ async function ensureStfolderExists(folder) {
   }
   // creation is a one-time setup act: when the marker is already present in
   // the mounted volume there is nothing to do (and nothing to log)
-  const marker = path.join(folder, '.stfolder');
-  const exists = await fs.stat(marker).then((stats) => stats.isDirectory()).catch(() => false);
-  if (exists) return true;
+  if (await hasStfolder(folder)) return 'there';
 
-  const mkdir = await serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', marker] });
+  const marker = path.join(folder, '.stfolder');
+  const mkdir = await volumeTopLevel.withTopLevelOpen(folder, () => serviceHelper.runCommand('mkdir', { runAsRoot: true, params: ['-p', marker] }));
   if (mkdir.error) {
     log.error(`ensureStfolderExists - failed to create .stfolder in ${folder}: ${mkdir.error.message}`);
     return false;
   }
   log.info(`ensureStfolderExists - created .stfolder in ${folder}`);
-  return true;
+  return 'made';
 }
 
 /**
@@ -486,6 +496,7 @@ module.exports = {
   sortRunningAppList,
   buildDeviceConfiguration,
   createSyncthingFolderConfig,
+  hasStfolder,
   ensureStfolderExists,
   getContainerFolderPath,
   getContainerDataFlags,

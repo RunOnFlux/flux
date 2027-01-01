@@ -343,6 +343,17 @@ export function dbClient(nodeNum) {
       return state ? state.restoreUnfinished === true : null;
     },
 
+    // Why the component's data is held, as the node has it stored: 'restoreUnfinished',
+    // 'volumeLostItsData', false when nothing holds it, or null where the node has no
+    // runtime record of it.
+    async dataHold(identifier) {
+      const localDb = await db('appsLocal');
+      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
+      if (!state) return null;
+      if (state.restoreUnfinished === true) return 'restoreUnfinished';
+      return state.dataHoldReason || false;
+    },
+
     // This node's app state event log, filtered.
     async appStateEvents(query = {}) {
       const globalDb = await db('appsGlobal');

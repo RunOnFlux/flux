@@ -34,6 +34,7 @@ function setOnInstallComplete(callback) {
 const { systemArchitecture } = require('../appSystem/systemIntegration');
 const { checkApplicationImagesCompliance, verifyRepository } = require('../appSecurity/imageManager');
 const { startAppMonitoring } = require('../appManagement/appInspector');
+const sharedVolumes = require('./sharedVolumes');
 const imageVerifier = require('../utils/imageVerifier');
 const registryCredentialHelper = require('../utils/registryCredentialHelper');
 const upnpService = require('../upnpService');
@@ -44,11 +45,13 @@ const globalState = require('../utils/globalState');
 const fluxosTrial = require('../utils/fluxosTrial');
 const folderStates = require('../appMonitoring/folderStates');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { HOLDS } = require('../appManagement/dataHolds');
 const { checkAndDecryptAppSpecs } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const { specificationFormatter } = require('../utils/appSpecHelpers');
 const mountParser = require('../utils/mountParser');
 const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
+const fileMounts = require('../appSystem/fileMounts');
 const { findCommonArchitectures, getAppPorts } = require('../utils/appUtilities');
 const log = require('../../lib/log');
 const { localAppsInformation, INSTALL_ERROR_MAX_LENGTH } = require('../utils/appConstants');
@@ -785,6 +788,23 @@ function tellNotStarted(res, what, startedBy) {
 }
 
 /**
+ * Whether a container just created waits for a volume it shares, still catching up
+ * on this node. It is then the reconciler's to start.
+ * @param {object} res - Response stream, or null
+ * @param {string} what - As tellNotStarted takes it
+ * @param {string} identifier - Component identifier
+ * @param {object} fullAppSpecs - The app's specification
+ * @param {object} appSpecifications - The component's specification
+ * @returns {boolean}
+ */
+function waitsForSharedVolume(res, what, identifier, fullAppSpecs, appSpecifications) {
+  if (!sharedVolumes.volumesCatchingUp(fullAppSpecs, appSpecifications).length) return false;
+  tellNotStarted(res, what, 'it starts once the volume it shares with another component has synced');
+  sharedVolumes.recheck(identifier);
+  return true;
+}
+
+/**
  * Install application (hard installation with Docker)
  * @param {object} appSpecifications - App specifications or component specifications
  * @param {string} appName - Application name
@@ -817,7 +837,7 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   // eslint-disable-next-line global-require
   const advancedWorkflows = require('./advancedWorkflows');
   operationRegistry.throwIfPreempted(signal);
-  await advancedWorkflows.createAppVolume(appSpecifications, appName, isComponent, res);
+  await advancedWorkflows.createAppVolume(appSpecifications, appName, isComponent, res, fullAppSpecs);
 
   // Verify that the volume was mounted successfully
   const verifyingMount = {
@@ -872,13 +892,14 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
     tellNotStarted(res, what, 'it starts once its folder has synced');
     return false;
   }
+  const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  if (waitsForSharedVolume(res, what, identifier, fullAppSpecs, appSpecifications)) return false;
   const startStatus = { status: `Starting ${what}...` };
   log.info(startStatus);
   if (res) {
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const app = await dockerService.appDockerStart(identifier);
   if (!app) {
     throw new Error(`Failed to start ${identifier} container`);
@@ -945,7 +966,11 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   const unsyncedSubdirs = mountParser.getUnsyncedSubdirs(appSpecifications.containerData);
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   if (unsyncedSubdirs.length && mountParser.getComponentSyncMode(appSpecifications.containerData)) {
-    await ensureStignoreCovers(dockerService.getAppIdentifier(identifier), unsyncedSubdirs);
+    await ensureStignoreCovers(
+      dockerService.getAppIdentifier(identifier),
+      unsyncedSubdirs,
+      fileMounts.replicatedTopNames(mountParser.volumeMountsOf(fullAppSpecs || appSpecifications, appSpecifications)),
+    );
   }
 
   // Mount paths must exist before the container is created (Syncthing cleanup can
@@ -970,11 +995,13 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
     return false;
   }
   const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
-  // A soft install keeps the volume, and with it a restore that did not finish
-  // on it: such a component is not started here, and the reconciler keeps it
-  // stopped until the record is cleared. An unread record holds it too.
-  if (await appsRuntimeState.isRestoreUnfinished(componentId).catch(() => true)) {
-    const held = { status: `${componentId} is not started: a restore of its data did not finish` };
+  if (waitsForSharedVolume(res, what, componentId, fullAppSpecs, appSpecifications)) return false;
+  // A soft install keeps the volume, and with it a hold on its data: such a
+  // component is not started here, and the reconciler keeps it stopped until the
+  // hold is released. An unread hold holds it too.
+  const dataHold = await appsRuntimeState.dataHold(componentId).catch(() => ({ reason: null }));
+  if (dataHold) {
+    const held = { status: `${componentId} is not started: ${HOLDS[dataHold.reason]?.told ?? 'whether its data is held could not be read'}` };
     log.warn(held);
     if (res) {
       res.write(serviceHelper.ensureString(held));

@@ -51,6 +51,58 @@ describe('folderStates tests', () => {
     });
   });
 
+  describe('dataHeld', () => {
+    const { seedMarks } = require('../../ZelBack/src/services/utils/globalState');
+    const claimed = () => folderStates.answer(new Set()).holding.fluxr_app;
+
+    beforeEach(() => {
+      folderStateMap.set('fluxr_app', { state: 'notLookedAt' });
+      folderStates.measured('fluxr_app', { bytes: 5000, newestModified: 9 });
+      seedMarks.set('fluxr_app', { stage: 'intent', bytes: 5000, newestModified: 9 });
+    });
+
+    afterEach(() => seedMarks.clear());
+
+    it('withdraws what was claimed, and the folder\'s place as a seed, from the moment the restore begins', () => {
+      folderStates.dataHeld('fluxr_app', true);
+
+      expect(claimed()).to.deep.equal({ unreadable: true });
+      expect(seedMarks.has('fluxr_app')).to.equal(false);
+    });
+
+    it('lets no pass claim anything until the restore\'s record is cleared', () => {
+      folderStates.dataHeld('fluxr_app', true);
+
+      folderStates.measured('fluxr_app', { bytes: 0, newestModified: 0 });
+      expect(claimed()).to.deep.equal({ unreadable: true });
+      folderStates.settled('fluxr_app');
+      folderStates.installed({ name: 'app', version: 4, compose: [{ name: 'r', containerData: 'r:/data' }] });
+      folderStates.measured('fluxr_app', { bytes: 0, newestModified: 0 });
+      expect(claimed()).to.deep.equal({ unreadable: true });
+    });
+
+    it('has a peer wait until the restored folder is looked at, and then claims what it holds', () => {
+      folderStates.dataHeld('fluxr_app', true);
+      folderStates.dataHeld('fluxr_app', false);
+
+      expect(folderStates.answer(new Set()).notLookedAt).to.deep.equal(['fluxr_app']);
+      folderStates.measured('fluxr_app', { bytes: 7000, newestModified: 12 });
+      expect(claimed()).to.deep.equal({ bytes: 7000, newestModified: 12 });
+    });
+
+    it('leaves the claim of a folder no restore held as it is when a record is cleared', () => {
+      folderStates.dataHeld('fluxr_app', false);
+
+      expect(claimed()).to.deep.equal({ bytes: 5000, newestModified: 9 });
+    });
+
+    it('keeps no entry for a component that has no receive-only folder', () => {
+      folderStates.dataHeld('fluxplain_app', true);
+
+      expect(folderStateMap.has('fluxplain_app')).to.equal(false);
+    });
+  });
+
   describe('installed', () => {
     it('records each g: and r: component of an app, and no s: or unsynced one', () => {
       folderStates.installed({

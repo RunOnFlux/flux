@@ -4,6 +4,8 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const changes = require('./primaryRoleChanges');
 const globalState = require('../utils/globalState');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { HOLDS } = require('../appManagement/dataHolds');
 const { PeerComponent } = require('../appMonitoring/peerComponent');
 
 // A single-writer (g:) component's primary role on this node, and the only writer
@@ -34,7 +36,9 @@ const { PeerComponent } = require('../appMonitoring/peerComponent');
 //   primary runs here, folder receives        | sendreceive                | -            | holdAsPrimary
 //   not primary here, folder sends            | receiveonly, scanned       | -            | holdAsStandby
 //   not primary here, folder sends, paused    | by who runs it elsewhere   | -            | holdAsStandby
-//   unsafe mount / restore left partial data  | receiveonly, first, no scan| stopped      | demoteForSafety
+//   its data is held                          | receiveonly, first, no scan| stopped      | demoteForSafety
+//   its volume is away                        | receiveonly and paused     | stopped      | pauseForVolumeAway
+//   its volume holds none of its data         | its own index dropped      | stopped      | holdForLostVolume
 //
 // "Scanned" means syncthing confirmed the scan finished; a folder whose scan
 // does not finish keeps sending, and the next election pass tries again.
@@ -106,7 +110,7 @@ async function sendThenRun(identifier, appId, change) {
     // folder stops sending
     log.error(`primaryRole - not starting ${identifier}: ${error.message}`);
     await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly');
-    return { to: Role.STANDBY, reason: 'its operator lock or restore record could not be read' };
+    return { to: Role.STANDBY, reason: 'its operator lock or the hold on its data could not be read' };
   }
   const { RunRequest } = appReconciler;
   if (outcome === RunRequest.WRITTEN) return Role.PRIMARY;
@@ -116,9 +120,10 @@ async function sendThenRun(identifier, appId, change) {
     // decides an operator start.
     return { to: Role.STANDBY, reason: 'its operator stopped it' };
   }
-  if (outcome === RunRequest.RESTORE_UNFINISHED) {
+  // its data is held: the outcome is the hold's reason
+  if (HOLDS[outcome]) {
     await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly');
-    return { to: Role.STANDBY, reason: 'a restore of its data did not finish' };
+    return { to: Role.STANDBY, reason: HOLDS[outcome].told };
   }
   // Stood down, or another decision was made while it waited: nothing runs it
   // here, so its folder stops sending, and the next election pass decides again.
@@ -317,10 +322,11 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
       if (discarded) fluxEventBus.publish('primaryRole:returned', { identifier, outcome: 'discarded' });
       return;
     }
-    // A restore left its data part replaced: it stays paused, sending nothing, until
-    // the record is cleared.
-    if (await syncthingFolderWrites.restoreHolds(appId)) {
-      fluxEventBus.count('primaryRole:returned', identifier, 'restoreUnfinished');
+    // Its data is held, or whether it is cannot be read: it stays paused, sending
+    // nothing, until the hold is released.
+    const held = await syncthingFolderWrites.dataHoldReason(appId);
+    if (held !== false) {
+      fluxEventBus.count('primaryRole:returned', identifier, held ?? 'holdUnread');
       return;
     }
     // It is the component's writer, and no other holder has taken over: it goes
@@ -350,6 +356,69 @@ function demoteForSafety(appId) {
   return syncthingFolderWrites.patchFolder(appId, { type: 'receiveonly' });
 }
 
+/**
+ * demoteForSafety for a folder whose volume has gone away: it is paused as well, so no
+ * peer takes it for a source of its data, and it is recorded as coming back
+ * (syncthingFolderWrites.pauseForVolumeAway). Unpaused once its volume has been looked
+ * at. Any folder, in any sync mode; the caller holds the container.
+ * @param {string} appId Syncthing folder id
+ * @returns {Promise<object>} syncthing's response - 404 for a folder it does not know
+ */
+function pauseForVolumeAway(appId) {
+  const promotion = changes.byFolder(appId);
+  if (promotion?.state === Role.PROMOTING) promotion.standDown = true;
+  return syncthingFolderWrites.pauseForVolumeAway(appId);
+}
+
+/**
+ * @param {string} appId Syncthing folder id
+ * @returns {boolean} Whether the folder's own index is still to be dropped
+ *   (syncthingFolderWrites.owesIndexDrop).
+ */
+function owesIndexDrop(appId) {
+  return syncthingFolderWrites.owesIndexDrop(appId);
+}
+
+/**
+ * Drops this node's own index of a folder whose volume was found without the data it
+ * lists: the folder comes back a receiver that lists nothing
+ * (syncthingFolderWrites.dropOwnIndex). A promotion of its component in progress is
+ * abandoned. The caller has stored the hold on the component's data first: the finding
+ * is made from the index this drops. One that is not dropped is owed (owesIndexDrop).
+ * @param {string} appId Syncthing folder id
+ * @returns {Promise<boolean>} Whether the index was dropped and the folder put back.
+ */
+async function dropOwnIndex(appId) {
+  const promotion = changes.byFolder(appId);
+  if (promotion?.state === Role.PROMOTING) promotion.standDown = true;
+  const dropped = await syncthingFolderWrites.dropOwnIndex(appId).catch((error) => ({ status: 'error', data: { message: error.message } }));
+  if (dropped?.status !== 'success') {
+    log.error(`primaryRole - ${appId} did not come back without its index (${dropped?.data?.message})`);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * demoteForSafety for a folder whose volume was found without the data its index
+ * lists. The component's data is held, the reconciler looks at the component now, and
+ * this node's index of the folder is dropped: no peer may take the copy for a source
+ * of what it lists. The index is dropped only once the hold is stored. The finding is
+ * made from that index, and a copy with neither is a joining copy to whoever looks
+ * next: its component would start on the empty volume.
+ * @param {string} appId Syncthing folder id
+ * @returns {Promise<boolean>} Whether the index was dropped.
+ */
+async function holdForLostVolume(appId) {
+  const stored = await appsRuntimeState.recordVolumeLostItsData(appId);
+  appReconciler.enqueue(appId);
+  if (!stored) {
+    syncthingFolderWrites.oweIndexDrop(appId);
+    return false;
+  }
+  return dropOwnIndex(appId);
+}
+
 module.exports = {
   CREATED_FOLDER_TYPE,
   Role,
@@ -358,6 +427,10 @@ module.exports = {
   holdAsPrimary,
   holdAsStandby,
   demoteForSafety,
+  pauseForVolumeAway,
+  holdForLostVolume,
+  dropOwnIndex,
+  owesIndexDrop,
   inTransition,
   whenSettled,
 };

@@ -161,6 +161,12 @@ const operationStoppedContainers = new Set();
 // once. Same null-is-no-opinion convention appReconciler's controllerDesired uses.
 let promotedFolderIds = null;
 
+// The folders this process has written, or found, receiving, and has not since
+// written or found sending (syncthingFolderWrites). An `s:` component is not started
+// while its own folder is here (appReconciler): what its volume holds is the syncthing
+// monitor's to decide first. A folder syncthing does not have yet is in neither set.
+const receivingFolderIds = new Set();
+
 // Where each receive-only folder of an installed app stands in telling peers what this
 // node holds of it: folderId -> a state from appMonitoring/folderStates. Peers read it
 // before promoting one of their own, so that the node with the data wins rather than
@@ -293,6 +299,7 @@ module.exports = {
   get appsSyncthingToBeCheckedLater() { return appsSyncthingToBeCheckedLater; },
   get receiveOnlySyncthingAppsCache() { return receiveOnlySyncthingAppsCache; },
   get promotedFolderIds() { return promotedFolderIds; },
+  get receivingFolderIds() { return receivingFolderIds; },
   set promotedFolderIds(ids) { promotedFolderIds = ids; },
   get folderStates() { return folderStates; },
   get publishedFileBytes() { return publishedFileBytes; },

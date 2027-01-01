@@ -10,7 +10,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  APP_UID, APP_GID, volumeRoot, resetVolume, seedVolumeTree, seedLargeFile,
+  APP_UID, APP_GID, volumeRoot, workRoot, inWork, resetVolume, seedVolumeTree, seedLargeFile,
   ownerOf, treeOf, contentOf, exists, stagingEntries,
 } from '../framework/volume-fixture.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -33,7 +33,8 @@ describe('app volume file operations - the contract', function () {
 
   const ts = Date.now();
   const appName = `e2efileops${ts}`;
-  const root = volumeRoot(appName);
+  const volume = volumeRoot(appName);
+  const root = workRoot(appName);
 
   // The app owner, not the flux team: openVolume authorises at the OBJECT level
   // - is this caller the owner of THIS app - and buildSeedableApp sets the
@@ -108,7 +109,7 @@ describe('app volume file operations - the contract', function () {
     node = env.clients[0];
     auth = await authenticate(node.url, appOwnerKey());
 
-    await waitFor(async () => exists(node.container, root), {
+    await waitFor(async () => exists(node.container, volume), {
       timeout: 60000, interval: 2000, label: 'app volume mounted',
     });
   });
@@ -133,7 +134,7 @@ describe('app volume file operations - the contract', function () {
     it('answers 202 with the headers a client follows, and polls to Succeeded', async function () {
       this.timeout(120000);
       const { accepted, job } = await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
 
       const { jobId } = accepted.data.data;
@@ -153,11 +154,11 @@ describe('app volume file operations - the contract', function () {
       // accepted like any other, and the failure arrives in the body of a 200.
       // A client that read completion from the status would call this a success.
       await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
 
       const { job } = await startAndSettle('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
       expect(job.status).to.equal('Failed');
       expect(JSON.stringify(job.error)).to.match(/already exists/i);
@@ -174,7 +175,7 @@ describe('app volume file operations - the contract', function () {
     it('copies the tree, its contents, and the ownership the app depends on', async function () {
       this.timeout(180000);
       await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
 
       expect(await treeOf(node.container, `${root}/copied`)).to.deep.equal(
@@ -195,7 +196,7 @@ describe('app volume file operations - the contract', function () {
       const size = await seedLargeFile(node.container, appName, 'bulk.bin', 64);
 
       const { job } = await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'bulk.bin', destination: 'bulk-copy.bin',
+        appname: appName, component: appName, source: inWork('bulk.bin'), destination: inWork('bulk-copy.bin'),
       });
 
       // A copy is the one operation with a real denominator: the capacity check
@@ -222,7 +223,7 @@ describe('app volume file operations - the contract', function () {
       const size = await seedLargeFile(node.container, appName, 'photos/big.bin', 48);
 
       const { job } = await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'copied',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied'),
       });
 
       expect(job.detail.bytesTotal).to.be.a('number');
@@ -233,12 +234,12 @@ describe('app volume file operations - the contract', function () {
     it('leaves nothing behind when it refuses', async function () {
       this.timeout(120000);
       const res = await post('/apps/copyobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'photos/inside',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('photos/inside'),
       });
 
       expect(res.status).to.not.equal(202);
-      expect(JSON.stringify(res.data)).to.include('Destination photos/inside is inside source photos');
-      const leftovers = await treeOf(node.container, root);
+      expect(JSON.stringify(res.data)).to.include(`Destination ${inWork('photos/inside')} is inside source ${inWork('photos')}`);
+      const leftovers = await treeOf(node.container, volume);
       expect(stagingEntries(leftovers)).to.deep.equal([]);
     });
   });
@@ -253,7 +254,7 @@ describe('app volume file operations - the contract', function () {
       const before = await treeOf(node.container, `${root}/photos`);
 
       await succeed('/apps/moveobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'moved',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('moved'),
       });
 
       expect(await exists(node.container, `${root}/photos`)).to.equal(false);
@@ -267,7 +268,7 @@ describe('app volume file operations - the contract', function () {
       await seedVolumeTree(node.container, appName, { 'archive/keep': 'x' });
 
       await succeed('/apps/moveobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'archive/photos',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('archive/photos'),
       });
 
       expect(await exists(node.container, `${root}/archive/photos/a.txt`)).to.equal(true);
@@ -277,7 +278,7 @@ describe('app volume file operations - the contract', function () {
     it('reports no byte figures, because its staging is whole from the first tick', async function () {
       this.timeout(180000);
       const { job } = await succeed('/apps/moveobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'moved',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('moved'),
       });
 
       // A move publishes its source where it stands - there is no growing
@@ -300,11 +301,11 @@ describe('app volume file operations - the contract', function () {
       await seedVolumeTree(node.container, appName, { 'newer.txt': 'new', 'older.txt': 'old' });
 
       await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'newer.txt', destination: 'older.txt', overwrite: true,
+        appname: appName, component: appName, source: inWork('newer.txt'), destination: inWork('older.txt'), overwrite: true,
       });
 
       expect(await contentOf(node.container, `${root}/older.txt`)).to.equal('new');
-      const leftovers = await treeOf(node.container, root);
+      const leftovers = await treeOf(node.container, volume);
       expect(stagingEntries(leftovers), 'the displaced copy was not reclaimed').to.deep.equal([]);
     });
 
@@ -320,7 +321,7 @@ describe('app volume file operations - the contract', function () {
       });
 
       await succeed('/apps/copyobject', {
-        appname: appName, component: appName, source: 'incoming', destination: 'target', overwrite: true,
+        appname: appName, component: appName, source: inWork('incoming'), destination: inWork('target'), overwrite: true,
       });
 
       // kept, overwritten, added - the three outcomes a merge produces
@@ -340,14 +341,14 @@ describe('app volume file operations - the contract', function () {
       });
 
       const { job } = await startAndSettle('/apps/copyobject', {
-        appname: appName, component: appName, source: 'afile', destination: 'adir', overwrite: true,
+        appname: appName, component: appName, source: inWork('afile'), destination: inWork('adir'), overwrite: true,
       });
 
       expect(job.status, JSON.stringify(job.error)).to.equal('Failed');
       expect(job.error.code).to.equal('EDESTRUCTIVE');
       expect(await contentOf(node.container, `${root}/adir/inside.txt`), 'the tree under the destination was disturbed').to.equal('a whole tree');
       expect(await exists(node.container, `${root}/afile`)).to.equal(true);
-      const leftovers = await treeOf(node.container, root);
+      const leftovers = await treeOf(node.container, volume);
       expect(stagingEntries(leftovers)).to.deep.equal([]);
     });
 
@@ -356,7 +357,7 @@ describe('app volume file operations - the contract', function () {
       await seedVolumeTree(node.container, appName, { 'wanted.txt': 'incoming', 'taken.txt': 'existing' });
 
       const { job } = await startAndSettle('/apps/copyobject', {
-        appname: appName, component: appName, source: 'wanted.txt', destination: 'taken.txt',
+        appname: appName, component: appName, source: inWork('wanted.txt'), destination: inWork('taken.txt'),
       });
 
       expect(job.status, JSON.stringify(job.error)).to.equal('Failed');
@@ -371,7 +372,7 @@ describe('app volume file operations - the contract', function () {
     // synchronous - it has real clients.
     it('renames in place', async function () {
       this.timeout(120000);
-      const res = await get(`/apps/renameobject/${appName}/${appName}/photos/renamed`);
+      const res = await get(`/apps/renameobject/${appName}/${appName}/${encodeURIComponent(inWork('photos'))}/renamed`);
 
       expect(res.status, JSON.stringify(res.data)).to.equal(200);
       expect(res.data.status).to.equal('success');
@@ -387,12 +388,12 @@ describe('app volume file operations - the contract', function () {
         const before = await treeOf(node.container, `${root}/photos`);
 
         await succeed('/apps/compressobject', {
-          appname: appName, component: appName, source: 'photos', destination: `backup.${extension}`,
+          appname: appName, component: appName, source: inWork('photos'), destination: inWork(`backup.${extension}`),
         });
         expect(await exists(node.container, `${root}/backup.${extension}`)).to.equal(true);
 
         await succeed('/apps/extractobject', {
-          appname: appName, component: appName, source: `backup.${extension}`, destination: 'restored',
+          appname: appName, component: appName, source: inWork(`backup.${extension}`), destination: inWork('restored'),
         });
 
         // The archive holds the source's CONTENTS, so extracting it to a
@@ -408,11 +409,11 @@ describe('app volume file operations - the contract', function () {
         // tar -C cannot be pointed at a non-directory, so this shape failed
         // outright for .tar.gz while the same request with .zip succeeded.
         await succeed('/apps/compressobject', {
-          appname: appName, component: appName, source: 'photos/a.txt', destination: `one.${extension}`,
+          appname: appName, component: appName, source: inWork('photos/a.txt'), destination: inWork(`one.${extension}`),
         });
 
         await succeed('/apps/extractobject', {
-          appname: appName, component: appName, source: `one.${extension}`, destination: 'restored',
+          appname: appName, component: appName, source: inWork(`one.${extension}`), destination: inWork('restored'),
         });
         expect(await contentOf(node.container, `${root}/restored/a.txt`)).to.equal('first');
       });
@@ -425,11 +426,11 @@ describe('app volume file operations - the contract', function () {
         await seedVolumeTree(node.container, appName, { 'notes.txt': 'loose', 'unlisted.txt': 'left out' });
 
         await succeed('/apps/compressobject', {
-          appname: appName, component: appName, source: ['photos', 'notes.txt'], destination: `selection.${extension}`,
+          appname: appName, component: appName, source: [inWork('photos'), inWork('notes.txt')], destination: inWork(`selection.${extension}`),
         });
 
         await succeed('/apps/extractobject', {
-          appname: appName, component: appName, source: `selection.${extension}`, destination: 'restored',
+          appname: appName, component: appName, source: inWork(`selection.${extension}`), destination: inWork('restored'),
         });
         expect(await treeOf(node.container, `${root}/restored`)).to.deep.equal(
           ['./notes.txt', './photos', './photos/a.txt', './photos/sub', './photos/sub/b.txt'],
@@ -454,12 +455,12 @@ describe('app volume file operations - the contract', function () {
         await succeed('/apps/compressobject', {
           appname: appName,
           component: appName,
-          source: ['photos/sub/b.txt', 'logs/server.log', 'notes.txt'],
-          destination: `mixed.${extension}`,
+          source: [inWork('photos/sub/b.txt'), inWork('logs/server.log'), inWork('notes.txt')],
+          destination: inWork(`mixed.${extension}`),
         });
 
         await succeed('/apps/extractobject', {
-          appname: appName, component: appName, source: `mixed.${extension}`, destination: 'restored',
+          appname: appName, component: appName, source: inWork(`mixed.${extension}`), destination: inWork('restored'),
         });
         expect(await treeOf(node.container, `${root}/restored`)).to.deep.equal(
           ['./logs', './logs/server.log', './notes.txt', './photos', './photos/sub', './photos/sub/b.txt'],
@@ -472,11 +473,11 @@ describe('app volume file operations - the contract', function () {
     it('refuses a list with an entry inside another listed entry, before doing any work', async function () {
       this.timeout(60000);
       const res = await post('/apps/compressobject', {
-        appname: appName, component: appName, source: ['photos', 'photos/sub/b.txt'], destination: 'nested.zip',
+        appname: appName, component: appName, source: [inWork('photos'), inWork('photos/sub/b.txt')], destination: inWork('nested.zip'),
       });
 
       expect(res.status).to.not.equal(202);
-      expect(JSON.stringify(res.data)).to.match(/is inside photos, which is also listed/);
+      expect(JSON.stringify(res.data)).to.include(`is inside ${inWork('photos')}, which is also listed`);
       expect(await exists(node.container, `${root}/nested.zip`)).to.equal(false);
     });
 
@@ -495,11 +496,11 @@ describe('app volume file operations - the contract', function () {
         });
 
         await succeed('/apps/compressobject', {
-          appname: appName, component: appName, source: ['-', '[ab].txt', 'sub/x?'], destination: `odd.${extension}`,
+          appname: appName, component: appName, source: [inWork('-'), inWork('[ab].txt'), inWork('sub/x?')], destination: inWork(`odd.${extension}`),
         });
 
         await succeed('/apps/extractobject', {
-          appname: appName, component: appName, source: `odd.${extension}`, destination: 'restored',
+          appname: appName, component: appName, source: inWork(`odd.${extension}`), destination: inWork('restored'),
         });
         expect(await treeOf(node.container, `${root}/restored`)).to.deep.equal(
           ['./-', './[ab].txt', './sub', './sub/x?'],
@@ -520,11 +521,11 @@ describe('app volume file operations - the contract', function () {
       await seedVolumeTree(node.container, appName, { '-dashfile.txt': 'dashed' });
 
       await succeed('/apps/compressobject', {
-        appname: appName, component: appName, source: '-dashfile.txt', destination: 'dashed.tar.gz',
+        appname: appName, component: appName, source: inWork('-dashfile.txt'), destination: inWork('dashed.tar.gz'),
       });
 
       await succeed('/apps/extractobject', {
-        appname: appName, component: appName, source: 'dashed.tar.gz', destination: 'dashed-out',
+        appname: appName, component: appName, source: inWork('dashed.tar.gz'), destination: inWork('dashed-out'),
       });
       expect(await contentOf(node.container, `${root}/dashed-out/-dashfile.txt`)).to.equal('dashed');
     });
@@ -532,7 +533,7 @@ describe('app volume file operations - the contract', function () {
     it('refuses an extension it cannot produce, before doing any work', async function () {
       this.timeout(60000);
       const res = await post('/apps/compressobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'backup.rar',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('backup.rar'),
       });
 
       expect(res.status).to.not.equal(202);
@@ -542,7 +543,7 @@ describe('app volume file operations - the contract', function () {
     it('accepts an extension in capitals', async function () {
       this.timeout(300000);
       await succeed('/apps/compressobject', {
-        appname: appName, component: appName, source: 'photos', destination: 'SHOUTY.ZIP',
+        appname: appName, component: appName, source: inWork('photos'), destination: inWork('SHOUTY.ZIP'),
       });
       expect(await exists(node.container, `${root}/SHOUTY.ZIP`)).to.equal(true);
     });
@@ -552,7 +553,7 @@ describe('app volume file operations - the contract', function () {
     it('createfolder still errors on an existing folder, with no -p', async function () {
       this.timeout(60000);
       // The dashboard shows "folder already exists" off the back of this error.
-      const res = await get(`/apps/createfolder/${appName}/${appName}/photos`);
+      const res = await get(`/apps/createfolder/${appName}/${appName}/${encodeURIComponent(inWork('photos'))}`);
       expect(JSON.stringify(res.data)).to.match(/error/i);
     });
 
@@ -561,7 +562,7 @@ describe('app volume file operations - the contract', function () {
       // A delete is idempotent: rm -rf exits 0 on a path that is not there, so a
       // client retrying a delete after a timeout is told success, not "does not
       // exist" - the behaviour before this endpoint became a job.
-      const res = await get(`/apps/removeobject/${appName}/${appName}/never-existed.txt`);
+      const res = await get(`/apps/removeobject/${appName}/${appName}/${encodeURIComponent(inWork('never-existed.txt'))}`);
       expect(res.data.status, JSON.stringify(res.data)).to.equal('success');
     });
 
@@ -571,7 +572,7 @@ describe('app volume file operations - the contract', function () {
       // the 401, so this reaches a client as the body errUnauthorizedMessage
       // has always produced. Existing callers read that shape.
       const res = await node.request('POST', '/apps/copyobject', {
-        body: { appname: appName, component: appName, source: 'photos', destination: 'copied' },
+        body: { appname: appName, component: appName, source: inWork('photos'), destination: inWork('copied') },
       });
       expect(res.data.status).to.equal('error');
       expect(res.data.data.code).to.equal(401);

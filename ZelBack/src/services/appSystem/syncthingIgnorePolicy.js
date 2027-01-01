@@ -1,6 +1,21 @@
 const log = require('../../lib/log');
 const syncthingService = require('../syncthingService');
-const { syncthingIgnoreLines } = require('./volumeReservedNames');
+const { syncthingIgnoreLines, isSyncedRootName } = require('./volumeReservedNames');
+const volumeTopLevel = require('./volumeTopLevel');
+const { appsFolder } = require('../utils/appConstants');
+
+// The ignore lines syncthing is known to hold, by folder id.
+const held = new Map();
+
+// Told a folder's id each time what it replicates has changed: its lines are others,
+// or syncthing no longer has it. serviceManager wires it to the reconciler, which
+// this module cannot require.
+let onReplicationChanged = null;
+function setOnReplicationChanged(callback) {
+  onReplicationChanged = callback;
+}
+
+const linesOf = (read) => (Array.isArray(read.data?.ignore) ? read.data.ignore : []);
 
 /** Whether two ignore sets are the same policy. Order is part of it: syncthing takes the
  * FIRST pattern that matches, so the same lines in another order are not the same rule. */
@@ -64,25 +79,79 @@ const sameLines = (left, right) => left.length === right.length
  *
  * @param {string} folderId - the syncthing folder id (the app identifier)
  * @param {string[]} unsyncedSubdirs - volume-root names the component declared with ml:
+ * @param {string[]|null} [replicated] - the volume-root names that replicate (fileMounts.replicatedTopNames)
+ * @returns {Promise<string[]|null>} the lines syncthing holds for the folder, or null
+ *   when it could not be asked or did not take them
  */
-async function ensureStignoreCovers(folderId, unsyncedSubdirs = []) {
+async function ensureStignoreCovers(folderId, unsyncedSubdirs = [], replicated = null) {
   const read = await syncthingService.getFolderIgnores(folderId);
+  if (read.status === 'success') held.set(folderId, linesOf(read));
   if (read.status !== 'success') {
     log.error(`ensureStignoreCovers - could not read ignores for ${folderId}: ${read.data?.message ?? 'unknown error'}`);
-    return;
+    return null;
   }
-  const desired = syncthingIgnoreLines(unsyncedSubdirs);
-  const current = Array.isArray(read.data?.ignore) ? read.data.ignore : [];
-  if (sameLines(desired, current)) return;
+  const desired = syncthingIgnoreLines(unsyncedSubdirs, replicated);
+  const current = linesOf(read);
+  if (sameLines(desired, current)) return desired;
 
-  const written = await syncthingService.setFolderIgnores(folderId, desired);
+  // syncthing replaces the file, an entry of the volume's top folder
+  const written = await volumeTopLevel.withTopLevelOpen(`${appsFolder}${folderId}`, () => syncthingService.setFolderIgnores(folderId, desired));
   if (written.status !== 'success') {
     log.error(`ensureStignoreCovers - could not set ignores for ${folderId}: ${written.data?.message ?? 'unknown error'}`);
-    return;
+    return null;
   }
+  held.set(folderId, desired);
   log.info(`ensureStignoreCovers - ${folderId} ignores set to ${desired.join(', ')}`);
+  onReplicationChanged?.(folderId);
+  return desired;
+}
+
+/**
+ * The ignore lines syncthing holds for a folder: the lines its index of the folder
+ * is built under, so what is counted on disk against that index is counted under
+ * the same lines. Answered from what syncthing last said or took, and asked of
+ * syncthing the first time.
+ * @param {string} folderId
+ * @returns {Promise<string[]|null>} Null while syncthing has not answered for the folder.
+ */
+async function heldLines(folderId) {
+  if (held.has(folderId)) return held.get(folderId);
+  const read = await syncthingService.getFolderIgnores(folderId);
+  if (read.status !== 'success') return null;
+  held.set(folderId, linesOf(read));
+  return held.get(folderId);
+}
+
+/**
+ * Which names at the top of a volume syncthing replicates now, by what it has
+ * configured and not by what a specification asks for: an update changes the
+ * specification at once, and syncthing's folder after it. A name that replicates is
+ * deleted on every other holder when it leaves the top of the volume here.
+ * @param {string} folderId The volume's folder, had it one.
+ * @returns {Promise<(function(string): boolean)|null>} Tells of one name. Null while
+ *   syncthing does not say: one that is down can come back and send what it finds gone.
+ */
+async function replicatedNames(folderId) {
+  const folders = await syncthingService.getConfigFolders().catch(() => null);
+  if (!Array.isArray(folders)) return null;
+  if (!folders.some((folder) => folder.id === folderId)) return () => false;
+  const lines = await heldLines(folderId);
+  return lines && ((name) => isSyncedRootName(name, lines));
+}
+
+/**
+ * Drops what is known of a folder's lines: the folder is no longer syncthing's.
+ * @param {string} folderId
+ */
+function forgetLines(folderId) {
+  held.delete(folderId);
+  onReplicationChanged?.(folderId);
 }
 
 module.exports = {
   ensureStignoreCovers,
+  heldLines,
+  replicatedNames,
+  forgetLines,
+  setOnReplicationChanged,
 };

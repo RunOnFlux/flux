@@ -18,9 +18,9 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // what replication does with each.
 //
 // A component's volume root IS its syncthing folder, so every mount a spec declares
-// lands inside the replicated tree: `m:` and `ml:` are mkdir'd there and `f:` is
-// touched as a zero-length file, because docker creates a DIRECTORY when a bind
-// source is missing and that would break a file mount. Until this suite existed the
+// lands inside the replicated tree: `m:` and `ml:` are mkdir'd there with the volume, and
+// `f:` is made as a zero-length file when the component first starts, if no other holder's
+// has come by then, because docker starts nothing on a mount source that is missing. Until this suite existed the
 // harness built `g:/appdata` and nothing else, so none of that scaffolding appeared
 // in any fleet - while 256 apps on the network used `m:` and 13 used `f:`.
 //
@@ -127,7 +127,7 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
   });
 
   it('creates every declared mount on the volume, each as the kind its form names', async function () {
-    this.timeout(180000);
+    this.timeout(300000);
     // A form that silently created the wrong kind would still pass a "the path
     // exists" check and then fail inside the container, where no suite is looking.
     await Promise.all(nodes.map(async (i) => {
@@ -135,7 +135,11 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
       expect(await pathKind(client, `${dir}/appdata`), `node ${i} primary mount`).to.equal('dir');
       expect(await pathKind(client, `${dir}/logs`), `node ${i} m: mount`).to.equal('dir');
       expect(await pathKind(client, `${dir}/cache`), `node ${i} ml: mount`).to.equal('dir');
-      expect(await pathKind(client, `${dir}/server.json`), `node ${i} f: mount`).to.equal('file');
+      // made for the first start, which waits until the node has the data or seeds it
+      await waitFor(async () => (await pathKind(client, `${dir}/server.json`)) === 'file', {
+        timeout: 240000, interval: 2000, label: `node ${i} f: mount is a file`,
+      });
+      expect(await pathKind(client, `${dir}/file-mounts/server.json`), `node ${i} f: mount, in its folder`).to.equal('file');
     }));
   });
 
@@ -283,7 +287,7 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
     });
   });
 
-  it('binds every declared mount to the volume, not to the container layer', async function () {
+  it('mounts every declared mount from the volume, not from the container layer', async function () {
     this.timeout(180000);
     // The point of the whole mount model, and the one thing every other test here would
     // pass without: the rest check the HOST side. If a bind pointed somewhere else the
@@ -292,21 +296,27 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
     // flat 10 GiB quota whatever the customer's hdd says, and is how an 8.2 GiB game
     // dies with `state is 0x202` on a 60 GB plan.
     //
-    // Read from docker's mount table rather than by writing through each path: the test
-    // image is a static binary with no shell, so there is nothing to exec. This is the
-    // binding itself as docker recorded it, which is what decides where a write lands.
+    // Read from what docker was asked for rather than by writing through each path: the
+    // test image is a static binary with no shell, so there is nothing to exec. Each mount
+    // is an entry of the docker volume that stands for the app's volume directory, which
+    // is what decides where a write lands.
     const client = env.clients[nodes[0]];
     const container = `flux${appName}_${appName}`;
+    const volume = `fluxvolume_${container}`;
     const r = await execInContainer(client.container,
-      `docker inspect ${container} --format '{{range .Mounts}}{{.Source}}=>{{.Destination}} {{end}}'`);
+      `docker inspect ${container} --format '{{range .HostConfig.Mounts}}{{.Type}}:{{.Source}}:{{.VolumeOptions.Subpath}}=>{{.Target}} {{end}}'`);
     expect(r.exitCode, `could not inspect ${container}: ${r.output}`).to.equal(0);
-    const binds = r.stdout.trim();
+    const mounts = r.stdout.trim();
+    const stands = await execInContainer(client.container,
+      `docker volume inspect ${volume} --format '{{.Driver}} {{.Options.type}} {{.Options.o}} {{.Options.device}}'`);
+    expect(stands.exitCode, `could not inspect ${volume}: ${stands.output}`).to.equal(0);
+    expect(stands.stdout.trim(), 'the docker volume does not stand for the app\'s volume directory').to.equal(`local none bind ${dir}`);
 
-    // Every declared form, and each must resolve INTO the app's volume directory.
-    expect(binds, 'r: primary mount').to.include(`${dir}/appdata=>/appdata`);
-    expect(binds, 'm: mount must bind to the volume').to.include(`${dir}/logs=>/var/log/app`);
-    expect(binds, 'ml: mount must bind to the volume, not the container layer').to.include(`${dir}/cache=>/var/cache/app`);
-    expect(binds, 'f: mount must bind the file itself').to.include(`${dir}/server.json=>/etc/server.json`);
+    // Every declared form, and each must be an entry of the app's volume.
+    expect(mounts, 'r: primary mount').to.include(`volume:${volume}:appdata=>/appdata`);
+    expect(mounts, 'm: mount must be on the volume').to.include(`volume:${volume}:logs=>/var/log/app`);
+    expect(mounts, 'ml: mount must be on the volume, not the container layer').to.include(`volume:${volume}:cache=>/var/cache/app`);
+    expect(mounts, 'f: mount must be the file itself, in the volume\'s file-mounts folder').to.include(`volume:${volume}:file-mounts/server.json=>/etc/server.json`);
   });
 
   // lost+found joins the two mount forms here because it is the same question asked

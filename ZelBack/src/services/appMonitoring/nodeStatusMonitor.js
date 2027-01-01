@@ -162,8 +162,8 @@ async function foldersOf(names) {
  * unscanned, whatever its sync mode, and no component keeps the reconciler's
  * running state: a g: component is then a standby whose primary the election
  * decides afresh, an r: folder catches up from its peers before it sends, and an
- * s: folder sends again from the syncthing monitor's next pass. The apps stay
- * installed; each is decided again once the app database is current.
+ * s: folder sends again once the syncthing monitor finds its data on its volume.
+ * The apps stay installed; each is decided again once the app database is current.
  * @returns {Promise<string[]>} The apps asked to stop.
  */
 async function stopAppsOnDisk() {

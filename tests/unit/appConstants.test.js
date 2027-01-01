@@ -346,28 +346,28 @@ describe('appConstants tests', () => {
   describe('integration scenarios', () => {
     it('should work with complex path configurations', () => {
       process.env.FLUXOS_PATH = '/mnt/data/flux/production';
-      process.env.FLUX_APPS_FOLDER = '/var/apps/flux';
+      process.env.FLUX_APPS_FOLDER = '/srv/apps/flux';
 
       // eslint-disable-next-line global-require
       appConstants = require('../../ZelBack/src/services/utils/appConstants');
 
       expect(appConstants.fluxDirPath).to.equal('/mnt/data/flux/production');
-      expect(appConstants.appsFolderPath).to.equal('/var/apps/flux');
-      expect(appConstants.appsFolder).to.equal('/var/apps/flux/');
+      expect(appConstants.appsFolderPath).to.equal('/srv/apps/flux');
+      expect(appConstants.appsFolder).to.equal('/srv/apps/flux/');
       expect(appConstants.isArcane).to.be.true;
     });
 
     it('should work in standard FluxOS environment', () => {
       delete process.env.FLUXOS_PATH;
       delete process.env.FLUX_APPS_FOLDER;
-      process.env.HOME = '/home/flux';
+      process.env.HOME = '/srv/home/flux';
 
       // eslint-disable-next-line global-require
       appConstants = require('../../ZelBack/src/services/utils/appConstants');
 
-      expect(appConstants.fluxDirPath).to.equal('/home/flux/zelflux');
-      expect(appConstants.appsFolderPath).to.equal('/home/flux/zelflux/ZelApps');
-      expect(appConstants.appsFolder).to.equal('/home/flux/zelflux/ZelApps/');
+      expect(appConstants.fluxDirPath).to.equal('/srv/home/flux/zelflux');
+      expect(appConstants.appsFolderPath).to.equal('/srv/home/flux/zelflux/ZelApps');
+      expect(appConstants.appsFolder).to.equal('/srv/home/flux/zelflux/ZelApps/');
       expect(appConstants.isArcane).to.be.false;
     });
 

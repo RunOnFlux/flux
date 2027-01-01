@@ -39,7 +39,8 @@ const HOLDER = 1;
 const GIB = 1024 ** 3;
 const UPDATED_MS = 600000;
 const FAULT = '/tmp/resize2fs-fails';
-const MARKER = 'marker';
+// in backup, beside appdata: the top folder of a volume takes no new entry
+const MARKER = 'backup/marker';
 
 describe('a resize an update could not make', function () {
   let env;

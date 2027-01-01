@@ -8,6 +8,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import axios from 'axios';
+import { execInContainer } from './container.js';
 import { getSubnetConfig, REGISTRY_ALIAS, REGISTRY_REPO_HOST } from './subnet-config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -146,7 +147,38 @@ const TEST_APP_BIN = join(__dirname, '..', '..', 'test-app', 'test-app');
 // containers a suite needs tools inside (docker exec /bin/busybox ...).
 export const BUSYBOX_BIN = join(__dirname, '..', '..', 'busybox-fixture', 'busybox');
 
-function buildBinaryLayerTar(binPath, binName, markerContent, padBytes = 0) {
+// A directory of a layer: root's, 0755.
+function tarDirectory(name) {
+  const header = Buffer.alloc(512);
+  Buffer.from(`${name}/`).copy(header, 0);
+  header.write('0040755\0', 100, 'ascii');
+  header.write('0000000\0', 108, 'ascii');
+  header.write('0000000\0', 116, 'ascii');
+  header.write('00000000000\0', 124, 'ascii');
+  header.write('0000000\0', 136, 'ascii');
+  header.write('        ', 148, 'ascii');
+  header[156] = 53; // '5' = directory
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) checksum += header[i];
+  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+  return header;
+}
+
+// The layer entries for files an image ships: each file root's and 0644, every
+// directory above one root's and 0755, a directory before what is in it.
+function shippedEntries(files) {
+  const directories = new Set();
+  Object.keys(files).forEach((file) => {
+    const parts = file.split('/').slice(0, -1);
+    parts.forEach((_, i) => directories.add(parts.slice(0, i + 1).join('/')));
+  });
+  return [
+    ...[...directories].sort().map(tarDirectory),
+    ...Object.entries(files).map(([file, content]) => tarEntry(file, Buffer.from(content), '0100644')),
+  ];
+}
+
+function buildBinaryLayerTar(binPath, binName, markerContent, padBytes = 0, files = {}) {
   if (!existsSync(binPath)) {
     throw new Error(`fixture binary not found at ${binPath}. Build it once (see the matching test-infra/<fixture>/build.sh)`);
   }
@@ -155,7 +187,7 @@ function buildBinaryLayerTar(binPath, binName, markerContent, padBytes = 0) {
   // random, so the layer keeps its size compressed
   const padEntries = padBytes > 0 ? [tarEntry('pad', crypto.randomBytes(padBytes), '0100644')] : [];
   const eof = Buffer.alloc(1024);
-  return zlib.gzipSync(Buffer.concat([binEntry, markerEntry, ...padEntries, eof]));
+  return zlib.gzipSync(Buffer.concat([binEntry, markerEntry, ...padEntries, ...shippedEntries(files), eof]));
 }
 
 // Push the configurable test-app image (entrypoint /bin/test-app). Exit behaviour
@@ -520,6 +552,18 @@ export function executorAcceptedIds(architecture) {
 }
 
 /**
+ * Puts the file operation image on a node, as one that has made a file operation has it. A node
+ * fetches the image for its first operation, which waits for it for seconds only: a shrink that
+ * comes before the image is made in place, and not by a copy.
+ * @param {object} container The node's container.
+ */
+export async function holdExecutorImage(container) {
+  const image = executorImageReference();
+  const pulled = await execInContainer(container, `docker pull -q ${image} && docker image inspect ${image} >/dev/null`);
+  if (pulled.exitCode !== 0) throw new Error(`holdExecutorImage: ${image} is not on the node: ${pulled.output}`);
+}
+
+/**
  * Copy the executor image the app pins into the harness registry.
  *
  * The digest is read out of the app's own config rather than repeated here, so
@@ -546,10 +590,15 @@ export async function mirrorExecutorImage() {
 // The freestanding pause/test-app images have neither. `entrypoint` replaces the
 // sleep, for an app FluxOS installs that must do something of its own, since an
 // app spec cannot set one.
+//
+// `files` (path in the image, no leading slash -> content) are what the image ships
+// beside its binary, root's as an image's files are, and `user` is the account its
+// container runs as ('1000:1000'): an image as apps on the network have them, with
+// content where a volume is mounted and a process that is not root.
 export async function pushBusybox(repo, tag = 'v1', markerContent = 'busybox', {
-  entrypoint = ['/bin/busybox', 'sleep', '2147483647'],
+  entrypoint = ['/bin/busybox', 'sleep', '2147483647'], files = {}, user = null,
 } = {}) {
-  const gzippedLayer = buildBinaryLayerTar(BUSYBOX_BIN, 'busybox', markerContent);
+  const gzippedLayer = buildBinaryLayerTar(BUSYBOX_BIN, 'busybox', markerContent, 0, files);
   const layerDigest = await uploadBlob(repo, gzippedLayer);
 
   const uncompressedLayer = zlib.gunzipSync(gzippedLayer);
@@ -558,7 +607,7 @@ export async function pushBusybox(repo, tag = 'v1', markerContent = 'busybox', {
   const configObj = {
     architecture: 'amd64',
     os: 'linux',
-    config: { Entrypoint: entrypoint },
+    config: { Entrypoint: entrypoint, ...(user ? { User: user } : {}) },
     rootfs: { type: 'layers', diff_ids: [diffId] },
   };
   const configBuf = Buffer.from(JSON.stringify(configObj));

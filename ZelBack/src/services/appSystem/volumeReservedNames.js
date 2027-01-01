@@ -59,6 +59,14 @@ const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const stagingRelative = (id) => `${STAGING_ROOT}/${id}`;
 
 /**
+ * The folder at the volume root that holds the app's file mounts: each `f:` mount
+ * of the specification is the file of that name in it, and it holds nothing
+ * else. The node makes the folder, so no mount may take its name; an owner reads
+ * and replaces the files in it.
+ */
+const FILE_MOUNTS_FOLDER = 'file-mounts';
+
+/**
  * MIGRATION, and it comes out one release after the one that introduces
  * STAGING_ROOT.
  *
@@ -125,26 +133,42 @@ const SYNCTHING_IGNORE_FILE = '.stignore';
  * LEGACY_STAGING_PREFIX. It is the one line here that still takes names from
  * the owner, which is why it is temporary.
  */
+// The ignore line that keeps every name at a volume's top off the network, bar the
+// names admitted above it.
+const SYNCTHING_IGNORE_OTHER_NAMES = '/*';
+
 const SYNCTHING_IGNORE_LINES = ['/backup', '/lost+found', `/${STAGING_ROOT}`, `/${LEGACY_STAGING_PREFIX}*`];
 
 /**
- * The full leading ignore block for one component: the lines FluxOS asserts on every
- * folder, followed by the ones its spec asks for.
+ * The ignore lines of one component's folder: the lines FluxOS asserts on every
+ * folder, the ones its spec asks for, and then the names at the volume's top that
+ * replicate, with every other name there ignored.
  *
  * A component declares a directory unsynced with `ml:` and this turns those names into
- * anchored patterns. They join the leading block rather than the owner's own list
- * because they are equally non-overridable: an `!` above one would replicate the very
- * directory the spec asked to keep local, on a volume the owner shares with nobody.
+ * anchored patterns. They lead because they are non-overridable: an `!` above one
+ * would replicate the very directory the spec asked to keep local.
+ *
+ * The top of a volume holds what the specification names and what the node keeps
+ * there, so what replicates from it is named: `!/<name>` for each, then `/*`. An
+ * entry of any other name is neither sent nor taken, whichever holder has it.
+ * Without the names (a specification that could not be read, a name that cannot
+ * stand as a line) the block ends at the unsynced directories and every other name
+ * replicates.
  *
  * Derived from the spec, never from disk, so every node computes the same block for
  * the same app and no node's ignores depend on what it happens to be holding.
  *
  * @param {string[]} unsyncedSubdirs - volume-root names from mountParser.getUnsyncedSubdirs
- * @returns {string[]} the patterns that must lead this folder's .stignore, in order
+ * @param {string[]|null} [replicated] - the volume-root names that replicate (fileMounts.replicatedTopNames)
+ * @returns {string[]} this folder's .stignore, in order
  */
-function syncthingIgnoreLines(unsyncedSubdirs = []) {
+function syncthingIgnoreLines(unsyncedSubdirs = [], replicated = null) {
   const declared = unsyncedSubdirs.map((name) => `/${name}`);
-  return [...SYNCTHING_IGNORE_LINES, ...declared.filter((line) => !SYNCTHING_IGNORE_LINES.includes(line))];
+  const kept = [...SYNCTHING_IGNORE_LINES, ...declared.filter((line) => !SYNCTHING_IGNORE_LINES.includes(line))];
+  // isLiteralIgnoreName is defined below; a name that is not one cannot be admitted by a line.
+  // eslint-disable-next-line no-use-before-define
+  if (!Array.isArray(replicated) || !replicated.every(isLiteralIgnoreName)) return kept;
+  return [...kept, ...replicated.filter((name) => !kept.includes(`/${name}`)).map((name) => `!/${name}`), SYNCTHING_IGNORE_OTHER_NAMES];
 }
 
 /**
@@ -153,6 +177,31 @@ function syncthingIgnoreLines(unsyncedSubdirs = []) {
  * skip it if versioning were ever configured, not because FluxOS writes it.
  */
 const SYNCTHING_INTERNAL_NAMES = ['.stfolder', '.stignore', '.stversions'];
+
+// What syncthing names a file it is pulling until the file is whole: beside its
+// target, with one of these before the name (lib/fs/tempname.go).
+const SYNCTHING_TEMPORARY_PREFIXES = ['.syncthing.', '~syncthing~'];
+
+/**
+ * Whether a file is the temporary one of a pull, at any depth of a folder: one
+ * syncthing never indexes, and can leave behind.
+ * @param {string} name - a single path component, not a path
+ * @returns {boolean}
+ */
+function isSyncthingTemporaryName(name) {
+  return typeof name === 'string' && SYNCTHING_TEMPORARY_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+/**
+ * Whether a name in a folder is syncthing's own: one it never indexes, whatever
+ * .stignore says. Its marker, its ignore file, its versions folder, and the
+ * temporary file of a pull under way, which it makes, renames and clears itself.
+ * @param {string} name - a single path component, not a path
+ * @returns {boolean}
+ */
+function isSyncthingsOwnName(name) {
+  return SYNCTHING_INTERNAL_NAMES.includes(name) || isSyncthingTemporaryName(name);
+}
 
 /** Whether an ignore line, anchored at the folder root, keeps this name off the network. */
 function ignoreLineCovers(line, name) {
@@ -163,20 +212,28 @@ function ignoreLineCovers(line, name) {
 /**
  * Whether a volume-root name is inside the scope the syncthing index describes.
  *
- * READ FROM THE IGNORE LINES THEMSELVES, so the disk and the index count one set.
- * Kept off the network but counted on disk, a name makes a volume read occupied over
- * a synced payload that is empty - the reading the phantom guard exists to catch.
- * Counted by the index and skipped on disk, it reads empty over data. A second list
- * of the same names is a second rule that has to agree with this one, which is the
- * shape STAGING_ROOT above records the cost of.
+ * READ FROM THE IGNORE LINES SYNCTHING HOLDS FOR THE FOLDER, so the disk and the
+ * index count one set. Kept off the network but counted on disk, a name makes a
+ * volume read occupied over a synced payload that is empty - the reading the phantom
+ * guard exists to catch. Counted by the index and skipped on disk, it reads empty
+ * over data.
+ *
+ * The lines are read as syncthing reads them: the first that covers the name decides,
+ * `!` admitting it and any other line ignoring it, and a name no line covers is in.
  *
  * @param {string} name - a single volume-root path component, not a path
- * @param {string[]} unsyncedSubdirs - volume-root names the spec declared with ml:
+ * @param {string[]} lines - the folder's ignore lines (syncthingIgnorePolicy.heldLines)
  * @returns {boolean}
  */
-function isSyncedRootName(name, unsyncedSubdirs = []) {
-  if (SYNCTHING_INTERNAL_NAMES.includes(name)) return false;
-  return !syncthingIgnoreLines(unsyncedSubdirs).some((line) => ignoreLineCovers(line, name));
+function isSyncedRootName(name, lines) {
+  // isSyncthingsOwnName and ignoreLineCovers are defined above and below this point of use.
+  if (isSyncthingsOwnName(name)) return false;
+  // eslint-disable-next-line no-restricted-syntax
+  for (const line of lines) {
+    const admits = line.startsWith('!');
+    if (ignoreLineCovers(admits ? line.slice(1) : line, name)) return admits;
+  }
+  return true;
 }
 
 /**
@@ -275,6 +332,7 @@ async function reachesReservedName(realPath, mountPath) {
 
 module.exports = {
   STAGING_ROOT,
+  FILE_MOUNTS_FOLDER,
   LEGACY_STAGING_PREFIX,
   OPERATION_ID,
   stagingRelative,
@@ -282,9 +340,12 @@ module.exports = {
   SYNCTHING_FOLDER_MARKER,
   SYNCTHING_IGNORE_FILE,
   SYNCTHING_IGNORE_LINES,
-  SYNCTHING_INTERNAL_NAMES,
+  SYNCTHING_IGNORE_OTHER_NAMES,
+  isSyncthingsOwnName,
   syncthingIgnoreLines,
   isSyncedRootName,
+  isSyncthingTemporaryName,
+  SYNCTHING_TEMPORARY_PREFIXES,
   isLiteralIgnoreName,
   isStagingName,
   isReservedName,

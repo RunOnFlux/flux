@@ -44,7 +44,8 @@ const NODES = 4;
 const SYNCTHING_PORT = 16127 + 2;
 const OLD = [0, 1];
 const NAMED = [2, 3];
-const MARKER = 'repin-marker';
+// in appdata, where the folder carries it to the other holders: the top folder of a volume takes no new entry
+const MARKER = 'appdata/repin-marker';
 // A hand-back decided and let through by its safety gate, its removal not started.
 const BEFORE_REMOVAL = 'giveUp:beforeRemoval';
 // Placing the app on a named node and syncing its volume, after the first old holder has left.

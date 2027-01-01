@@ -60,6 +60,10 @@ const Checkpoint = Object.freeze({
   // checked that no controller opinion was written since it read the verdict.
   // Keyed by the component identifier.
   RECONCILER_BEFORE_START: 'reconciler:beforeStart',
+  // A container start has fixed the top folder of each volume the container is
+  // given from and looked at every mount source, and has not yet asked docker.
+  // Keyed by the container's name.
+  CONTAINER_START_BEFORE_DOCKER: 'containerStart:beforeDocker',
   // A reconcile pass is about to restart a component its restart was requested
   // for. Keyed by the component identifier.
   RECONCILER_BEFORE_RESTART: 'reconciler:beforeRestart',
@@ -214,6 +218,15 @@ const Checkpoint = Object.freeze({
   // The syncthing monitor has read the folder list its pass opens with, and has
   // not yet published which folders this node holds writable.
   SYNCTHING_AFTER_FOLDER_READ: 'syncthing:afterFolderRead',
+  // The syncthing monitor's pass on an app has begun on one of its syncing
+  // components and has decided nothing of it yet. Keyed by the folder id.
+  SYNCTHING_BEFORE_FOLDER_STEP: 'syncthing:beforeFolderStep',
+  // A folder held for a volume with no file has been brought up shared with no other
+  // device, and its own index has not been read. Keyed by folder id.
+  SYNCTHING_BEFORE_OWN_INDEX_READ: 'syncthing:beforeOwnIndexRead',
+  // A folder whose own index lists nothing has had its hold released, and has not
+  // been set back among its holders. Keyed by folder id.
+  SYNCTHING_BEFORE_OWN_INDEX_SET_BACK: 'syncthing:beforeOwnIndexSetBack',
   // The syncthing monitor has computed a folder's config from the folder list
   // its pass opened with, and has not written it. Keyed by folder id.
   SYNCTHING_BEFORE_FOLDER_WRITE: 'syncthing:beforeFolderWrite',
@@ -265,6 +278,9 @@ const Checkpoint = Object.freeze({
   // A backup holds its app stopped and has not yet archived a component. Keyed by
   // the app name.
   BACKUP_BEFORE_ARCHIVE: 'backup:beforeArchive',
+  // A backup's or a restore's container on a held volume is made and has not been
+  // started. Keyed by the volume's identifier.
+  ARCHIVE_BEFORE_START: 'archive:beforeStart',
   // The app swap pool has chosen a chunk to remove and has not yet switched it
   // off. Keyed by the chunk's file name.
   SWAP_POOL_BEFORE_SWAPOFF: 'swapPool:beforeSwapoff',

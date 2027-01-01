@@ -63,11 +63,19 @@ export async function getFolderStatus(client, folderId) {
   return api(client, `/rest/db/status?folder=${encodeURIComponent(folderId)}`);
 }
 
+// What this node's syncthing makes of another device's copy of a folder: { completion,
+// needItems, needDeletes, needBytes, globalBytes, remoteState, ... }. Completion is of
+// bytes, so it reads 100 for any copy of a folder that holds none; before v2.1.2 a
+// directory counts as 128.
+export async function getPeerCompletion(client, folderId, deviceId) {
+  return api(client, `/rest/db/completion?folder=${encodeURIComponent(folderId)}&device=${encodeURIComponent(deviceId)}`);
+}
+
 // How this node's syncthing sees another device's side of a folder: 'valid' while
 // that device shares it over a live connection, 'paused', 'notSharing' or
 // 'unknown' otherwise. What FluxOS reads a peer's connection to the folder from.
 export async function getRemoteState(client, folderId, deviceId) {
-  return (await api(client, `/rest/db/completion?folder=${encodeURIComponent(folderId)}&device=${encodeURIComponent(deviceId)}`)).remoteState;
+  return (await getPeerCompletion(client, folderId, deviceId)).remoteState;
 }
 
 // A folder is complete when the index describes something and the disk holds all
@@ -80,6 +88,13 @@ export async function isFolderSynced(client, folderId) {
   } catch {
     return false;
   }
+}
+
+// Whether this node's index lists every file the cluster's does, `atLeast` of them. The
+// question for a folder of empty files, which holds no bytes for isFolderSynced to count.
+export async function holdsEveryFile(client, folderId, atLeast) {
+  const s = await getFolderStatus(client, folderId);
+  return s.globalFiles >= atLeast && s.localFiles === s.globalFiles && s.needFiles === 0;
 }
 
 // The devices this node's syncthing is configured with, as {deviceID, name}.
@@ -140,6 +155,20 @@ export async function getConnections(client) {
 // The release this node's running syncthing reports, without its leading v.
 export async function getDaemonVersion(client) {
   return (await api(client, '/rest/system/version')).version.replace(/^v/, '');
+}
+
+// Whether a syncthing release hears a device's whole list again once the device has
+// left a folder and come back: from v2.1.2.
+export function hearsADeviceAgain(version) {
+  const [major, minor, patch] = version.split('.').map((part) => parseInt(part, 10));
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 2)));
+}
+
+// The marker name FluxOS gives a folder while its own index is read, for the type the
+// folder had, on the node's own syncthing: under `anew` where that daemon does not hear
+// a device's whole list again.
+export async function indexReadMarkerName(client, type) {
+  return `.stfolder/own-index-read/${hearsADeviceAgain(await getDaemonVersion(client)) ? '' : 'anew/'}${type}`;
 }
 
 // The syncthing release the node's image installed.
@@ -305,6 +334,35 @@ export async function patchFolderConfig(client, folderId, fields) {
   const r = await execInContainer(client.container,
     `curl -sS -f -X PATCH -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '${JSON.stringify(fields)}' "http://127.0.0.1:8384/rest/config/folders/${encodeURIComponent(folderId)}"`);
   if (r.exitCode !== 0) throw new Error(`syncthing-real: patch of ${folderId} with ${JSON.stringify(fields)} failed: ${r.stderr || r.output}`);
+}
+
+/**
+ * Limits how fast this node's daemon receives, over the fleet's own network too, so a
+ * large file is a long time arriving and the folder that takes it is behind meanwhile,
+ * its bytes still moving. 0 lifts the limit.
+ * @param {object} client
+ * @param {number} kibPerSecond
+ */
+export async function setReceiveLimit(client, kibPerSecond) {
+  const key = await apiKey(client);
+  const fields = JSON.stringify({ maxRecvKbps: kibPerSecond, limitBandwidthInLan: kibPerSecond > 0 });
+  const r = await execInContainer(client.container,
+    `curl -sS -f -X PATCH -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '${fields}' "http://127.0.0.1:8384/rest/config/options"`);
+  if (r.exitCode !== 0) throw new Error(`syncthing-real: a receive limit of ${kibPerSecond} KiB/s was not set: ${r.stderr || r.output}`);
+  const options = await api(client, '/rest/config/options');
+  if (options.maxRecvKbps !== kibPerSecond) throw new Error(`syncthing-real: the receive limit reads ${options.maxRecvKbps}, not ${kibPerSecond}`);
+}
+
+/**
+ * Turns off the daemon's own watch of a folder's files and returns once the folder has
+ * been scanned since: what then changes on disk is found only by a scan something asks
+ * for, or by the rescan interval. With the watch on, any earlier write brings a scan
+ * within ten seconds, whatever a suite has changed meanwhile.
+ */
+export async function stopWatching(client, folderId) {
+  await patchFolderConfig(client, folderId, { fsWatcherEnabled: false });
+  await scanFolder(client, folderId);
+  if ((await getFolderConfig(client, folderId)).fsWatcherEnabled !== false) throw new Error(`syncthing-real: the watch of ${folderId} is still on`);
 }
 
 // The daemon's own event log since `since`, optionally of named types - e.g.

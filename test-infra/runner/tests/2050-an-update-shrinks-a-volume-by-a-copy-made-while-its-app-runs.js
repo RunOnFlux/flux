@@ -20,7 +20,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { buildSeedableUpdate, buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
-import { pushBusybox } from '../framework/registry-helper.js';
+import { holdExecutorImage, pushBusybox } from '../framework/registry-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { stopTicker } from '../framework/daemon-control.js';
 import { mineFleetBlock } from '../framework/fleet-chain.js';
@@ -38,7 +38,8 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 const HOLDER = 1;
 const GIB = 1024 ** 3;
 const UPDATED_MS = 300000;
-const MARKER = 'marker';
+// in backup, beside appdata: the top folder of a volume takes no new entry
+const MARKER = 'backup/marker';
 const OLD_RO = '/tmp/e2e-shrink-old';
 const SAME = 'same';
 const COPY_RO = '/tmp/e2e-shrink-copy';
@@ -95,6 +96,7 @@ for (const legacy of [false, true]) {
       this.timeout(600000);
       env = await createTestEnv({ hookCtx: this, nodes: 3, legacyNodes: legacy ? [HOLDER] : [] });
       await bootAndPeer(env);
+      await holdExecutorImage(node());
       await pushBusybox(appName, 'v1', 'writer', { entrypoint: WRITER });
       app = await buildSeedableApp({
         env,

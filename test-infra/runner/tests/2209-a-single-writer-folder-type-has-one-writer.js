@@ -344,14 +344,17 @@ describe('a single-writer folder type has one writer', function () {
     }
 
     // The scan under way ends, and the cover's next scan is refused before it
-    // reaches syncthing; then a monitor pass skips the folder. Those are the two
-    // things that could scan it, and both have decided.
+    // reaches syncthing; then a monitor pass leaves the folder as it is: skipped for a
+    // volume that is not mounted, or, once it is paused for that, left paused and not
+    // judged. Those are the two things that could scan it, and both have decided.
     await waitFor(async () => (await client.getDecisionCount('syncthing:restartCover', a.folder, 'volumeNotMounted')) > coverRefusedFrom, {
       timeout: COVER_SCAN_MS + 60000, interval: 2000, label: 'the cover asks no scan of the folder once its volume has gone',
     });
-    const skippedFrom = await client.getDecisionCount('syncthing:folderPass', a.folder, 'volumeNotMounted');
-    await waitFor(async () => (await client.getDecisionCount('syncthing:folderPass', a.folder, 'volumeNotMounted')) > skippedFrom, {
-      timeout: 60000, interval: 1000, label: 'a monitor pass skips the folder once its volume has gone',
+    const passesThatLeftIt = async () => (await client.getDecisionCount('syncthing:folderPass', a.folder, 'volumeNotMounted'))
+      + (await client.getDecisionCount('syncthing:folderPass', a.folder, 'pausedNotJudged'));
+    const leftFrom = await passesThatLeftIt();
+    await waitFor(async () => (await passesThatLeftIt()) > leftFrom, {
+      timeout: 60000, interval: 1000, label: 'a monitor pass leaves the folder as it is once its volume has gone',
     });
     const scans = (await scansOf(target, a.folder)).slice(scansBefore);
     expect(scans, 'fixture: the scan under way when the volume went').to.have.lengthOf.at.least(1);

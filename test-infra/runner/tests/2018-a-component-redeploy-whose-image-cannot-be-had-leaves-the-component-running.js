@@ -30,7 +30,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
-const MARKER = 'marker';
+// in backup, beside appdata: the top folder of a volume takes no new entry
+const MARKER = 'backup/marker';
 
 describe('a component redeploy whose image cannot be had leaves the component running', function () {
   let env;

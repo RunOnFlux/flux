@@ -18,7 +18,7 @@
  */
 
 const log = require('../../lib/log');
-const { isReservedName, isLiteralIgnoreName } = require('../appSystem/volumeReservedNames');
+const { isReservedName, isLiteralIgnoreName, FILE_MOUNTS_FOLDER } = require('../appSystem/volumeReservedNames');
 
 /**
  * Mount type enumeration
@@ -103,7 +103,7 @@ function validateSubdirOrFilename(name) {
   }
 
   // Reserved names
-  const reserved = ['appdata', 'backup', '.', '..'];
+  const reserved = ['appdata', 'backup', FILE_MOUNTS_FOLDER, '.', '..'];
   if (reserved.includes(name)) {
     throw new Error(`Subdirectory/filename cannot be a reserved name: ${reserved.join(', ')}`);
   }
@@ -507,6 +507,48 @@ function unsyncedSubdirsOf(parsedMounts) {
 }
 
 /**
+ * The mounts at the top of a component's volume, read from the whole app's
+ * specification: the component's own directory, local-directory and file mounts,
+ * and each folder and file another component of the app mounts from it.
+ *
+ * Everything that asks what the top of a volume holds reads this one answer: what
+ * replicates, which of its files are file mounts, and which entries nothing names.
+ * A folder the component keeps local (`ml:`) is local whichever component mounts it.
+ *
+ * @param {object} appSpecifications - The app's specification (its own, for an app without components).
+ * @param {object} component - The component's specification.
+ * @returns {{folders: string[], local: string[], files: string[]}|null} Names relative to
+ *   the volume's top, in the specification's order. Null when a containerData of the app
+ *   cannot be read.
+ */
+function volumeMountsOf(appSpecifications, component) {
+  const compose = Array.isArray(appSpecifications?.compose) ? appSpecifications.compose : [];
+  const found = compose.findIndex((one) => one.name === component.name);
+  const components = found < 0 ? [component] : compose;
+  const index = Math.max(found, 0);
+  const folders = new Set();
+  const local = new Set();
+  const files = new Set();
+  try {
+    components.forEach((one, position) => {
+      parseContainerData(one.containerData).allMounts.forEach((mount) => {
+        if (position === index) {
+          if (mount.type === MountType.DIRECTORY) folders.add(mount.subdir);
+          if (mount.type === MountType.LOCAL_DIRECTORY) local.add(mount.subdir);
+          if (mount.type === MountType.FILE) files.add(mount.subdir);
+        } else if (mount.componentIndex === index) {
+          if (mount.type === MountType.COMPONENT_DIRECTORY) folders.add(mount.subdir);
+          if (mount.type === MountType.COMPONENT_FILE) files.add(mount.subdir);
+        }
+      });
+    });
+  } catch (e) {
+    return null;
+  }
+  return { folders: [...folders].filter((name) => !local.has(name)), local: [...local], files: [...files] };
+}
+
+/**
  * The same answer for a caller holding only the containerData.
  *
  * Returns [] for an unparseable spec rather than throwing: the callers are the
@@ -599,6 +641,7 @@ module.exports = {
   getRequiredLocalPaths,
   getUnsyncedSubdirs,
   unsyncedSubdirsOf,
+  volumeMountsOf,
   isLocalMount,
   getPrimaryFlags,
   hasFlag,

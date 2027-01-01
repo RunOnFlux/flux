@@ -7,11 +7,22 @@ const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileg
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const IOUtils = require('../../ZelBack/src/services/IOUtils');
+const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
 const log = require('../../ZelBack/src/lib/log');
 
 describe('fileQueryService tests', () => {
   afterEach(() => {
     sinon.restore();
+  });
+
+  // The folder a request names is opened and judged by where it really is, and read
+  // through its descriptor. Here it opens as itself, where its path resolves to.
+  beforeEach(() => {
+    sinon.stub(pathSecurity, 'openDirectoryIn').callsFake(async (dir) => ({
+      handle: { close: async () => {} },
+      entries: dir,
+      real: await pathSecurity.verifyRealPath(dir, dir),
+    }));
   });
 
   describe('getAppsFolder tests', () => {
@@ -109,6 +120,8 @@ describe('fileQueryService tests', () => {
 
       sinon.stub(IOUtils, 'getFolderSize').resolves(10240);
       sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/appSystem/fileMounts'), 'secondNames').resolves([]);
 
       await fileQueryService.getAppsFolder(req, res);
 
@@ -160,6 +173,33 @@ describe('fileQueryService tests', () => {
       // is hidden as one exact name; the `.flux-op-<id>` beside it is what an
       // earlier release left and is hidden until the sweep takes it.
       expect(listed).to.deep.equal(['appdata', 'backup', '.flux-op-backups']);
+    });
+
+    it('lists a file mount where it is kept, in its folder, and not under its second name at the root', async () => {
+      const mount = '/mnt/appvolumes/TestApp_Component1';
+      const req = { params: { appname: 'TestApp', component: 'Component1' }, query: {} };
+      const res = { json: sinon.stub() };
+
+      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      sinon.stub(IOUtils, 'getVolumeInfo').resolves({ error: null, mounts: [{ mount }] });
+      sinon.stub(fs, 'readdir').resolves(['appdata', 'file-mounts', 'settings.json', 'mods']);
+      sinon.stub(fs, 'lstat').resolves({
+        isDirectory: () => true,
+        isFile: () => false,
+        isSymbolicLink: () => false,
+        size: 1,
+        birthtime: new Date('2024-01-01'),
+        mtime: new Date('2024-01-02'),
+      });
+      sinon.stub(IOUtils, 'getFolderSize').resolves(0);
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+      // eslint-disable-next-line global-require
+      const secondNames = sinon.stub(require('../../ZelBack/src/services/appSystem/fileMounts'), 'secondNames').resolves(['settings.json']);
+
+      await fileQueryService.getAppsFolder(req, res);
+
+      sinon.assert.calledOnceWithExactly(secondNames, mount);
+      expect(res.json.firstCall.args[0].data.map((entry) => entry.name)).to.deep.equal(['appdata', 'file-mounts', 'mods']);
     });
 
     it('hides them at the root only, not inside the application\'s own data', async () => {

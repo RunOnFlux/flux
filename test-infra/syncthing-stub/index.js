@@ -806,7 +806,13 @@ app.get('/rest/db/status', (req, res) => {
   // see /sync-state.
   const globalFiles = (ov?.globalFiles ?? 0) + published.length;
   const inSyncBytes = (ov?.inSyncBytes ?? 0) + publishedBytes;
-  const state = ov?.state ?? 'idle';
+  // Syncthing halts a folder whose marker is not there: it answers `error`, its
+  // figures as they stood, whatever state the folder was in. This stub keeps no
+  // volume, so the one marker it can know to be missing is a name other than
+  // syncthing's own.
+  const held = reqState(req).folders.get(folderId || '');
+  const halted = Boolean(held) && held.paused !== true && held.markerName !== undefined && held.markerName !== '.stfolder';
+  const state = halted ? 'error' : (ov?.state ?? 'idle');
   // Derived, never declared separately - see the /sync-state comment.
   const localChanged = sending ? [] : declared;
   const changedFiles = localChanged.filter((entry) => entry.type === 'FILE_INFO_TYPE_FILE' && !entry.deleted);

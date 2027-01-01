@@ -6,6 +6,7 @@ const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
 const { globalAppsMessages } = require('../../ZelBack/src/services/utils/appConstants');
+const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 describe('getNewestAppSpecifications', () => {
   let database;
@@ -13,8 +14,10 @@ describe('getNewestAppSpecifications', () => {
     hash, height, timestamp: height * 1000, type: 'fluxappupdate', appSpecifications: { name, owner, version: 8 },
   });
 
+  before(requireMongo);
+  after(releaseMongo);
+
   beforeEach(async () => {
-    await dbHelper.initiateDB();
     database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
     await database.collection(globalAppsMessages).drop().catch(() => {});
     await dbHelper.insertManyToDatabase(database, globalAppsMessages, [
@@ -27,10 +30,6 @@ describe('getNewestAppSpecifications', () => {
 
   afterEach(() => {
     sinon.restore();
-  });
-
-  after(async () => {
-    await dbHelper.closeDbConnection();
   });
 
   const answer = async (params) => {

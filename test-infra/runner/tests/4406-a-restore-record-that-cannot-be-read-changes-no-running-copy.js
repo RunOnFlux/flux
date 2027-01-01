@@ -57,7 +57,7 @@ describe('a restore record that cannot be read changes no running copy', functio
   const stoppedBeingReady = (i, app, afterId) => client(i).getEventBuffer()
     .filter((e) => e.id > afterId && e.event === 'syncthing:folderNotReady' && e.data?.folder === app.folder)
     .map((e) => e.id);
-  const unknownPasses = (i, app) => client(i).getDecisionCount('syncthing:restoreUnfinished', app.folder, 'unknown');
+  const unknownPasses = (i, app) => client(i).getDecisionCount('syncthing:dataHold', app.folder, 'unknown');
   const runners = async (app) => {
     const running = await Promise.all(HOLDERS.map((i) => isUp(i, app)));
     return HOLDERS.filter((_, k) => running[k]);

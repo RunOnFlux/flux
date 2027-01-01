@@ -165,7 +165,7 @@ describe('appUtilities tests', () => {
 
       return proxyquire('../../ZelBack/src/services/utils/appUtilities', {
         'fs/promises': { stat: statStub, statfs: statfsStub },
-        '../dockerService': { dockerContainerInspect: inspectStub },
+        '../dockerService': { dockerContainerInspect: inspectStub, hostMountsOf: dockerService.hostMountsOf },
         './cacheManager': {
           default: {
             containerStorageCache: {

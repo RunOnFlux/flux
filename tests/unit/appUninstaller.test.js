@@ -40,6 +40,7 @@ describe('appUninstaller tests', () => {
       reconcilerStub = { release: sinon.stub().resolves(true), forget: sinon.stub().resolves() };
       appUninstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
+        './sharedVolumes': { stopContainersSharing: sinon.stub().resolves() },
         '../appManagement/appPlacements': appPlacementsStub,
         '../fluxNetworkHelper': firewallStub,
         '../upnpService': upnpStub,
@@ -97,6 +98,7 @@ describe('appUninstaller tests', () => {
   let dockerServiceStub;
   let imageReaperStub;
   let runtimeStateStub;
+  let sharedVolumesStub;
 
   beforeEach(() => {
     configStub = {
@@ -162,6 +164,7 @@ describe('appUninstaller tests', () => {
       load: sinon.stub().callsFake((callback) => callback(null, { jobs: () => crontabJobs, remove: sinon.stub(), save: sinon.stub() })),
     };
 
+    sharedVolumesStub = { stopContainersSharing: sinon.stub().resolves() };
     imageReaperStub = { reclaimImages: sinon.stub().resolves({ removed: 1, kept: 0, deferred: 0 }) };
     runtimeStateStub = {
       setRemovedByFluxOs: sinon.stub().resolves(),
@@ -173,6 +176,7 @@ describe('appUninstaller tests', () => {
       appDockerStop: sinon.stub().resolves(),
       appDockerRemove: sinon.stub().resolves(),
       appDockerForceRemove: sinon.stub().resolves(),
+      removeAppDockerVolume: sinon.stub().resolves(),
       appDockerKill: sinon.stub().resolves(),
       appDockerImageRemove: sinon.stub().resolves(),
       dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
@@ -185,6 +189,7 @@ describe('appUninstaller tests', () => {
     appUninstaller = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
       crontab: crontabStub,
       './imageReaper': imageReaperStub,
+      './sharedVolumes': sharedVolumesStub,
       '../appManagement/appsRuntimeState': runtimeStateStub,
       '../appManagement/appPlacements': appPlacementsStub,
       config: configStub,
@@ -409,6 +414,21 @@ describe('appUninstaller tests', () => {
       expect(res.write.getCalls().some(said('unmounted'))).to.be.true;
     });
 
+    it('removes docker\'s volume for the app volume before unmounting it, and unmounts whether or not docker let it go', async () => {
+      const res = { write: sinon.stub(), end: sinon.stub() };
+
+      await appUninstaller.hardUninstallApplication('testapp', 7777, { name: 'testapp', repotag: '/flux' }, res);
+
+      sinon.assert.calledOnceWithExactly(dockerServiceStub.removeAppDockerVolume, 7777);
+      expect(dockerServiceStub.removeAppDockerVolume.calledBefore(runCommandStub.withArgs('umount'))).to.equal(true);
+
+      dockerServiceStub.removeAppDockerVolume.rejects(new Error('volume is in use'));
+      runCommandStub.resetHistory();
+      await appUninstaller.hardUninstallApplication('testapp', 7777, { name: 'testapp', repotag: '/flux' }, res);
+
+      sinon.assert.called(runCommandStub.withArgs('umount'));
+    });
+
     it('does not report a volume unmounted when the unmount failed', async () => {
       runCommandStub.withArgs('umount').resolves({ error: new Error('target is busy'), stdout: '', stderr: '' });
       const res = { write: sinon.stub(), end: sinon.stub() };
@@ -491,6 +511,39 @@ describe('appUninstaller tests', () => {
   // the node holds about it; the app and its other components stay.
   // A restart between the delete and the end of the teardown leaves a record
   // naming an image that is gone; the mark is what says FluxOS took it.
+  describe('the containers that share a component\'s volume', () => {
+    const db = { name: 'db', repotag: 'repo/db:v1' };
+    const uninstall = (options) => appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', db, null, null, false, options);
+
+    it('are down before the component is', async () => {
+      await uninstall({ owesVolume: true });
+
+      sinon.assert.calledOnceWithMatch(sharedVolumesStub.stopContainersSharing, 'fluxdb_testapp');
+      sinon.assert.callOrder(sharedVolumesStub.stopContainersSharing, dockerServiceStub.appDockerStop, dockerServiceStub.appDockerRemove);
+    });
+
+    it('leave the component as it was when one will not stop and it is owed a new volume', async () => {
+      sharedVolumesStub.stopContainersSharing.rejects(new Error('in use by fluxweb_testapp'));
+
+      const outcome = await uninstall({ owesVolume: true }).then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('in use by fluxweb_testapp');
+      sinon.assert.notCalled(dockerServiceStub.appDockerStop);
+      sinon.assert.notCalled(dockerServiceStub.appDockerRemove);
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+      sinon.assert.notCalled(runCommandStub);
+    });
+
+    it('do not hold up a removal when one will not stop', async () => {
+      sharedVolumesStub.stopContainersSharing.rejects(new Error('in use by fluxweb_testapp'));
+
+      await uninstall();
+
+      sinon.assert.calledOnceWithExactly(dockerServiceStub.appDockerRemove, 'fluxdb_testapp');
+      sinon.assert.calledWithMatch(runCommandStub, 'umount');
+    });
+  });
+
   describe('the record of a volume FluxOS deletes', () => {
     const image = '/mnt/data/fluxdb_testappFLUXFSVOL';
     const rmOf = (path) => runCommandStub.getCalls().find((call) => call.args[0] === 'rm' && call.args[1].params.includes(path));
@@ -787,6 +840,7 @@ describe('appUninstaller tests', () => {
     it('should handle app not found case', async () => {
       const appUninstallerWithDb = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
+        './sharedVolumes': { stopContainersSharing: sinon.stub().resolves() },
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
         '../verificationHelper': verificationHelperStub,
@@ -864,6 +918,7 @@ describe('appUninstaller tests', () => {
     it('stops a backup of the app and waits for its release before removing it', async () => {
       const appUninstallerWithDb = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
+        './sharedVolumes': { stopContainersSharing: sinon.stub().resolves() },
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
         '../verificationHelper': verificationHelperStub,
@@ -950,6 +1005,7 @@ describe('appUninstaller tests', () => {
     it('should remove app locally if app name is specified and app in DB', async () => {
       const appUninstallerWithDbApp = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
+        './sharedVolumes': { stopContainersSharing: sinon.stub().resolves() },
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
         '../verificationHelper': verificationHelperStub,
@@ -1090,6 +1146,7 @@ describe('appUninstaller tests', () => {
         crontab: { load: (callback) => callback(null, { jobs: () => [], remove: () => {}, save: (done) => done?.() }) },
         './appSwapPoolService': swapPoolStub,
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
+        './sharedVolumes': { stopContainersSharing: sinon.stub().resolves() },
         '../appManagement/appPlacements': appPlacementsStub,
         '../utils/globalState': globalStateStub,
         // runs the step again after a moment until it succeeds, as the real one does after its wait
@@ -1130,6 +1187,7 @@ describe('appUninstaller tests', () => {
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           appDockerForceRemove: sinon.stub().resolves(),
+          removeAppDockerVolume: sinon.stub().resolves(),
           appDockerImageRemove: sinon.stub().resolves(),
           getAppIdentifier: sinon.stub().callsFake((id) => `flux${id}`),
           getBaseAppName: sinon.stub().callsFake((id) => id),

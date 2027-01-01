@@ -446,6 +446,40 @@ const UDP_PROBE_SCHEDULE_MS = [0, 250, 750, 1750];
 const UDP_PROBE_DEADLINE_MS = 3_000;
 
 /**
+ * A socket to probe a UDP port from: bound to a port of the system's choosing
+ * that is not the port probed. The system hands out a port another socket has
+ * just released about one time in five, and a probe sent from the port it asks
+ * about, to an address of this machine, arrives at itself and reads as that
+ * port's answer.
+ * @param {number} port - the port to be probed
+ * @returns {Promise<import('node:dgram').Socket>}
+ * @throws {Error} When no socket could be bound.
+ */
+async function udpProbeSocket(port) {
+  const setAside = [];
+  try {
+    // Each socket given the probed port is kept until another is bound, so the
+    // system cannot hand the same port out again.
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const socket = dgram.createSocket('udp4');
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve, reject) => {
+        socket.once('error', reject);
+        socket.bind(0, () => {
+          socket.removeListener('error', reject);
+          resolve();
+        });
+      });
+      if (socket.address().port !== port) return socket;
+      setAside.push(socket);
+    }
+  } finally {
+    setAside.forEach((socket) => socket.close());
+  }
+}
+
+/**
  * What a UDP port answered, capped, for the requester to judge - the UDP twin
  * of portAnswered.
  *
@@ -471,7 +505,12 @@ async function portAnsweredUdp(ip, port, options = {}) {
   const probe = Buffer.alloc(UDP_PROBE_BYTES);
   probe.write(UDP_PROBE_MAGIC, 'latin1');
 
-  const socket = dgram.createSocket('udp4');
+  let socket;
+  try {
+    socket = await udpProbeSocket(port);
+  } catch (error) {
+    return undefined;
+  }
 
   return new Promise((resolve) => {
     const timers = [];

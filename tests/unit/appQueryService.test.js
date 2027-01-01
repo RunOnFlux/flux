@@ -23,6 +23,10 @@ describe('appQueryService tests', () => {
   let cacheManagerStub;
   let logStub;
   let configStub;
+  let stateMachineStub;
+  let volumeLooksStub;
+  let peerFolderLivenessStub;
+  let fileMountsStub;
 
   beforeEach(() => {
     // Config stub
@@ -92,6 +96,7 @@ describe('appQueryService tests', () => {
       // docker name by the peer that reads it, so an identity stub would hide a
       // missing prefix and pass on an answer no caller could match.
       getAppIdentifier: (appName) => (appName.startsWith('zel') || appName.startsWith('flux') ? appName : `flux${appName}`),
+      getBaseAppName: (id) => id.replace(/^(flux|zel)/, ''),
     };
 
     registryManagerStub = {
@@ -135,8 +140,17 @@ describe('appQueryService tests', () => {
       BROADCAST_CLOCK_SKEW_MS: 120_000,
     };
     networkStateServiceStub = { isReady: sinon.stub().returns(true) };
-    syncthingServiceStub = { getConfigFolders: sinon.stub().resolves([]), getDbFile: sinon.stub() };
+    syncthingServiceStub = { getConfigFolders: sinon.stub().resolves([]), getDbFile: sinon.stub(), getDbCompletion: sinon.stub() };
+    // what the answer to a named folder is read from
+    stateMachineStub = { probeFolderSyncCompletion: sinon.stub(), volumeHoldsItsData: sinon.stub() };
+    volumeLooksStub = { askedBy: sinon.stub().returns(null) };
+    peerFolderLivenessStub = { peerDeviceId: sinon.stub().resolves(null) };
+    fileMountsStub = { emptyFilesIndexed: sinon.stub().resolves(null) };
     appQueryService = proxyquire('../../ZelBack/src/services/appQuery/appQueryService', {
+      '../appMonitoring/syncthingFolderStateMachine': stateMachineStub,
+      '../appMonitoring/volumeLooks': volumeLooksStub,
+      '../appMonitoring/peerFolderLiveness': peerFolderLivenessStub,
+      '../appSystem/fileMounts': fileMountsStub,
       config: configStub,
       '../dbHelper': dbHelperStub,
       '../messageHelper': messageHelperStub,
@@ -273,6 +287,59 @@ describe('appQueryService tests', () => {
         expect(again.unreadable, 'the spec is still reported unreadable').to.deep.equal([enterpriseApp]);
         expect(enterpriseHelperStub.checkAndDecryptAppSpecs.callCount, 'the cached failure answers without re-hitting benchd').to.equal(1);
       });
+    });
+  });
+
+  describe('fileMountNames', () => {
+    const component = (name, containerData) => ({ name, containerData });
+    // The table, read as the filter asks.
+    const installed = (...apps) => {
+      dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('appsDatabase') });
+      dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => apps.filter((app) => query.name.$in.includes(app.name)));
+    };
+
+    it('names a component\'s own file mounts and the files other components mount from it', async () => {
+      installed({
+        name: 'shop',
+        version: 8,
+        compose: [
+          component('db', 'r:/data|f:my.cnf:/etc/my.cnf|m:logs:/logs'),
+          component('web', '/www|f:nginx.conf:/etc/nginx.conf|cf:0:shared.key:/run/key'),
+          component('job', '/job'),
+        ],
+      });
+
+      expect(await appQueryService.fileMountNames('fluxdb_shop')).to.have.members(['my.cnf', 'shared.key']);
+      expect(await appQueryService.fileMountNames('fluxweb_shop')).to.deep.equal(['nginx.conf']);
+      expect(await appQueryService.fileMountNames('fluxjob_shop')).to.deep.equal([]);
+    });
+
+    it('names the file mounts of an app without components', async () => {
+      installed({ name: 'old', version: 3, containerData: 'r:/data|f:a.conf:/a' });
+      expect(await appQueryService.fileMountNames('fluxold')).to.deep.equal(['a.conf']);
+    });
+
+    it('names the file mounts of an app whose own name begins as the prefix does', async () => {
+      installed({ name: 'fluxold', version: 8, compose: [component('web', '/www|f:a.conf:/a')] }, { name: 'zelold', version: 3, containerData: '/data|f:b.conf:/b' });
+      expect(await appQueryService.fileMountNames('fluxweb_fluxold')).to.deep.equal(['a.conf']);
+      expect(await appQueryService.fileMountNames('zelold')).to.deep.equal(['b.conf']);
+    });
+
+    it('answers null for a component none installed has', async () => {
+      installed({ name: 'shop', version: 8, compose: [component('web', '/www')] });
+
+      expect(await appQueryService.fileMountNames('fluxdb_shop')).to.equal(null);
+      expect(await appQueryService.fileMountNames('fluxweb_other')).to.equal(null);
+    });
+
+    it('answers null when the specification does not decrypt, or the table cannot be read', async () => {
+      installed({ name: 'shop', version: 8, enterprise: 'CIPHERTEXT', hash: 'names1', compose: [] });
+      enterpriseHelperStub.checkAndDecryptAppSpecs.resetBehavior();
+      enterpriseHelperStub.checkAndDecryptAppSpecs.rejects(new Error('fluxbenchd did not answer'));
+      expect(await appQueryService.fileMountNames('fluxweb_shop')).to.equal(null);
+
+      dbHelperStub.findInDatabase.rejects(new Error('db down'));
+      expect(await appQueryService.fileMountNames('fluxweb_shop')).to.equal(null);
     });
   });
 
@@ -1198,6 +1265,272 @@ describe('appQueryService tests', () => {
       });
     });
 
+    // A holder of an app names a folder of it in its question, and is answered for that
+    // folder from this node's syncthing and volume as the question is answered.
+    describe('the folders a question names', () => {
+      const FROM = '10.0.0.5:16127';
+      const FOLDER = 'fluxweb_a';
+      const body = (over = {}) => ({
+        target: '10.0.0.9:16127', timestamp: Date.now(), pubKey: 'PUB', signature: 'SIG', from: FROM, asked: { [FOLDER]: 5000 }, ...over,
+      });
+      const request = (over = {}, remoteAddress = '::ffff:10.0.0.5') => ({ body: body(over), socket: { remoteAddress } });
+      // a whole copy that sends: idle, needing nothing, 4096 bytes in 3 files
+      const status = (changes = {}) => ({
+        state: 'idle', globalBytes: 4096, globalFiles: 3, ownedEmptyFiles: 0, localBytes: 4096, localFiles: 3, needBytes: 0, needFiles: 0, ...changes,
+      });
+      const folderReads = (changes) => stateMachineStub.probeFolderSyncCompletion.withArgs(FOLDER).resolves({ status: status(changes), reason: 'ok' });
+      // the asker holds app `a`, whose components are web and db, and is the device ASKER-DEVICE here
+      const holder = () => {
+        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
+        registryManagerStub.appsListedAt.withArgs(FROM).resolves(['a']);
+        dbHelperStub.findInDatabase.resolves([{ name: 'a', version: 7, compose: [{ name: 'web' }, { name: 'db' }] }]);
+        peerFolderLivenessStub.peerDeviceId.withArgs(FROM).resolves('ASKER-DEVICE');
+        syncthingServiceStub.getDbCompletion.resolves({
+          remoteState: 'valid', needItems: 2, needDeletes: 0, completion: 40, sequence: 9,
+        });
+        folderReads();
+      };
+
+      beforeEach(() => {
+        globalState.promotedFolderIds = new Set();
+        messageHelperStub.createDataMessage.returnsArg(0);
+        dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('appsDatabase') });
+        dbHelperStub.findInDatabase.resolves([]);
+      });
+
+      it('answers for its own copy, for the cluster\'s index as it holds it, and for how it reads the asker\'s copy', async () => {
+        holder();
+        volumeLooksStub.askedBy.returns(true);
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked).to.deep.equal({
+          [FOLDER]: {
+            own: {
+              running: true, diskHoldsItsData: true, needsNothing: true, listsData: true,
+            },
+            global: { listsData: true },
+            asker: { remoteState: 'valid', needItems: 2, needDeletes: 0 },
+          },
+        });
+        sinon.assert.calledOnceWithExactly(syncthingServiceStub.getDbCompletion, { folder: FOLDER, device: 'ASKER-DEVICE' });
+      });
+
+      it('says of its volume what a look made for this asker, since the time it names, found', async () => {
+        holder();
+        stateMachineStub.volumeHoldsItsData.resolves(false);
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked[FOLDER].own.diskHoldsItsData, 'while no look made for the asker has ended').to.equal(null);
+        sinon.assert.calledOnceWithExactly(volumeLooksStub.askedBy, FOLDER, FROM, '5000', sinon.match.func);
+        // the look is the index against the disk, for this folder's volume
+        expect(await volumeLooksStub.askedBy.firstCall.args[3]()).to.equal(false);
+        sinon.assert.calledOnceWithExactly(stateMachineStub.volumeHoldsItsData, FOLDER, sinon.match((path) => path.endsWith(FOLDER)));
+      });
+
+      it('reads the asker\'s copy afresh for every question', async () => {
+        holder();
+
+        await appQueryService.promotedFolderHoldings(request());
+        syncthingServiceStub.getDbCompletion.resolves({ remoteState: 'valid', needItems: 0, needDeletes: 0 });
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked[FOLDER].asker).to.deep.equal({ remoteState: 'valid', needItems: 0, needDeletes: 0 });
+        sinon.assert.calledTwice(stateMachineStub.probeFolderSyncCompletion);
+      });
+
+      it('says a halted folder does not run', async () => {
+        holder();
+        folderReads({ state: 'error' });
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked[FOLDER].own.running).to.equal(false);
+      });
+
+      it('says of a paused folder only that it does not run, and looks at nothing for it', async () => {
+        holder();
+        stateMachineStub.probeFolderSyncCompletion.withArgs(FOLDER).resolves({ status: null, reason: 'paused' });
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked).to.deep.equal({
+          [FOLDER]: {
+            own: {
+              running: false, diskHoldsItsData: null, needsNothing: null, listsData: null,
+            },
+            global: { listsData: null },
+          },
+        });
+        sinon.assert.notCalled(volumeLooksStub.askedBy);
+        sinon.assert.notCalled(syncthingServiceStub.getDbCompletion);
+      });
+
+      ['absent', 'unknown'].forEach((reason) => {
+        it(`answers nothing for a folder whose status syncthing does not give (${reason})`, async () => {
+          holder();
+          stateMachineStub.probeFolderSyncCompletion.withArgs(FOLDER).resolves({ status: null, reason });
+
+          const result = await appQueryService.promotedFolderHoldings(request());
+
+          expect(result.asked).to.deep.equal({});
+        });
+      });
+
+      it('says a copy that needs a file does not need nothing', async () => {
+        holder();
+        folderReads({ needBytes: 0, needFiles: 1 });
+
+        expect((await appQueryService.promotedFolderHoldings(request())).asked[FOLDER].own.needsNothing).to.equal(false);
+      });
+
+      it('says a copy that lists nothing, in a cluster that lists nothing, lists no data', async () => {
+        holder();
+        folderReads({
+          globalBytes: 0, globalFiles: 0, localBytes: 0, localFiles: 0,
+        });
+
+        const { own, global } = (await appQueryService.promotedFolderHoldings(request())).asked[FOLDER];
+
+        expect([own.listsData, global.listsData]).to.deep.equal([false, false]);
+      });
+
+      it('says a copy that lists nothing beside a holder that lists data lists none itself', async () => {
+        holder();
+        folderReads({ localBytes: 0, localFiles: 0, needBytes: 4096, needFiles: 3 });
+
+        const { own, global } = (await appQueryService.promotedFolderHoldings(request())).asked[FOLDER];
+
+        expect([own.listsData, global.listsData, own.needsNothing]).to.deep.equal([false, true, false]);
+      });
+
+      it('cannot say whether the cluster lists data while the owner\'s empty files cannot be told apart', async () => {
+        holder();
+        folderReads({ globalBytes: 0, globalFiles: 2, ownedEmptyFiles: null });
+
+        expect((await appQueryService.promotedFolderHoldings(request())).asked[FOLDER].global.listsData).to.equal(null);
+      });
+
+      it('answers without the asker\'s copy when it knows no device by the asker\'s address', async () => {
+        holder();
+        peerFolderLivenessStub.peerDeviceId.withArgs(FROM).resolves(null);
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked[FOLDER]).to.have.all.keys('own', 'global');
+        sinon.assert.notCalled(syncthingServiceStub.getDbCompletion);
+      });
+
+      it('answers without the asker\'s copy when syncthing does not read it', async () => {
+        holder();
+        syncthingServiceStub.getDbCompletion.rejects(new Error('folder is paused'));
+
+        expect((await appQueryService.promotedFolderHoldings(request())).asked[FOLDER]).to.have.all.keys('own', 'global');
+      });
+
+      it('answers only for the folders of apps the asker holds', async () => {
+        holder();
+
+        const result = await appQueryService.promotedFolderHoldings(request({ asked: { [FOLDER]: 5000, fluxweb_other: 5000 } }));
+
+        expect(Object.keys(result.asked)).to.deep.equal([FOLDER]);
+        sinon.assert.neverCalledWith(stateMachineStub.probeFolderSyncCompletion, 'fluxweb_other');
+      });
+
+      it('answers for no folder to a node that holds none of the apps installed here', async () => {
+        holder();
+        registryManagerStub.appsListedAt.withArgs(FROM).resolves([]);
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result.asked).to.deep.equal({});
+        sinon.assert.notCalled(stateMachineStub.probeFolderSyncCompletion);
+      });
+
+      it('answers for no folder when the question does not come from the address it names', async () => {
+        holder();
+
+        const result = await appQueryService.promotedFolderHoldings(request({}, '::ffff:10.0.0.66'));
+
+        expect(result.asked).to.deep.equal({});
+      });
+
+      it('requires the signing key to own the node at the address the question names', async () => {
+        holder();
+
+        await appQueryService.promotedFolderHoldings(request());
+
+        sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: FROM }), { socketAddress: FROM, addressed: true });
+      });
+
+      it('reads a version 2 question\'s address from `asker`', async () => {
+        holder();
+        const collateral = `${'c1'.repeat(32)}:0`;
+
+        const result = await appQueryService.promotedFolderHoldings(request({
+          version: 2, pubKey: undefined, from: collateral, cert: 'a-certificate', asker: FROM,
+        }));
+
+        expect(Object.keys(result.asked)).to.deep.equal([FOLDER]);
+        sinon.assert.calledWith(volumeLooksStub.askedBy, FOLDER, FROM);
+      });
+
+      it('answers for no folder to a caller whose signature does not verify', async () => {
+        holder();
+        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(false);
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result).to.not.have.property('asked');
+        sinon.assert.notCalled(stateMachineStub.probeFolderSyncCompletion);
+      });
+
+      it('answers for no folder to the Flux team, which holds none', async () => {
+        holder();
+        verificationHelperStub.verifyPrivilege.resolves(true);
+
+        const result = await appQueryService.promotedFolderHoldings(request());
+
+        expect(result).to.not.have.property('asked');
+      });
+
+      it('answers for a bounded number of folders', async () => {
+        holder();
+        dbHelperStub.findInDatabase.resolves([{ name: 'a', version: 7, compose: Array.from({ length: 20 }, (_v, i) => ({ name: `c${i}` })) }]);
+        stateMachineStub.probeFolderSyncCompletion.resolves({ status: status(), reason: 'ok' });
+        const asked = Object.fromEntries(Array.from({ length: 20 }, (_v, i) => [`fluxc${i}_a`, 5000]));
+
+        const result = await appQueryService.promotedFolderHoldings(request({ asked }));
+
+        expect(Object.keys(result.asked)).to.have.length(16);
+      });
+
+      it('answers one question about named folders at a time for a node, and the next once that one is answered', async () => {
+        holder();
+        let answer;
+        stateMachineStub.probeFolderSyncCompletion.withArgs(FOLDER).onFirstCall().returns(new Promise((resolve) => { answer = resolve; }));
+
+        const first = appQueryService.promotedFolderHoldings(request());
+        await new Promise((resolve) => { setImmediate(resolve); });
+        const second = await appQueryService.promotedFolderHoldings(request());
+        answer({ status: status(), reason: 'ok' });
+
+        expect(second.asked).to.deep.equal({});
+        expect((await first).asked).to.have.property(FOLDER);
+        expect((await appQueryService.promotedFolderHoldings(request())).asked).to.have.property(FOLDER);
+      });
+
+      it('answers a question that names no folder with none', async () => {
+        holder();
+
+        const result = await appQueryService.promotedFolderHoldings(request({ asked: undefined }));
+
+        expect(result.asked).to.deep.equal({});
+        sinon.assert.notCalled(registryManagerStub.appsListedAt);
+      });
+    });
+
     // `holding` is a size and a last-write time per app, so it is the tenant's and not
     // the open answer's. A caller proves itself as a node on the deterministic list, or
     // as the Flux team; anything else is answered WITHOUT it rather than refused, since
@@ -1377,7 +1710,7 @@ describe('appQueryService tests', () => {
 
         // A version 1 request names no collateral for the answer to carry.
         sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'promoted', body, undefined);
-        expect(seal.firstCall.args[0]).to.have.keys('ready', 'folders', 'notLookedAt', 'heldOut', 'volumeGone', 'published', 'holding', 'seeding');
+        expect(seal.firstCall.args[0]).to.have.keys('ready', 'folders', 'notLookedAt', 'heldOut', 'volumeGone', 'published', 'holding', 'seeding', 'asked');
         expect(result.sealed).to.equal(true);
       });
 

@@ -3,7 +3,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { execInContainer, getAppContainerStatus } from '../framework/container.js';
 import {
-  setSyncState, setSynced, setSyncing, getSyncthingState, resetSyncState,
+  setSyncState, setSynced, setSyncing, folderType, resetSyncState,
   injectSyncthingEvent, setStatusUnreadable,
 } from '../framework/syncthing-control.js';
 import {
@@ -44,6 +44,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const subnet = getSubnetConfig();
 const BEFORE_PROMOTION_CHECK = 'syncthing:beforePromotionCheck';
 const BEFORE_SEED_CHECK = 'syncthing:beforeSeedCheck';
+const BEFORE_FOLDER_STEP = 'syncthing:beforeFolderStep';
 
 const appId = (name) => `flux${name}_${name}`;
 const appDir = (name) => `/mnt/appdata/flux-apps/${appId(name)}`;
@@ -51,13 +52,6 @@ const appDir = (name) => `/mnt/appdata/flux-apps/${appId(name)}`;
 async function isUp(client, appName) {
   const status = await getAppContainerStatus(client.container, appName);
   return !!(status && status.status.startsWith('Up'));
-}
-
-// the folder type as the (stub) syncthing daemon has it configured for a node
-async function folderType(nodeIp, folderId) {
-  const state = await getSyncthingState();
-  const node = state.nodes.find((n) => n.ip === nodeIp);
-  return node?.folders?.find((f) => f.id === folderId)?.type ?? null;
 }
 
 describe('syncthing mount-safety guard demotes unsafe sendreceive folders', function () {
@@ -69,6 +63,10 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
   const phantomName = `e2ephantom${ts}`; // node 1: phantom index over empty volume
   const leakFolder = appId(leakName);
   const phantomFolder = appId(phantomName);
+  const leftoverName = `e2eleftover${ts}`; // node 2: phantom index over a volume holding only what its lines ignore
+  const leftoverFolder = appId(leftoverName);
+  const leftoverIdentifier = `${leftoverName}_${leftoverName}`;
+  const ip2 = subnet.nodeIp(3);
   const leakIdentifier = `${leakName}_${leakName}`;
   const phantomIdentifier = `${phantomName}_${phantomName}`;
   const ip0 = subnet.nodeIp(1);
@@ -105,6 +103,14 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
     await waitForFolderTakenOn(env.clients[1], phantomIdentifier, 60000, { afterId: phantomInstallAfter });
     await seedSyncScopedData(env, phantomName, 1);
     await setSynced({ ip: ip1, folder: phantomFolder });
+
+    const leftoverInstallAfter = env.clients[2].getLastEventId();
+    await seedSyncthingApp(env, { name: leftoverName, mode: 'r', index: 2 });
+    await waitForFolderTakenOn(env.clients[2], leftoverIdentifier, 60000, { afterId: leftoverInstallAfter });
+    await seedSyncScopedData(env, leftoverName, 2);
+    await setSynced({ ip: ip2, folder: leftoverFolder });
+    await waitFor(async () => (await folderType(ip2, leftoverFolder)) === 'sendreceive', { timeout: 90000, interval: 3000, label: `${leftoverFolder} sendreceive` });
+    await waitFor(() => isUp(env.clients[2], leftoverName), { timeout: 90000, interval: 2000, label: 'leftover app running' });
 
     await waitFor(async () => (await folderType(ip0, leakFolder)) === 'sendreceive', { timeout: 90000, interval: 3000, label: `${leakFolder} sendreceive` });
     await waitFor(async () => (await folderType(ip1, phantomFolder)) === 'sendreceive', { timeout: 90000, interval: 3000, label: `${phantomFolder} sendreceive` });
@@ -191,6 +197,35 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
     // corrects the index; the stub has no disk to rescan)
     await setSyncing({ ip: ip1, folder: phantomFolder, percent: 40 });
     await waitFor(async () => !(await isUp(client, phantomName)), { timeout: 60000, interval: 2000, label: 'phantom app container held (stopped)' });
+  });
+
+  it('demotes a sendreceive folder whose index claims data over a volume holding only an entry its lines ignore', async function () {
+    this.timeout(180000);
+    const client = env.clients[2];
+    const afterId = client.getLastEventId();
+    const top = appDir(leftoverName);
+
+    // The folder's lines admit appdata and ignore every other name at the top, so
+    // syncthing's index holds nothing of an entry beside it. Such an entry is moved
+    // into backup/unclaimed, and stays where it is when that cannot be made: here a
+    // file of that name is in the backup folder, where an owner can put one.
+    const lines = await execInContainer(client.container, `cat ${top}/.stignore`);
+    expect(lines.stdout.split('\n').map((line) => line.trim()), 'the folder\'s lines').to.include('/*');
+    const put = await execInContainer(client.container,
+      `sh -c 'rm -rf ${top}/appdata/* && echo taken > ${top}/backup/unclaimed && chattr -i ${top} && head -c 4096 /dev/urandom > ${top}/export.zip; chattr +i ${top}; wc -c < ${top}/export.zip'`);
+    expect(put.stdout.trim(), `the entry at the top: ${put.output}`).to.equal('4096');
+
+    await setSyncState({
+      ip: ip2, folder: leftoverFolder, state: 'idle', globalBytes: 100000, globalFiles: 12, inSyncBytes: 100000, receiveOnlyChangedFiles: 0, onDisk: false,
+    });
+    await injectSyncthingEvent({ ip: ip2, type: 'FolderErrors', data: { folder: leftoverFolder, errors: [{ error: 'pull failed' }] } });
+
+    await waitFor(async () => (await folderType(ip2, leftoverFolder)) === 'receiveonly', { timeout: 90000, interval: 3000, label: 'leftover folder demoted to receiveonly' });
+    await waitForReconcilerDesiredChanged(client, leftoverIdentifier, 'stopped', 60000, { afterId });
+    const still = await execInContainer(client.container, `sh -c 'wc -c < ${top}/export.zip'`);
+    expect(still.stdout.trim(), 'the entry was at the top when the volume was read').to.equal('4096');
+
+    await setSyncing({ ip: ip2, folder: leftoverFolder, percent: 40 });
   });
 
   it('demotes a sendreceive folder over an unmounted dir even when it HAS content (leak regression)', async function () {
@@ -296,16 +331,38 @@ describe('syncthing mount-safety guard demotes unsafe sendreceive folders', func
       const client = env.clients[index];
       const afterId = client.getLastEventId();
       const refusedFrom = await client.getDecisionCount('syncthing:seedRefused', folder, 'phantom_index_empty_disk');
-      // The only holder, and the only one the app wants, so the election names it,
-      // and the index claims a whole copy from its first pass. Installed without
-      // seeding: seeded data declares the cold start, an empty index the leader
-      // rightly seeds over.
+      // The only holder, and the only one the app wants, so the election names it.
+      // Installed without seeding: seeded data declares the cold start, an empty
+      // index the leader rightly seeds over. The index claims a whole copy only from
+      // the pass that confirms the election: claimed a pass earlier, the copy is
+      // found without its data as a synced standby and held, and never comes to seed.
       await pushImage(name, 'v1');
       const app = await buildSeedableSyncthingApp({ name, mode: 'r', instances: 1 });
+      const evaluated = () => client.getDecisionCount('syncthing:folderPass', folder, 'evaluated');
+      const nextPass = async () => {
+        const mark = client.getLastEventId();
+        await client.releaseCheckpoint(BEFORE_FOLDER_STEP, folder);
+        await client.holdCheckpoint(BEFORE_FOLDER_STEP, folder);
+        await client.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_FOLDER_STEP && d.key === folder, 120000, { afterId: mark });
+      };
       await client.holdCheckpoint(BEFORE_SEED_CHECK, folder);
-      await claimSyncedOverEmptyDisk(subnet.nodeIp(index + 1), folder);
+      await client.holdCheckpoint(BEFORE_FOLDER_STEP, folder);
+      const evaluatedBefore = await evaluated();
       await installOnNodes(env, app, [index]);
+      await client.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_FOLDER_STEP && d.key === folder, 120000, { afterId });
+      // Two passes go by before the claim: the one that takes the folder on, and the
+      // one that elects it for the first time. Each counts as one evaluation.
+      await nextPass();
       await waitForFolderTakenOn(client, `${name}_${name}`, 60000, { afterId });
+      await waitFor(async () => {
+        if ((await evaluated()) >= evaluatedBefore + 2) return true;
+        await nextPass();
+        return false;
+      }, { timeout: 120000, interval: 500, label: 'fixture: the folder has been taken on and been through its first election pass' });
+      expect(await evaluated(), 'fixture: passes over the folder before the index claims a whole copy').to.equal(evaluatedBefore + 2);
+      expect(await client.getDecisionCount('syncthing:promotionRefused', folder, 'phantom_index_empty_disk'), 'fixture: promotions refused before the seed check').to.equal(0);
+      await claimSyncedOverEmptyDisk(subnet.nodeIp(index + 1), folder);
+      await client.releaseCheckpoint(BEFORE_FOLDER_STEP, folder);
 
       await holdEmptyAndRelease({ index, name, afterId, checkpoint: BEFORE_SEED_CHECK });
 

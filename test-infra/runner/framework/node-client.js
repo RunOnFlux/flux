@@ -229,6 +229,10 @@ export function nodeClient(nodeNum) {
         'explorer:ready',
         'explorer:appPayment',
         'explorer:bootstrapped',
+        // a file mount's two names made one file, and which copy they now are
+        'volume:fileMountSettled',
+        // entries nothing names moved from the top of a volume into its backup folder
+        'volume:unclaimedMoved',
         'volume:resized',
         'volume:resizeFailed',
         'explorer:bootstrapFailed',
@@ -405,6 +409,13 @@ export function nodeClient(nodeNum) {
         'restore:record',
         // a scan asked for since that record was set has finished
         'restore:scanned',
+        // a hold on a component's data other than a restore's, with its reason: set, a scan
+        // asked for since has finished, released
+        'dataHold:set',
+        'dataHold:scanned',
+        'syncthing:ownIndexDropped',
+        'syncthing:folderPutAnew',
+        'dataHold:released',
         'shutdown:paused',
         'system:packages-checked',
         'system:apt-command',
@@ -436,6 +447,7 @@ export function nodeClient(nodeNum) {
         'app:operationPreempted',
         'app:operationEnded',
         'app:operationWaiting',
+        'app:operationStarted',
         'network:appmessage',
         'network:appmessageRefused',
         // whether a node took an unpaid app message, and why not

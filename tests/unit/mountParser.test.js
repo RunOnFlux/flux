@@ -1,6 +1,6 @@
 const { expect } = require('chai');
 const mountParser = require('../../ZelBack/src/services/utils/mountParser');
-const { syncthingIgnoreLines } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
+const { syncthingIgnoreLines, isSyncthingsOwnName } = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 describe('mountParser tests', () => {
   describe('parseContainerData tests', () => {
@@ -144,6 +144,15 @@ describe('mountParser tests', () => {
     it('should reject reserved subdirectory name backup', () => {
       expect(() => {
         mountParser.parseContainerData('/data|m:backup:/var/log');
+      }).to.throw('reserved name');
+    });
+
+    it('should reject a mount named after the folder that holds file mounts', () => {
+      expect(() => {
+        mountParser.parseContainerData('/data|m:file-mounts:/var/files');
+      }).to.throw('reserved name');
+      expect(() => {
+        mountParser.parseContainerData('/data|f:file-mounts:/etc/files');
       }).to.throw('reserved name');
     });
 
@@ -518,6 +527,76 @@ describe('mountParser tests', () => {
     it('names nothing for an app with no g: component', () => {
       expect(mountParser.anchorComponentIdentifier({ name: 'App', version: 4, compose: [{ name: 'web', containerData: '/www' }] })).to.equal(null);
       expect(mountParser.anchorComponentIdentifier(null)).to.equal(null);
+    });
+  });
+
+  describe('what replicates at the top of a volume', () => {
+    const composed = (...containerData) => ({
+      name: 'App', version: 8, compose: containerData.map((one, index) => ({ name: `c${index}`, containerData: one })),
+    });
+
+    it('names a component\'s own directory, local-directory and file mounts, each by its kind', () => {
+      const spec = composed('g:/save|m:mods:/mods|ml:game:/game|f:settings.json:/etc/settings.json');
+
+      expect(mountParser.volumeMountsOf(spec, spec.compose[0])).to.deep.equal({ folders: ['mods'], local: ['game'], files: ['settings.json'] });
+    });
+
+    it('names the folders and files other components mount from the component, declared by it or not', () => {
+      const spec = composed('g:/save|m:mods:/mods', '/own|c:0:shared:/shared|cf:0:cert.pem:/cert.pem|c:0:mods:/mods|0:/primary|m:mine:/mine', '/third|c:1:theirs:/theirs|cf:0:key.pem:/key.pem');
+
+      expect(mountParser.volumeMountsOf(spec, spec.compose[0])).to.deep.equal({ folders: ['mods', 'shared'], local: [], files: ['cert.pem', 'key.pem'] });
+      expect(mountParser.volumeMountsOf(spec, spec.compose[1])).to.deep.equal({ folders: ['mine', 'theirs'], local: [], files: [] });
+      expect(mountParser.volumeMountsOf(spec, spec.compose[2])).to.deep.equal({ folders: [], local: [], files: [] });
+    });
+
+    it('keeps a folder the component declares local out of the folders, whichever component mounts it', () => {
+      const spec = composed('g:/save|ml:cache:/cache', '/own|c:0:cache:/cache');
+
+      expect(mountParser.volumeMountsOf(spec, spec.compose[0])).to.deep.equal({ folders: [], local: ['cache'], files: [] });
+    });
+
+    it('reads an app without components, and a component its app does not list, by its own containerData', () => {
+      const single = { name: 'solo', version: 3, containerData: 'g:/data|m:logs:/var/log' };
+      const spec = composed('/data|m:mods:/mods');
+
+      expect(mountParser.volumeMountsOf(single, single)).to.deep.equal({ folders: ['logs'], local: [], files: [] });
+      expect(mountParser.volumeMountsOf(spec, { name: 'elsewhere', containerData: '/data|m:own:/own' })).to.deep.equal({ folders: ['own'], local: [], files: [] });
+    });
+
+    it('answers null when any containerData of the app cannot be read', () => {
+      const spec = composed('/data', 'logs:/broken');
+
+      expect(mountParser.volumeMountsOf(spec, spec.compose[0])).to.equal(null);
+      expect(mountParser.volumeMountsOf(spec, spec.compose[1])).to.equal(null);
+    });
+
+    it('counts as syncthing\'s own its marker, ignore file and versions folder, and the temporary file of a pull under way', () => {
+      ['.stfolder', '.stignore', '.stversions', '.syncthing.settings.json.tmp', '.syncthing.0a1b2c.tmp', '~syncthing~settings.json.tmp']
+        .forEach((name) => expect(isSyncthingsOwnName(name), name).to.equal(true));
+      ['settings.json', 'syncthing', '.syncthing', 'appdata', '.stfolder2', 'mods.syncthing.tmp', '']
+        .forEach((name) => expect(isSyncthingsOwnName(name), name).to.equal(false));
+      expect(isSyncthingsOwnName(undefined)).to.equal(false);
+    });
+
+    it('the ignore lines admit the names that replicate and ignore every other name at the top', () => {
+      expect(syncthingIgnoreLines(['game'], ['appdata', 'mods', 'file-mounts'])).to.deep.equal([
+        '/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game',
+        '!/appdata', '!/mods', '!/file-mounts',
+        '/*',
+      ]);
+    });
+
+    it('the ignore lines never admit a name they keep local', () => {
+      expect(syncthingIgnoreLines(['game'], ['appdata', 'game', 'backup'])).to.deep.equal([
+        '/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game', '!/appdata', '/*',
+      ]);
+    });
+
+    it('the ignore lines end at the local directories when the names are not known, or one cannot stand as a line', () => {
+      const local = ['/backup', '/lost+found', '/.flux-op', '/.flux-op-*', '/game'];
+      expect(syncthingIgnoreLines(['game'])).to.deep.equal(local);
+      expect(syncthingIgnoreLines(['game'], null)).to.deep.equal(local);
+      expect(syncthingIgnoreLines(['game'], ['appdata', '[a]ppdata'])).to.deep.equal(local);
     });
   });
 });

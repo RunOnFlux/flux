@@ -11,9 +11,11 @@ const { Edge } = require('../utils/asyncGate');
 const operationRegistry = require('../utils/operationRegistry');
 const appInspector = require('../appManagement/appInspector');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const { DataHold } = require('../appManagement/dataHolds');
 const appQueryService = require('../appQuery/appQueryService');
 const containerHealthMonitor = require('./containerHealthMonitor');
 const appUninstaller = require('../appLifecycle/appUninstaller');
+const sharedVolumes = require('../appLifecycle/sharedVolumes');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const { localAppsInformation } = require('../utils/appConstants');
 
@@ -30,11 +32,14 @@ const { localAppsInformation } = require('../utils/appConstants');
 //
 // Desired state inputs:
 //   operatorStopped (durable, appsRuntimeState) - user lock, wins over all.
-//   restoreUnfinished (durable, appsRuntimeState) - a restore began replacing the
-//                                                 component's data and did not finish.
+//   dataHold (durable, appsRuntimeState)        - its data on this node is not the app's:
+//                                                 a restore began replacing it and did not
+//                                                 finish, or its volume lost it.
 //   operationDesired (in-memory, below)         - a backup or restore holding it stopped.
 //   controllerDesired (in-memory, below)        - election/sync output for g:/r:.
 //   leavingCopies     (in-memory, below)        - a copy being handed back, any mode.
+//   volumesCatchingUp (sharedVolumes)           - a volume of another component it mounts
+//                                                 has yet to catch up here: not started, not stopped.
 //   restart policy + actual exit code           - Docker-like restart policy.
 
 // id -> 'running' | 'stopped'. In-memory: re-derived from live truth (FDM
@@ -65,6 +70,10 @@ const controllerDesired = {
 // Identifiers of copies an attempt to hand back holds stopped (leavingCopy). In
 // memory, as the attempt is: a FluxOS restart forgets both, and the copy runs.
 const leavingCopies = new Set();
+
+// The s: components left unstarted until the syncthing monitor has passed once since
+// FluxOS started (effectiveDesiredRunning).
+const awaitingFirstFolderRead = new Set();
 
 // id -> 'stopped'. A backup or restore that needs the container down while it
 // works on the volume, set by holdStopped and cleared by releaseHold. In memory, as the
@@ -275,7 +284,7 @@ async function getLocalComponentSpec(identifier) {
     }
   }
   return {
-    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', invalidSpec, invalidReason,
+    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', isS: syncMode === 's', invalidSpec, invalidReason,
   };
 }
 
@@ -421,7 +430,9 @@ async function rebuildHolding(identifier, rebuild) {
 // it holds the app it waits for the passes already acting on them: a restart
 // still under way starts the container it is taking down. A pass that starts
 // after the app is held defers to the operation (heldByConstruction). A rebuild
-// is a pass's own, and acts on that pass's component only.
+// is a pass's own. It stops the containers that share its component's volume
+// before a new one is made, and waits for no pass on them: a volume is rebuilt
+// only once it is missing, and no pass starts a component over a missing volume.
 const WAITS_FOR_PASSES = new Set(['install', 'remove', 'redeploy']);
 
 /**
@@ -483,7 +494,7 @@ function isManagedElsewhere(identifier) {
  *
  * @returns {Promise<{desired: boolean|null, reason: string, force: boolean}>}
  */
-async function effectiveDesiredRunning(identifier, spec, exitCode) {
+async function effectiveDesiredRunning(identifier, spec, actual) {
   const operatorStop = await appsRuntimeState.operatorStopState(identifier);
   if (operatorStop.stopped) {
     // A start the election has yet to decide keeps the lock, and is reported as
@@ -492,9 +503,8 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
     return { desired: false, reason, force: operatorStop.force };
   }
   // Rejects when the read fails, as the lock does: an unread mark is not a cleared one.
-  if (await appsRuntimeState.isRestoreUnfinished(identifier)) {
-    return { desired: false, reason: 'restoreUnfinished', force: false };
-  }
+  const held = await appsRuntimeState.dataHold(identifier);
+  if (held) return { desired: false, reason: held.reason, force: false };
   if (operationDesired.get(identifier) === 'stopped') return { desired: false, reason: 'operationHold', force: false };
   if (leavingCopies.has(identifier)) return { desired: false, reason: 'leavingCopy', force: false };
   if (spec.isG || spec.isR) {
@@ -507,7 +517,29 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
     if (cd === null) return { desired: null, reason: 'awaitingController', force: false };
     if (cd !== 'running') return { desired: false, reason: 'controllerDesired', force: false };
   }
-  const desired = policyAllowsRun(getRestartPolicy(spec), exitCode);
+  // An s: component runs on policy. The one opinion that stops it is the monitor's, for
+  // as long as its folder may not send: over a volume that is away or lost its data, or
+  // one whose data is not established.
+  if (spec.isS && controllerDesired.get(identifier) === 'stopped') return { desired: false, reason: 'controllerDesired', force: false };
+  const desired = policyAllowsRun(getRestartPolicy(spec), actual.exitCode);
+  // Nor is it started before the syncthing monitor has read its folder, or while that
+  // folder receives: what its volume holds is the monitor's to decide before its app
+  // writes there. One that runs is left as it is. The monitor's first pass since
+  // FluxOS started, and the write that sets the folder to send, each have it looked at
+  // again.
+  if (spec.isS && desired && actual.exists && !actual.running) {
+    if (globalState.syncthingAppsFirstRun) {
+      awaitingFirstFolderRead.add(identifier);
+      return { desired: null, reason: 'awaitsItsFolderToBeRead', force: false };
+    }
+    if (globalState.receivingFolderIds.has(dockerService.getAppIdentifier(identifier))) return { desired: null, reason: 'awaitsItsFolderToSend', force: false };
+  }
+  // A start alone waits: one that runs keeps the volume it was started on, and one
+  // with no container is created. The syncthing monitor has the component looked at
+  // again once the volume has caught up.
+  if (desired && actual.exists && !actual.running && sharedVolumes.volumesCatchingUp(spec.appSpec, spec.comp).length) {
+    return { desired: null, reason: 'awaitsSharedVolume', force: false };
+  }
   // Only an operator asks for a hard kill; every other stop reason is a drain.
   return { desired, reason: desired ? 'running' : 'policy', force: false };
 }
@@ -517,7 +549,8 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
  * why — the same spec read, docker probe and policy a reconcile pass uses, so a
  * caller reporting on an operator command never re-derives the decision.
  *
- * `desired` is null for a g:/r: component whose decider has not spoken: the
+ * `desired` is null for a g:/r: component whose decider has not spoken, and for a
+ * stopped one whose shared volume is still catching up: the
  * reconciler takes no action, which is neither running nor stopped.
  *
  * Throws what getLocalComponentSpec throws — a transient spec read is not an
@@ -533,8 +566,7 @@ async function desiredRunState(rawIdentifier, actual) {
   const spec = await getLocalComponentSpec(identifier);
   if (!spec) return { desired: false, reason: 'notInstalled', force: false };
   if (spec.invalidSpec) return { desired: false, reason: 'invalidSpec', force: false };
-  const { exitCode } = actual ?? await dockerActual(identifier);
-  return effectiveDesiredRunning(identifier, spec, exitCode);
+  return effectiveDesiredRunning(identifier, spec, actual ?? await dockerActual(identifier));
 }
 
 /**
@@ -969,6 +1001,18 @@ function deferManaged(identifier) {
   else scheduleRetry(identifier, MANAGED_RETRY_MS);
 }
 
+/**
+ * Which copy of a replicated component's folder this node holds, by the record the
+ * syncthing monitor keeps of the folders that send.
+ * @param {string} identifier
+ * @returns {'sending'|'received'|'unknown'} `unknown` until the monitor has passed once.
+ */
+function sendingCopy(identifier) {
+  const sending = globalState.promotedFolderIds;
+  if (!sending) return 'unknown';
+  return sending.has(dockerService.getAppIdentifier(identifier)) ? 'sending' : 'received';
+}
+
 // --- the reconcile -------------------------------------------------------
 
 async function reconcile(rawIdentifier) {
@@ -1093,6 +1137,28 @@ async function reconcile(rawIdentifier) {
     scheduleRetry(identifier, VOLUME_MOUNT_RETRY_MS);
     return;
   }
+
+  // Whichever copy this node holds: syncthing has to be able to put a file mount at
+  // the top of a volume that only receives.
+  await volumeService.restTopLevelAsSpecified(spec.appSpec, spec.comp, identifier)
+    .catch((error) => log.warn(`appReconciler - ${identifier} top folder not kept as specified: ${error.message}`));
+  // Whether or not the container runs: a file mount's two names are one file
+  // before anything reads either. A mount that is not a plain file is refused
+  // again where a start looks at it. A replicated volume is settled only on the
+  // node whose folder sends: what a node adds to a folder it only receives is a
+  // change the cluster does not have, which the node then reverts. A folder
+  // turns sending before its component is started, so a start finds it settled.
+  const replicated = Boolean(mountParser.getComponentSyncMode(spec.comp.containerData));
+  const copy = replicated ? sendingCopy(identifier) : 'ownOnly';
+  fluxEventBus.count('reconciler:fileMounts', identifier, copy);
+  if (copy !== 'received' && copy !== 'unknown') {
+    await volumeService.settleFileMounts(spec.appSpec, spec.comp, identifier)
+      .catch((error) => log.warn(`appReconciler - ${identifier} file mounts not settled: ${error.message}`));
+  }
+  // What nothing names at the top of the volume goes into its backup folder, once
+  // syncthing does not replicate it.
+  await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
+    .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   volumeFaultNoted.delete(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);
@@ -1182,11 +1248,15 @@ async function reconcile(rawIdentifier) {
   // what this pass decides from: a start is carried out only while no opinion has
   // been written since (writeIfUnchanged's rule)
   const opinionWrites = controllerDesired.writes(identifier);
-  const { desired, reason, force } = await effectiveDesiredRunning(identifier, spec, actual.exitCode);
+  const { desired, reason, force } = await effectiveDesiredRunning(identifier, spec, actual);
 
-  // null = no controller opinion yet for a g:/r: component: neither start nor stop,
-  // leave the container in its current state until the decider speaks.
-  if (desired === null) return;
+  // null = no controller opinion yet for a g:/r: component, or a volume it mounts is
+  // still catching up: neither start nor stop, leave the container in its current
+  // state until the decider speaks.
+  if (desired === null) {
+    fluxEventBus.count('reconciler:held', identifier, reason);
+    return;
+  }
 
   if (!desired) {
     if (actual.running) {
@@ -1346,7 +1416,7 @@ async function reconcile(rawIdentifier) {
   // Syncthing cleanup of a g:/r: data folder) before starting — otherwise the
   // start fails on a missing mount source and the app backoff-loops forever.
   const isComponent = spec.appSpec.version >= 4 && Array.isArray(spec.appSpec.compose);
-  await volumeService.ensureMountPathsExist(spec.comp, mainAppName, isComponent, isComponent ? spec.appSpec : null);
+  await volumeService.ensureMountPathsExist(spec.comp, mainAppName, isComponent, isComponent ? spec.appSpec : null, { starting: true });
 
   // The restart this start satisfies is the one requested before it: read now, so
   // a failed read defers before anything is started, and a restart requested
@@ -1361,7 +1431,7 @@ async function reconcile(rawIdentifier) {
   // (a folder a decider has just stopped). The writer's own enqueue
   // drives the next pass, so not starting here needs no retry. Nothing awaits
   // between this check and the start.
-  if ((spec.isG || spec.isR) && controllerDesired.writes(identifier) !== opinionWrites) {
+  if ((spec.isG || spec.isR || spec.isS) && controllerDesired.writes(identifier) !== opinionWrites) {
     log.info(`appReconciler - ${identifier}: a controller opinion was written during this pass, not starting it`);
     return;
   }
@@ -1795,8 +1865,8 @@ const RunRequest = Object.freeze({
   WRITTEN: 'written',
   // the operator has it stopped, and the lock holds it
   OPERATOR_STOPPED: 'operatorStopped',
-  // a restore of its data did not finish, and the record holds it
-  RESTORE_UNFINISHED: 'restoreUnfinished',
+  // its data is held, and the record holds it: the request comes to the hold's reason
+  ...DataHold,
   // the caller's `unless` answered true
   STOOD_DOWN: 'stoodDown',
   // another writer decided while this awaited
@@ -1833,7 +1903,7 @@ function writeIfUnchanged(identifier, writes, state) {
  * @param {() => boolean} [options.unless] Asked once the slot is held and again
  *   after the lock is read; true at either writes nothing.
  * @returns {Promise<string>} A RunRequest.
- * @throws When the lock or the restore record cannot be read: an unread hold is
+ * @throws When the lock or the hold on its data cannot be read: an unread hold is
  *   not an absent one.
  */
 async function setRunningUnlessOperatorStopped(rawIdentifier, reason, { unless = () => false } = {}) {
@@ -1849,8 +1919,9 @@ async function setRunningUnlessOperatorStopped(rawIdentifier, reason, { unless =
       outcome = RunRequest.OPERATOR_STOPPED;
       return;
     }
-    if (await appsRuntimeState.isRestoreUnfinished(identifier)) {
-      outcome = RunRequest.RESTORE_UNFINISHED;
+    const held = await appsRuntimeState.dataHold(identifier);
+    if (held) {
+      outcome = held.reason;
       return;
     }
     // `unless` is set from outside the slot, so it is asked again after the reads
@@ -1880,8 +1951,28 @@ function clearControllerDesired(rawIdentifier) {
  * "unknown": no decider has spoken since this process started, or an operator
  * stop retracted what one said.
  */
+/**
+ * Has every component that waited for the syncthing monitor's first pass since FluxOS
+ * started looked at again: called by the monitor once that pass has ended.
+ */
+function foldersRead() {
+  const waited = [...awaitingFirstFolderRead];
+  awaitingFirstFolderRead.clear();
+  // eslint-disable-next-line no-use-before-define
+  waited.forEach((identifier) => enqueue(identifier));
+}
+
 function hasControllerOpinion(rawIdentifier) {
   return controllerDesired.has(canonical(rawIdentifier));
+}
+
+/**
+ * @param {string} rawIdentifier Component identifier.
+ * @returns {'running'|'stopped'|null} What a decider last declared for the component;
+ *   null when none has, or it was cleared.
+ */
+function controllerOpinion(rawIdentifier) {
+  return controllerDesired.get(canonical(rawIdentifier)) ?? null;
 }
 
 /**
@@ -1921,11 +2012,11 @@ async function adoptControllerDesired(rawIdentifier, state, reason) {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_ADOPT, identifier);
     try {
       if (await appsRuntimeState.operatorStoppedOrThrow(identifier)) return;
-      // a component a restore left part replaced is not adopted as running
-      if (state === 'running' && await appsRuntimeState.isRestoreUnfinished(identifier)) return;
+      // a component whose data is held is not adopted as running
+      if (state === 'running' && await appsRuntimeState.dataHold(identifier)) return;
     } catch (error) {
       // an unread hold is not an absent one
-      log.warn(`appReconciler - ${identifier}: not adopting ${state}, the operator lock or restore record could not be read: ${error.message}`);
+      log.warn(`appReconciler - ${identifier}: not adopting ${state}, the operator lock or the hold on its data could not be read: ${error.message}`);
       return;
     }
     const actual = await dockerActual(identifier);
@@ -2052,6 +2143,8 @@ module.exports = {
   setControllerDesired,
   clearControllerDesired,
   hasControllerOpinion,
+  controllerOpinion,
+  foldersRead,
   adoptControllerDesired,
   forgetDesiredState,
   setControllerDesiredAndWait,

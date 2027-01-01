@@ -12,7 +12,7 @@ import { execInContainer } from '../framework/container.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
 import {
-  volumeRoot, resetVolume, seedVolumeTree, treeOf, contentOf, exists,
+  volumeRoot, workRoot, inWork, resetVolume, seedVolumeTree, treeOf, contentOf, exists,
   stagingEntries, ownerOf, APP_UID, APP_GID,
 } from '../framework/volume-fixture.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -39,7 +39,8 @@ describe('app volume file upload', function () {
 
   const ts = Date.now();
   const appName = `e2eupload${ts}`;
-  const root = volumeRoot(appName);
+  const volume = volumeRoot(appName);
+  const root = workRoot(appName);
 
   // The app owner, not the flux team: the endpoint authorises at the OBJECT
   // level - is this caller the owner of THIS app.
@@ -101,7 +102,7 @@ describe('app volume file upload', function () {
   // so nothing is ever called that - the term is kept only because a name that
   // cannot appear costs nothing to look for and would be worth seeing if it did.
   const artefacts = async () => {
-    const tree = await treeOf(node.container, root);
+    const tree = await treeOf(node.container, volume);
     return [...stagingEntries(tree), ...tree.filter((entry) => entry.includes('.flux-old-'))];
   };
 
@@ -163,7 +164,7 @@ describe('app volume file upload', function () {
     node = env.clients[0];
     auth = await authenticate(node.url, appOwnerKey());
 
-    await waitFor(async () => exists(node.container, root), {
+    await waitFor(async () => exists(node.container, volume), {
       timeout: 60000, interval: 2000, label: 'app volume mounted',
     });
   });
@@ -181,7 +182,7 @@ describe('app volume file upload', function () {
   describe('what lands', () => {
     it('writes an uploaded file onto the volume', async function () {
       this.timeout(120000);
-      const { status, body } = await uploadTo('photos', { 'notes.txt': 'uploaded content' });
+      const { status, body } = await uploadTo(inWork('photos'), { 'notes.txt': 'uploaded content' });
 
       expect(status).to.equal(200);
       expect(failureIn(body), body).to.equal(null);
@@ -199,7 +200,7 @@ describe('app volume file upload', function () {
       const contents = 'trickled through a window it never fills\n'.repeat(10);
 
       const { status, body } = await node.uploadSlowly(
-        `/ioutils/fileupload/volume/${appName}/${appName}/${encodeURIComponent('photos')}`,
+        `/ioutils/fileupload/volume/${appName}/${appName}/${encodeURIComponent(inWork('photos'))}`,
         { name: 'slow.txt', contents },
         { zelidauth: auth.zelidauth },
         // Twenty seconds of sending against a six second window.
@@ -216,7 +217,7 @@ describe('app volume file upload', function () {
     // would be refused after the first, because an app runs one at a time.
     it('writes every file in a single request', async function () {
       this.timeout(180000);
-      const { body } = await uploadTo('photos', {
+      const { body } = await uploadTo(inWork('photos'), {
         'one.txt': 'first file',
         'two.txt': 'second file',
         'three.txt': 'third file',
@@ -231,7 +232,7 @@ describe('app volume file upload', function () {
 
     it('names each file after itself, so they do not overwrite each other', async function () {
       this.timeout(180000);
-      await uploadTo('photos', { 'first.txt': 'A', 'second.txt': 'B' });
+      await uploadTo(inWork('photos'), { 'first.txt': 'A', 'second.txt': 'B' });
 
       const tree = await treeOf(node.container, `${root}/photos`);
       expect(tree.filter((entry) => entry.endsWith('.txt')).length).to.be.at.least(3);
@@ -239,7 +240,7 @@ describe('app volume file upload', function () {
 
     it('replaces a file that is already there', async function () {
       this.timeout(120000);
-      await uploadTo('photos', { 'a.txt': 'replaced' });
+      await uploadTo(inWork('photos'), { 'a.txt': 'replaced' });
 
       expect(await contentOf(node.container, `${root}/photos/a.txt`)).to.equal('replaced');
       expect(await artefacts()).to.deep.equal([]);
@@ -247,7 +248,7 @@ describe('app volume file upload', function () {
 
     it('creates the destination folder when it is not there', async function () {
       this.timeout(120000);
-      const { body } = await uploadTo('brand/new/place', { 'notes.txt': 'made the folder' });
+      const { body } = await uploadTo(inWork('brand/new/place'), { 'notes.txt': 'made the folder' });
 
       expect(failureIn(body), body).to.equal(null);
       expect(await contentOf(node.container, `${root}/brand/new/place/notes.txt`)).to.equal('made the folder');
@@ -262,7 +263,7 @@ describe('app volume file upload', function () {
       const appOwner = `${APP_UID}:${APP_GID}`;
       expect(await ownerOf(node.container, `${root}/photos`), 'the fixture folder is not the app user\'s').to.equal(appOwner);
 
-      const { body } = await uploadTo('photos/new/deeper', { 'fml.toml': 'owned by the app' });
+      const { body } = await uploadTo(inWork('photos/new/deeper'), { 'fml.toml': 'owned by the app' });
 
       expect(failureIn(body), body).to.equal(null);
       expect(await contentOf(node.container, `${root}/photos/new/deeper/fml.toml`)).to.equal('owned by the app');
@@ -286,7 +287,7 @@ describe('app volume file upload', function () {
       const payload = crypto.randomBytes(24 * 1024 * 1024);
       const digest = crypto.createHash('sha256').update(payload).digest('hex');
 
-      const { body } = await uploadTo('photos', { 'large.bin': payload });
+      const { body } = await uploadTo(inWork('photos'), { 'large.bin': payload });
       expect(failureIn(body), body).to.equal(null);
 
       const { stdout } = await execInContainer(node.container, `sha256sum '${root}/photos/large.bin'`);
@@ -299,7 +300,7 @@ describe('app volume file upload', function () {
       this.timeout(120000);
       // No credentials at all. The flux team key would NOT do: the privilege
       // checked is "app owner or above", and the team is above.
-      const { body } = await uploadTo('photos', { 'sneaky.txt': 'x' }, {});
+      const { body } = await uploadTo(inWork('photos'), { 'sneaky.txt': 'x' }, {});
 
       const failure = failureIn(body);
       expect(failure, body).to.not.equal(null);
@@ -309,7 +310,7 @@ describe('app volume file upload', function () {
 
     it('refuses a filename that tries to leave its folder', async function () {
       this.timeout(120000);
-      const { body } = await uploadTo('photos', { '../../escaped.txt': 'x' });
+      const { body } = await uploadTo(inWork('photos'), { '../../escaped.txt': 'x' });
 
       expect(failureIn(body), body).to.not.equal(null);
       expect(await exists(node.container, `${volumeRoot(appName)}/../escaped.txt`)).to.equal(false);
@@ -332,7 +333,7 @@ describe('app volume file upload', function () {
       await fillVolumeLeaving(20);
 
       const started = Date.now();
-      const { status, body } = await uploadTo('photos', {
+      const { status, body } = await uploadTo(inWork('photos'), {
         'toobig.bin': Buffer.alloc(80 * 1024 * 1024, 0x41),
       });
 
@@ -359,7 +360,7 @@ describe('app volume file upload', function () {
       // is the rate and nothing else.
       const started = Date.now();
       const { status, body } = await node.uploadSlowly(
-        `/ioutils/fileupload/volume/${appName}/${appName}/${encodeURIComponent('photos')}`,
+        `/ioutils/fileupload/volume/${appName}/${appName}/${encodeURIComponent(inWork('photos'))}`,
         { name: 'tooslow.txt', contents: 'ten bytes.' },
         { zelidauth: auth.zelidauth },
         { pieces: 10, everyMs: 2000 },
@@ -382,7 +383,7 @@ describe('app volume file upload', function () {
     it('leaves the volume as it was when an upload is refused', async function () {
       this.timeout(300000);
       await fillVolumeLeaving(20);
-      await uploadTo('photos', { 'toobig.bin': Buffer.alloc(80 * 1024 * 1024, 0x42) });
+      await uploadTo(inWork('photos'), { 'toobig.bin': Buffer.alloc(80 * 1024 * 1024, 0x42) });
 
       expect(await contentOf(node.container, `${root}/photos/a.txt`)).to.equal('first');
       expect(await exists(node.container, `${root}/photos/toobig.bin`)).to.equal(false);
@@ -393,7 +394,7 @@ describe('app volume file upload', function () {
     it('leaves no executor container running after an upload', async function () {
       this.timeout(180000);
       const before = await executorContainers();
-      await uploadTo('photos', { 'notes.txt': 'x' });
+      await uploadTo(inWork('photos'), { 'notes.txt': 'x' });
 
       await waitFor(async () => (await executorContainers()).length <= before.length, {
         timeout: 30000, interval: 1000, label: 'executor containers reaped',
@@ -402,10 +403,10 @@ describe('app volume file upload', function () {
 
     it('frees the app for the next operation once an upload is done', async function () {
       this.timeout(240000);
-      await uploadTo('photos', { 'first-batch.txt': 'x' });
+      await uploadTo(inWork('photos'), { 'first-batch.txt': 'x' });
 
       // Would be refused with 503 if the slot the upload took were still held.
-      const second = await uploadTo('photos', { 'second-batch.txt': 'y' });
+      const second = await uploadTo(inWork('photos'), { 'second-batch.txt': 'y' });
       expect(failureIn(second.body), second.body).to.equal(null);
       expect(await contentOf(node.container, `${root}/photos/second-batch.txt`)).to.equal('y');
     });

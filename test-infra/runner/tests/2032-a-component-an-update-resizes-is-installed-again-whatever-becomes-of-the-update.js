@@ -51,7 +51,7 @@ describe('2032: a component an update resizes is installed again whatever become
   const rowHash = async () => (await dbClient(SUBJECT + 1).localApp(appName))?.hash ?? null;
   const dbVolume = () => `/mnt/appdata/flux-apps/fluxdb_${appName}`;
   const dbVolumeBytes = async () => Number((await execInContainer(subject().container, `stat -c %s /mnt/appdata/fluxdb_${appName}FLUXFSVOL`)).stdout.trim());
-  const dbHolds = async () => (await execInContainer(subject().container, `cat ${dbVolume()}/${KEPT}`)).stdout.trim();
+  const dbHolds = async () => (await execInContainer(subject().container, `cat ${dbVolume()}/appdata/${KEPT}`)).stdout.trim();
   const component = (name) => ({
     name,
     description: `${name} component`,
@@ -95,7 +95,7 @@ describe('2032: a component an update resizes is installed again whatever become
     await Promise.all(['web', 'db'].map((name) => subject().waitForEvent('reconciler:actuated',
       (d) => d.identifier === `${name}_${appName}` && d.action === 'firstRunProven', 180000, { afterId: installed })));
     web = await containerOf('web');
-    await execInContainer(subject().container, `echo ${KEPT} > ${dbVolume()}/${KEPT}`);
+    await execInContainer(subject().container, `echo ${KEPT} > ${dbVolume()}/appdata/${KEPT}`);
     expect(await dbHolds(), 'fixture: db\'s volume holds the file').to.equal(KEPT);
     expect(await dbVolumeBytes(), 'fixture: db\'s volume at 1 GiB').to.equal(GIB);
     await stopTicker();

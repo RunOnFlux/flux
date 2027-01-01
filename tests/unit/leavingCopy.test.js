@@ -3,7 +3,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 
 describe('leavingCopy tests', () => {
-  const component = { identifier: 'web_app', folderId: 'fluxweb_app', unsyncedSubdirs: [] };
+  const component = { identifier: 'web_app', folderId: 'fluxweb_app' };
   const stoppedAt = (finishedAt) => ({
     reachable: true, exists: true, running: false, finishedAt,
   });
@@ -61,7 +61,7 @@ describe('leavingCopy tests', () => {
   });
 
   it('holds every component before it scans any', async () => {
-    const other = { identifier: 'db_app', folderId: 'fluxdb_app', unsyncedSubdirs: [] };
+    const other = { identifier: 'db_app', folderId: 'fluxdb_app' };
 
     await leavingCopy.stopAndProve([component, other], async () => true);
 
@@ -109,7 +109,7 @@ describe('leavingCopy tests', () => {
   });
 
   it('asks only about what is still unproven', async () => {
-    const other = { identifier: 'db_app', folderId: 'fluxdb_app', unsyncedSubdirs: [] };
+    const other = { identifier: 'db_app', folderId: 'fluxdb_app' };
     appReconciler.dockerActual.reset();
     appReconciler.dockerActual.resolves(stoppedAt(500));
     const held = sinon.stub();

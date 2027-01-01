@@ -58,18 +58,23 @@ describe('appReconciler tests', () => {
       globalState: (() => {
         const state = resetGlobalState();
         state.bootContainerStateSettled = true;
+        // the syncthing monitor has passed once since FluxOS started
+        state.syncthingAppsFirstRun = false;
         return state;
       })(),
       appInspector: { startAppMonitoring: sinon.stub(), ensureAppMonitoring: sinon.stub(), stopAppMonitoring: sinon.stub() },
       volumeService: {
         ensureMountPathsExist: sinon.stub().resolves(),
         ensureAppVolumeMounted: sinon.stub().resolves({ mounted: true, alreadyMounted: true }),
+        restTopLevelAsSpecified: sinon.stub().resolves(),
+        settleFileMounts: sinon.stub().resolves(),
+        moveUnclaimedEntries: sinon.stub().resolves([]),
         // the heal will not destroy a container whose volume it cannot verify
         verifyAppVolumeMount: sinon.stub().resolves(true),
       },
       appsRuntimeState: {
         operatorStopState: sinon.stub().resolves({ stopped: false, force: false }),
-        isRestoreUnfinished: sinon.stub().resolves(false),
+        dataHold: sinon.stub().resolves(null),
         operatorStoppedOrThrow: sinon.stub().resolves(false),
         restartWaitMs: sinon.stub().resolves(0),
         recordRestart: sinon.stub().resolves(),
@@ -559,6 +564,115 @@ describe('appReconciler tests', () => {
       expect(stubs.appsRuntimeState.recordRestart.calledOnceWith('www_App')).to.be.true;
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
       expect(stubs.appInspector.startAppMonitoring.calledOnce).to.be.true;
+    });
+
+    it('settles a component\'s file mounts once its volume is mounted, whether or not its container runs', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+      expect(stubs.volumeService.settleFileMounts.firstCall.args).to.deep.equal([localSpec, localSpec.compose[0], 'www_App']);
+    });
+
+    it('carries on with a component whose top folder could not be kept as specified, and touches none on a volume that is not mounted', async () => {
+      stubs.volumeService.restTopLevelAsSpecified.rejects(new Error('The top folder of fluxwww_App could not be opened'));
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      await appReconciler.reconcile('www_App');
+      expect(stubs.log.warn.getCalls().some((c) => /top folder not kept as specified/.test(c.args[0]))).to.equal(true);
+      sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+
+      stubs.volumeService.restTopLevelAsSpecified.resetHistory();
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'mount_failed: bad superblock' });
+      await appReconciler.reconcile('www_App');
+      sinon.assert.notCalled(stubs.volumeService.restTopLevelAsSpecified);
+    });
+
+    it('moves what nothing names at the top of a mounted volume, and carries on when it cannot', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      await appReconciler.reconcile('www_App');
+      sinon.assert.calledOnce(stubs.volumeService.moveUnclaimedEntries);
+      expect(stubs.volumeService.moveUnclaimedEntries.firstCall.args[2]).to.equal('www_App');
+
+      stubs.volumeService.moveUnclaimedEntries.rejects(new Error('No operation slot is free'));
+      await appReconciler.reconcile('www_App');
+      expect(stubs.log.warn.getCalls().some((c) => /unclaimed entries not moved/.test(c.args[0]))).to.equal(true);
+    });
+
+    ['g:/data', 'r:/data', 's:/data'].forEach((containerData) => {
+      describe(`a replicated volume (${containerData})`, () => {
+        beforeEach(() => {
+          localSpec = { name: 'App', version: 4, compose: [{ name: 'www', containerData }] };
+          stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+        });
+        afterEach(() => { stubs.globalState.promotedFolderIds = null; });
+
+        it('has what nothing names at its top moved as any volume has, sending or not', async () => {
+          await appReconciler.reconcile('www_App');
+          stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.calledTwice(stubs.volumeService.moveUnclaimedEntries);
+        });
+
+        it('has its top folder kept as the specification has it, whichever copy the node holds, before anything is settled in it', async () => {
+          await appReconciler.reconcile('www_App');
+          stubs.globalState.promotedFolderIds = new Set(['fluxother_App']);
+          await appReconciler.reconcile('www_App');
+          stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
+          await appReconciler.reconcile('www_App');
+
+          const { restTopLevelAsSpecified, settleFileMounts } = stubs.volumeService;
+          expect(restTopLevelAsSpecified.args).to.deep.equal(Array(3).fill([localSpec, localSpec.compose[0], 'www_App']));
+          sinon.assert.calledOnce(settleFileMounts);
+          sinon.assert.callOrder(restTopLevelAsSpecified, restTopLevelAsSpecified, restTopLevelAsSpecified, settleFileMounts);
+        });
+
+        it('has its file mounts settled on the node whose folder sends', async () => {
+          stubs.globalState.promotedFolderIds = new Set(['fluxwww_App']);
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+        });
+
+        it('has nothing added to it on a node whose folder only receives', async () => {
+          stubs.globalState.promotedFolderIds = new Set(['fluxother_App']);
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.notCalled(stubs.volumeService.settleFileMounts);
+        });
+
+        it('has nothing added to it before the syncthing monitor has said which folders send', async () => {
+          stubs.globalState.promotedFolderIds = null;
+
+          await appReconciler.reconcile('www_App');
+
+          sinon.assert.notCalled(stubs.volumeService.settleFileMounts);
+        });
+      });
+    });
+
+    it('settles the file mounts of a volume that does not replicate, whatever folders send', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      stubs.globalState.promotedFolderIds = null;
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.volumeService.settleFileMounts);
+    });
+
+    it('carries on with a component whose file mounts could not be settled, and settles none on a volume that is not mounted', async () => {
+      stubs.volumeService.settleFileMounts.rejects(new Error('Refused: settings.json in the volume is not a plain file'));
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      await appReconciler.reconcile('www_App');
+      expect(stubs.log.warn.getCalls().some((c) => /file mounts not settled/.test(c.args[0]))).to.equal(true);
+
+      stubs.volumeService.settleFileMounts.resetHistory();
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'mount_failed: bad superblock' });
+      await appReconciler.reconcile('www_App');
+      sinon.assert.notCalled(stubs.volumeService.settleFileMounts);
     });
 
     it('defers ALL actuation when the data volume cannot be mounted', async () => {
@@ -1430,20 +1544,21 @@ describe('appReconciler tests', () => {
       });
     });
 
-    // A restore that began replacing a component's data and did not finish holds
-    // it stopped, across a FluxOS restart, until a restore succeeds or the owner
-    // starts it.
-    it('keeps a component whose restore did not finish stopped', async () => {
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
-      await appReconciler.reconcile('www_App');
-      expect(stubs.dockerService.appDockerStart.called).to.be.false;
-      const state = await appReconciler.desiredRunState('www_App');
-      expect(state.reason).to.equal('restoreUnfinished');
+    // A component whose data is held is kept stopped, across a FluxOS restart, until
+    // the hold is released, and its reason is the hold's.
+    [['whose restore did not finish', 'restoreUnfinished'], ['whose volume lost its data', 'volumeLostItsData']].forEach(([which, reason]) => {
+      it(`keeps a component ${which} stopped`, async () => {
+        stubs.appsRuntimeState.dataHold.resolves({ reason, at: 1, scanned: false });
+        await appReconciler.reconcile('www_App');
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+        const state = await appReconciler.desiredRunState('www_App');
+        expect(state.reason).to.equal(reason);
+      });
     });
 
     it('reads an unfinished restore before the operation hold, under the operator lock', async () => {
       stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+      stubs.appsRuntimeState.dataHold.resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
       expect((await appReconciler.desiredRunState('www_App')).reason).to.equal('operatorStopped');
     });
 
@@ -2414,6 +2529,8 @@ describe('appReconciler tests', () => {
     const exited = { State: { Running: false, Status: 'exited', ExitCode: 0 } };
     const shared = (opinion) => {
       localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 's:/data' }] };
+      // the syncthing monitor has passed once since FluxOS started
+      stubs.globalState.syncthingAppsFirstRun = false;
       stubs.appsRuntimeState.operatorStopState.resolves({ stopped: false, force: false });
       if (opinion) {
         stubs.globalState.bootContainerStateSettled = false;
@@ -2426,13 +2543,37 @@ describe('appReconciler tests', () => {
       appReconciler.forgetDesiredState('db_App');
     });
 
-    it('starts once its mount is safe, whatever stop the mount check wrote', async () => {
+    it('stays stopped while the mount check holds it, and runs once that lets it go', async () => {
       shared('stopped');
       stubs.dockerService.dockerContainerInspect.resolves(exited);
 
       await appReconciler.reconcile('db_App');
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
 
+      appReconciler.clearControllerDesired('db_App');
+      await appReconciler.reconcile('db_App');
       sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+    });
+
+    it('is stopped when the mount check holds it while it runs', async () => {
+      shared('stopped');
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+      await appReconciler.reconcile('db_App');
+
+      sinon.assert.calledWith(stubs.dockerService.appDockerStop, 'db_App');
+    });
+
+    it('is not started on a hold written during the pass', async () => {
+      shared(null);
+      stubs.dockerService.dockerContainerInspect.resolves(exited);
+      stubs.volumeService.ensureMountPathsExist.callsFake(async () => {
+        appReconciler.setControllerDesired('db_App', 'stopped', 'mount safety block');
+      });
+
+      await appReconciler.reconcile('db_App');
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
     });
 
     it('runs with no opinion at all: it has no decider to wait for', async () => {
@@ -2442,6 +2583,133 @@ describe('appReconciler tests', () => {
       await appReconciler.reconcile('db_App');
 
       sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+    });
+
+    it('is not started before the syncthing monitor has passed once since FluxOS started, and is once it has', async () => {
+      shared(null);
+      stubs.globalState.syncthingAppsFirstRun = true;
+      stubs.dockerService.dockerContainerInspect.resolves(exited);
+
+      await appReconciler.reconcile('db_App');
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+      expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: null, reason: 'awaitsItsFolderToBeRead' });
+
+      stubs.globalState.syncthingAppsFirstRun = false;
+      appReconciler.foldersRead();
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+    });
+
+    it('is left running through a FluxOS start when it runs already', async () => {
+      shared(null);
+      stubs.globalState.syncthingAppsFirstRun = true;
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+      await appReconciler.reconcile('db_App');
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+      expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: true });
+    });
+
+    describe('whose own folder receives', () => {
+      beforeEach(() => {
+        shared(null);
+        stubs.globalState.receivingFolderIds.add('fluxdb_App');
+      });
+      afterEach(() => stubs.globalState.receivingFolderIds.clear());
+
+      it('is not started, on no word of anyone\'s, and waits for its folder to send', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(exited);
+
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+        expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: null, reason: 'awaitsItsFolderToSend' });
+      });
+
+      it('is started once its folder is no longer among those that receive', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(exited);
+        await appReconciler.reconcile('db_App');
+
+        stubs.globalState.receivingFolderIds.delete('fluxdb_App');
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+      });
+
+      it('is left running when it runs already', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+        expect(await appReconciler.desiredRunState('db_App')).to.deep.include({ desired: true });
+      });
+
+      it('is started all the same when another component\'s folder is the one that receives', async () => {
+        stubs.globalState.receivingFolderIds.clear();
+        stubs.globalState.receivingFolderIds.add('fluxother_App');
+        stubs.dockerService.dockerContainerInspect.resolves(exited);
+
+        await appReconciler.reconcile('db_App');
+
+        sinon.assert.calledOnce(stubs.dockerService.appDockerStart);
+      });
+    });
+  });
+
+  describe('a component that mounts a replicated volume of another', () => {
+    const start = () => stubs.dockerService.appDockerStart;
+    const stopped = () => stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
+
+    beforeEach(() => {
+      localSpec = {
+        name: 'App', version: 4, compose: [{ name: 'db', containerData: 'r:/data' }, { name: 'www', containerData: '/tmp|0:/shared' }],
+      };
+      stubs.globalState.receiveOnlySyncthingAppsCache.delete('fluxdb_App');
+    });
+
+    it('is not started while that volume is catching up, and nothing is made on it', async () => {
+      stopped();
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.notCalled(start());
+      sinon.assert.notCalled(stubs.volumeService.ensureMountPathsExist);
+      expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: null, reason: 'awaitsSharedVolume' });
+    });
+
+    it('is started once it has caught up', async () => {
+      stopped();
+      stubs.globalState.receiveOnlySyncthingAppsCache.set('fluxdb_App', { restarted: true });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnceWithExactly(start(), 'www_App');
+      expect(stubs.volumeService.ensureMountPathsExist.firstCall.args[4], 'the paths a start needs').to.deep.equal({ starting: true });
+    });
+
+    it('is left running, and an owner\'s stop still stops it', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running' } });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+      expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: true });
+
+      stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.dockerService.appDockerStop);
+    });
+
+    it('is created when it has no container, and not started', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('no such container'));
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnceWithMatch(stubs.containerHealthMonitor.recreateMissingContainers, 'www_App', { start: false });
+      sinon.assert.notCalled(start());
     });
   });
 
@@ -2559,17 +2827,21 @@ describe('appReconciler tests', () => {
 
     afterEach(() => appReconciler.forgetDesiredState('db_App'));
 
-    it('writes no running for a component an unfinished restore holds, and says why', async () => {
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+    [['an unfinished restore holds', 'restoreUnfinished', 'RESTORE_UNFINISHED'],
+      ['whose volume lost its data', 'volumeLostItsData', 'VOLUME_LOST_ITS_DATA']].forEach(([which, reason, request]) => {
+      it(`writes no running for a component ${which}, and says why`, async () => {
+        stubs.appsRuntimeState.dataHold.resolves({ reason, at: 1, scanned: false });
 
-      expect(await appReconciler.setRunningUnlessOperatorStopped('db_App', 'masterSlave primary'))
-        .to.equal(appReconciler.RunRequest.RESTORE_UNFINISHED);
-      expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+        expect(await appReconciler.setRunningUnlessOperatorStopped('db_App', 'masterSlave primary'))
+          .to.equal(appReconciler.RunRequest[request]);
+        expect(appReconciler.RunRequest[request]).to.equal(reason);
+        expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+      });
     });
 
     // an unread record is not an absent one
     it('throws, writing nothing, while the record cannot be read', async () => {
-      stubs.appsRuntimeState.isRestoreUnfinished.rejects(new Error('database unavailable'));
+      stubs.appsRuntimeState.dataHold.rejects(new Error('database unavailable'));
 
       let error = null;
       await appReconciler.setRunningUnlessOperatorStopped('db_App', 'masterSlave primary').catch((err) => { error = err; });
@@ -2596,6 +2868,21 @@ describe('appReconciler tests', () => {
 
     // The state a FluxOS restart leaves: the primary still running, no opinion in
     // this process, and an operator's restart waiting on one.
+    it('says what a decider last declared, and nothing once it is cleared', async () => {
+      expect(appReconciler.controllerOpinion('db_App')).to.equal(null);
+
+      appReconciler.setControllerDesired('db_App', 'stopped', 'a decider');
+      expect(appReconciler.controllerOpinion('db_App')).to.equal('stopped');
+      expect(appReconciler.controllerOpinion('fluxdb_App'), 'asked by its folder').to.equal('stopped');
+
+      appReconciler.setControllerDesired('db_App', 'running', 'a decider');
+      expect(appReconciler.controllerOpinion('db_App')).to.equal('running');
+
+      appReconciler.clearControllerDesired('db_App');
+      await settle();
+      expect(appReconciler.controllerOpinion('db_App')).to.equal(null);
+    });
+
     it('carries out a restart that was held for want of an opinion', async () => {
       stubs.dockerService.dockerContainerInspect.resolves(running);
       stubs.appsRuntimeState.getState.resolves({ restartGeneration: 2, actuatedRestartGeneration: 1 });
@@ -2650,17 +2937,19 @@ describe('appReconciler tests', () => {
       expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
     });
 
-    it('adopts no running for a component an unfinished restore holds', async () => {
-      stubs.dockerService.dockerContainerInspect.resolves(running);
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+    [['an unfinished restore holds', 'restoreUnfinished'], ['whose volume lost its data', 'volumeLostItsData']].forEach(([which, reason]) => {
+      it(`adopts no running for a component ${which}`, async () => {
+        stubs.dockerService.dockerContainerInspect.resolves(running);
+        stubs.appsRuntimeState.dataHold.resolves({ reason, at: 1, scanned: false });
 
-      expect(await appReconciler.adoptControllerDesired('db_App', 'running', 'masterSlave primary')).to.equal(false);
-      expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+        expect(await appReconciler.adoptControllerDesired('db_App', 'running', 'masterSlave primary')).to.equal(false);
+        expect(appReconciler.hasControllerOpinion('db_App')).to.equal(false);
+      });
     });
 
     it('still adopts stopped for a component an unfinished restore holds', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
-      stubs.appsRuntimeState.isRestoreUnfinished.resolves(true);
+      stubs.appsRuntimeState.dataHold.resolves({ reason: 'restoreUnfinished', at: 1, scanned: false });
 
       expect(await appReconciler.adoptControllerDesired('db_App', 'stopped', 'masterSlave standby')).to.equal(true);
     });

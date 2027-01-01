@@ -33,6 +33,7 @@ const {
   requireRegistryReady,
   requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
+const { requireLoopbackRange } = require('./kernelTestHelper');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const bootDeadline = require('../../ZelBack/src/services/utils/bootDeadline');
 const upnpd = require('../../ZelBack/src/services/upnpd');
@@ -1129,7 +1130,8 @@ describe('routeGuards', () => {
       expect(held).to.have.lengthOf(1);
     });
 
-    it('admits another caller beside it', async () => {
+    it('admits another caller beside it', async function () {
+      await requireLoopbackRange.call(this);
       openFrom('127.0.0.1');
       await untilHeld(1);
 

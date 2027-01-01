@@ -14,7 +14,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { nodeClient } from './node-client.js';
-import { execInContainer, releaseFluxos, restartFluxos } from './container.js';
+import {
+  execInContainer, releaseFluxos, restartFluxos, patchConfigAtNextStart,
+} from './container.js';
 import { thawEveryNode } from './host-stall.js';
 import { waitFor } from './wait.js';
 import { HttpPollWaitStrategy } from './http-wait-strategy.js';
@@ -268,6 +270,29 @@ async function assertNodeImageStamped(tag) {
   const label = res.stdout.trim();
   if (!label || label === '<no value>') throw new Error(`node image ${ref} carries no source stamp: build it with build-images.sh, never by hand`);
   return label;
+}
+
+/**
+ * The syncthing release a built node image carries (build-images.sh's label).
+ * @param {string} tag
+ * @returns {Promise<string>}
+ */
+async function nodeImageSyncthing(tag) {
+  const res = await dockerCli(['image', 'inspect', nodeImageRef(tag), '--format', '{{index .Config.Labels "flux.e2e.syncthing"}}']);
+  return res.ok ? res.stdout.trim() : '';
+}
+
+/**
+ * Refuses a node image that carries another syncthing than the run's own: every node of
+ * a fleet runs one syncthing, so a result names the release it was had on.
+ * @param {string} tag
+ * @returns {Promise<void>}
+ */
+async function assertNodeImageCarriesTheRunsSyncthing(tag) {
+  const [carried, runs] = await Promise.all([nodeImageSyncthing(tag), nodeImageSyncthing(IMAGE_TAG)]);
+  if (carried !== runs) {
+    throw new Error(`node image ${nodeImageRef(tag)} carries syncthing ${carried || 'unknown'} and this run's images ${runs || 'unknown'}: build it with SYNCTHING_VERSION=${runs}`);
+  }
 }
 
 // The FluxOS code of one built node image, copied into a running node: the
@@ -1958,7 +1983,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   const deferredBuilders = new Map();
   const firstDeferred = nodes - deferredNodes;
   // A node booting another commit's image needs that image here, stamped.
-  await Promise.all([...new Set(Object.values(nodeImageTags))].filter((t) => t !== IMAGE_TAG).map(assertNodeImageStamped));
+  const otherImages = [...new Set(Object.values(nodeImageTags))].filter((t) => t !== IMAGE_TAG);
+  await Promise.all(otherImages.map(assertNodeImageStamped));
+  await Promise.all(otherImages.map(assertNodeImageCarriesTheRunsSyncthing));
 
   for (let i = 0; i < nodes; i++) {
     if (stubPeerSet.has(i)) continue;
@@ -2500,7 +2527,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     // build's per-node file and this run's overrides, by the script the entrypoint
     // runs at boot. Every migration runs at the first start of the new code.
     // Upgrade or downgrade alike.
-    async upgradeNode(index, { tag, readyTimeoutMs = 180000 } = {}) {
+    async upgradeNode(index, {
+      tag, readyTimeoutMs = 180000, startPatch = null, beforeStart = null,
+    } = {}) {
       const node = fluxNodes[index];
       if (!node?.container) throw new Error(`upgradeNode: node ${index} is not running`);
       if (!tag) throw new Error('upgradeNode: the image tag to run is required');
@@ -2543,6 +2572,11 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       if (await fluxosCodeDigest(node.container) === codeBefore) {
         throw new Error(`upgradeNode: ${nodeImageRef(tag)} holds the FluxOS code node ${index} already ran, so nothing was upgraded`);
       }
+      // What the new code's first start reads beside its config (patchConfigAtNextStart);
+      // the suite puts the config back with restoreStartConfig.
+      if (startPatch) await patchConfigAtNextStart(node.container, startPatch);
+      // What the suite does to the node last, with nothing between it and the restart.
+      if (beforeStart) await beforeStart();
       await restartFluxos(node.container, { readyTimeoutMs });
       node.imageTag = tag;
     },
