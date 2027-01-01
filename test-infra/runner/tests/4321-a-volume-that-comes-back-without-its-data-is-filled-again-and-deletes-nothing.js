@@ -282,6 +282,11 @@ describe('a volume that comes back without its data', function () {
   it('s: has its own index read by the monitor while its folder is alone and halted, over a mountpoint that carries a marker of its own, and deletes nothing', async function () {
     this.timeout(8 * SYNC_MS);
     const a = shared;
+    // FluxOS keeps the directory under a volume so that nothing can be made in it: a marker there would have
+    // syncthing take the directory, its volume gone, for the folder emptied. The fixture below takes that away
+    // to make one.
+    expect(await underTheMount(a, '(mkdir $D/.stfolder 2>/dev/null && rmdir $D/.stfolder && echo made) || echo refused'),
+      'a marker made in the directory under the volume, as FluxOS leaves it').to.equal('refused');
     await volumeGoesAndLosesItsData(a, { marker: true, save: 'baremarker' });
     // The directory the volume is mounted on carries syncthing's marker too.
     await a.sh(HOLDER, `! mountpoint -q ${a.volume} && mkdir ${a.volume}/.stfolder`);
