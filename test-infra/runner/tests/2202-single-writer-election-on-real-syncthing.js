@@ -211,8 +211,14 @@ describe('single-writer election on real syncthing', function () {
 
     const decision = await client(FIRST).waitForEvent('primaryRole:returned', () => true, 60000, { afterId: returned });
     expect(decision.data, 'what the old primary decided').to.deep.equal({ identifier, outcome: 'discarded' });
+    // Its unsent write is discarded: reverted while it shares the generation's
+    // folder, or emptied as it enters the generation it was left outside of.
     // syncthing answers a revert once it is done, and the event follows the answer.
-    await client(FIRST).waitForEvent('syncthing:localChangesReverted', (d) => d.folder === folder && d.files > 0, 300000, { afterId: returned });
+    await waitFor(async () => client(FIRST).getEventBuffer().some((e) => e.id > returned
+      && ((e.event === 'syncthing:localChangesReverted' && e.data?.folder === folder && e.data?.files > 0)
+        || (e.event === 'copy:reset' && e.data?.appName === appName))), {
+      timeout: 300000, interval: 1000, label: 'what the old primary wrote while down, reverted or emptied',
+    });
     await oneWriterAtMost();
 
     expect(await readPath(client(FIRST), stray), 'the unsent write on the old primary').to.equal(null);

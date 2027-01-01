@@ -14,7 +14,7 @@ import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import {
   setSynced, resetSyncState, getFolderWrites, getFolderScans, getFolderConfig, setFolderConfig,
   getPendingFolderWrites, setFolderPatchDelay, setScanDuration, injectSyncthingEvent, getPendingFolderScans,
-  getPauseWrites, setSyncState, GLOBAL_BYTES,
+  getPauseWrites, setSyncState, getSyncthingState, GLOBAL_BYTES,
 } from '../framework/syncthing-control.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import {
@@ -468,19 +468,20 @@ describe('a single-writer folder type has one writer', function () {
     expect(await electionCount(a.primary, a.appName, 'notReady'), 'the election decided about the app').to.be.above(notReadyFrom);
   });
 
-  it('writes a folder only once the write before it is applied', async function () {
+  it('keeps a promotion and the generation\'s devices when the monitor held a device list read before the take-over', async function () {
     this.timeout(900000);
     // The monitor holds a device change for the standby's folder, read before
-    // the standby is promoted. Syncthing takes longer than FluxOS waits to apply
-    // the promotion's type change; the monitor's write must not reach syncthing
-    // until it is applied, or syncthing writes the folder back as the monitor
-    // read it.
+    // the standby takes the app over. Syncthing takes longer than FluxOS waits to
+    // apply the promotion's type change. The take-over opens a generation that
+    // leaves the cut-off primary out, so the held write, read before it, is not
+    // written: no write after the generation's own shares the folder with the
+    // replaced primary, and the promotion and the generation's devices stand.
     const a = await settle(`e2equeue${stamp}`);
     const target = a.standbys[0];
     const client = env.clients[target];
     const ip = ipOf(target);
     const from = client.getLastEventId();
-    const writesBefore = (await writesTo(target, a.folder)).length;
+    const seqBefore = Math.max(0, ...(await writesTo(target, a.folder)).map((w) => w.arrivedSeq));
     await client.holdCheckpoint(BEFORE_FOLDER_WRITE, a.folder);
     try {
       await setFolderConfig({ ip, folder: a.folder, fields: { devices: [] } });
@@ -494,23 +495,36 @@ describe('a single-writer folder type has one writer', function () {
       await client.releaseCheckpoint(BEFORE_FOLDER_WRITE, a.folder)
         .catch((err) => console.warn(`cleanup: checkpoint release failed: ${err.message}`));
     }
-
-    const monitorWrite = async () => (await writesTo(target, a.folder)).slice(writesBefore)
-      .find((w) => (w.body?.devices?.length ?? 0) > 1);
     try {
-      await waitFor(async () => !!(await monitorWrite()), {
-        timeout: 120000, interval: 1000, label: 'the monitor writes the folder\'s devices',
-      });
+      // The stub records a write once its change is in the config.
+      await waitFor(async () => {
+        const folder = await getFolderConfig(ip, a.folder);
+        return folder?.type === 'sendreceive' && (folder?.devices?.length ?? 0) > 1
+          && (await writesTo(target, a.folder)).some((w) => w.arrivedSeq > seqBefore && w.body?.type === 'sendreceive');
+      }, { timeout: 180000, interval: 1000, label: 'the folder sends and is shared with the generation, the promotion recorded' });
     } finally {
       await setFolderPatchDelay({ ip, ms: 0 });
     }
-    const promotion = (await writesTo(target, a.folder)).slice(writesBefore).find((w) => w.body?.type === 'sendreceive');
-    expect(promotion, 'fixture: the promotion\'s type change was not applied').to.not.equal(undefined);
-    expect((await monitorWrite()).arrivedSeq, 'the monitor wrote before the promotion was applied')
-      .to.be.above(promotion.appliedSeq);
+    const since = (await writesTo(target, a.folder)).filter((w) => w.arrivedSeq > seqBefore);
+    const promotion = since.find((w) => w.body?.type === 'sendreceive');
+    const shape = (w) => [w.method, w.arrivedSeq, w.appliedSeq, w.body?.type, Object.keys(w.body ?? {}).join('+')];
+    expect(promotion, `fixture: the promotion's type change was not applied; since ${seqBefore}: ${JSON.stringify(since.map(shape))}; `
+      + `pending: ${JSON.stringify((await getPendingFolderWrites(ip)).filter((w) => w.id === a.folder).map(shape))}; `
+      + `all: ${JSON.stringify((await writesTo(target, a.folder)).slice(-6).map(shape))}`)
+      .to.not.equal(undefined);
+    expect(since.filter((w) => w.arrivedSeq > promotion.arrivedSeq && w.arrivedSeq < promotion.appliedSeq),
+      'a write reached syncthing before the promotion was applied').to.deep.equal([]);
+
+    const bare = (addr) => addr.split(':')[0];
+    const replaced = (await getSyncthingState()).nodes.find((n) => bare(n.ip) === bare(ipOf(a.primary)))?.deviceId;
+    expect(replaced, 'fixture: the stub names the replaced primary\'s device').to.be.a('string');
+    const generationWrite = since.findIndex((w) => w.body && Object.keys(w.body).join() === 'devices');
+    expect(generationWrite, 'fixture: the take-over wrote its generation\'s devices').to.be.at.least(0);
+    const readmitting = since.slice(generationWrite + 1)
+      .filter((w) => (w.body?.devices ?? []).some((d) => d.deviceID === replaced));
+    expect(readmitting, 'a device list read before the generation shared the folder with the replaced primary').to.deep.equal([]);
     const settled = await getFolderConfig(ip, a.folder);
     expect(settled?.type, 'the promotion was undone').to.equal('sendreceive');
-    expect(settled?.devices?.length, 'the monitor\'s device change was lost').to.be.above(1);
   });
 
   it('tells peers a folder made writable after the monitor read the folder list is writable', async function () {

@@ -119,6 +119,18 @@ const Checkpoint = Object.freeze({
   // A node's folder records request is admitted and syncthing not yet read. Keyed by
   // the folder id.
   FOLDER_RECORDS_BEFORE_READ: 'folderRecords:beforeRead',
+  // A take-over has opened its generation of the app's folders, sharing with no
+  // holder, and has not yet asked any to join. Keyed by the app name.
+  GENERATION_BEFORE_ASKS: 'generation:beforeAsks',
+  // A node has been handed a generation of an app's folders and has not yet
+  // taken it. Keyed by the app name.
+  GENERATION_BEFORE_TAKE: 'generation:beforeTake',
+  // The generation's writer has found a holder ready for its generation and has
+  // not yet admitted it. Keyed by the app name.
+  GENERATION_BEFORE_ADMIT: 'generation:beforeAdmit',
+  // A node that lost its peer set is about to fence an app whose g: components
+  // run here, and has done nothing to it yet. Keyed by the app name.
+  FENCE_BEFORE_APPLY: 'fence:beforeApply',
   // A removal is committed, has told the network if it tells it, and has not yet
   // torn anything down. Keyed by the app name.
   REMOVAL_BEFORE_TEARDOWN: 'removal:beforeTeardown',

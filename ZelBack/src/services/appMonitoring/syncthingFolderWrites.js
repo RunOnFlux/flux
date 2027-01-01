@@ -44,6 +44,11 @@ const lastWrite = new Map();
 const recordedTypes = new Map();
 let recordSeq = 0;
 
+// folder id -> how many times the holders of its app's generation changed
+// (folderGeneration). A device list read before the count moved names the holders
+// of an earlier generation, and is not written.
+const generationChanges = new Map();
+
 /**
  * Runs `write` once every write already queued for any of `folderIds` has ended,
  * and holds those folders until it ends. The place in the queue is taken on the
@@ -362,6 +367,38 @@ const RESTORE_UNFINISHED_REFUSAL = Object.freeze({ status: 'error', data: { mess
 
 /**
  * @param {string} folderId
+ * @returns {number} How many times the holders of the folder's generation changed.
+ */
+function generationMark(folderId) {
+  return generationChanges.get(folderId) ?? 0;
+}
+
+/**
+ * Called once a generation naming other holders is stored: a device list read for
+ * these folders before it is not written.
+ * @param {string[]} folderIds
+ */
+function generationChanged(folderIds) {
+  folderIds.forEach((id) => generationChanges.set(id, generationMark(id) + 1));
+}
+
+function generationRefusal(folderIds) {
+  return { status: 'error', data: { message: `the holders of their generation changed after their devices were read: ${folderIds.join(', ')}` } };
+}
+
+/**
+ * @param {object[]} folders
+ * @param {Map<string, number>} [readAt] folder id -> its generationMark when its devices were read
+ * @returns {string[]} The ids of the folders whose devices were read before their generation changed.
+ */
+function readBeforeGenerationChanged(folders, readAt) {
+  if (!readAt) return [];
+  return folders.filter((folder) => folder.devices && readAt.has(folder.id) && readAt.get(folder.id) !== generationMark(folder.id))
+    .map((folder) => folder.id);
+}
+
+/**
+ * @param {string} folderId
  * @returns {Promise<boolean|null>} whether an unfinished restore holds the
  *   folder's component, or null when the record cannot be read
  */
@@ -424,9 +461,11 @@ async function patchNow(folderId, fields) {
  * Creates or replaces whole folders. Every field a folder leaves out takes
  * syncthing's default, so each carries its type.
  * @param {object[]} folders Complete folder configs
+ * @param {object} [options]
+ * @param {Map<string, number>} [options.readAt] folder id -> its generationMark when its devices were read
  * @returns {Promise<object>} syncthing's response
  */
-async function putFolders(folders) {
+async function putFolders(folders, { readAt } = {}) {
   const untyped = folders.filter((folder) => !folder.type).map((folder) => folder.id);
   if (untyped.length) {
     return Promise.reject(new Error(`folder config without a type would be written as syncthing's default: ${untyped.join(', ')}`));
@@ -441,6 +480,8 @@ async function putFolders(folders) {
   }
   const response = await exclusive(folders.map((folder) => folder.id), async () => {
     if (globalState.shutdownInProgress) return SHUTDOWN_REFUSAL;
+    const stale = readBeforeGenerationChanged(folders, readAt);
+    if (stale.length) return generationRefusal(stale);
     const before = await sharedDevices();
     await syncthingDroppedDevices.dropped(devicesRemoved(before, folders));
     const put = await syncthingService.adjustConfigFolders('put', folders);
@@ -460,10 +501,15 @@ async function putFolders(folders) {
  * Changes the given fields of an existing folder; syncthing keeps the rest.
  * @param {string} folderId
  * @param {object} fields
+ * @param {object} [options]
+ * @param {number} [options.readAt] The folder's generationMark when its devices were read
  * @returns {Promise<object>} syncthing's response - 404 for a folder it does not know
  */
-async function patchFolder(folderId, fields) {
-  const response = await exclusive([folderId], () => patchNow(folderId, fields));
+async function patchFolder(folderId, fields, { readAt } = {}) {
+  const response = await exclusive([folderId], () => (
+    fields.devices && readAt !== undefined && readAt !== generationMark(folderId)
+      ? generationRefusal([folderId])
+      : patchNow(folderId, fields)));
   if (response.status === 'success' && leavesSending(folderId, fields)) coverInBackground(folderId);
   return response;
 }
@@ -694,6 +740,8 @@ module.exports = {
   changeSyncthingFolderType,
   exclusive,
   folderConfig,
+  generationChanged,
+  generationMark,
   pauseAllFolders,
   putFolders,
   patchFolder,
