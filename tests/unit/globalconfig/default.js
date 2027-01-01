@@ -385,6 +385,7 @@ module.exports = {
     nodeAuthCallsConcurrent: 2,
     nodeAuthCallsQueued: 32,
     linkHandshakeDeadlineMs: 10000,
+    linkRetryDelaysMs: [60000, 120000, 240000, 480000, 900000, 900000],
     hashFetchRttMultiplier: 3,
     hashFetchBaseMs: 100,
     hashFetchDefaultMs: 500,

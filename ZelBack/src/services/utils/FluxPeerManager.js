@@ -536,6 +536,7 @@ class FluxPeerManager extends EventEmitter {
    * @private
    */
   #removeTracking(peer) {
+    clearTimeout(peer.linkRetry?.timer);
     this.#peers.delete(peer.key);
     this.#inboundKeys.delete(peer.key);
     this.#outboundKeys.delete(peer.key);
