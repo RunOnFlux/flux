@@ -628,6 +628,18 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       return;
     }
 
+    // An error that names no port is the peer's refusal of the request: no port
+    // was tested, so none is counted, and the same one is put to another peer.
+    if (responseStatus === 'error' && portManager.reportedShutPort(responseMessage) === null) {
+      log.warn(`checkMyAppsAvailability - ${remoteIp}:${remotePort} did not test port ${dosState.testingPort} (${responseMessage}); asking another peer`);
+      fluxEventBus.count('availability:pass', 'refused', udpTested ? 'unknown' : 'notTested');
+      // eslint-disable-next-line no-param-reassign
+      dosState.nextTestingPort = dosState.testingPort;
+      await waitForNextPass(timeouts.failure);
+      setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
+      return;
+    }
+
     const { answered, udpAnswered } = resMyAppAvailability.data.data || {};
     // A pass that does not test TCP reads nothing from the peer's TCP answer: a
     // peer that does not know `protocols` tests TCP anyway, and finds it unmapped.

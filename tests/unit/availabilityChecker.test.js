@@ -891,6 +891,50 @@ describe('availabilityChecker tests', () => {
         expect(mockPortsNotWorking.get(mockDosState.testingPort)).to.equal('tcpOther');
       });
 
+      describe('a peer that refuses the request', () => {
+        const refusal = (message) => ({ data: { status: 'error', data: { code: 401, name: 'Unauthorized', message } } });
+
+        it('counts no port and puts the same one to another peer', async () => {
+          portTestStub.onFirstCall().resolves(refusal('Unauthorized. Access denied.'));
+
+          await pass();
+
+          expect(mockPortsNotWorking.size).to.equal(0);
+          expect(mockDosState.portFailureScore ?? 0).to.equal(0);
+          expect(mockDosState.nextTestingPort).to.equal(mockDosState.testingPort);
+          expect(mockFailedNodesCache.size).to.equal(0);
+          sinon.assert.calledWith(delayStub.lastCall, 15_000);
+
+          const refused = mockDosState.testingPort;
+          await pass();
+
+          expect(JSON.parse(portTestStub.secondCall.args[1]).ports).to.deep.equal([refused]);
+          expect(portTestStub.secondCall.args[0]).to.include('192.168.1.201');
+          expect(mockPortsNotWorking.size).to.equal(0);
+        });
+
+        it('leaves the failed ports and the score as they stood', async () => {
+          mockPortsNotWorking.set(40000, 'tcp');
+          mockDosState.portFailureScore = 8;
+          portTestStub.resolves(refusal('Unauthorized. Access denied.'));
+
+          await pass();
+
+          expect([...mockPortsNotWorking]).to.deep.equal([[40000, 'tcp']]);
+          expect(mockDosState.portFailureScore).to.equal(8);
+        });
+
+        it('still counts a port the peer names as shut', async () => {
+          portTestStub.callsFake(async (url, body) => ({
+            data: { status: 'error', data: { message: `Flux Applications on 1.2.3.4:16127 are not available. Failed port: ${JSON.parse(body).ports[0]}` } },
+          }));
+
+          await pass();
+
+          expect(mockPortsNotWorking.get(mockDosState.testingPort)).to.equal('tcp');
+        });
+      });
+
       it('takes a peer that does not read ports at its word', async () => {
         portTestStub.resolves({ data: { status: 'success', data: { message: 'Ports reachable' } } });
 
