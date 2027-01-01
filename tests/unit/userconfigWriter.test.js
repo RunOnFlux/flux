@@ -63,14 +63,14 @@ describe('userconfig writer tests', () => {
     });
 
     it('writes its changes over the current settings, keeping every other key, and reloads', async () => {
-      globalThis.userconfig = { initial: { ipaddress: '1.2.3.4', apiport: '', upnp: false, network: 'labnet' } };
+      globalThis.userconfig = { initial: { ipaddress: '1.2.3.4', apiport: '', upnp: false, network: 'devnet' } };
 
       await configManager.writeInitial({ ipaddress: '5.6.7.8' });
 
       sinon.assert.calledOnce(fs.promises.writeFile);
       const [file, source] = fs.promises.writeFile.firstCall.args;
       expect(file).to.equal(configManager.configPath);
-      expect(readBack(source)).to.deep.equal({ initial: { ipaddress: '5.6.7.8', apiport: '', upnp: false, network: 'labnet' } });
+      expect(readBack(source)).to.deep.equal({ initial: { ipaddress: '5.6.7.8', apiport: '', upnp: false, network: 'devnet' } });
       sinon.assert.callOrder(fs.promises.writeFile, configManager.reloadConfig);
     });
   });

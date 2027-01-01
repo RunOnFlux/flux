@@ -113,16 +113,16 @@ describe('fluxdCredentials tests', () => {
     };
     const sorted = {
       layout: 'sorted',
-      data: '/dat/var/lib/fluxd/labnet',
-      chain: '/dat/var/lib/fluxd/chain/labnet',
-      debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
+      data: '/dat/var/lib/fluxd/devnet',
+      chain: '/dat/var/lib/fluxd/chain/devnet',
+      debuglog: '/dat/var/lib/fluxd/log/devnet/debug.log',
     };
 
     it('reads the debug log and the chain directory fluxd published, and fluxd as the file\'s owner', async () => {
       await write(JSON.stringify(sorted));
       expect(await fluxdCredentials.readFluxdDirs(file())).to.eql({
-        debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
-        chain: '/dat/var/lib/fluxd/chain/labnet',
+        debuglog: '/dat/var/lib/fluxd/log/devnet/debug.log',
+        chain: '/dat/var/lib/fluxd/chain/devnet',
         owner: (await fs.stat(file())).uid,
       });
     });
