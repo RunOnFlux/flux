@@ -6,6 +6,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 
 const { makeStickyDosDouble } = require('./stickyDosTestDouble');
+const { requireNamespacePaths } = require('./kernelTestHelper');
 
 const HOST = 'pid:[4026531836]';
 const CONTAINER = 'pid:[4026532467]';
@@ -141,7 +142,8 @@ describe('containerRuntimeService tests', () => {
     expect(service.getStatus().inContainer).to.equal(true);
   });
 
-  it('reads the namespace of the process running it by default', async () => {
+  it('reads the namespace of the process running it by default', async function () {
+    requireNamespacePaths.call(this);
     await service.start();
 
     expect(service.getStatus().pidNamespace).to.equal(Number((await fs.readlink('/proc/self/ns/pid')).match(/\d+/)[0]));
