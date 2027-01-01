@@ -141,6 +141,11 @@ const connectedNodes = new Set();
 // Per socket: the link handshake's state, while ARCANE_LINK.
 const links = new WeakMap();
 let linksAuthenticated = 0;
+// Answer no handshake, while ARCANE_LINK: an Arcane peer whose end of it is stuck.
+let linkSilent = false;
+// Each handshake frame a node sent, whether or not this stub speaks the protocol:
+// { peerIp, type, refusal, at }.
+const linkFrames = [];
 let broadcastsSent = 0;
 
 function hash256(data) {
@@ -368,8 +373,12 @@ async function handleMessage(ws, received, peerIp) {
     link.recvNumber = opened.number;
     rawData = Buffer.from(opened.frame);
   }
-  if (ARCANE_LINK && peerCodec.isLinkFrame(rawData)) {
+  if (peerCodec.isLinkFrame(rawData)) {
     const msg = peerCodec.decodeLinkFrame(rawData);
+    linkFrames.push({
+      peerIp, type: msg?.data.type ?? null, refusal: msg?.data.mac === null, at: Date.now(),
+    });
+    if (!ARCANE_LINK || linkSilent) return;
     if (msg?.data.type === linkCrypto.NONCE_TYPE) await handleLinkNonce(ws, msg);
     else if (msg) handleLinkConfirm(ws, msg);
     return;
@@ -842,6 +851,7 @@ const controlServer = http.createServer(async (req, res) => {
         broadcastsSent,
         policyAsksAnswered,
         policyAnnouncementsReceived,
+        linkFrames,
         connectedNodes: connectedNodes.size,
         availabilityAsks,
       }));
@@ -887,6 +897,29 @@ const controlServer = http.createServer(async (req, res) => {
       connectedNodes.forEach((ws) => { try { ws.close(1000, 'closed by the harness'); } catch (e) { /* closed */ } });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', closed }));
+      return;
+    }
+
+    // Answers no handshake from now on, or answers them again.
+    if (req.method === 'POST' && req.url === '/link-silent') {
+      linkSilent = JSON.parse(await readBody(req)).silent !== false;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', linkSilent }));
+      return;
+    }
+
+    // Begins a handshake on every open connection that has none authenticated, as an
+    // Arcane peer does for a link of its own. Answers how many.
+    if (req.method === 'POST' && req.url === '/link-ask') {
+      const due = [...connectedNodes].filter((ws) => links.has(ws) && !links.get(ws).authenticated);
+      await Promise.all(due.map((ws) => {
+        const { peerIp, handshakes } = links.get(ws);
+        const link = { ...freshLink(peerIp), handshakes: handshakes + 1 };
+        links.set(ws, link);
+        return sendLinkFrame(ws, { type: linkCrypto.NONCE_TYPE, version: 1, nonce: link.localNonce });
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', asked: due.length }));
       return;
     }
 
@@ -1100,6 +1133,8 @@ const controlServer = http.createServer(async (req, res) => {
       promotedFoldersRefuse = false;
       portProbeAnswersBlind = false;
       portProbeAnswersForeign = false;
+      linkSilent = false;
+      linkFrames.length = 0;
       broadcastsSent = 0;
       policyAnswer = { answers: false, seq: null };
       policyAsksAnswered = 0;

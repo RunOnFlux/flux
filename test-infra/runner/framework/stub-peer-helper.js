@@ -54,6 +54,29 @@ export function stubPeerClient(ip) {
       return (await res.json()).closed;
     },
 
+    // Answer no link handshake from now on, as an Arcane peer whose end of it is
+    // stuck; `false` answers them again. The connections stay open either way.
+    async silenceLinks(silent = true) {
+      const res = await controlFetch(`${controlUrl}/link-silent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ silent }),
+      });
+      return res.json();
+    },
+
+    // Begin a handshake on each open connection whose link is not authenticated.
+    // Answers how many.
+    async askLinks() {
+      const res = await controlFetch(`${controlUrl}/link-ask`, { method: 'POST' });
+      return (await res.json()).asked;
+    },
+
+    // Each handshake frame a node has sent this peer: { peerIp, type, refusal, at }.
+    async linkFrames() {
+      return (await this.getStats()).linkFrames;
+    },
+
     // What this peer claims to be holding. A folder named here blocks the asking
     // node's promotion, so it keeps asking every pass instead of promoting once
     // and falling silent.
