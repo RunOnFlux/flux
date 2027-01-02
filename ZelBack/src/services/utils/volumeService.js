@@ -310,6 +310,14 @@ async function eligibleHostMounts() {
 }
 
 /**
+ * The mounts of eligibleHostMounts a leftover file can be deleted from: those not read-only.
+ * @returns {Promise<Array<object>>} mount rows from deviceHelper
+ */
+async function deletableHostMounts() {
+  return (await eligibleHostMounts()).filter((mount) => !mount.readOnly);
+}
+
+/**
  * Whether the filesystem holding a path is mounted read-only.
  *
  * The deepest mount whose target the path sits under is the one holding it: a
@@ -726,7 +734,7 @@ async function removeShrinkCopy(appId) {
   const recorded = await recordedVolumeImage(appId).catch(() => null);
   if (recorded?.path) dirs.add(path.dirname(recorded.path));
   try {
-    (await eligibleHostMounts()).forEach((mount) => dirs.add(mount.target));
+    (await deletableHostMounts()).forEach((mount) => dirs.add(mount.target));
   } catch (error) {
     log.warn(`removeShrinkCopy - findmnt failed (${error.message}), so only the appvolumes locations and the recorded image's are cleared for ${appId}`);
   }
@@ -1258,7 +1266,7 @@ function stagedContentsPath(volumeFile) {
 async function removeUnfinishedVolume(appId) {
   const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
   try {
-    (await eligibleHostMounts()).forEach((mount) => dirs.add(mount.target));
+    (await deletableHostMounts()).forEach((mount) => dirs.add(mount.target));
   } catch (error) {
     log.warn(`removeUnfinishedVolume - findmnt failed (${error.message}), so only the appvolumes locations are cleared for ${appId}`);
   }
