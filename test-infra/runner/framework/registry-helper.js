@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import axios from 'axios';
 import { execInContainer } from './container.js';
 import {
-  getSubnetConfig, REGISTRY_ALIAS, REGISTRY_FAULTS_ALIAS, REGISTRY_FAULTS_HOST, REGISTRY_REPO_HOST,
+  getSubnetConfig, REGISTRY_ALIAS, REGISTRY_FAULTS_ALIAS, REGISTRY_FAULTS_HOST, REGISTRY_PORT, REGISTRY_REPO_HOST,
 } from './subnet-config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -760,4 +760,22 @@ export async function pushBrokenImage(repo, tag) {
   );
 
   return manifestRes.headers['docker-content-digest'];
+}
+
+/**
+ * Has one node refused by the registry: each connection it opens is reset, so a pull
+ * fails at once. Every other node's go through.
+ * @param {object} container node container
+ * @returns {Promise<function(): Promise<void>>} Lets it reach the registry again.
+ */
+export async function refuseRegistry(container) {
+  const resolved = await execInContainer(container, `getent hosts ${REGISTRY_ALIAS}`);
+  const [ip] = resolved.output.trim().split(/\s+/);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) throw new Error(`refuseRegistry: ${REGISTRY_ALIAS} did not resolve on the node: ${resolved.output}`);
+  const rule = async (action) => {
+    const r = await execInContainer(container, `iptables ${action} OUTPUT -p tcp -d ${ip} --dport ${REGISTRY_PORT} -j REJECT --reject-with tcp-reset`);
+    if (r.exitCode !== 0) throw new Error(`refuseRegistry: iptables ${action}: ${r.output}`);
+  };
+  await rule('-I');
+  return () => rule('-D');
 }

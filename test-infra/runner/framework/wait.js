@@ -486,6 +486,16 @@ export async function waitForReconcileActuated(node, identifier, action, timeout
   );
 }
 
+// A container the node has connected to a network it was missing.
+export async function waitForNetworkConnected(node, containerName, network, timeout = 60000, opts) {
+  return node.waitForEvent(
+    'container:networkConnected',
+    (d) => d?.container === containerName && d?.network === network,
+    timeout,
+    opts,
+  );
+}
+
 // The first pass that writes a newly installed g:/r:/s: component's folder: from
 // it the sync layer has taken the component on, its folder created to receive.
 export async function waitForFolderTakenOn(node, identifier, timeout = 60000, opts) {

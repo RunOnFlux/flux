@@ -484,6 +484,9 @@ export function nodeClient(nodeNum) {
         'hashRequest:responded',
         'message:dispatched',
         'reconciler:actuated',
+        // a container connected to a network it was missing, and one docker refused
+        'container:networkConnected',
+        'container:networkConnectFailed',
         'reconciler:desiredChanged',
         // a backup or restore holding a component stopped through the reconciler, or releasing it
         'reconciler:operationHold',

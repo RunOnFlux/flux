@@ -19,6 +19,7 @@ const { requirePlainMountSources } = require('./utils/plainPaths');
 const volumeTopLevel = require('./appSystem/volumeTopLevel');
 const fileMounts = require('./appSystem/fileMounts');
 const { FILE_MOUNTS_FOLDER } = require('./appSystem/volumeReservedNames');
+const { AsyncLock } = require('./utils/asyncLock');
 const { appsFolder } = require('./utils/appConstants');
 
 const globalState = require('./utils/globalState');
@@ -320,9 +321,9 @@ async function getDockerContainerByIdOrName(idOrName) {
   });
   let myContainer = containers.find((container) => container.Names[0] === dockerName);
 
-  // Only the reconciler passes a raw docker id, and a name filter cannot match
-  // one, so it costs a second request rather than making every other caller pay
-  // for a listing.
+  // A caller holding docker's id rather than the name (a docker event names a
+  // container by it) costs a second request: a name filter cannot match an id,
+  // and every other caller is spared a listing.
   if (!myContainer && /^[0-9a-f]{12,64}$/.test(idOrName)) {
     containers = await docker.listContainers({
       all: true,
@@ -816,14 +817,17 @@ function parseCidrSubnet(cidr) {
  *
  * This function inspects the Docker network associated with the app, retrieves
  * the subnet and gateway details, and determines the next free IP within the
- * subnet range. It avoids allocated IPs and the gateway address.
+ * subnet range. It avoids the gateway address and those of every container on the
+ * network, a linked app's too: one that runs, and the fixed one a stopped container
+ * takes at its next start.
  *
  * @param {string} appName - The name of the application.
  * @returns {Promise<string|null>} - The next available IP address, or null if no IP is available.
  */
 async function getNextAvailableIPForApp(appName) {
   try {
-    const { IPAM, Containers } = await inspectNetwork(`fluxDockerNetwork_${appName}`);
+    const networkName = `fluxDockerNetwork_${appName}`;
+    const { IPAM } = await inspectNetwork(networkName);
     if (!IPAM?.Config?.length) throw new Error('No IPAM configuration found');
 
     const { Subnet, Gateway } = IPAM.Config[0];
@@ -832,33 +836,17 @@ async function getNextAvailableIPForApp(appName) {
     const { firstAddress, lastAddress } = parseCidrSubnet(Subnet);
     log.info(`First usable IP: ${firstAddress}, Last usable IP: ${lastAddress}`);
 
-    const allocatedIPs = new Set();
-    if (Containers) {
-      Object.values(Containers).forEach((containerInfo) => {
-        const containerIP = containerInfo.IPv4Address.split('/')[0];
-        if (containerIP) {
-          allocatedIPs.add(containerIP);
-        }
-      });
-    }
+    const containers = await docker.listContainers({
+      all: true,
+      filters: JSON.stringify({ network: [networkName] }),
+      abortSignal: deadline(PROBE_TIMEOUT_MS),
+    });
+    const allocatedIPs = new Set(containers.flatMap((container) => {
+      const endpoint = container.NetworkSettings?.Networks?.[networkName];
+      return [endpoint?.IPAMConfig?.IPv4Address, endpoint?.IPAddress].filter(Boolean);
+    }));
 
-    const filteredContainers = await getAppContainerObjects(appName);
-
-    // eslint-disable-next-line no-restricted-syntax
-    for (const container of filteredContainers) {
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        const containerInfo = await docker.getContainer(container.Id).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-        const containerIP = containerInfo.NetworkSettings.Networks[`fluxDockerNetwork_${appName}`]?.IPAMConfig?.IPv4Address;
-        if (containerIP && !allocatedIPs.has(containerIP)) {
-          allocatedIPs.add(containerIP);
-        }
-      } catch (error) {
-        log.error(`Error inspecting container ${container.Id}: ${error.message}`);
-      }
-    }
-
-    if (allocatedIPs?.size) {
+    if (allocatedIPs.size) {
       log.info(`Allocated IPs: ${Array.from(allocatedIPs)}`);
     }
 
@@ -878,6 +866,30 @@ async function getNextAvailableIPForApp(appName) {
   } catch (error) {
     log.error(`Error in getNextAvailableIPForApp: ${error.message}`);
     return null;
+  }
+}
+
+// app -> the lock its containers take an address on its network under
+const addressLocks = new Map();
+
+/**
+ * Runs `take`, which picks an address on the app's network and gives it to a
+ * container, while no other container of the app is doing so. An address counts as
+ * taken once docker holds it for a container: two that pick together pick the same
+ * one, and only one of them can then start.
+ * @param {string} appName
+ * @param {function(): Promise<*>} take
+ * @returns {Promise<*>} What `take` resolves to.
+ */
+async function takingAddress(appName, take) {
+  if (!addressLocks.has(appName)) addressLocks.set(appName, new AsyncLock());
+  const lock = addressLocks.get(appName);
+  await lock.enable();
+  try {
+    return await take();
+  } finally {
+    lock.disable();
+    if (!lock.locked) addressLocks.delete(appName);
   }
 }
 
@@ -1125,14 +1137,16 @@ async function expandStorageAndNodeEnv(env, cmd, appName, identifier) {
 }
 
 /**
- * Creates an app container.
+ * Creates an app container on a free address of its app's network. The caller holds
+ * the app's address lock (takingAddress).
  *
  * @param {object} appSpecifications
  * @param {string} appName
  * @param {bool} isComponent
+ * @param {object} fullAppSpecs
  * @returns {object}
  */
-async function appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs) {
+async function createOnFreeAddress(appSpecifications, appName, isComponent, fullAppSpecs) {
   const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   const nanoCpus = cpuLimit(Math.round(appSpecifications.cpu * 1e9));
   let exposedPorts = {};
@@ -1426,6 +1440,19 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
 }
 
 /**
+ * Creates an app container.
+ *
+ * @param {object} appSpecifications
+ * @param {string} appName
+ * @param {bool} isComponent
+ * @param {object} fullAppSpecs
+ * @returns {object}
+ */
+async function appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs) {
+  return takingAddress(appName, () => createOnFreeAddress(appSpecifications, appName, isComponent, fullAppSpecs));
+}
+
+/**
  * Updates the CPU limits of a Docker container.
  *
  * @param {string} idOrName - The ID or name of the Docker container.
@@ -1590,18 +1617,23 @@ async function startOnPlainBindSources(containerInfo, start) {
 }
 
 /**
- * Starts app's docker.
+ * Starts app's docker, on every network it belongs to: one docker no longer has is
+ * left first, one it is missing is connected, and a container that cannot be put on
+ * its app's own network is not started.
  *
  * @param {string} idOrName
+ * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
  * @returns {string} message
  */
-async function appDockerStart(idOrName) {
+async function appDockerStart(idOrName, linkedNetworks = []) {
   if (globalState.shutdownInProgress) throw new Error(`Not starting ${idOrName}: this node is shutting down`);
   try {
     // container ID or name
     const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
     const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
+    // eslint-disable-next-line no-use-before-define
+    await connectMissingNetworks(await leaveGoneNetworks(containerInfo), linkedNetworks);
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
     await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) })); // may throw
@@ -1664,6 +1696,7 @@ async function appDockerStop(idOrName, timeout) {
     const opts = timeout !== undefined ? { t: timeout } : {};
     opts.abortSignal = deadline(stopBudgetMs(timeout));
     await dockerContainer.stop(opts);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_STOPPED_BEFORE_SETTLED, dockerName);
   } finally {
     globalState.stoppingContainers.delete(dockerName);
   }
@@ -1671,23 +1704,21 @@ async function appDockerStop(idOrName, timeout) {
 }
 
 /**
- * Restarts app's docker.
- * If the container is stopped, it will be started instead of restarted.
+ * Restarts app's docker. A container that is stopped is started, as appDockerStart
+ * starts one.
  *
  * @param {string} idOrName
+ * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
  * @returns {string} message
  */
-async function appDockerRestart(idOrName) {
+async function appDockerRestart(idOrName, linkedNetworks = []) {
   if (globalState.shutdownInProgress) throw new Error(`Not restarting ${idOrName}: this node is shutting down`);
   // container ID or name
   const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
-  // Check if container is running
   const containerInfo = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
   if (!containerInfo.State.Running) {
-    // If stopped, start it instead of restarting
-    globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await startOnPlainBindSources(containerInfo, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
+    await appDockerStart(idOrName, linkedNetworks);
     return `Flux App ${idOrName} was stopped, successfully started.`;
   }
 
@@ -1925,65 +1956,53 @@ async function appDockerImageRemove(idOrName) {
   return `Flux App ${idOrName} image successfully removed.`;
 }
 
+const APP_NETWORK_PREFIX = 'fluxDockerNetwork_';
+
 /**
- * Reads a container's network attachment against its own configured NetworkMode.
+ * The app networks a container is on, from docker's inspect of it.
  *
- * A Flux app component container is created with NetworkMode =
- * fluxDockerNetwork_<app> and a matching endpoint in NetworkSettings.Networks
- * (see appDockerCreate). A start that fails "programming external connectivity"
- * - e.g. a host-port bind conflict during a restart after an unclean reboot -
- * can leave libnetwork holding a stale endpoint for that container: the next
- * `docker start` then brings the task up attached to NO network at all.
- * NetworkMode still names the network, but NetworkSettings.Networks no longer
- * carries it (or carries it without an IP). Such a container runs with no IP, no
- * embedded DNS (it cannot resolve sibling components by name) and no published
- * ports, and a plain start never repairs it - only a recreate, which allocates a
- * fresh endpoint, clears the stale state. This pure classifier over a Docker
- * inspect object surfaces that condition so callers (the reconciler, which
- * already holds the inspect) can detect and heal it.
+ * Docker keeps a stopped container's networks, and holds nothing on them for it: at
+ * its start it is given its fixed address there or, with none, any that is free then,
+ * which may be the fixed address of another container that has not started yet and now
+ * cannot. So a stopped container is on a network once it has a fixed address there.
  *
- * @param {object} info - a Docker container inspect object
- * @returns {{managed: boolean, running: boolean, networkMode: (string|null), attached: boolean}}
- *   managed  - NetworkMode is a fluxDockerNetwork_* (we own its networking)
- *   running  - the container task is running
- *   attached - the NetworkMode network is present in Networks with an IP
+ * On docker 29.0 to 29.9 a start that fails setting up the container's networking (a
+ * host port another process holds) takes it off its own network, and a later start of
+ * it succeeds with no address, no names and no published port.
+ *
+ * @param {object} containerInfo - a docker container inspect object
+ * @returns {{own: (string|null), attached: string[]}}
+ *   own      - the network of its app; null for a container created on another kind
+ *   attached - every app network it is on
  */
-function classifyContainerNetworkAttachment(info) {
-  const networkMode = info && info.HostConfig ? info.HostConfig.NetworkMode || null : null;
-  const running = !!(info && info.State && info.State.Running);
-  const managed = typeof networkMode === 'string' && networkMode.startsWith('fluxDockerNetwork_');
-  let attached = false;
-  if (managed) {
-    const networks = (info && info.NetworkSettings && info.NetworkSettings.Networks) || {};
-    const endpoint = networks[networkMode];
-    attached = !!(endpoint && endpoint.IPAddress);
-  }
+function containerNetworks(containerInfo) {
+  const networkMode = containerInfo?.HostConfig?.NetworkMode;
+  const running = containerInfo?.State?.Running === true;
   return {
-    managed, running, networkMode, attached,
+    own: typeof networkMode === 'string' && networkMode.startsWith(APP_NETWORK_PREFIX) ? networkMode : null,
+    attached: Object.entries(containerInfo?.NetworkSettings?.Networks ?? {})
+      .filter(([name, endpoint]) => name.startsWith(APP_NETWORK_PREFIX) && (running || endpoint?.IPAMConfig?.IPv4Address))
+      .map(([name]) => name),
   };
 }
 
 /**
- * Whether a container is running but not attached to its own managed network -
- * the unrecoverable-by-restart state described in classifyContainerNetworkAttachment.
- * A non-managed (host/none/bridge) container is never considered detached.
- *
- * @param {{managed: boolean, running: boolean, attached: boolean}} attachment
- * @returns {boolean}
+ * The networks a container belongs on and is not on, its app's own first.
+ * @param {{own: (string|null), attached: string[]}} networks - from containerNetworks
+ * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
+ * @returns {string[]}
  */
-function isContainerDetachedFromNetwork(attachment) {
-  if (!attachment) return false;
-  return !!(attachment.managed && attachment.running && !attachment.attached);
+function missingNetworks({ own, attached }, linkedNetworks = []) {
+  if (!own) return [];
+  return [own, ...linkedNetworks].filter((name) => !attached.includes(name));
 }
 
 /**
- * Reads whether a docker network is present, by name. Used to distinguish a
- * stale endpoint (network present, container not attached - recreatable) from a
- * pruned network (network gone - a recreate would fail on a missing NetworkMode).
+ * Reads whether a docker network is present, by name.
  *
  * A failed inspect is ambiguous - the network may be genuinely gone, or the one
- * call may have failed while docker is fine - and the caller acts destructively
- * on the answer, so absence is never inferred from an error. On an inspect
+ * call may have failed while docker is fine - so absence is never inferred from an
+ * error. On an inspect
  * failure we probe the daemon with a list call and use its ANSWER, not just its
  * success (the same pattern the reconciler's dockerActual uses):
  *   - list throws          -> 'unknown'  (docker is unhappy: the caller defers)
@@ -2349,21 +2368,16 @@ async function forceRemoveFluxAppDockerNetwork(appname) {
 }
 
 /**
- * Connects a container to an existing docker network. Idempotent — if the
- * container is already attached to the network this resolves without error.
- *
- * Strategy: inspect the container's NetworkSettings.Networks and return early
- * if the network is already present. Falls back to a narrow string-match catch
- * only for the connect race window (another caller wired the container between
- * our inspect and connect). The previous blanket 403 catch is gone — 403 is
- * overloaded by docker for unrelated failure modes (e.g. forbidden swarm-scoped
- * operations) and was silently masking them.
+ * Connects a container to an existing docker network. Resolves when the container
+ * is on it already, before the connect or once a connect has failed: another
+ * caller may connect it between the two.
  *
  * @param {string} containerIdOrName - container id or name
  * @param {string} networkName - target docker network name
+ * @param {string} [address] - the address to take there; docker picks one when omitted
  * @returns {Promise<void>}
  */
-async function appDockerNetworkConnect(containerIdOrName, networkName) {
+async function appDockerNetworkConnect(containerIdOrName, networkName, address = null) {
   try {
     const containerInfo = await docker.getContainer(containerIdOrName).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
     const attached = containerInfo && containerInfo.NetworkSettings && containerInfo.NetworkSettings.Networks;
@@ -2377,13 +2391,105 @@ async function appDockerNetworkConnect(containerIdOrName, networkName) {
 
   const network = docker.getNetwork(networkName);
   try {
-    await network.connect({ Container: containerIdOrName, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    await network.connect({
+      Container: containerIdOrName,
+      ...(address && { EndpointConfig: { IPAMConfig: { IPv4Address: address } } }),
+      abortSignal: deadline(REQUEST_TIMEOUT_MS),
+    });
   } catch (error) {
-    if (/already exists in network|already connected/i.test(error.message || '')) {
-      return;
-    }
+    // another caller may have connected it meanwhile: the container says whether it is on it
+    const now = await docker.getContainer(containerIdOrName).inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }).catch(() => null);
+    if (Object.prototype.hasOwnProperty.call(now?.NetworkSettings?.Networks ?? {}, networkName)) return;
     throw error;
   }
+}
+
+/**
+ * Connects a container to an app's network, its own app's or a linked one's, at a fixed
+ * address no other container has there. Resolves when it is on it already.
+ * @param {string} container - container name
+ * @param {string} networkName - the app's network
+ * @returns {Promise<void>}
+ */
+async function connectToAppNetwork(container, networkName) {
+  const appName = networkName.slice(APP_NETWORK_PREFIX.length);
+  await takingAddress(appName, async () => {
+    const address = await getNextAvailableIPForApp(appName);
+    if (!address) throw new Error(`no address could be chosen for ${container} on ${networkName}`);
+    await appDockerNetworkConnect(container, networkName, address);
+  });
+}
+
+/**
+ * Takes a stopped container off every app network docker no longer has. Docker removes
+ * a network only stopped containers are on, keeps their connection to it by its id, and
+ * refuses to start them while it stands, also once another network has the name.
+ * @param {object} containerInfo - a docker container inspect object
+ * @returns {Promise<object>} containerInfo, on the networks that are left
+ */
+async function leaveGoneNetworks(containerInfo) {
+  const connections = Object.entries(containerInfo.NetworkSettings?.Networks ?? {});
+  if (containerInfo.State?.Running || !connections.some(([name]) => name.startsWith(APP_NETWORK_PREFIX))) return containerInfo;
+  const idOf = new Map((await getFluxDockerNetworks()).map((network) => [network.Name, network.Id]));
+  // a connection that no start has used yet names its network and has no id for it
+  const gone = connections
+    .filter(([name, endpoint]) => name.startsWith(APP_NETWORK_PREFIX) && (!idOf.has(name) || (endpoint?.NetworkID && endpoint.NetworkID !== idOf.get(name))))
+    .map(([name]) => name);
+  const container = containerInfo.Name.replace(/^\//, '');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of gone) {
+    // eslint-disable-next-line no-await-in-loop
+    await docker.getNetwork(name).disconnect({ Container: container, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    log.info(`Took ${container} off ${name}, a network docker no longer has`);
+  }
+  const left = connections.filter(([name]) => !gone.includes(name));
+  return { ...containerInfo, NetworkSettings: { ...containerInfo.NetworkSettings, Networks: Object.fromEntries(left) } };
+}
+
+/**
+ * Connects a container, stopped or running, to every network it belongs on and is not
+ * on. Its names, address and published ports there come with the connection. A linked
+ * app's network that cannot be connected is logged and passed over.
+ * @param {object} containerInfo - a docker container inspect object
+ * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
+ * @returns {Promise<void>}
+ * @throws {Error} When its app's own network cannot be connected.
+ */
+async function connectMissingNetworks(containerInfo, linkedNetworks = []) {
+  const networks = containerNetworks(containerInfo);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const network of missingNetworks(networks, linkedNetworks)) {
+    const container = containerInfo.Name.replace(/^\//, '');
+    // eslint-disable-next-line no-await-in-loop
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_BEFORE_NETWORK_CONNECT, container);
+    try {
+      // a stopped container's connection with no fixed address there is replaced
+      if (containerInfo.NetworkSettings.Networks?.[network]) {
+        // eslint-disable-next-line no-await-in-loop
+        await docker.getNetwork(network).disconnect({ Container: container, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await connectToAppNetwork(container, network);
+      log.info(`Connected ${container} to ${network}, which it was missing`);
+      fluxEventBus.publish('container:networkConnected', { container, network });
+    } catch (error) {
+      fluxEventBus.publish('container:networkConnectFailed', { container, network, reason: error.message });
+      if (network === networks.own) throw error;
+      log.error(`Failed to connect ${container} to ${network}: ${error.message}`);
+    }
+  }
+}
+
+/**
+ * Connects an app's container to every network it belongs on and is not on, as
+ * connectMissingNetworks does.
+ * @param {string} idOrName
+ * @param {string[]} [linkedNetworks] - the networks of the apps its app is linked to
+ * @returns {Promise<void>}
+ */
+async function appDockerConnectNetworks(idOrName, linkedNetworks = []) {
+  const dockerContainer = await getDockerContainerByIdOrName(idOrName);
+  await connectMissingNetworks(await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }), linkedNetworks);
 }
 
 /**
@@ -2669,8 +2775,10 @@ module.exports = {
   isFluxOwnedContainer,
   createContainer,
   getAppNameByContainerIp,
-  classifyContainerNetworkAttachment,
-  isContainerDetachedFromNetwork,
+  containerNetworks,
+  missingNetworks,
+  appDockerConnectNetworks,
+  connectToAppNetwork,
   dockerNetworkState,
   waitForDocker,
 };

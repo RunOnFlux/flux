@@ -320,6 +320,40 @@ export async function getAppContainerExitCode(container, appName, componentName)
 }
 
 /**
+ * Has another process on the node listen on a host port, so nothing else can bind it,
+ * and resolves once it does. Rejects when the port is taken already: a running
+ * container holds the ports it publishes.
+ * @param {object} container The node.
+ * @param {number|string} port
+ * @returns {Promise<function(): Promise<void>>} Frees the port, and resolves once it is free.
+ */
+export async function holdHostPort(container, port) {
+  const listening = async () => {
+    const r = await execInContainer(container, `ss -Hltn 'sport = :${port}'`);
+    if (r.exitCode !== 0) throw new Error(`holdHostPort: cannot read what listens on ${port}: ${r.output}`);
+    return r.stdout.trim() !== '';
+  };
+  const until = async (wanted, what) => {
+    const start = Date.now();
+    while (Date.now() - start < 15000) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await listening() === wanted) return;
+      // eslint-disable-next-line no-await-in-loop
+      await sleepUnlessInfraDead(250);
+    }
+    throw new Error(`holdHostPort: port ${port} is not ${what} after 15s`);
+  };
+  if (await listening()) throw new Error(`holdHostPort: port ${port} is taken already`);
+  const { stdout } = await execInContainer(container,
+    `nohup node -e "require('net').createServer().listen(${port}, '0.0.0.0')" >/dev/null 2>&1 & echo $!`);
+  await until(true, 'held');
+  return async () => {
+    await execInContainer(container, `kill ${stdout.trim()}`);
+    await until(false, 'free');
+  };
+}
+
+/**
  * Bounce the inner dockerd under a running FluxOS (the dockerd-restart orphan
  * case). Kills dockerd; systemd restarts it (dockerd.service). Without --live-restore
  * this stops dockerd's containers, leaving them 'exited' for the reconnect sweep

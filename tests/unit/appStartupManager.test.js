@@ -27,7 +27,6 @@ describe('appStartupManager tests', () => {
   let swapPoolStub;
   let nodeStatusMonitor;
   let confirmationStub;
-  let appNetworkLinkerStub;
   let ownLocationLapseStub;
   // Boot's verdict as bootDeadline gives it: once the app database, this node's address
   // and the confirmation are known, or when a test passes the deadline with one.
@@ -168,7 +167,6 @@ describe('appStartupManager tests', () => {
     // boot shares with the monitor.
     nodeStatusMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {});
 
-    appNetworkLinkerStub = { reconcileAllAppNetworkLinks: sinon.stub().resolves() };
     ownLocationLapseStub = {
       outlastsMargin: (expireAt) => expireAt - 15000 > Date.now(),
       bootDecided: sinon.stub(),
@@ -189,7 +187,6 @@ describe('appStartupManager tests', () => {
       './appUninstaller': appUninstallerStub,
       './appSlice': appSliceStub,
       './appSwapPoolService': swapPoolStub,
-      './appNetworkLinker': appNetworkLinkerStub,
       './ownLocationLapse': ownLocationLapseStub,
       '../appMonitoring/nodeStatusMonitor': nodeStatusMonitor,
       '../appManagement/appPlacements': appPlacementsStub,
@@ -769,20 +766,21 @@ describe('appStartupManager tests', () => {
       const KEEP = { machineRebooted: false, downtimeMs: 1000, cleanShutdown: true };
       const EXPIRED = { machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false };
 
-      it('is met once boot keeps its apps, while it re-links their networks', async () => {
+      it('is met once boot keeps its apps, while flux-upnpd is given their ports', async () => {
         dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
         registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
         const futureExpiry = new Date(Date.now() + (300 * 1000));
         dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [{ expireAt: futureExpiry }] : [{ name: 'AppA' }]));
-        const linking = new Promise((resolve) => {
-          appNetworkLinkerStub.reconcileAllAppNetworkLinks.callsFake(() => { resolve(); return new Promise(() => {}); });
+        upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
+        const declaring = new Promise((resolve) => {
+          portManagerStub.declareInstalledAppsPorts.callsFake(() => { resolve(); return new Promise(() => {}); });
         });
 
         appStartupManager.manageAppsOnBoot(KEEP);
-        await linking;
+        await declaring;
 
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
-        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on the network links').to.equal(true);
+        expect(globalStateStub.bootAppsDecided).to.equal(true);
         expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
       });
 

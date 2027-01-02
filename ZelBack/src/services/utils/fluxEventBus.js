@@ -70,6 +70,9 @@ const Checkpoint = Object.freeze({
   // A reconcile pass has found a component's container missing and has not yet
   // recreated it. Keyed by the component identifier.
   RECONCILER_BEFORE_RECREATE: 'reconciler:beforeRecreate',
+  // A container is about to be connected to a network it is missing. Keyed by the
+  // container's name.
+  CONTAINER_BEFORE_NETWORK_CONNECT: 'container:beforeNetworkConnect',
   // An election pass is about to decide a g: component it does not skip. Keyed
   // by the component identifier.
   MASTERSLAVE_BEFORE_DECISION: 'masterSlave:beforeDecision',
@@ -129,6 +132,10 @@ const Checkpoint = Object.freeze({
   // FluxOS has recorded that it is taking an app container down and has not yet
   // asked docker to remove it. Keyed by the container's docker name.
   CONTAINER_BEFORE_REMOVE: 'container:beforeRemove',
+  // Docker has stopped an app container FluxOS stopped, and FluxOS still marks it
+  // as stopping, so a die event handled now is taken as its own. Keyed by the
+  // container's docker name.
+  CONTAINER_STOPPED_BEFORE_SETTLED: 'container:stoppedBeforeSettled',
   // An install holds its app and has the app's record, and has not created any
   // of its containers. Keyed by the app name.
   INSTALL_BEFORE_CONTAINERS: 'install:beforeContainers',

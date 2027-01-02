@@ -66,7 +66,7 @@ const leases = new Map();
 const queues = new Map();
 // key -> [{ target, promise }], the removals pending or running on the app
 const removals = new Map();
-// told the key of every lease released
+// told the key and the operation's type of every lease released
 const releasedListeners = [];
 // awaited once an operation has taken its app, before the operation runs
 let beforeRun = null;
@@ -127,16 +127,17 @@ function release(key, token) {
     lastTaken.set(key, takes);
   }
   fluxEventBus.publish('app:operationEnded', { appName: key, operation: lease.type });
-  releasedListeners.forEach((listener) => listener(key));
+  releasedListeners.forEach((listener) => listener(key, lease.type));
   // eslint-disable-next-line no-use-before-define
   startNext(key);
   return true;
 }
 
 /**
- * Tells `listener` the app of every lease released, before the app's next
- * operation starts, until the function it returns is called.
- * @param {function(string): void} listener
+ * Tells `listener` the app of every lease released and the type of the operation
+ * that held it, before the app's next operation starts, until the function it
+ * returns is called.
+ * @param {function(string, string): void} listener
  * @returns {function(): void} Stops telling `listener`.
  */
 function onReleased(listener) {
@@ -177,6 +178,25 @@ function freeSince(key, since) {
 }
 
 /**
+ * Counts work on an app as in flight on it until the work ends, as a pass is. For
+ * what a pass begins and leaves running once it has ended: an install, a redeploy
+ * or a removal that takes the app waits for it too, so the work must not wait for
+ * one of those on its own app. Work that makes the app run asks takingDown first,
+ * and does not begin on an app such an operation holds.
+ * @param {string} key The app's name.
+ * @param {Promise<*>} work
+ */
+function acting(key, work) {
+  const settled = Promise.resolve(work).catch(() => {});
+  const inFlight = passesInFlight.get(key) ?? new Set();
+  passesInFlight.set(key, inFlight.add(settled));
+  settled.then(() => {
+    inFlight.delete(settled);
+    if (!inFlight.size && passesInFlight.get(key) === inFlight) passesInFlight.delete(key);
+  });
+}
+
+/**
  * Acts on an app for something that is not an operation. `fn` is not called while
  * an operation holds the app, or when one has taken or released it since `since`: what the
  * caller read of the app before then no longer describes it. While `fn` runs, an
@@ -189,16 +209,9 @@ function freeSince(key, since) {
  */
 async function pass(key, since, fn) {
   if (!freeSince(key, since)) return { acted: false };
-  const acting = Promise.resolve().then(fn);
-  const settled = acting.catch(() => {});
-  const inFlight = passesInFlight.get(key) ?? new Set();
-  passesInFlight.set(key, inFlight.add(settled));
-  try {
-    return { acted: true, result: await acting };
-  } finally {
-    inFlight.delete(settled);
-    if (!inFlight.size) passesInFlight.delete(key);
-  }
+  const work = Promise.resolve().then(fn);
+  acting(key, work);
+  return { acted: true, result: await work };
 }
 
 /**
@@ -213,6 +226,18 @@ function passesActingOn(key, type) {
   if (!inFlight?.size || !WAITS_FOR_PASSES.has(type)) return null;
   fluxEventBus.publish('app:operationWaiting', { appName: key, operation: type, for: 'pass' });
   return Promise.all(inFlight);
+}
+
+/**
+ * Whether an operation that takes down what passes act on holds the app: an install, a
+ * redeploy or a removal. Nothing begins on such an app. The operation waits for what
+ * was in flight on the app as it took it (passesActingOn), and for nothing begun since.
+ * @param {string} key The app's name.
+ * @returns {boolean}
+ */
+function takingDown(key) {
+  const lease = leases.get(key);
+  return Boolean(lease) && WAITS_FOR_PASSES.has(lease.type);
 }
 
 /**
@@ -468,6 +493,8 @@ module.exports = {
   mark,
   freeSince,
   pass,
+  acting,
+  takingDown,
   get,
   isHeld,
   isRemoving,

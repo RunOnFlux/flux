@@ -132,6 +132,38 @@ describe('primaryRole', () => {
       sinon.assert.calledWith(t.bus.count, 'masterSlave:decision', APP, 'started');
     });
 
+    // The election pass that began the promotion has ended by now. An operation that
+    // takes the app down acts once the desire to run is recorded, so what it clears
+    // is not written again behind it.
+    it('holds off a redeploy of its app until it has ended', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      while (!held.answer) await new Promise(setImmediate); // eslint-disable-line no-await-in-loop
+
+      const redeploy = operationRegistry.submit('n8napp', 'redeploy', async () => { t.calls.push(['redeploy']); });
+      await new Promise(setImmediate);
+      expect(t.calls.map(([name]) => name), 'redeployed beside the promotion').to.not.include('redeploy');
+      held.answer(true);
+      await redeploy;
+
+      expect(t.calls.map(([name]) => name).slice(-2)).to.deep.equal(['setRunningUnlessOperatorStopped', 'redeploy']);
+      operationRegistry.clear();
+    });
+
+    it('holds off no operation on another app', async () => {
+      const held = heldSend();
+      const t = loadRole({ changeType: held.changeType });
+      t.role.promote(APP, FOLDER);
+      while (!held.answer) await new Promise(setImmediate); // eslint-disable-line no-await-in-loop
+
+      expect(await operationRegistry.submit('otherapp', 'redeploy', async () => 'ran')).to.equal('ran');
+
+      held.answer(true);
+      await t.role.whenSettled(APP);
+      operationRegistry.clear();
+    });
+
     // A stop given while the folder turned lands before the desire to run. The
     // component stays held by the lock with its folder sending, and nothing is
     // asked to run it.
@@ -228,6 +260,33 @@ describe('primaryRole', () => {
 
       sinon.assert.calledOnce(t.folderWrites.changeSyncthingFolderType);
       sinon.assert.calledOnce(t.bus.count);
+    });
+
+    it('begins nothing on an app an install, a redeploy or a removal holds, and begins once it is let go', async () => {
+      const t = loadRole();
+
+      ['install', 'redeploy', 'remove'].forEach((type) => {
+        const token = operationRegistry.acquire('n8napp', type, 'test');
+        expect(t.role.promote(APP, FOLDER), `a promotion began under a ${type}`).to.equal(false);
+        operationRegistry.release('n8napp', token);
+      });
+      expect(t.calls).to.deep.equal([]);
+      sinon.assert.notCalled(t.bus.publish);
+      expect(t.changes.promotingIdentifiers()).to.deep.equal([]);
+
+      expect(t.role.promote(APP, FOLDER)).to.equal(true);
+      await t.role.whenSettled(APP);
+    });
+
+    it('begins under a backup of its app', async () => {
+      const t = loadRole();
+      const token = operationRegistry.acquire('n8napp', 'backup', 'test');
+      try {
+        expect(t.role.promote(APP, FOLDER)).to.equal(true);
+        await t.role.whenSettled(APP);
+      } finally {
+        operationRegistry.release('n8napp', token);
+      }
     });
 
     it('begins nothing once this node is the primary', async () => {
@@ -598,6 +657,54 @@ describe('primaryRole', () => {
 
         expect(t.calls).to.deep.equal([]);
       });
+    });
+
+    ['install', 'redeploy', 'remove'].forEach((type) => {
+      [['another holder runs the component', PeerComponent.RUNNING],
+        ['no other holder runs it', PeerComponent.NOT_RUNNING]].forEach(([which, others]) => {
+        it(`stays paused while an operation of type ${type} holds the app and ${which}`, async () => {
+          const t = loadRole({ folder: PAUSED_SENDING });
+          operationRegistry.acquire('n8napp', type, 'test');
+
+          await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => others });
+          await t.role.whenSettled(APP);
+
+          expect(t.calls).to.deep.equal([]);
+          expect(returned(t)).to.deep.equal([]);
+          sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'heldPaused');
+        });
+      });
+    });
+
+    ['install', 'redeploy', 'remove'].forEach((type) => {
+      it(`says it is not promoted when an operation of type ${type} takes the app as its folder is unpaused`, async () => {
+        const t = loadRole({ folder: PAUSED_SENDING });
+        t.folderWrites.patchFolder = sinon.spy(async () => {
+          operationRegistry.acquire('n8napp', type, 'test');
+          return { status: 'success' };
+        });
+
+        await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
+        await t.role.whenSettled(APP);
+
+        sinon.assert.calledOnceWithExactly(t.folderWrites.patchFolder, FOLDER, { paused: false });
+        sinon.assert.notCalled(t.reconciler.setRunningUnlessOperatorStopped);
+        expect(returned(t)).to.deep.equal([{ identifier: APP, outcome: 'notPromoted' }]);
+      });
+    });
+
+    it('says it resumes when a promotion of it began as its folder is unpaused', async () => {
+      const t = loadRole({ folder: PAUSED_SENDING });
+      t.folderWrites.patchFolder = sinon.spy(async () => {
+        t.role.promote(APP, FOLDER);
+        return { status: 'success' };
+      });
+
+      await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
+      await t.role.whenSettled(APP);
+
+      expect(returned(t)).to.deep.equal([{ identifier: APP, outcome: 'kept' }]);
+      sinon.assert.calledOnce(t.reconciler.setRunningUnlessOperatorStopped);
     });
 
     it('writes nothing when this node became the primary while it asked', async () => {

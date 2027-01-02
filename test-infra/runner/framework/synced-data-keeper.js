@@ -11,6 +11,9 @@ import { execInContainer } from './container.js';
 //
 // A volume is written only at the moments a sync would write it: when a declaration
 // changes, and when FluxOS builds the volume (app:installed, a hard component redeploy).
+// Bytes a declaration is about to report are written before the stub reports them
+// (onSyncDeclaration's `ahead`): a node that reads bytes in sync over a volume without
+// them holds the folder's data as lost.
 // A restore empties a volume for the owner's archive, not for a sync, so nothing
 // here writes into it. A node whose event stream opens or reports a gap may have
 // missed one of those moments, and is brought to every declaration at once.
@@ -74,21 +77,34 @@ export function startSyncedDataKeeper(env) {
   const watched = new Set();
   const unsubscribes = [];
 
-  // Brings one node's volumes to the declared bytes: the folders `pick` accepts, or
-  // every declared folder - and no file in any other - when pick is null.
-  const apply = (client, pick) => {
-    const run = async () => {
-      const claims = await getDiskClaims().catch(() => null);
-      if (!Array.isArray(claims)) return;
-      const entries = [...bytesByFolder(claims, client.ip)]
-        .filter(([folder]) => SAFE_NAME.test(folder) && (!pick || pick(folder)));
-      if (pick && !entries.length) return;
-      await execInContainer(client.container, script(entries, !pick)).catch(() => {});
-    };
+  // One node's writes, one at a time in the order they were asked for.
+  const queued = (client, run) => {
     const next = (queues.get(client.ip) || Promise.resolve()).then(run);
     queues.set(client.ip, next);
     return next;
   };
+
+  // Brings one node's volumes to the declared bytes: the folders `pick` accepts, or
+  // every declared folder - and no file in any other - when pick is null.
+  const apply = (client, pick) => queued(client, async () => {
+    const claims = await getDiskClaims().catch(() => null);
+    if (!Array.isArray(claims)) return;
+    const entries = [...bytesByFolder(claims, client.ip)]
+      .filter(([folder]) => SAFE_NAME.test(folder) && (!pick || pick(folder)));
+    if (pick && !entries.length) return;
+    await execInContainer(client.container, script(entries, !pick)).catch(() => {});
+  });
+
+  // Puts on one node's volume the bytes a declaration is about to report for a folder.
+  // A declaration for every node leaves a node with one of its own as that one has it.
+  const applyAhead = (client, { ip, folder, ahead }) => queued(client, async () => {
+    if (!SAFE_NAME.test(folder)) return;
+    if (ip === '*') {
+      const claims = await getDiskClaims().catch(() => null);
+      if (!Array.isArray(claims) || claims.some((claim) => claim.ip === client.ip && claim.folder === folder)) return;
+    }
+    await execInContainer(client.container, script([[folder, ahead]], false)).catch(() => {});
+  });
 
   const watch = (client) => {
     if (!client?.container || watched.has(client)) return;
@@ -108,7 +124,10 @@ export function startSyncedDataKeeper(env) {
   (env.clients || []).forEach(watch);
   unsubscribes.push(onSyncDeclaration((change) => Promise.all([...watched]
     .filter((client) => change.all || change.ip === '*' || change.ip === client.ip)
-    .map((client) => apply(client, change.all ? null : (folder) => folder === change.folder)))));
+    .map((client) => {
+      if (change.ahead !== undefined) return applyAhead(client, change);
+      return apply(client, change.all ? null : (folder) => folder === change.folder);
+    }))));
 
   return {
     watch,

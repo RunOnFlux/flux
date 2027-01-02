@@ -56,10 +56,9 @@ describe('containerHealthMonitor tests', () => {
 
     tamperingStub = {
       recordEvent: sinon.stub().resolves(),
-      isNetworkMissingError: sinon.stub().returns(false),
     };
 
-    volumeServiceStub = { verifyAppVolumeMount: sinon.stub().resolves(false) };
+    volumeServiceStub = { ensureAppVolumeMounted: sinon.stub().resolves({ mounted: false, reason: 'volume_owed' }) };
 
     containerHealthMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/containerHealthMonitor', {
       '../../lib/log': { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
@@ -112,7 +111,7 @@ describe('containerHealthMonitor tests', () => {
     });
 
     it('soft-installs a single component when its volume is still mounted', async () => {
-      volumeServiceStub.verifyAppVolumeMount.resolves(true);
+      volumeServiceStub.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
       await containerHealthMonitor.recreateMissingContainers('web_testapp');
       expect(appInstallerStub.installApplicationSoft.calledOnce).to.be.true;
       expect(appInstallerStub.installApplicationHard.called).to.be.false;
@@ -122,7 +121,7 @@ describe('containerHealthMonitor tests', () => {
     });
 
     it('passes a no-start request to the soft install, and starts by default', async () => {
-      volumeServiceStub.verifyAppVolumeMount.resolves(true);
+      volumeServiceStub.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
       await containerHealthMonitor.recreateMissingContainers('web_testapp', { start: false });
       await containerHealthMonitor.recreateMissingContainers('web_testapp');
 
@@ -133,9 +132,9 @@ describe('containerHealthMonitor tests', () => {
     // A removal aborts the operation's signal; the install stops at its next step.
     it('hands the operation\'s signal to the install it runs', async () => {
       const { signal } = new AbortController();
-      volumeServiceStub.verifyAppVolumeMount.resolves(true);
+      volumeServiceStub.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
       await containerHealthMonitor.recreateMissingContainers('web_testapp', { signal });
-      volumeServiceStub.verifyAppVolumeMount.resolves(false);
+      volumeServiceStub.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
       await containerHealthMonitor.recreateMissingContainers('web_testapp', { signal });
 
       expect(appInstallerStub.installApplicationSoft.firstCall.args[5].signal).to.equal(signal);
@@ -145,17 +144,32 @@ describe('containerHealthMonitor tests', () => {
     it('ensures the app docker network before recreating any container', async () => {
       // A pruned per-app network (docker prune / daemon restart) is created only
       // at install time; without this the recreate loops on "network not found".
-      volumeServiceStub.verifyAppVolumeMount.resolves(true);
+      volumeServiceStub.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
       await containerHealthMonitor.recreateMissingContainers('web_testapp');
       expect(appInstallerStub.ensureAppDockerNetwork.calledOnceWith('testapp')).to.be.true;
       expect(appInstallerStub.ensureAppDockerNetwork.calledBefore(appInstallerStub.installApplicationSoft)).to.be.true;
     });
 
-    it('hard-installs a single component when its volume is gone', async () => {
-      volumeServiceStub.verifyAppVolumeMount.resolves(false);
+    it('hard-installs a single component FluxOS owes a volume', async () => {
       await containerHealthMonitor.recreateMissingContainers('web_testapp');
+      expect(volumeServiceStub.ensureAppVolumeMounted.calledOnceWithExactly('web_testapp')).to.be.true;
       expect(appInstallerStub.installApplicationHard.calledOnce).to.be.true;
       expect(appInstallerStub.installApplicationSoft.called).to.be.false;
+    });
+
+    [
+      { what: 'is not mounted and not owed', answer: (stub) => stub.resolves({ mounted: false, reason: 'volume_file_missing' }), reason: 'volume_file_missing' },
+      { what: 'cannot be looked at', answer: (stub) => stub.rejects(new Error('spawn failed')), reason: 'spawn failed' },
+    ].forEach(({ what, answer, reason }) => {
+      it(`makes no volume and no container when the component's volume ${what}`, async () => {
+        answer(volumeServiceStub.ensureAppVolumeMounted);
+        const error = await containerHealthMonitor.recreateMissingContainers('web_testapp').catch((err) => err);
+        expect(error).to.be.an('error');
+        expect(error.transient).to.equal(true);
+        expect(error.message).to.include(reason);
+        expect(appInstallerStub.installApplicationHard.called).to.be.false;
+        expect(appInstallerStub.installApplicationSoft.called).to.be.false;
+      });
     });
 
     it('applies node-tier resource overrides to the component spec', async () => {
@@ -171,51 +185,6 @@ describe('containerHealthMonitor tests', () => {
       expect(appInstallerStub.installApplicationHard.callCount).to.equal(2);
       const recreated = appInstallerStub.installApplicationHard.getCalls().map((c) => c.args[0].name);
       expect(recreated).to.deep.equal(['web', 'db']);
-    });
-
-    describe('softOnly (the network-detach heal)', () => {
-      // A hard install runs createAppVolume: fallocate + mke2fs on the app's volume
-      // file, i.e. it REFORMATS the app's data. The heal deliberately force-removes a
-      // LIVE container whose data is intact, so it must never be able to trigger that
-      // fallback - a transient verifyAppVolumeMount failure would wipe user data.
-      it('throws instead of hard-installing a component whose volume cannot be verified', async () => {
-        volumeServiceStub.verifyAppVolumeMount.resolves(false);
-        let err;
-        try {
-          await containerHealthMonitor.recreateMissingContainers('web_testapp', { softOnly: true });
-        } catch (e) { err = e; }
-
-        expect(err).to.be.an('error');
-        expect(err.message).to.include('without reformatting its volume');
-        expect(appInstallerStub.installApplicationHard.called, 'must never reformat the data volume of a container it was asked to rebuild softly').to.be.false;
-      });
-
-      it('throws instead of hard-installing on the whole-app path', async () => {
-        volumeServiceStub.verifyAppVolumeMount.resolves(false);
-        let err;
-        try {
-          await containerHealthMonitor.recreateMissingContainers('testapp', { softOnly: true });
-        } catch (e) { err = e; }
-
-        expect(err).to.be.an('error');
-        expect(appInstallerStub.installApplicationHard.called).to.be.false;
-      });
-
-      it('still soft-installs normally when the volume is verified', async () => {
-        volumeServiceStub.verifyAppVolumeMount.resolves(true);
-
-        await containerHealthMonitor.recreateMissingContainers('web_testapp', { softOnly: true });
-
-        expect(appInstallerStub.installApplicationSoft.calledOnce).to.be.true;
-      });
-
-      it('leaves the default (vanished-container) path free to hard-install', async () => {
-        volumeServiceStub.verifyAppVolumeMount.resolves(false);
-
-        await containerHealthMonitor.recreateMissingContainers('web_testapp');
-
-        expect(appInstallerStub.installApplicationHard.calledOnce, 'a container that is gone anyway may still be rebuilt from scratch').to.be.true;
-      });
     });
   });
 
