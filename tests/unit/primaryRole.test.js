@@ -659,6 +659,23 @@ describe('primaryRole', () => {
       });
     });
 
+    ['install', 'redeploy', 'remove'].forEach((type) => {
+      [['another holder runs the component', PeerComponent.RUNNING],
+        ['no other holder runs it', PeerComponent.NOT_RUNNING]].forEach(([which, others]) => {
+        it(`stays paused while an operation of type ${type} holds the app and ${which}`, async () => {
+          const t = loadRole({ folder: PAUSED_SENDING });
+          operationRegistry.acquire('n8napp', type, 'test');
+
+          await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => others });
+          await t.role.whenSettled(APP);
+
+          expect(t.calls).to.deep.equal([]);
+          expect(returned(t)).to.deep.equal([]);
+          sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'heldPaused');
+        });
+      });
+    });
+
     it('writes nothing when this node became the primary while it asked', async () => {
       const t = loadRole({ folder: PAUSED_SENDING });
 
