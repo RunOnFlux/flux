@@ -2045,7 +2045,10 @@ async function runSyncthingSentinel() {
 
     if (stc.aborted) return 0;
 
-    if (fluxosSupervisesSyncthing) await checkIdentityRecord(cachedDeviceId);
+    if (fluxosSupervisesSyncthing) {
+      await checkIdentityRecord(cachedDeviceId)
+        .catch((error) => log.error(`Syncthing identity record not written, tried again on the next pass: ${error.message}`));
+    }
 
     // every 8 minutes call adjustSyncthing to check service folders
     // this will also run on first iteration

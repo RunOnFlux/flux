@@ -1435,6 +1435,24 @@ describe('syncthingService tests', () => {
       }
     });
 
+    it('goes on with its pass when the identity record could not be written, and writes it on the next', async () => {
+      syncthingService.resetIdentityState();
+      generalService.obtainNodeCollateralInformation.resolves({ txhash: 'a'.repeat(64), txindex: 0 });
+      const recordWrite = fs.writeFile.withArgs(sinon.match((file) => path.basename(file) === 'flux-identity.json'));
+      recordWrite.onFirstCall().rejects(new Error('ENOSPC: no space left on device'));
+      recordWrite.resolves();
+      try {
+        expect(await syncthingService.runSyncthingSentinel(), 'the pass went on').to.equal(config.syncthing.sentinelIntervalMs);
+        sinon.assert.calledOnce(fakeConfigOptions);
+
+        await syncthingService.runSyncthingSentinel();
+        await syncthingService.runSyncthingSentinel();
+        expect(recordWrite.callCount, 'written once more, and then left').to.equal(2);
+      } finally {
+        syncthingService.resetIdentityState();
+      }
+    });
+
     it('never asks syncthing whether a restart is required', async () => {
       // requiresRestart is a one-way latch FluxOS cannot set: it is written only
       // for auditEnabled/auditFile, which FluxOS never touches. So a true here is
