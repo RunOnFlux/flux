@@ -109,8 +109,6 @@ async function respondWithAppMessage(msgObj, peer) {
           hash: appMessage.hash,
           timestamp: appMessage.timestamp,
           signature: appMessage.signature,
-          // Part of what an unpaid message's admitting node signed, where it set one.
-          arcaneSender: appMessage.arcaneSender,
           // An unpaid message's client tag, the cap a submitter range granted its
           // client, and the signature of the node that admitted it over the
           // message. A permanent message has none of them.
@@ -535,7 +533,6 @@ async function respondWithTempMessages(peer, sinceTimestamp = 0) {
         hash: msg.hash,
         timestamp: msg.timestamp,
         signature: msg.signature,
-        arcaneSender: msg.arcaneSender,
         ...(msg.origin && {
           clientTag: msg.clientTag,
           clientTagHeight: msg.clientTagHeight,

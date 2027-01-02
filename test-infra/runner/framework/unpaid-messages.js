@@ -62,7 +62,7 @@ export function pendingMessage(app, fields = {}) {
     type, version, appSpecifications, hash, timestamp, signature,
   } = app.permanentMessage;
   return {
-    type, version, appSpecifications, hash, timestamp, signature, arcaneSender: true, ...fields,
+    type, version, appSpecifications, hash, timestamp, signature, ...fields,
   };
 }
 

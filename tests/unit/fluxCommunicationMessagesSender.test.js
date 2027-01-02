@@ -391,7 +391,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
         globalState.appStateAuthoritative = true;
         senderConfig.fluxapps.syncAnswerBatchBytes = 16 * 1024;
         const stored = ['a', 'b', 'c'].map((hash) => ({
-          type: 'fluxappregister', version: 1, appSpecifications: { name: hash, description: 'x'.repeat(6 * 1024) }, hash, timestamp: 1, signature: 's', arcaneSender: true,
+          type: 'fluxappregister', version: 1, appSpecifications: { name: hash, description: 'x'.repeat(6 * 1024) }, hash, timestamp: 1, signature: 's',
         }));
         findStub.returns({ sort: () => stored });
 
@@ -408,7 +408,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
         const longest = 16 * 1024;
         senderConfig.fluxapps.gossipMessageMaxBytes = longest;
         const event = (hash, description) => ({
-          type: 'fluxappregister', version: 1, appSpecifications: { name: hash, description }, hash, timestamp: 1, signature: 's', arcaneSender: true,
+          type: 'fluxappregister', version: 1, appSpecifications: { name: hash, description }, hash, timestamp: 1, signature: 's',
         });
         const exactly = (hash) => {
           const shell = Buffer.byteLength(JSON.stringify(event(hash, '')));
@@ -432,7 +432,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
       version: 1, timestamp: 1793351627000, pubKey: '04aa', signature: 'sig',
     };
     const pending = (hash, fields) => ({
-      type: 'fluxappregister', version: 1, appSpecifications: { name: hash }, hash, timestamp: 1, signature: 's', arcaneSender: true, ...fields,
+      type: 'fluxappregister', version: 1, appSpecifications: { name: hash }, hash, timestamp: 1, signature: 's', ...fields,
     });
 
     beforeEach(() => {
@@ -445,6 +445,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
         pending('capped', { clientTag: 'a'.repeat(64), clientTagHeight: 3081600, clientTagCap: 100, origin, originKey: '04aa' }),
         pending('nullcap', { clientTag: 'a'.repeat(64), clientTagHeight: 3081600, clientTagCap: null, origin, originKey: '04aa' }),
         pending('uncapped', { clientTag: 'a'.repeat(64), clientTagHeight: 3081600, origin, originKey: '04aa' }),
+        pending('stored by 8.27.0', { arcaneSender: true, clientTag: 'a'.repeat(64), clientTagHeight: 3081600, origin, originKey: '04aa' }),
       ];
       sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({ collection: () => ({ find: () => ({ sort: () => stored }) }) }) });
     });
@@ -454,7 +455,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
       globalState.appStateAuthoritative = wasAuthoritative;
     });
 
-    it('sends a stored client cap as it is, and none where none was stored', async () => {
+    it('sends a stored client cap as it is, none where none was stored, and no arcaneSender', async () => {
       await fluxCommunicationMessagesSender.respondWithTempMessages(peer, 0);
 
       const [{ messages }] = peer.sendAsync.getCalls().map((c) => JSON.parse(c.args[0]).data);
@@ -463,6 +464,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
         pending('capped', { ...tagged, clientTagCap: 100, origin }),
         pending('nullcap', { ...tagged, origin }),
         pending('uncapped', { ...tagged, origin }),
+        pending('stored by 8.27.0', { ...tagged, origin }),
       ]);
     });
   });
@@ -711,7 +713,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
         timestamp,
         signature,
         hash,
-        arcaneSender: false,
       };
     });
     afterEach(() => {
@@ -795,26 +796,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(checkAppMessageExistenceStub, callMessage.data.hash);
     });
 
-    it('should send a permanent message, which keeps no arcaneSender, without one', async () => {
-      const callMessage = {
-        timestamp: Date.now(),
-        pubKey: '1234asd',
-        signature: 'blabla',
-        version: 1,
-        data: { type: 'fluxapprequest', hash: 'test1', version: 1 },
-      };
-      const permanent = { ...message };
-      delete permanent.arcaneSender;
-      sinon.stub(messageVerifier, 'checkAppMessageExistence').returns(permanent);
-      sinon.stub(FluxTTLCache.prototype, 'has').returns(false);
-      const myMessageCacheSetStub = sinon.stub(FluxTTLCache.prototype, 'set').returns(undefined);
-
-      await fluxCommunicationMessagesSender.respondWithAppMessage(callMessage, generateWebsocket());
-
-      const [, sent] = myMessageCacheSetStub.firstCall.args;
-      expect(JSON.parse(JSON.stringify(sent))).to.deep.equal(permanent);
-    });
-
     it('should respond with app message that exists in temp storage but is not located in cache or perm storage', async () => {
       const callMessage = {
         timestamp: Date.now(),
@@ -857,7 +838,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
       };
       sinon.stub(messageVerifier, 'checkAppMessageExistence').returns(undefined);
       sinon.stub(messageVerifier, 'checkAppTemporaryMessageExistence').returns({
-        ...message, origin, originKey: '04aa', clientTag: 'a'.repeat(64), clientTagHeight: 3081600, receivedAt: new Date(),
+        ...message, arcaneSender: true, origin, originKey: '04aa', clientTag: 'a'.repeat(64), clientTagHeight: 3081600, receivedAt: new Date(),
       });
       sinon.stub(FluxTTLCache.prototype, 'has').returns(false);
       const myMessageCacheSetStub = sinon.stub(FluxTTLCache.prototype, 'set').returns(undefined);

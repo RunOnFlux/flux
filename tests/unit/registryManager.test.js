@@ -18,6 +18,11 @@ const verificationHelper = require('../../ZelBack/src/services/verificationHelpe
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/localRemovalQueue');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
+const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissionQuorum');
+const unpaidAdmission = require('../../ZelBack/src/services/appMessaging/unpaidAdmission');
+const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
+const appValidator = require('../../ZelBack/src/services/appRequirements/appValidator');
+const placementFeasibility = require('../../ZelBack/src/services/appPlacement/placementFeasibility');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 const apicache = require('apicache');
 const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
@@ -2669,6 +2674,42 @@ describe('registryManager registerAppGlobalyApi tests', () => {
     expect(response.status).to.equal('error');
     expect(response.data.name).to.equal('AdmissionNotSupported');
     expect(statusCode).to.equal(501);
+  });
+
+  describe('of a spec that passes every check', () => {
+    before(requireMongo);
+
+    it('should admit the message as its owner signed it, with the client tag and nothing else', async () => {
+      const tag = { clientTag: 'a'.repeat(64), clientTagHeight: 2499960 };
+      sinon.stub(appValidator, 'verifyAppSpecifications').resolves();
+      sinon.stub(placementFeasibility, 'checkPlacementFeasibility').resolves();
+      sinon.stub(messageVerifier, 'verifyAppMessageSignature').resolves();
+      sinon.stub(admissionQuorum, 'alreadyAdmitted').resolves(false);
+      sinon.stub(unpaidAdmission, 'tagSubmission').resolves(tag);
+      const admit = sinon.stub(admissionQuorum, 'admit').resolves();
+
+      const response = await register({
+        version: 1,
+        name: 'registeradmitted',
+        description: 'register test',
+        owner: spec.owner,
+        repotag: 'test/image:latest',
+        port: 30001,
+        containerPort: 7396,
+        enviromentParameters: [],
+        commands: [],
+        containerData: '/data',
+        cpu: 0.5,
+        ram: 500,
+        hdd: 5,
+        tiered: false,
+      });
+
+      expect(response.status, JSON.stringify(response)).to.equal('success');
+      const [admitted] = admit.firstCall.args;
+      expect(admitted).to.have.all.keys('type', 'version', 'appSpecifications', 'hash', 'timestamp', 'signature', 'clientTag', 'clientTagHeight');
+      expect(admitted).to.include({ type: 'fluxappregister', version: 1, hash: response.data, signature: 'sig', ...tag });
+    });
   });
 
   it('should answer any other refusal with the v1 status', async () => {

@@ -17,6 +17,10 @@
  * by a key that is no node's, and one whose timestamp is not a number are each
  * refused; so are a live frame carrying a field an app message does not have, a
  * malformed tag and a tag height two epochs old.
+ *
+ * A node on 8.27.0 signs an arcaneSender into what it admits, and its signature
+ * is checked with it. This tree's nodes sign none, and store none; an 8.27.0 node
+ * relays such a message with a null one, which is taken as a message with none.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -119,6 +123,7 @@ describe('an unpaid app message keeps its client tag and admitting operator on e
     const doc = await pendingMessageOn(env.clients[0], registered);
 
     expect(doc).to.include.keys('clientTag', 'clientTagHeight', 'originKey');
+    expect(doc).to.not.have.property('arcaneSender');
     expect(doc.origin).to.have.all.keys('version', 'timestamp', 'pubKey', 'signature');
   });
 
@@ -149,6 +154,34 @@ describe('an unpaid app message keeps its client tag and admitting operator on e
     await heldOn(REAL, app.hash);
     const docs = await Promise.all(REAL.map((i) => pendingMessageOn(env.clients[i], app.hash)));
     expect(docs.map((doc) => doc.clientTag)).to.deep.equal(REAL.map(() => signedTag));
+  });
+
+  it('a relay sending null for an arcaneSender its origin did not sign is held with none', async function () {
+    this.timeout(120000);
+    const app = await unpaidApp();
+    const mark = env.clients[ENTRY].getLastEventId();
+
+    await relayWithOrigin(app, { clientTag: freshClientTag(), clientTagHeight: await currentTagHeight() }, { arcaneSender: null });
+
+    const decision = await admissionOf(env.clients[ENTRY], app.hash, mark);
+    expect(decision, JSON.stringify(decision)).to.include({ taken: true, originKey: admitterKey });
+    await heldOn(REAL, app.hash);
+    const docs = await Promise.all(REAL.map((i) => pendingMessageOn(env.clients[i], app.hash)));
+    docs.forEach((doc) => expect(doc).to.not.have.property('arcaneSender'));
+  });
+
+  it('a relay carrying the arcaneSender its origin signed is taken, and held without it', async function () {
+    this.timeout(120000);
+    const app = await unpaidApp();
+    const mark = env.clients[ENTRY].getLastEventId();
+
+    await relayWithOrigin(app, { arcaneSender: true, clientTag: freshClientTag(), clientTagHeight: await currentTagHeight() });
+
+    const decision = await admissionOf(env.clients[ENTRY], app.hash, mark);
+    expect(decision, JSON.stringify(decision)).to.include({ taken: true, originKey: admitterKey });
+    await heldOn(REAL, app.hash);
+    const docs = await Promise.all(REAL.map((i) => pendingMessageOn(env.clients[i], app.hash)));
+    docs.forEach((doc) => expect(doc).to.not.have.property('arcaneSender'));
   });
 
   const refusals = [

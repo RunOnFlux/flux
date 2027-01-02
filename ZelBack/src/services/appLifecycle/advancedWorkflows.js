@@ -3337,7 +3337,6 @@ async function updateAppGlobaly(params) {
     hash: messageHASH,
     timestamp: cleanTimestamp,
     signature: cleanSignature,
-    arcaneSender: isArcane,
     ...tag,
   });
   await admissionQuorum.admit(temporaryAppMessage, { daemonHeight });

@@ -10,6 +10,8 @@ const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advan
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
+const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissionQuorum');
+const unpaidAdmission = require('../../ZelBack/src/services/appMessaging/unpaidAdmission');
 
 // The submission path up to the owner's signature: which app an update is judged against, and
 // whose signature it needs.
@@ -78,6 +80,21 @@ describe('updateAppGlobaly tests', () => {
 
     expect(appOwner).to.equal(owner);
     expect(previousSpec.name).to.equal(name);
+  });
+
+  it('should admit an update as its owner signed it, with the client tag and nothing else', async () => {
+    const tag = { clientTag: 'a'.repeat(64), clientTagHeight: 3003000 };
+    sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: 3003100 } });
+    signatureCheck.resolves();
+    sinon.stub(admissionQuorum, 'alreadyAdmitted').resolves(false);
+    sinon.stub(unpaidAdmission, 'tagSubmission').resolves(tag);
+    const admit = sinon.stub(admissionQuorum, 'admit').resolves();
+
+    const hash = await submit();
+
+    const [admitted] = admit.firstCall.args;
+    expect(admitted).to.have.all.keys('type', 'version', 'appSpecifications', 'hash', 'timestamp', 'signature', 'clientTag', 'clientTagHeight');
+    expect(admitted).to.include({ type: 'fluxappupdate', version: 1, hash, signature: 'sig', ...tag });
   });
 
   it('should take a renewal of an app that has expired and been removed here', async () => {
