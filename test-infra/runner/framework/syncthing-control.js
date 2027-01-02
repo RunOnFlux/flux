@@ -27,9 +27,15 @@ async function get(path) {
 const declarationListeners = new Set();
 
 /**
- * Calls `listener` after each change to a folder's declared sync state, and the
+ * Calls `listener` around each change to a folder's declared sync state, and the
  * declaring call returns only once it has settled.
- * @param {(change: {ip: string, folder: string} | {all: true}) => Promise<void>} listener
+ *
+ * A declaration that reports bytes in sync on the disk is told twice: with `ahead`,
+ * the bytes it will report, before the stub is given it, and again once the stub has
+ * it. A syncthing reports bytes in sync only once they are on the disk, so a listener
+ * that keeps the disk puts them there on the first call. Every other change is told
+ * once the stub has it.
+ * @param {(change: {ip: string, folder: string, ahead?: number} | {all: true}) => Promise<void>} listener
  *   ip '*' is every node; {all: true} is a reset of every declaration.
  * @returns {() => void} Removes the listener.
  */
@@ -171,8 +177,8 @@ export async function getPauseWrites(ip) {
 // The stub reports no directories, so globalBytes are bytes in files; left out,
 // globalFiles is the one file they need. The node's volume holds the bytes it reports
 // in sync, as a real sync leaves them - the harness writes them there
-// (synced-data-keeper.js). A suite describing an index the disk contradicts, such as a
-// stale index over a wiped volume, passes onDisk: false.
+// (synced-data-keeper.js), before the stub reports them. A suite describing an index
+// the disk contradicts, such as a stale index over a wiped volume, passes onDisk: false.
 export async function setSyncState({
   ip = '*', folder, state = 'idle', globalBytes = 0, globalFiles, inSyncBytes = 0,
   receiveOnlyChangedFiles, localChanged = null, onDisk = true,
@@ -185,6 +191,9 @@ export async function setSyncState({
       + 'and this suite belongs on syncthing: \'binary\' instead.',
     );
   }
+  // as the stub's /disk-claims will count them
+  const onDiskBytes = onDisk ? Math.max(0, Number(inSyncBytes) || 0) : 0;
+  if (onDiskBytes > 0) await declared({ ip, folder, ahead: onDiskBytes });
   const result = await post('/sync-state', {
     ip, folder, state, globalBytes, globalFiles, inSyncBytes, receiveOnlyChangedFiles, localChanged, onDisk,
   });
