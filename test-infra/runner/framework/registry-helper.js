@@ -9,7 +9,9 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import axios from 'axios';
 import { execInContainer } from './container.js';
-import { getSubnetConfig, REGISTRY_ALIAS, REGISTRY_REPO_HOST } from './subnet-config.js';
+import {
+  getSubnetConfig, REGISTRY_ALIAS, REGISTRY_FAULTS_ALIAS, REGISTRY_FAULTS_HOST, REGISTRY_REPO_HOST,
+} from './subnet-config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const caCert = readFileSync(join(__dirname, '..', '..', 'fixtures', 'registry-tls', 'ca.pem'));
@@ -561,6 +563,43 @@ export async function holdExecutorImage(container) {
   const image = executorImageReference();
   const pulled = await execInContainer(container, `docker pull -q ${image} && docker image inspect ${image} >/dev/null`);
   if (pulled.exitCode !== 0) throw new Error(`holdExecutorImage: ${image} is not on the node: ${pulled.output}`);
+}
+
+/**
+ * The executor image under the registry's second name, which has an address of its own: a node
+ * configured with it fetches the image and nothing else from there, so its fetch can be held or
+ * refused with every other pull of the node's working.
+ * @returns {string}
+ */
+export function executorImageReferenceApart() {
+  return executorImageReference().replace(REGISTRY_REPO_HOST, REGISTRY_FAULTS_HOST);
+}
+
+const apartRule = (verdict) => `OUTPUT -p tcp -d $(getent hosts ${REGISTRY_FAULTS_ALIAS} | awk '{print $1}') --dport 5000 -j ${verdict}`;
+
+/**
+ * Keeps a node from the registry's second name until openRegistryApart.
+ * @param {object} container The node's container.
+ * @param {'DROP'|'REJECT'} verdict DROP: a fetch hangs, and goes on once it is open. REJECT: it fails.
+ */
+export async function closeRegistryApart(container, verdict) {
+  const closed = await execInContainer(container, `iptables -I ${apartRule(verdict)}`);
+  if (closed.exitCode !== 0) throw new Error(`closeRegistryApart: ${closed.output}`);
+}
+
+/** Opens what closeRegistryApart closed. */
+export async function openRegistryApart(container) {
+  await execInContainer(container, ['DROP', 'REJECT'].map((verdict) => `while iptables -D ${apartRule(verdict)} 2>/dev/null; do :; done`).join('; '));
+}
+
+/**
+ * Takes the executor image off a node, under every id a daemon can file it by.
+ * @param {object} container The node's container.
+ */
+export async function forgetExecutorImage(container) {
+  const ids = ['amd64', 'arm64'].flatMap(executorAcceptedIds);
+  const left = await execInContainer(container, `for i in ${ids.join(' ')}; do docker rmi -f $i >/dev/null 2>&1; docker image inspect $i >/dev/null 2>&1 && echo $i; done; true`);
+  if (left.stdout.trim()) throw new Error(`forgetExecutorImage: the node still holds ${left.stdout.trim()}`);
 }
 
 /**

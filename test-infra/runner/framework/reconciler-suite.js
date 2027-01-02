@@ -7,7 +7,7 @@
 //     node's installapplocally endpoint (deterministic, fast, you pick the nodes).
 import { pushImage, pushTestApp } from './registry-helper.js';
 import {
-  startTicker, stopTicker, advanceBlock, driveUntil,
+  startTicker, stopTicker, advanceBlock, driveUntil, getState, holdRpc, releaseRpc,
 } from './daemon-control.js';
 import { dbClient } from './db-client.js';
 import {
@@ -21,13 +21,14 @@ import { fluxTeamKey } from './keys.js';
 import {
   waitForDaemonReady, waitForConfirmed, waitForBlockProcessed, waitForAppInstalled, waitFor,
   waitForInstallSettled,
-  waitForFolderTakenOn, waitForBootSettled,
+  waitForFolderTakenOn, waitForBootSettled, waitForUp, waitForReconcileActuated,
 } from './wait.js';
 import { throwIfInfraDead, sleepUnlessInfraDead } from './infra-death.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from './subnet-config.js';
 import { dialerCount, expectedPeerTotal, ringPeerFloors } from './peer-topology.js';
 import { setSynced, setSyncState, setNoPeerData } from './syncthing-control.js';
 import { execInContainer } from './container.js';
+import { appId as volumeAppId, hideFolderVolume } from './volume-fixture.js';
 
 // A folder the suite pins "synced" (setSynced reports a non-zero global index)
 // must also HOLD data on disk, like any really-synced folder. Seeded apps write
@@ -614,11 +615,14 @@ export async function waitForInstanceCount(env, appName, target, {
 // writes sync-scoped disk data, so a folder any test later pins synced already
 // holds the data its index claims (see seedSyncScopedData). Whether/when to pin the
 // SUBJECT synced stays the caller's choice.
+//
+// repotag: the image under another name the harness registry answers to, such as
+// REGISTRY_FAULTS_HOST's, whose pulls a suite can fail.
 export async function seedSyncthingApp(env, {
-  name, mode = 'r', forceNonLeader = false, index = 0, extraMounts = [],
+  name, mode = 'r', forceNonLeader = false, index = 0, extraMounts = [], repotag,
 }) {
   await pushImage(name, 'v1');
-  const app = await buildSeedableSyncthingApp({ name, mode, extraMounts });
+  const app = await buildSeedableSyncthingApp({ name, mode, extraMounts, repotag });
   const folder = `flux${name}_${name}`;
   const identifier = `${name}_${name}`;
 
@@ -665,9 +669,10 @@ export async function seedTestApp(env, {
   return { app, index, identifier: `${name}_${name}` };
 }
 
-export async function seedSimpleApp(env, appName) {
+// One component whose data does not sync, its container started as it is.
+async function buildSimpleApp(appName, options = {}) {
   await pushImage(appName, 'v1');
-  const app = await buildSeedableApp({
+  return buildSeedableApp({
     name: appName,
     compose: [{
       name: appName,
@@ -684,7 +689,73 @@ export async function seedSimpleApp(env, appName) {
       hdd: 1,
       repoauth: '',
     }],
+    ...options,
   });
+}
+
+/**
+ * seedSimpleApp's app on the given nodes, running on each.
+ * @param {object} env
+ * @param {string} appName
+ * @param {number[]} indices
+ * @returns {Promise<object>} the app, as buildSeedableApp gives it
+ */
+export async function installSimpleAppOn(env, appName, indices) {
+  const app = await buildSimpleApp(appName, { env, instances: indices.length });
+  await installOnNodes(env, app, indices);
+  await Promise.all(indices.map((i) => waitForUp(env.clients[i], appName, `${appName} runs on node ${i}`)));
+  return app;
+}
+
+export async function seedSimpleApp(env, appName) {
+  const app = await buildSimpleApp(appName);
   const index = await seedAndInstall(env, app);
   return { app, index };
+}
+
+/**
+ * Leaves an app of one component, which shares its name, stopped over a volume the node cannot
+ * mount and keeps trying to (hideFolderVolume). A running container keeps the volume it started
+ * with and is left alone, so it is stopped here; resolves once the node has passed the stopped
+ * component and deferred its start.
+ * @param {object} client
+ * @param {string} name
+ * @returns {Promise<void>}
+ */
+export async function stopOverHiddenVolume(client, name) {
+  const identifier = `${name}_${name}`;
+  const beforeHide = client.getLastEventId();
+  await hideFolderVolume(client.container, volumeAppId(name));
+  await waitForReconcileActuated(client, identifier, 'volumeUnavailable', 90000, { afterId: beforeHide });
+  const beforeStop = client.getLastEventId();
+  const stopped = await execInContainer(client.container, `docker stop ${volumeAppId(name)}`);
+  if (stopped.exitCode !== 0) throw new Error(`stopOverHiddenVolume: ${name} was not stopped: ${stopped.output}`);
+  await waitForReconcileActuated(client, identifier, 'volumeUnavailable', 90000, { afterId: beforeStop });
+}
+
+/**
+ * Holds a node's record of the chain a block behind its node list, with the block ticker stopped.
+ * The list fetch a block brings is held at fluxd, the explorer is held before the next block, and
+ * the fetch is answered once the chain has that block. Resolves once the list is ahead.
+ * @param {object} client A confirmed node.
+ * @returns {Promise<function(): Promise<void>>} Lets the explorer go on.
+ */
+export async function holdRecordBehindList(client) {
+  await stopTicker();
+  await holdRpc(client.ip, 'viewdeterministicfluxnodelist');
+  try {
+    const mark = client.getLastEventId();
+    await advanceBlock();
+    const { currentHeight: recorded } = await getState();
+    await client.waitForEvent('block:processed', (d) => d.height === recorded, 60000, { afterId: mark });
+    await client.holdCheckpoint('explorer:beforeBlock');
+    await advanceBlock();
+    await releaseRpc(client.ip);
+    await waitFor(async () => (await client.getNodeList()).some((node) => Number(node.last_confirmed_height) > recorded), {
+      timeout: 60000, interval: 500, label: `the node list past block ${recorded}, which the record ends at`,
+    });
+  } finally {
+    await releaseRpc(client.ip);
+  }
+  return () => client.releaseCheckpoint('explorer:beforeBlock');
 }

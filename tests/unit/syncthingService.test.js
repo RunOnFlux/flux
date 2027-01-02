@@ -21,6 +21,7 @@ const proxyquire = require('proxyquire');
 const sinon = require('sinon');
 const config = require('config');
 const syncthingFixtures = require('./data/syncthingFixtures');
+const generalService = require('../../ZelBack/src/services/generalService');
 
 // The script syncthing's namespace runs before syncthing (syncthingService NUMERIC_ID_SYNCTHING).
 const LAUNCH_SCRIPT = 'mount --rbind /etc "$3"'
@@ -327,6 +328,8 @@ describe('syncthingService tests', () => {
       // the numeric id tables the sentinel writes
       sinon.stub(fs, 'mkdir').resolves();
       sinon.stub(fs, 'writeFile').resolves();
+      // syncthing's key is in its home, unless a test says otherwise
+      sinon.stub(fs, 'access').resolves();
       syncthingService.setNumericIdTablesChecked(false);
 
       fakeMeta = sinon.stub().resolves({
@@ -1289,7 +1292,12 @@ describe('syncthingService tests', () => {
       // the numeric id tables the sentinel writes
       sinon.stub(fs, 'mkdir').resolves();
       sinon.stub(fs, 'writeFile').resolves();
+      // syncthing's key is in its home, unless a test says otherwise
+      sinon.stub(fs, 'access').resolves();
       syncthingService.setNumericIdTablesChecked(false);
+      // no collateral yet: the identity record is left for a later pass
+      sinon.stub(generalService, 'obtainNodeCollateralInformation').rejects(new Error('daemon not answering'));
+      syncthingService.resetIdentityState();
 
       fakeMeta = sinon.stub().resolves({
         status: 'success', data: `var metadata = {"authenticated":true,"deviceID":"${deviceId}","deviceIDShort":"AEYDK6D"};\n`,
@@ -1408,6 +1416,40 @@ describe('syncthingService tests', () => {
         sinon.assert.calledOnce(told);
       } finally {
         syncthingService.setListenerState(null);
+      }
+    });
+
+    it('goes on with its pass when the identity could not be replaced, and logs that once', async () => {
+      syncthingService.resetIdentityState();
+      runCmdStub.withArgs('rm').resolves({ error: new Error('Operation not permitted') });
+      const errors = sinon.spy(log, 'error');
+      syncthingService.requestIdentityRegeneration('test');
+      try {
+        expect(await syncthingService.runSyncthingSentinel(), 'the pass went on').to.equal(config.syncthing.sentinelIntervalMs);
+        expect(await syncthingService.runSyncthingSentinel()).to.equal(config.syncthing.sentinelIntervalMs);
+
+        expect(runCmdStub.withArgs('rm').callCount, 'tried on each pass').to.equal(2);
+        sinon.assert.calledOnce(errors.withArgs(sinon.match('Syncthing identity not replaced')));
+      } finally {
+        syncthingService.resetIdentityState();
+      }
+    });
+
+    it('goes on with its pass when the identity record could not be written, and writes it on the next', async () => {
+      syncthingService.resetIdentityState();
+      generalService.obtainNodeCollateralInformation.resolves({ txhash: 'a'.repeat(64), txindex: 0 });
+      const recordWrite = fs.writeFile.withArgs(sinon.match((file) => path.basename(file) === 'flux-identity.json'));
+      recordWrite.onFirstCall().rejects(new Error('ENOSPC: no space left on device'));
+      recordWrite.resolves();
+      try {
+        expect(await syncthingService.runSyncthingSentinel(), 'the pass went on').to.equal(config.syncthing.sentinelIntervalMs);
+        sinon.assert.calledOnce(fakeConfigOptions);
+
+        await syncthingService.runSyncthingSentinel();
+        await syncthingService.runSyncthingSentinel();
+        expect(recordWrite.callCount, 'written once more, and then left').to.equal(2);
+      } finally {
+        syncthingService.resetIdentityState();
       }
     });
 
@@ -1587,6 +1629,27 @@ describe('syncthingService tests', () => {
         chownedPaths(runCmdStub),
         'the user has to own ~/.config to create the syncthing dir inside it',
       ).to.include('/home/testuser/.config');
+    });
+
+    it('records the identity syncthing is about to generate before it starts it', async () => {
+      const clock = sinon.useFakeTimers();
+      fakeMeta.rejects(Error('Fake Meta Error'));
+      fs.access.rejects(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      generalService.obtainNodeCollateralInformation.resolves({ txhash: 'a'.repeat(64), txindex: 0 });
+      runCmdStub.callsFake(async (cmd) => {
+        if (cmd === 'pgrep') return { stdout: '' };
+        if (cmd === 'syncthing') return { stdout: 'syncthing installed' };
+        if (cmd === 'findmnt') return { stdout: '{"filesystems":[{"target":"/","propagation":"shared"}]}' };
+        return { error: null };
+      });
+
+      const promise = syncthingService.runSyncthingSentinel();
+      await clock.tickAsync(5000);
+      await promise;
+
+      const recorded = fs.writeFile.getCalls().find((call) => path.basename(call.args[0]) === 'flux-identity.json');
+      expect(JSON.parse(recorded.args[1])).to.deep.equal({ collateral: `${'a'.repeat(64)}:0`, generatedOnThisNode: true });
+      expect(recorded.calledBefore(spawnStub.firstCall)).to.equal(true);
     });
 
     // SYNCTHING_PATH relocates syncthing's home, and every step of the repair
@@ -2219,6 +2282,249 @@ describe('syncthingService tests', () => {
       syncthingService.onListenerStateKnown(told);
 
       sinon.assert.calledOnceWithExactly(told, syncthingService.SYNCTHING_LISTENER.CANNOT_LISTEN);
+    });
+  });
+  describe('syncthing identity', () => {
+    const DEVICE = 'XKLMVJA-M56FRX2-LYRDLST-PQJVEHG-I5C7A3B-YQJPOFB-2ROTI3S-4FIH6AL';
+    const OTHER_DEVICE = 'OD2POVH-2QWEHYY-AKI6AU2-ZUEQLXY-MTGOIG7-PE57QHU-INYFY5C-QTNOPQ5';
+    const COLLATERAL = { txhash: 'a'.repeat(64), txindex: 0 };
+    const OWN = `${'a'.repeat(64)}:0`;
+    const ELSEWHERE = `${'b'.repeat(64)}:1`;
+    const record = (deviceId, collateral) => JSON.stringify({ deviceId, collateral });
+    let runCmdStub;
+    let readFileStub;
+    let writeFileStub;
+    let publishStub;
+    let collateralStub;
+
+    beforeEach(() => {
+      syncthingService.resetIdentityState();
+      runCmdStub = sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: '' });
+      readFileStub = sinon.stub(fs, 'readFile');
+      writeFileStub = sinon.stub(fs, 'writeFile').resolves();
+      publishStub = sinon.stub(fluxEventBus, 'publish');
+      collateralStub = sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves(COLLATERAL);
+    });
+
+    afterEach(async () => {
+      syncthingService.resetIdentityState();
+      await syncthingService.syncthingController().abort();
+      sinon.restore();
+    });
+
+    const removedKeys = () => runCmdStub.getCalls()
+      .filter((call) => call.args[0] === 'rm')
+      .map((call) => call.args[1].params.slice(1).map((file) => path.basename(file)));
+
+    describe('the record of the node an identity was made for', () => {
+      it('is written when there is none', async () => {
+        readFileStub.rejects(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.calledOnce(writeFileStub);
+        expect(path.basename(writeFileStub.firstCall.args[0])).to.equal('flux-identity.json');
+        expect(JSON.parse(writeFileStub.firstCall.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN });
+      });
+
+      it('is left as it is when it matches', async () => {
+        readFileStub.resolves(record(DEVICE, OWN));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.notCalled(writeFileStub);
+      });
+
+      it('replaces an identity made for another collateral that syncthing still runs', async () => {
+        readFileStub.resolves(record(DEVICE, ELSEWHERE));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.notCalled(writeFileStub);
+
+        await syncthingService.regenerateIdentity();
+        expect(removedKeys()).to.deep.equal([['key.pem'], ['cert.pem']]);
+        sinon.assert.calledWithMatch(publishStub, 'syncthing:identityRegenerated', { reason: sinon.match(ELSEWHERE) });
+      });
+
+      it('records an identity syncthing has already replaced, and replaces nothing', async () => {
+        readFileStub.resolves(record(OTHER_DEVICE, ELSEWHERE));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        expect(JSON.parse(writeFileStub.firstCall.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN });
+        expect(syncthingService.requestIdentityRegeneration('test'), 'nothing was pending, so a request is taken up').to.equal(true);
+      });
+
+      it('waits, recording nothing, until the collateral can be read', async () => {
+        readFileStub.resolves(record(DEVICE, ELSEWHERE));
+        collateralStub.rejects(new Error('daemon not ready'));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.notCalled(writeFileStub);
+        sinon.assert.notCalled(readFileStub);
+
+        collateralStub.resolves(COLLATERAL);
+        readFileStub.resolves(record(DEVICE, OWN));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.calledOnce(readFileStub);
+      });
+
+      it('waits for syncthing to give its device ID', async () => {
+        await syncthingService.checkIdentityRecord(null);
+        sinon.assert.notCalled(collateralStub);
+      });
+
+      it('is checked once per process, and again after a replacement', async () => {
+        readFileStub.resolves(record(DEVICE, OWN));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.calledOnce(readFileStub);
+
+        syncthingService.requestIdentityRegeneration('test');
+        await syncthingService.regenerateIdentity();
+        readFileStub.resolves(record(DEVICE, OWN));
+        await syncthingService.checkIdentityRecord(OTHER_DEVICE);
+        expect(JSON.parse(writeFileStub.lastCall.args[1])).to.deep.equal({ deviceId: OTHER_DEVICE, collateral: OWN });
+      });
+    });
+
+    describe('an identity syncthing generates on this node', () => {
+      const absent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      const generation = JSON.stringify({ collateral: OWN, generatedOnThisNode: true });
+      let accessStub;
+
+      beforeEach(() => { accessStub = sinon.stub(fs, 'access').rejects(absent()); });
+
+      it('is recorded as generated on this node before syncthing starts with no key', async () => {
+        await syncthingService.recordIdentityGeneration();
+        expect(path.basename(accessStub.firstCall.args[0])).to.equal('key.pem');
+        expect(path.basename(writeFileStub.firstCall.args[0])).to.equal('flux-identity.json');
+        expect(writeFileStub.firstCall.args[1]).to.equal(generation);
+      });
+
+      it('is not one with a key in place, nor one whose key could not be looked for', async () => {
+        accessStub.resolves();
+        await syncthingService.recordIdentityGeneration();
+        accessStub.rejects(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+        await syncthingService.recordIdentityGeneration();
+        sinon.assert.notCalled(writeFileStub);
+      });
+
+      it('is not recorded while the collateral is not known, as an image may be taken then', async () => {
+        collateralStub.rejects(new Error('daemon not ready'));
+        await syncthingService.recordIdentityGeneration();
+        sinon.assert.notCalled(writeFileStub);
+      });
+
+      it('is recorded as generated on this node once the collateral is known, by the process that started syncthing', async () => {
+        readFileStub.rejects(absent());
+        collateralStub.rejects(new Error('daemon not ready'));
+        await syncthingService.recordIdentityGeneration();
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.notCalled(writeFileStub);
+
+        collateralStub.resolves(COLLATERAL);
+        await syncthingService.checkIdentityRecord(DEVICE);
+
+        expect(JSON.parse(writeFileStub.firstCall.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN, generatedOnThisNode: true });
+      });
+
+      it('is said of no identity found in place after it', async () => {
+        readFileStub.rejects(absent());
+        await syncthingService.recordIdentityGeneration();
+        await syncthingService.checkIdentityRecord(DEVICE);
+        syncthingService.requestIdentityRegeneration('test');
+        await syncthingService.regenerateIdentity(); // checked again from here
+
+        accessStub.resolves(); // a key is in place as syncthing starts
+        await syncthingService.recordIdentityGeneration();
+        await syncthingService.checkIdentityRecord(OTHER_DEVICE);
+
+        expect(JSON.parse(writeFileStub.lastCall.args[1])).to.deep.equal({ deviceId: OTHER_DEVICE, collateral: OWN });
+      });
+
+      it('leaves syncthing to start when it could not be recorded', async () => {
+        writeFileStub.rejects(new Error('ENOSPC'));
+        await syncthingService.recordIdentityGeneration();
+      });
+
+      it('is recorded whole once syncthing gives its device ID', async () => {
+        readFileStub.resolves(generation);
+        await syncthingService.checkIdentityRecord(DEVICE);
+        expect(JSON.parse(writeFileStub.firstCall.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN, generatedOnThisNode: true });
+      });
+
+      it('is not claimed from the record of another node, nor from that of another identity', async () => {
+        readFileStub.resolves(JSON.stringify({ collateral: ELSEWHERE, generatedOnThisNode: true }));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        syncthingService.resetIdentityState();
+        readFileStub.resolves(JSON.stringify({ deviceId: OTHER_DEVICE, collateral: OWN, generatedOnThisNode: true }));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        writeFileStub.getCalls().forEach((call) => {
+          expect(JSON.parse(call.args[1])).to.deep.equal({ deviceId: DEVICE, collateral: OWN });
+        });
+        expect(writeFileStub.callCount).to.equal(2);
+      });
+
+      it('is known as generated on this node from its own record alone', async () => {
+        readFileStub.resolves(JSON.stringify({ deviceId: DEVICE, collateral: OWN, generatedOnThisNode: true }));
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(true);
+        expect(await syncthingService.identityGeneratedOnThisNode(OTHER_DEVICE)).to.equal(false);
+        readFileStub.resolves(record(DEVICE, OWN));
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(false);
+        readFileStub.resolves(JSON.stringify({ deviceId: DEVICE, collateral: ELSEWHERE, generatedOnThisNode: true }));
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE), 'the record of the node it was copied from').to.equal(false);
+        readFileStub.rejects(absent());
+        expect(await syncthingService.identityGeneratedOnThisNode(DEVICE)).to.equal(false);
+      });
+    });
+
+    describe('replacing the identity', () => {
+      const commands = () => runCmdStub.getCalls().map((call) => call.args[0]);
+      const refuseToRemove = (file, message) => runCmdStub
+        .withArgs('rm', sinon.match({ params: sinon.match((params) => path.basename(params[1]) === file) }))
+        .resolves({ error: new Error(message) });
+
+      it('removes its key pair as root, then stops syncthing', async () => {
+        syncthingService.requestIdentityRegeneration('test');
+        await syncthingService.regenerateIdentity();
+        expect(commands().indexOf('pgrep'), 'syncthing is looked for once the keys have gone').to.be.above(commands().lastIndexOf('rm'));
+        expect(removedKeys()).to.deep.equal([['key.pem'], ['cert.pem']]);
+        expect(runCmdStub.getCalls().find((call) => call.args[0] === 'rm').args[1].runAsRoot).to.equal(true);
+      });
+
+      it('leaves syncthing and its certificate alone when the key cannot be removed, and is still to be made', async () => {
+        refuseToRemove('key.pem', 'Operation not permitted');
+        syncthingService.requestIdentityRegeneration('test');
+
+        const error = await syncthingService.regenerateIdentity().catch((err) => err);
+
+        expect(error.message).to.equal('Operation not permitted');
+        expect(commands()).to.deep.equal(['rm']);
+        refuseToRemove('key.pem', 'again');
+        const again = await syncthingService.regenerateIdentity().catch((err) => err);
+        expect(again.message, 'tried again').to.equal('again');
+      });
+
+      it('a try that failed does not start the six hours', async () => {
+        refuseToRemove('key.pem', 'Operation not permitted');
+        syncthingService.requestIdentityRegeneration('first');
+        await syncthingService.regenerateIdentity().catch(() => {});
+
+        expect(syncthingService.requestIdentityRegeneration('second')).to.equal(true);
+      });
+
+      it('an identity that came with a copy is asked to be replaced on every pass until it is', async () => {
+        readFileStub.resolves(record(DEVICE, ELSEWHERE));
+        await syncthingService.checkIdentityRecord(DEVICE);
+        await syncthingService.checkIdentityRecord(DEVICE);
+        sinon.assert.calledTwice(readFileStub);
+      });
+
+      it('replaces it at most once in six hours, whatever asks', async () => {
+        expect(syncthingService.requestIdentityRegeneration('first')).to.equal(true);
+        await syncthingService.regenerateIdentity();
+        expect(syncthingService.requestIdentityRegeneration('second')).to.equal(false);
+
+        const restore = advanceMonotonic(6 * 60 * 60 * 1000 + 1);
+        try {
+          expect(syncthingService.requestIdentityRegeneration('third')).to.equal(true);
+        } finally {
+          restore();
+        }
+      });
     });
   });
 });

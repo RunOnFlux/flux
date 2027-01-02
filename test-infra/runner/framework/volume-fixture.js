@@ -66,43 +66,112 @@ export async function destroyFolderVolume(container, folderId) {
   await run(container, `rm -f ${sq(folderImage(folderId))} && umount -l ${sq(root)} && chattr -i ${sq(root)}`, `destroy the volume of ${folderId}`);
 }
 
-const folderImageHeader = (folderId) => `${folderImage(folderId)}.header`;
+/**
+ * A disk of the node's own, at `mountpoint`: an ext4 image on the node's volume,
+ * mounted through a device-mapper device so it reads as a disk rather than a loop
+ * mount. The image is made the first time and kept, so the same filesystem comes
+ * back each time the disk is mounted. Device-mapper names are the host kernel's,
+ * so each carries the node's hostname; the device goes with the disk's unmount.
+ * @param {string} mountpoint Absolute path, e.g. /mnt/disk2.
+ */
+export async function mountDisk(container, mountpoint) {
+  const img = `/mnt/appdata/disk-${mountpoint.replace(/\//g, '_')}.img`;
+  await run(
+    container,
+    `mountpoint -q ${sq(mountpoint)} && exit 0; `
+    + `[ -f ${sq(img)} ] || { truncate -s 512M ${sq(img)} && mkfs.ext4 -q -F ${sq(img)}; } && `
+    + `mkdir -p ${sq(mountpoint)} && name="flux-$(hostname)-$(basename ${sq(mountpoint)})" && `
+    + `loop="$(losetup -f --show ${sq(img)})" && `
+    + `dmsetup create --noudevsync "$name" --table "0 $(blockdev --getsz "$loop") linear $loop 0" && `
+    + 'dmsetup mknodes "$name" && '
+    + `mount "/dev/mapper/$name" ${sq(mountpoint)} && dmsetup remove --deferred "$name" && losetup -d "$loop" && `
+    + `findmnt -no SOURCE ${sq(mountpoint)} | grep -q '^/dev/mapper/'`,
+    `mount a disk at ${mountpoint}`,
+  );
+}
 
 /**
- * Leaves a component's volume image on the node with nothing able to mount it:
- * unmounted, its directory no longer immutable, and the image's first 4 KiB, which
- * carry its filesystem's superblock, zeroed. The bytes are kept beside the image for
- * restoreFolderVolume. Waits for the loop device to release the image first, so no
- * mount still open on it writes the superblock back.
- * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * Unmounts a disk mountDisk mounted. Its image is kept.
  */
-export async function breakFolderVolume(container, folderId) {
-  const root = folderRoot(folderId);
+export async function unmountDisk(container, mountpoint) {
+  await run(container, `umount ${sq(mountpoint)} && ! mountpoint -q ${sq(mountpoint)}`, `unmount the disk at ${mountpoint}`);
+}
+
+/**
+ * Moves a component's volume image to `dir`, with its container stopped and its
+ * volume unmounted first. The node's FluxOS must be down: nothing may mount the
+ * volume again or start the container while the image moves.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {string} dir Absolute path of the directory the image moves to.
+ */
+export async function moveFolderImage(container, folderId, dir) {
   const image = folderImage(folderId);
-  await run(container, `umount -l ${sq(root)} && chattr -i ${sq(root)}`, `unmount the volume of ${folderId}`);
+  // eslint-disable-next-line no-use-before-define
+  await unmountFolderVolume(container, folderId, image);
+  await run(container, `mv ${sq(image)} ${sq(dir)}/ && [ -f ${sq(`${dir}/${folderId}FLUXFSVOL`)} ]`, `move the image of ${folderId} to ${dir}`);
+}
+
+/**
+ * Unmounts a component's volume with its container stopped, leaving its image
+ * where it is. The node's FluxOS must be down.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {string} image Absolute path of the component's image.
+ */
+export async function unmountFolderVolume(container, folderId, image) {
+  const root = folderRoot(folderId);
+  await run(container, `docker stop ${sq(folderId)} >/dev/null; umount -l ${sq(root)} && chattr -i ${sq(root)}`, `unmount the volume of ${folderId}`);
   await run(
     container,
     `for i in $(seq 1 60); do [ -z "$(losetup -j ${sq(image)})" ] && exit 0; sleep 1; done; losetup -j ${sq(image)}; exit 1`,
     `wait for the loop device to release the image of ${folderId}`,
   );
-  await run(
-    container,
-    `dd if=${sq(image)} of=${sq(folderImageHeader(folderId))} bs=4096 count=1 status=none && dd if=/dev/zero of=${sq(image)} bs=4096 count=1 conv=notrunc status=none`,
-    `zero the superblock of ${folderId}`,
-  );
-  const probe = await execInContainer(container, `blkid -p ${sq(image)}`);
-  if (probe.exitCode === 0) throw new Error(`breakFolderVolume: ${image} still reads as a filesystem: ${probe.output}`);
 }
 
+const BLOCK_SIZE = 'bs=$(dumpe2fs -h "$1" 2>/dev/null | sed -n "s/^Block size: *//p"); ';
+const WIPE_SUPERBLOCK = 'dd if=/dev/zero of="$1" bs=1024 seek=1 count=1 conv=notrunc status=none';
+
 /**
- * Puts back what breakFolderVolume zeroed, so the image mounts again.
- * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * Damage to a volume's filesystem, by what repairs it. Each command is given the image as $1.
+ * JOURNAL: e2fsck's repairs that lose nothing. SUPERBLOCK: its full repair alone, from the
+ * superblock's copies. DESTROYED: nothing, as no filesystem is left. CUT_SHORT: nothing, as half
+ * of the filesystem is gone with the end of its image. REFUSED: nothing here, as every copy of the
+ * superblock is there and e2fsck accepts none: it fails, as it does when it is short of memory.
+ * UNKNOWN_FEATURE: nothing here either, as e2fsck does not know a feature the filesystem carries.
+ * The kernel knows the filesystem and does not mount it, so the repairs that lose nothing are tried
+ * first, and fail. TALKATIVE: its full repair alone, which has something to say of each file seedManyFiles made, more
+ * than a megabyte in all, and works for some twenty seconds. The first files made on the volume keep.
  */
-export async function restoreFolderVolume(container, folderId) {
+export const FilesystemDamage = Object.freeze({
+  JOURNAL: `${BLOCK_SIZE}`
+    + 'j=$(debugfs -R "bmap <8> 0" "$1" 2>/dev/null | tail -1); [ "$j" -gt 0 ] && '
+    + 'dd if=/dev/zero of="$1" bs="$bs" seek="$j" count=1 conv=notrunc status=none',
+  SUPERBLOCK: WIPE_SUPERBLOCK,
+  DESTROYED: 'dd if=/dev/zero of="$1" bs=1M count="$(( $(stat -c %s "$1") / 1048576 ))" conv=notrunc status=none',
+  CUT_SHORT: 'truncate -s "$(( $(stat -c %s "$1") / 2 ))" "$1"',
+  REFUSED: `${BLOCK_SIZE}for b in $(dumpe2fs "$1" 2>/dev/null | sed -n "s/.*Backup superblock at \\([0-9]*\\),.*/\\1/p"); do `
+    + 'printf "\\100" | dd of="$1" bs=1 seek="$((b * bs + 99))" conv=notrunc status=none; done; '
+    + `${WIPE_SUPERBLOCK}; e2fsck -f -n "$1" >/dev/null 2>&1; [ $? -eq 8 ]`,
+  UNKNOWN_FEATURE: 'debugfs -w -R "set_super_value feature_incompat 0x40000000" "$1" >/dev/null 2>&1; '
+    + '[ "$(blkid -c /dev/null -o value -s TYPE "$1")" = ext4 ] || exit 1; e2fsck -f -p "$1" >/dev/null 2>&1; [ $? -eq 8 ]',
+  TALKATIVE: `${BLOCK_SIZE}table=$(dumpe2fs "$1" 2>/dev/null | sed -n "s/^ *Inode table at \\([0-9]*\\)-.*/\\1/p" | head -1); [ "$table" -gt 0 ] && `
+    + 'dd if=/dev/urandom of="$1" bs="$bs" seek="$((table + 20))" count=2000 conv=notrunc status=none; '
+    + `${WIPE_SUPERBLOCK}; cp --sparse=always "$1" "$1.trial"; said=$(e2fsck -f -y "$1.trial" 2>/dev/null | head -c 1048577 | wc -c); `
+    + 'rm -f "$1.trial"; [ "$said" -gt 1048576 ]',
+});
+
+/**
+ * Damages the filesystem of a component's volume, with its container stopped and the volume
+ * unmounted first, and asserts that it no longer mounts. The node's FluxOS must be down, or it
+ * mounts the volume again before it is damaged.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {string} damage One of FilesystemDamage.
+ */
+export async function damageFolderVolume(container, folderId, damage) {
   const image = folderImage(folderId);
-  const header = folderImageHeader(folderId);
-  await run(container, `dd if=${sq(header)} of=${sq(image)} bs=4096 count=1 conv=notrunc status=none && rm -f ${sq(header)}`, `restore the superblock of ${folderId}`);
-  await run(container, `blkid -p ${sq(image)}`, `read the restored image of ${folderId} as a filesystem`);
+  await unmountFolderVolume(container, folderId, image);
+  await run(container, `sh -c ${sq(damage)} damage ${sq(image)}`, `damage the filesystem of ${folderId}`);
+  const mounts = await execInContainer(container, `d=$(mktemp -d); mount -o loop,ro ${sq(image)} "$d" && umount "$d"; r=$?; rmdir "$d"; exit $r`);
+  if (mounts.exitCode === 0) throw new Error(`damageFolderVolume: ${image} still mounts`);
 }
 
 const hiddenImage = (folderId) => `${folderImage(folderId)}.hidden`;
@@ -133,6 +202,60 @@ export async function hideFolderVolume(container, folderId) {
 export async function showFolderVolume(container, folderId) {
   const image = folderImage(folderId);
   await run(container, `mv -T ${sq(hiddenImage(folderId))} ${sq(image)} && blkid -p ${sq(image)}`, `show the volume of ${folderId}`);
+}
+
+/**
+ * Deletes everything an app put on a volume that is not mounted, as a repair that lost the app's
+ * directory leaves it: syncthing's marker and ignore file stay, unless `marker` is false.
+ */
+async function emptyImage(container, folderId, image, marker) {
+  const left = await run(
+    container,
+    `d=$(mktemp -d) && mount -o loop ${sq(image)} "$d" && find "$d/appdata" -mindepth 1 -delete`
+      + `${marker ? '' : ' && chattr -i "$d" && rm -rf "$d/.stfolder"'}`
+      + ' && echo "files=$(find "$d/appdata" -mindepth 1 | wc -l) marker=$(test -d "$d/.stfolder" && echo yes || echo no)"; r=$?; umount "$d" && rmdir "$d"; exit $r',
+    `empty the volume of ${folderId}`,
+  );
+  if (left.trim() !== `files=0 marker=${marker ? 'yes' : 'no'}`) throw new Error(`emptyImage: ${folderId} was left as ${left}`);
+}
+
+/**
+ * emptyImage, of a volume hideFolderVolume moved aside.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {object} [options]
+ * @param {boolean} [options.marker] Whether syncthing's marker stays.
+ */
+export async function emptyHiddenVolume(container, folderId, { marker = true } = {}) {
+  await emptyImage(container, folderId, hiddenImage(folderId), marker);
+}
+
+/**
+ * Unmounts a volume and empties it (emptyImage). The node's FluxOS must be down, or it mounts the
+ * volume again first, and its containers stopped.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {object} [options]
+ * @param {boolean} [options.marker] Whether syncthing's marker stays.
+ */
+export async function emptyUnmountedVolume(container, folderId, { marker = true } = {}) {
+  await unmountFolderVolume(container, folderId, folderImage(folderId));
+  await emptyImage(container, folderId, folderImage(folderId), marker);
+}
+
+/**
+ * Damages the filesystem of a volume hideFolderVolume moved aside so that it does not mount and the
+ * check FluxOS makes by itself repairs it, leaving out the files named: their inodes are cleared,
+ * and the journal's. Asserts both, the repair on a copy.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {string[]} files Paths on the volume.
+ */
+export async function damageHiddenVolume(container, folderId, files = []) {
+  const image = hiddenImage(folderId);
+  const clear = [...files.map((file) => `clri /${file}`), 'clri <8>'].map((request) => `debugfs -w -R ${sq(request)} "$1" >/dev/null 2>&1`).join('; ');
+  const check = 'd=$(mktemp -d); if mount -o loop "$1" "$d" 2>/dev/null; then umount "$d"; echo mounts; exit 1; fi; '
+    + 'cp --sparse=always "$1" "$1.trial"; e2fsck -f -p "$1.trial" >/dev/null 2>&1; echo "check=$?"; mount -o loop "$1.trial" "$d"; shift; '
+    + 'for f in "$@"; do test -e "$d/$f" && echo "kept $f"; done; umount "$d"; rmdir "$d"';
+  const seen = await run(container, `sh -c ${sq(`${clear}; ${check}`)} damage ${sq(image)} ${files.map(sq).join(' ')}; rm -f ${sq(`${image}.trial`)}`, `damage the volume of ${folderId}`);
+  if (seen.trim() !== 'check=1') throw new Error(`damageHiddenVolume: ${folderId}: ${seen}`);
 }
 
 /**
@@ -236,6 +359,119 @@ export async function seedFolderFile(container, folderId, relative, content) {
   const written = await run(container, `cat ${sq(target)}`, `read ${target}`);
   if (written !== content) throw new Error(`seedFolderFile: ${target} holds '${written}', not '${content}'`);
   return target;
+}
+
+/**
+ * Makes empty files under a component's appdata/many, for a repair that has a line to say of each.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @param {number} count
+ */
+export async function seedManyFiles(container, folderId, count) {
+  const dir = `${folderRoot(folderId)}/appdata/many`;
+  await run(container, `mkdir ${sq(dir)} && cd ${sq(dir)} && seq ${Number(count)} | xargs touch`, `make ${count} files in ${dir}`);
+  const made = Number(await run(container, `ls ${sq(dir)} | wc -l`, `count ${dir}`));
+  if (made !== count) throw new Error(`seedManyFiles: ${dir} holds ${made} files, not ${count}`);
+}
+
+// A pattern for the command line of the full repair of a file or device, which does not match a command
+// line it stands in: FluxOS repairs no image that a running e2fsck names, and would take the search for one.
+const repairOn = (target) => `[e]2fsck -f -y ${target}`;
+
+/**
+ * Freezes the full repair of a component's volume once it is at work, and leaves it frozen: like
+ * one waiting on a disk that does not answer, it does nothing and does not end when it is asked to.
+ * Started before the repair is; resolves once one is frozen. At work is having written: e2fsck opens
+ * a device more than once as it starts, and has it to itself from the last of those on, before it
+ * writes anything. The repair has to last long enough to
+ * be caught: FilesystemDamage.TALKATIVE.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @returns {Promise<string>} What the repair runs on: a loop device of the image, or the image itself.
+ */
+export async function freezeRepair(container, folderId) {
+  const image = sq(folderImage(folderId));
+  const target = await run(
+    container,
+    `end=$(( $(date +%s) + 240 )); while [ $(date +%s) -lt $end ]; do for t in ${image} $(losetup -j ${image} | cut -d: -f1); do `
+    + `for p in $(pgrep -x -f "${repairOn('$t')}"); do w=$(sed -n "s/^wchar: //p" /proc/$p/io 2>/dev/null); `
+    + '[ "${w:-0}" -ge 4096 ] && kill -STOP $p && echo "$t" && exit 0; done; done; sleep 0.05; done; exit 1',
+    `freeze the repair of ${folderId}`,
+  );
+  return target.trim();
+}
+
+/**
+ * @param {string} target As freezeRepair gave it.
+ * @returns {Promise<boolean>} Whether the repair is there, frozen or not.
+ */
+export async function repairIsThere(container, target) {
+  return (await execInContainer(container, `pgrep -x -f ${sq(repairOn(target))}`)).exitCode === 0;
+}
+
+/** Ends a repair freezeRepair froze. */
+export async function endFrozenRepair(container, target) {
+  await execInContainer(container, `pkill -KILL -x -f ${sq(repairOn(target))}`);
+}
+
+const CHECKS_HELD = '/run/flux-e2e-checks-held';
+const REPAIRS_REFUSED = '/run/flux-e2e-repairs-refused';
+
+// Puts a script before a node's e2fsck that waits while CHECKS_HELD is there, and ends a full repair
+// at once while REPAIRS_REFUSED is. Otherwise it is the node's own e2fsck, with the arguments given.
+async function steerE2fsck(container, flag, what) {
+  const script = `#!/bin/bash\nwhile [ -e ${CHECKS_HELD} ]; do sleep 0.2; done\n`
+    + `case " $* " in *" -y "*) [ -e ${REPAIRS_REFUSED} ] && exit 8;; esac\nexec -a e2fsck "$0.real" "$@"\n`;
+  await run(
+    container,
+    `touch ${flag}; tool=$(readlink -f "$(command -v e2fsck)"); [ -e "$tool.real" ] || { mv "$tool" "$tool.real" && printf ${sq(script)} > "$tool" && chmod 755 "$tool"; }`,
+    what,
+  );
+}
+
+/**
+ * Has every e2fsck started on a node from now on wait, before it reads anything, until
+ * releaseFilesystemChecks: a check of a volume that takes longer than the case can.
+ * @param {object} container node container
+ */
+export async function holdFilesystemChecks(container) {
+  await steerE2fsck(container, CHECKS_HELD, 'hold the node\'s filesystem checks');
+}
+
+/**
+ * Has every full repair started on a node from now on end with the exit status of one short of
+ * memory, before it reads anything, until allowFullRepairs. Other checks run.
+ * @param {object} container node container
+ */
+export async function refuseFullRepairs(container) {
+  await steerE2fsck(container, REPAIRS_REFUSED, 'refuse the node\'s full repairs');
+}
+
+/** Lets the full repairs refuseFullRepairs refuses be made. */
+export async function allowFullRepairs(container) {
+  await run(container, `rm -f ${REPAIRS_REFUSED}`, 'allow the node\'s full repairs');
+}
+
+/** @returns {Promise<boolean>} Whether a check holdFilesystemChecks holds is waiting on the node. */
+export async function filesystemCheckWaits(container) {
+  return (await execInContainer(container, `[ -e ${CHECKS_HELD} ] && pgrep -f "[b]in/e2fsck -f -p"`)).exitCode === 0;
+}
+
+/** Lets the checks holdFilesystemChecks holds go on, and those after them start at once. */
+export async function releaseFilesystemChecks(container) {
+  await run(container, `rm -f ${CHECKS_HELD}`, 'release the node\'s filesystem checks');
+}
+
+/**
+ * Tries to mount a component's volume beside whatever has it, from the first copy of its
+ * superblock, as its own is not written before a repair ends, and unmounts it again.
+ * @param {string} folderId The component's identifier, flux<component>_<app>.
+ * @returns {Promise<{mounted: boolean, output: string}>}
+ */
+export async function tryMountFromCopy(container, folderId) {
+  const tried = await execInContainer(
+    container,
+    `d=$(mktemp -d); mount -o loop,ro,noload,sb=131072 ${sq(folderImage(folderId))} "$d"; r=$?; [ $r -eq 0 ] && umount "$d"; rmdir "$d"; exit $r`,
+  );
+  return { mounted: tried.exitCode === 0, output: tried.output };
 }
 
 /**

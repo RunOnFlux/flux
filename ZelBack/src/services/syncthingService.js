@@ -22,6 +22,7 @@ const log = require('../lib/log');
 const messageHelper = require('./messageHelper');
 const serviceHelper = require('./serviceHelper');
 const verificationHelper = require('./verificationHelper');
+const generalService = require('./generalService');
 const { Privilege, authOf } = require('./utils/privileges');
 const { queryString } = require('./utils/queryString');
 
@@ -1045,6 +1046,15 @@ async function scanFolder(folderId, { timeoutMs } = {}) {
 }
 
 /**
+ * The devices this node's syncthing is connected to. Rejects when syncthing cannot say.
+ * @returns {Promise<Set<string>>}
+ */
+async function connectedDeviceIds() {
+  const { connections = {} } = await request('get', '/rest/system/connections');
+  return new Set(Object.keys(connections).filter((id) => connections[id]?.connected));
+}
+
+/**
  * Announces everything this node holds in its sendreceive folders and waits for
  * the connected peers to hold it too. The scan is what makes it a drain: the
  * watcher batches changes for ten seconds, and a file written inside that window
@@ -1063,8 +1073,7 @@ async function drainFoldersToPeers(timeoutMs) {
   const folders = (await getConfigFolders()).filter((folder) => folder.type === 'sendreceive');
   if (!folders.length) return [];
   const myId = await getDeviceId();
-  const { connections = {} } = await request('get', '/rest/system/connections');
-  const connectedPeers = new Set(Object.keys(connections).filter((id) => connections[id]?.connected));
+  const connectedPeers = await connectedDeviceIds();
   const scans = await Promise.allSettled(folders.map((folder) => scanFolder(folder.id, {
     timeoutMs: Math.max(1, deadline - monotonicMs()),
   })));
@@ -1547,6 +1556,161 @@ async function syncthingExitsWithin(timeoutMs) {
   return true;
 }
 
+// The node a syncthing identity was made for, recorded beside it in the
+// syncthing home: { deviceId, collateral, generatedOnThisNode }. A copy of the home
+// carries the record to another node, whose collateral then differs from it.
+// `generatedOnThisNode` is true for an identity syncthing generated on the node the
+// record names. An identity found in place is recorded without it, as it may have come
+// with a copy.
+const IDENTITY_RECORD_FILE = 'flux-identity.json';
+// However many reasons arrive, the identity is replaced at most once in this
+// window: each replacement costs every peer a re-pairing.
+const IDENTITY_REGENERATION_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
+let identityRegenerationReason = null;
+let lastIdentityRegenerationAt = null;
+let identityRecordChecked = false;
+let lastIdentityFailure = null;
+// Syncthing was started with no key by this process, and the identity it generated is not recorded whole.
+let generatedByThisProcess = false;
+
+/**
+ * Ask for this node's syncthing identity to be replaced on the sentinel's next
+ * pass. Only where FluxOS runs syncthing itself.
+ * @param {string} reason
+ * @returns {boolean} Whether the replacement was taken up.
+ */
+function requestIdentityRegeneration(reason) {
+  if (!fluxosSupervisesSyncthing) return false;
+  if (lastIdentityRegenerationAt !== null
+    && monotonicMs() - lastIdentityRegenerationAt < IDENTITY_REGENERATION_MIN_INTERVAL_MS) return false;
+  if (identityRegenerationReason === null) log.warn(`Syncthing identity to be replaced: ${reason}`);
+  identityRegenerationReason = reason;
+  return true;
+}
+
+/**
+ * Replace this node's syncthing identity: its key pair is removed and syncthing stopped, and the
+ * start that follows generates a new one.
+ *
+ * The key goes first. Syncthing reads it only as it starts, so one that cannot be removed leaves a
+ * syncthing that runs, and the replacement still asked for. Past the key, a syncthing that does not
+ * stop is found running the old identity by checkIdentityRecord, which asks again.
+ * @returns {Promise<void>} Rejects when the identity was not replaced.
+ */
+async function regenerateIdentity() {
+  const reason = identityRegenerationReason;
+  const home = syncthingHomeDir();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const file of ['key.pem', 'cert.pem']) {
+    // eslint-disable-next-line no-await-in-loop
+    const { error } = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-f', path.join(home, file)], logError: false });
+    if (error) throw error;
+  }
+  identityRegenerationReason = null;
+  identityRecordChecked = false;
+  await stopSyncthing();
+  lastIdentityRegenerationAt = monotonicMs();
+  log.warn(`Syncthing identity removed (${reason}); syncthing starts with a new one`);
+  fluxEventBus.publish('syncthing:identityRegenerated', { reason });
+}
+
+/**
+ * regenerateIdentity for the sentinel, which supervises syncthing whatever comes of it, and tries
+ * again on its next pass. A failure is logged once, until another kind or a replacement.
+ * @returns {Promise<void>}
+ */
+async function tryRegenerateIdentity() {
+  try {
+    await regenerateIdentity();
+    lastIdentityFailure = null;
+  } catch (error) {
+    fluxEventBus.count('syncthing:identityReplacement', 'failed');
+    if (error.message === lastIdentityFailure) return;
+    lastIdentityFailure = error.message;
+    log.error(`Syncthing identity not replaced, tried again on each pass: ${error.message}`);
+  }
+}
+
+/**
+ * This node's collateral as an outpoint, or null while it cannot be read.
+ * @returns {Promise<string|null>}
+ */
+async function ownCollateral() {
+  return generalService.obtainNodeCollateralInformation()
+    .then(({ txhash, txindex }) => `${txhash}:${txindex}`, () => null);
+}
+
+/**
+ * @returns {Promise<?object>} The identity record, or null when there is none to read.
+ */
+async function readIdentityRecord() {
+  return fs.readFile(path.join(syncthingHomeDir(), IDENTITY_RECORD_FILE), 'utf8').then(JSON.parse).catch(() => null);
+}
+
+/**
+ * Before syncthing is started: with no key in its home it generates an identity, and the
+ * record says so ahead of it, without the device ID, which checkIdentityRecord adds.
+ * Nothing is recorded while this node's collateral is not known: a machine image taken
+ * then would carry the record, and the identity, to every machine made from it. This
+ * process remembers it instead, and checkIdentityRecord records it once the collateral is.
+ * @returns {Promise<void>}
+ */
+async function recordIdentityGeneration() {
+  const home = syncthingHomeDir();
+  const keyIsAbsent = await fs.access(path.join(home, 'key.pem')).then(() => false, (error) => error.code === 'ENOENT');
+  if (!keyIsAbsent) return;
+  generatedByThisProcess = true;
+  const collateral = await ownCollateral();
+  if (!collateral) return;
+  await fs.writeFile(path.join(home, IDENTITY_RECORD_FILE), JSON.stringify({ collateral, generatedOnThisNode: true }))
+    .catch((error) => log.warn(`Syncthing is about to generate this node's identity, which could not be recorded: ${error.message}`));
+}
+
+/**
+ * Whether syncthing generated this identity on this node. No other node can then hold it but
+ * by a copy of this one's home, which replaces it there. False when the record does not
+ * say so of this node, as one that came with a copy does not, or when it or this node's
+ * collateral cannot be read.
+ * @param {string} deviceId
+ * @returns {Promise<boolean>}
+ */
+async function identityGeneratedOnThisNode(deviceId) {
+  const record = await readIdentityRecord();
+  if (record?.generatedOnThisNode !== true || record.deviceId !== deviceId) return false;
+  return record.collateral === await ownCollateral();
+}
+
+/**
+ * Check the running identity against the node it was made for, once per process
+ * and after each replacement. An identity recorded for another collateral, and
+ * still the one syncthing runs, came with a copy of another node's syncthing
+ * home: its replacement is asked for on every pass until it is made. Any other difference is recorded as it now stands.
+ * Waits, unrecorded, for syncthing's device ID and the node's collateral.
+ * @param {?string} deviceId The device ID syncthing runs, or null before it has
+ *   answered.
+ * @returns {Promise<void>}
+ */
+async function checkIdentityRecord(deviceId) {
+  if (identityRecordChecked || !deviceId) return;
+  const collateral = await ownCollateral();
+  if (!collateral) return;
+  const record = await readIdentityRecord();
+  if (record?.deviceId === deviceId && record.collateral !== collateral) {
+    requestIdentityRegeneration(`it was made for the node with collateral ${record.collateral}`);
+    return;
+  }
+  if (record?.deviceId !== deviceId || record.collateral !== collateral) {
+    const recordedAhead = record?.generatedOnThisNode === true && !record.deviceId && record.collateral === collateral;
+    const generatedOnThisNode = generatedByThisProcess || recordedAhead;
+    await fs.writeFile(
+      path.join(syncthingHomeDir(), IDENTITY_RECORD_FILE),
+      JSON.stringify({ deviceId, collateral, ...(generatedOnThisNode && { generatedOnThisNode }) }),
+    );
+  }
+  generatedByThisProcess = false;
+  identityRecordChecked = true;
+}
+
 /**
  * Stops syncthing if it is running, and returns once it has exited: a syncthing
  * started while the last one still holds its lock exits at once.
@@ -1822,6 +1986,8 @@ async function ensureSyncthingRunning(installed) {
   if (!checkedAtStart) await ensureNumericIdTables('launch');
   await fs.mkdir(tables.hostEtc, { recursive: true });
 
+  await recordIdentityGeneration();
+
   log.info('Spawning Syncthing instance...');
 
   // if nodeJS binary has the CAP_SETUID capability, can then set the uid to 0,
@@ -1868,6 +2034,7 @@ async function runSyncthingSentinel() {
 
   try {
     if (fluxosSupervisesSyncthing) {
+      if (identityRegenerationReason !== null) await tryRegenerateIdentity();
       await ensureSyncthingRunning(installed);
       fluxEventBus.count('syncthing:supervisionPass');
     }
@@ -1877,6 +2044,11 @@ async function runSyncthingSentinel() {
     await refreshSyncthingHealth();
 
     if (stc.aborted) return 0;
+
+    if (fluxosSupervisesSyncthing) {
+      await checkIdentityRecord(cachedDeviceId)
+        .catch((error) => log.error(`Syncthing identity record not written, tried again on the next pass: ${error.message}`));
+    }
 
     // every 8 minutes call adjustSyncthing to check service folders
     // this will also run on first iteration
@@ -2754,9 +2926,26 @@ async function getPeerSyncDiagnosticsApi(req, res) {
   }
 }
 
+/**
+ * Test helper: forgets every identity request, replacement and check.
+ */
+function resetIdentityState() {
+  identityRegenerationReason = null;
+  lastIdentityRegenerationAt = null;
+  identityRecordChecked = false;
+  lastIdentityFailure = null;
+  generatedByThisProcess = false;
+}
+
 module.exports = {
   startSyncthingSentinel,
   stopSyncthingSentinel,
+  requestIdentityRegeneration,
+  regenerateIdentity,
+  checkIdentityRecord,
+  identityGeneratedOnThisNode,
+  recordIdentityGeneration,
+  resetIdentityState,
   getDeviceId,
   getSystemStatus,
   getDeviceIdApi,
@@ -2796,6 +2985,7 @@ module.exports = {
   getDbRemoteNeed,
   eachDbLocalChanged,
   dbRevert,
+  connectedDeviceIds,
   drainFoldersToPeers,
   getDeviceStats,
   scanFolder,

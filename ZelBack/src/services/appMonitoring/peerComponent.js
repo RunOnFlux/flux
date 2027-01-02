@@ -260,6 +260,31 @@ async function peerUndecided(peerSocketAddr, {
 }
 
 /**
+ * The other holders of an app that say, signed, that they could start every one of
+ * its g: components from a whole copy, and run the whole app. A holder that does not answer,
+ * or whose release does not say, is not one of them.
+ * @param {Array<{ip: string}>} locations The app's locations.
+ * @param {string} localSocketAddr This node, never asked.
+ * @param {string[]} appIds Container names of the app's g: components.
+ * @returns {Promise<Array<{ip: string, holdsData: Object<string, boolean>}>>} Their socket addresses,
+ *   and whether each one's copies hold data, by container name.
+ */
+async function holdersThatCanStart(locations, localSocketAddr, appIds) {
+  const { IdentityVerdict, AnswerPurpose } = peerIdentityService;
+  const holders = locations.map((location) => location.ip).filter((ip) => ip && !socketAddressesMatch(ip, localSocketAddr));
+  const answers = await Promise.all(holders.map((ip) => peerIdentityService.askSigned(
+    ip,
+    '/apps/heldcomponents',
+    AnswerPurpose.HELD_COMPONENTS,
+    {},
+    { timeout: PEER_PROBE_TIMEOUT_MS },
+  )));
+  return holders
+    .map((ip, index) => ({ ip, holdsData: answers[index].verdict === IdentityVerdict.VERIFIED ? answers[index].answer.startable : null }))
+    .filter(({ holdsData }) => appIds.every((appId) => typeof holdsData?.[appId] === 'boolean'));
+}
+
+/**
  * What this node can show the other holders of an app to be doing with its g:
  * components, taken together. One peer that cannot be ruled out decides on its own: every
  * other peer answering "not me" says nothing about that one.
@@ -315,4 +340,5 @@ module.exports = {
   componentStateOnPeers,
   componentStateOnOtherHolders,
   peerUndecided,
+  holdersThatCanStart,
 };

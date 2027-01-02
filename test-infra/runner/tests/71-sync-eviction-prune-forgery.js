@@ -254,9 +254,13 @@ describe('Sync response: eviction, pruning and forged events', function () {
 
   it('should keep an evicted node evicted, even when a later slice reports it running', async function () {
     this.timeout(60000);
-    const rows = await dbClient(11).getAppLocationsByIp(socketAddr(EVICTED_NODE));
-
-    expect(rows, 'evicted node has location rows again').to.be.an('array').with.length(0);
+    // An eviction the joiner cannot judge yet is applied at the next block its explorer records.
+    await waitFor(async () => (await dbClient(11).getAppStateEvents({ ip: socketAddr(EVICTED_NODE), type: 'evicted' })).length === 1, {
+      timeout: 45000, interval: 500, label: 'the joiner records the eviction',
+    });
+    await waitFor(async () => (await dbClient(11).getAppLocationsByIp(socketAddr(EVICTED_NODE))).length === 0, {
+      timeout: 10000, interval: 500, label: 'the evicted node has no location rows',
+    });
   });
 
   it('should prune an app the newest broadcast no longer reports', async function () {
@@ -347,6 +351,9 @@ describe('Sync response: eviction, pruning and forged events', function () {
 
   it('should keep a node that came back after an eviction, and keep the eviction\'s own time', async function () {
     this.timeout(60000);
+    await waitFor(async () => (await dbClient(11).getAppStateEvents({ ip: socketAddr(RETURNED_NODE), type: 'evicted' })).length === 1, {
+      timeout: 45000, interval: 500, label: 'the joiner records the eviction',
+    });
     const rows = await dbClient(11).getAppLocationsByIp(socketAddr(RETURNED_NODE));
     expect(rows.map((r) => r.name), 'an older eviction deleted the node\'s newer report')
       .to.include('returnedapp');
@@ -355,7 +362,6 @@ describe('Sync response: eviction, pruning and forged events', function () {
     // here: a node that re-dated it would hand it on as fresh, and every node
     // syncing from it afterwards would evict the returned node again.
     const [eviction] = await dbClient(11).getAppStateEvents({ ip: socketAddr(RETURNED_NODE), type: 'evicted' });
-    expect(eviction, 'the eviction reached the joiner').to.not.equal(undefined);
     expect(eviction.createdAt.getTime(), 'the eviction was re-dated on receipt')
       .to.equal(stamp + EARLIER_AT);
   });

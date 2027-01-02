@@ -11,11 +11,10 @@
  * and one more entry of the same kind is made beside it (an empty directory, a
  * symlink, an empty file beside the file mount): a change with no history but the
  * standby's own, counted under the same figure. FDM then names the standby, the primary stops the app and stays a
- * holder, and the standby's FluxOS starts. A holder with the data is there, so the
- * standby is not elected to seed; no holder runs the app, so it is judged as a synced
- * copy keeping its changes, and refused over a stale index: its volume holds none of
- * its data. From there its data is held, and the hold's heal reverts its changes to
- * the other holder's copy.
+ * holder, and the standby's FluxOS starts. It finds each volume mounted and looks at
+ * it before anything uses it: the volume holds none of its data, so its data is held
+ * before the monitor has judged the folder, as a seed or as a synced copy keeping its
+ * changes. The hold's heal reverts its changes to the other holder's copy.
  *
  * A standby already judged whole is not judged again when it is elected, so the
  * change is made before its FluxOS starts.
@@ -65,11 +64,16 @@ describe('a standby whose changes left it no data takes the other holder\'s copy
   });
 
   fleet.apps.forEach((app) => {
-    it(`is refused as a synced copy: ${app.figure} alone says the copy is not the cluster's`, async function () {
+    it(`is held before its folder is judged, whatever ${app.figure} counts: its volume holds no data`, async function () {
       this.timeout(3 * SYNC_MS);
-      const kept = await client(A).waitForEvent('syncthing:localChangesKept', (d) => d.folder === app.folder, SYNC_MS, { afterId: startedAt });
-      expect(kept.data.reason, 'fixture: why the standby keeps its changes').to.equal('noHolderRunsTheApp');
-      await fleet.expectStaysReceiving(app, fleet.promotionRefusals, startedAt);
+      const held = await client(A).waitForEvent('dataHold:set', (d) => d.identifier === app.identifier, SYNC_MS, { afterId: startedAt });
+      expect(held.data.reason, 'why its data is held').to.equal('volumeLostItsData');
+      const released = await client(A).waitForEvent('dataHold:released', (d) => d.identifier === app.identifier, SYNC_MS, { afterId: held.id });
+      const whileHeld = (event, matches) => client(A).getEventBuffer()
+        .filter((e) => e.id > startedAt && e.id < released.id && e.event === event && matches(e.data ?? {})).map((e) => e.data);
+      expect(whileHeld('syncthing:localChangesKept', (d) => d.folder === app.folder), 'times it was judged as a synced copy keeping its changes').to.deep.equal([]);
+      expect(whileHeld('syncthing:folderWritable', (d) => d.folder === app.folder), 'times its folder turned to send before its data was back').to.deep.equal([]);
+      expect(whileHeld('reconciler:actuated', (d) => d.identifier === app.identifier && d.action === 'started'), 'starts of the app before its data was back').to.deep.equal([]);
     });
   });
 

@@ -67,6 +67,10 @@ const APP_STATE_EVENT_TYPES = Object.freeze({
   IPCHANGED: 'ipchanged',
 });
 
+// What became of an eviction (applyEviction). RECORD_BEHIND: it was not judged, and can be once
+// the chain's record reaches the node list.
+const EvictionOutcome = Object.freeze({ APPLIED: 'applied', REFUSED: 'refused', RECORD_BEHIND: 'recordBehind' });
+
 /**
  * A value a message carries, as an update pipeline takes it.
  * @param {*} value
@@ -1160,13 +1164,11 @@ async function moveHereAwaitsChain(ip) {
  *   the list holds, within ADDRESS_MOVE_GRACE_BLOCKS. Its rows wait for its signed
  *   move, the only thing that can say which apps it kept. Past the blocks they do
  *   not: a node that keeps its collateral and starts empty sends no move.
- * While the chain's record is behind the node list, or cannot be read, the address
- * is not judged.
+ * While the chain's record cannot be read, the address is not judged.
  * @param {string} ip Socket address.
  * @returns {Promise<boolean>}
  */
 async function rowsAwaitMove(ip) {
-  if (!fluxnodeAddressRecord.holds(networkStateService.highestConfirmedHeight())) return true;
   let moved;
   try {
     if (await moveHereAwaitsChain(ip)) return true;
@@ -1204,19 +1206,25 @@ function signedRow(broadcast, expiryMs, receivedAt) {
  * Applies a node's eviction: records it, and removes the node's location rows
  * broadcast before it. A row from a broadcast after the eviction is the node
  * back on the network and stays. An eviction older than a location lifetime
- * changes nothing, and neither does one of a node whose rows await its move.
+ * changes nothing, and neither does one of a node whose rows await its move. While
+ * the chain's record is behind the node list, whether the node moved cannot be told,
+ * and nothing is judged.
  *
  * @param {string} ip - The evicted node's socket address
  * @param {number} [evictedAt] - When the eviction was made, ms; now when absent
- * @returns {Promise<void>}
+ * @returns {Promise<string>} One of EvictionOutcome.
  */
 async function applyEviction(ip, evictedAt) {
-  if (!ip) return;
+  if (!ip) return EvictionOutcome.REFUSED;
   const at = evictionTime(evictedAt);
-  if (at + EVICTED_EXPIRY_MS <= Date.now()) return;
+  if (at + EVICTED_EXPIRY_MS <= Date.now()) return EvictionOutcome.REFUSED;
+  if (!fluxnodeAddressRecord.holds(networkStateService.highestConfirmedHeight())) {
+    fluxEventBus.count('location:recordBehind', ip);
+    return EvictionOutcome.RECORD_BEHIND;
+  }
   if (await rowsAwaitMove(ip)) {
     fluxEventBus.count('location:awaitingMove', ip);
-    return;
+    return EvictionOutcome.REFUSED;
   }
   log.info(`Evicting ${ip}: removing its rows from globalAppsLocations`);
   await handleEvictedEvent({ ip, evictedAt: at });
@@ -1228,6 +1236,18 @@ async function applyEviction(ip, evictedAt) {
     globalAppsLocations,
     { ip: evicted, broadcastedAt: { $lt: new Date(at) } },
   );
+  return EvictionOutcome.APPLIED;
+}
+
+/**
+ * Whether this node holds a location row at an address. Rows come of verified
+ * broadcasts alone.
+ * @param {string} ip Socket address.
+ * @returns {Promise<boolean>} Rejects when the rows cannot be read.
+ */
+async function holdsLocationsAt(ip) {
+  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  return await dbHelper.findOneInDatabase(database, globalAppsLocations, { ip }, { projection: { _id: 1 } }) !== null;
 }
 
 async function handleIPChangedEvent({ message, envelope }) {
@@ -1505,6 +1525,9 @@ module.exports = {
   expireLocationsForSigterm,
   removeLocationForAppRemoved,
   applyEviction,
+  evictionTime,
+  EvictionOutcome,
+  holdsLocationsAt,
   storeAppInstallingErrorMessage,
   storeSignedAppInstallingErrorBroadcast,
   storeBatchAppInstallingErrorMessages,

@@ -31,6 +31,7 @@ const { stopAppMonitoring } = require('../appManagement/appInspector');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appPlacements = require('../appManagement/appPlacements');
 const volumeService = require('../utils/volumeService');
+const volumeTurn = require('../utils/volumeTurn');
 const fluxEventBus = require('../utils/fluxEventBus');
 const appSlice = require('./appSlice');
 const appSwapPoolService = require('./appSwapPoolService');
@@ -582,6 +583,26 @@ async function volumeToRemove(appId, res, owesVolume) {
 }
 
 /**
+ * Unmounts and deletes a component's volume, holding its turn throughout: a mount between the two
+ * would keep the deleted image, and its disk space, until it is unmounted. A check or repair that
+ * has the volume is stopped, as nothing is left for it to do.
+ * @param {string} appId - Docker app identifier
+ * @param {string} entityName - Entity name for logging
+ * @param {object} res - Response object for streaming
+ * @param {boolean} owesVolume - As volumeToRemove takes it
+ * @returns {Promise<void>}
+ */
+async function deleteVolume(appId, entityName, res, owesVolume) {
+  await volumeTurn.hold(appId, 'volume_removed_by_fluxos', async () => {
+    volumeService.forgetVolume(appId);
+    const volume = await volumeToRemove(appId, res, owesVolume);
+    await unmountVolume(appId, entityName, res);
+    await cleanupAppData(appId, entityName, res);
+    await cleanupVolumePath(volume.volumePath, entityName, res, volume.conclusive);
+  }, { stopHolder: true });
+}
+
+/**
  * Hard uninstall a component (complete removal including data)
  * @param {string} appName - Parent application name
  * @param {string} appId - Component ID
@@ -699,16 +720,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(componentSpecifications, appName, res, `component ${componentName}`);
 
-  const volume = await volumeToRemove(appId, res, owesVolume);
-
-  // Unmount volume
-  await unmountVolume(appId, `component ${componentName}`, res);
-
-  // Clean up data
-  await cleanupAppData(appId, `component ${componentName}`, res);
-
-  // Clean up volume path
-  await cleanupVolumePath(volume.volumePath, `component ${componentName}`, res, volume.conclusive);
+  await deleteVolume(appId, `component ${componentName}`, res, owesVolume);
   await volumeService.removeUnfinishedVolume(appId);
 
   // Remove image (only if container was successfully removed)
@@ -859,16 +871,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(appSpecifications, appName, res, appName);
 
-  const volume = await volumeToRemove(appId, res, owesVolume);
-
-  // Unmount volume
-  await unmountVolume(appId, appName, res);
-
-  // Clean up data
-  await cleanupAppData(appId, appName, res);
-
-  // Clean up volume path
-  await cleanupVolumePath(volume.volumePath, appName, res, volume.conclusive);
+  await deleteVolume(appId, appName, res, owesVolume);
   await volumeService.removeUnfinishedVolume(appId);
 
   // Remove image (only if container was successfully removed)

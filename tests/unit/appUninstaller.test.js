@@ -8,6 +8,7 @@ const operationRegistry = require('../../ZelBack/src/services/utils/operationReg
 const { folderStates: folderStateMap } = require('../../ZelBack/src/services/utils/globalState');
 const { isContainerNotFound } = require('../../ZelBack/src/services/dockerService');
 const appController = require('../../ZelBack/src/services/appManagement/appController');
+const volumeTurn = require('../../ZelBack/src/services/utils/volumeTurn');
 
 // What fluxCommunicationMessagesSender.signBroadcast answers for a message this node signed.
 const signedOf = (data) => ({
@@ -153,6 +154,7 @@ describe('appUninstaller tests', () => {
     };
 
     volumeServiceStub = {
+      forgetVolume: sinon.stub(),
       getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }),
       removeUnfinishedVolume: sinon.stub().resolves(),
       isPathMounted: sinon.stub().resolves(false),
@@ -427,6 +429,27 @@ describe('appUninstaller tests', () => {
       await appUninstaller.hardUninstallApplication('testapp', 7777, { name: 'testapp', repotag: '/flux' }, res);
 
       sinon.assert.called(runCommandStub.withArgs('umount'));
+    });
+
+    it('lets nothing mount the volume from its unmount to its deletion, and stops a check that has it', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: '/mnt/data/fluxtestappFLUXFSVOL', conclusive: true });
+      let stopped = false;
+      const check = volumeTurn.hold('fluxtestapp', 'volume_checking', (turn) => new Promise((resolve) => {
+        turn.signal.addEventListener('abort', () => { stopped = true; resolve(); });
+      }));
+      const busy = [];
+      runCommandStub.callsFake(async (command) => {
+        if (['umount', 'rm'].includes(command)) busy.push([command, volumeTurn.heldOn('fluxtestapp')?.busy]);
+        return { error: null, stdout: '', stderr: '' };
+      });
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null);
+      await check;
+
+      expect(stopped).to.equal(true);
+      expect(busy, 'unmounted, its mount point removed, its image removed').to.deep.equal(['umount', 'rm', 'rm'].map((command) => [command, 'volume_removed_by_fluxos']));
+      expect(volumeTurn.heldOn('fluxtestapp')).to.equal(undefined);
+      sinon.assert.calledOnceWithExactly(volumeServiceStub.forgetVolume, 'fluxtestapp');
     });
 
     it('does not report a volume unmounted when the unmount failed', async () => {
@@ -845,7 +868,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -923,7 +946,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -1010,7 +1033,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -1165,7 +1188,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves(), forgetVolume: sinon.stub() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }),

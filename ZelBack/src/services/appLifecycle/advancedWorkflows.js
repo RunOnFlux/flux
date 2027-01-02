@@ -46,6 +46,7 @@ const { compareInstanceSeniority } = require('../utils/instanceOrdering');
 const { checkAndDecryptAppSpecs, withoutEnterpriseSecrets } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const volumeService = require('../utils/volumeService');
+const volumeTurn = require('../utils/volumeTurn');
 const { requirePlainDirectories, requireRegularFile } = require('../utils/plainPaths');
 const volumeTopLevel = require('../appSystem/volumeTopLevel');
 const fileMounts = require('../appSystem/fileMounts');
@@ -60,10 +61,11 @@ const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
+const runnableHere = require('./runnableHere');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
-  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided,
+  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided, holdersThatCanStart,
 } = require('../appMonitoring/peerComponent');
 const syncthingFolderStateMachine = require('../appMonitoring/syncthingFolderStateMachine');
 const strandedIndex = require('../appMonitoring/strandedIndex');
@@ -777,10 +779,12 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     // An owed volume holds no data: an image under its name - one moved into
     // place and not yet recorded - is FluxOS's own, and is made again.
     if (await appsRuntimeState.isVolumeOwed(appId)) {
-      const leftover = await volumeService.getVolumeFilePath(appId);
-      if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
-        await execAsRoot('rm', ['-f', leftover.path]);
-      }
+      await volumeTurn.hold(appId, 'volume_reshaping', async () => {
+        const leftover = await volumeService.getVolumeFilePath(appId);
+        if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
+          await execAsRoot('rm', ['-f', leftover.path]);
+        }
+      });
     }
     await appsRuntimeState.setVolumeOwed(appId);
     await volumeService.removeUnfinishedVolume(appId);
@@ -824,59 +828,63 @@ async function createAppVolume(appSpecifications, appName, isComponent, res, ful
     }
 
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_COMMIT, appName);
-    await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
-    unfinishedFile = null;
-    await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
-    // a hold on its data describes the volume this one replaces
-    await appsRuntimeState.releaseDataHold(appId);
+    // From the moment the volume has its own name something else could mount it.
+    await volumeTurn.hold(appId, 'volume_reshaping', async () => {
+      await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
+      unfinishedFile = null;
+      await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
+      // a hold on its data describes the volume this one replaces
+      await appsRuntimeState.releaseDataHold(appId);
+      await appsRuntimeState.forgetRepair(appId);
 
-    const makeDirectory = {
-      status: 'Making directory...',
-    };
-    log.info(makeDirectory);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectory));
-      if (res.flush) res.flush();
-    }
-    const appDir = path.join(appsFolder, appId);
-    await execAsRoot('mkdir', ['-p', appDir]);
+      const makeDirectory = {
+        status: 'Making directory...',
+      };
+      log.info(makeDirectory);
+      if (res) {
+        res.write(serviceHelper.ensureString(makeDirectory));
+        if (res.flush) res.flush();
+      }
+      const appDir = path.join(appsFolder, appId);
+      await execAsRoot('mkdir', ['-p', appDir]);
 
-    // The empty bare mountpoint is locked immutable before mounting so writes
-    // through it while the volume is unmounted (a syncthing pull, the
-    // container bind, a stray marker creation) fail with EPERM instead of
-    // silently landing on the host filesystem. The mounted volume shadows the
-    // flag. Both fleet filesystems (ext4, XFS) support it, so a failure is an
-    // anomaly - but the flag is defense-in-depth on top of the mount itself,
-    // so it must never fail the install.
-    const chattr = await serviceHelper.runCommand('chattr', { runAsRoot: true, params: ['+i', appDir], logError: false });
-    if (chattr.error) {
-      log.error(`createAppVolume - could not set ${appDir} immutable (unexpected on ext4/XFS): ${chattr.error.message}`);
-    }
+      // The empty bare mountpoint is locked immutable before mounting so writes
+      // through it while the volume is unmounted (a syncthing pull, the
+      // container bind, a stray marker creation) fail with EPERM instead of
+      // silently landing on the host filesystem. The mounted volume shadows the
+      // flag. Both fleet filesystems (ext4, XFS) support it, so a failure is an
+      // anomaly - but the flag is defense-in-depth on top of the mount itself,
+      // so it must never fail the install.
+      const chattr = await serviceHelper.runCommand('chattr', { runAsRoot: true, params: ['+i', appDir], logError: false });
+      if (chattr.error) {
+        log.error(`createAppVolume - could not set ${appDir} immutable (unexpected on ext4/XFS): ${chattr.error.message}`);
+      }
 
-    const makeDirectory2 = {
-      status: 'Directory made',
-    };
-    log.info(makeDirectory2);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectory2));
-      if (res.flush) res.flush();
-    }
+      const makeDirectory2 = {
+        status: 'Directory made',
+      };
+      log.info(makeDirectory2);
+      if (res) {
+        res.write(serviceHelper.ensureString(makeDirectory2));
+        if (res.flush) res.flush();
+      }
 
-    const mountingStatus = {
-      status: 'Mounting volume...',
-    };
-    log.info(mountingStatus);
-    if (res) {
-      res.write(serviceHelper.ensureString(mountingStatus));
-      if (res.flush) res.flush();
-    }
-    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_MOUNT, appName);
-    const mounted = await serviceHelper.runCommand('mount', {
-      runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, appDir],
+      const mountingStatus = {
+        status: 'Mounting volume...',
+      };
+      log.info(mountingStatus);
+      if (res) {
+        res.write(serviceHelper.ensureString(mountingStatus));
+        if (res.flush) res.flush();
+      }
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_MOUNT, appName);
+      const mounted = await serviceHelper.runCommand('mount', {
+        runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, appDir],
+      });
+      if (mounted.error) throw mounted.error;
+      await volumeService.useDirectIo(appDir);
+      await volumeService.settleMountedVolume(appDir);
     });
-    if (mounted.error) throw mounted.error;
-    await volumeService.useDirectIo(appDir);
-    await volumeService.settleMountedVolume(appDir);
     const mountingStatus2 = {
       status: 'Volume mounted',
     };
@@ -2965,6 +2973,7 @@ async function appendRestoreTask(req, res) {
       // A component is restored once its record is cleared: until then it fails as
       // any other component left mid-replacement does.
       // eslint-disable-next-line no-await-in-loop
+      await appsRuntimeState.forgetRepair(target.folderId);
       await appsRuntimeState.setRestoreUnfinished(target.folderId, false);
       swapInFlight = null;
       log.info(`appendRestoreTask - ${appname} ${target.name} restored ${target.archive.entries} entries, ${target.archive.bytes} bytes`);
@@ -3486,12 +3495,14 @@ const GiveUpReason = Object.freeze({
   MISPLACED: 'MISPLACED',
   OUTGROWN: 'OUTGROWN',
   UNSUITED: 'UNSUITED',
+  UNBUILDABLE: 'UNBUILDABLE',
 });
 
 // The reasons an app is handed back to the network in turn, one holder per
 // refill, rather than trimmed as a surplus.
 const HANDED_BACK = new Set([
   GiveUpReason.EVACUATION, GiveUpReason.MISPLACED, GiveUpReason.OUTGROWN, GiveUpReason.UNSUITED,
+  GiveUpReason.UNBUILDABLE,
 ]);
 
 const UnrunnableImage = Object.freeze({
@@ -3521,7 +3532,7 @@ async function unrunnableImageNow(appName, unrunnable) {
 /**
  * Whether this node should give up an app, and why.
  *
- * Five reasons, one answer. SURPLUS: the app runs on more nodes than it needs
+ * Six reasons, one answer. SURPLUS: the app runs on more nodes than it needs
  * and this node holds the junior instance. EVACUATION: the node is shedding what
  * it holds because it is no longer fit to serve, and this app's turn has come.
  * MISPLACED: the published location table places this node outside the app's
@@ -3530,7 +3541,9 @@ async function unrunnableImageNow(appName, unrunnable) {
  * this app's turn has come; until then it runs here at the specification it has.
  * UNSUITED: the app's registered specification asks for a kind of node this one
  * is not (hwRequirements.nodeKindShortfall) and this app's turn has come; until
- * then it runs here at the specification it has.
+ * then it runs here at the specification it has. UNBUILDABLE: the app syncs data, a
+ * container of it is gone and this node has failed to rebuild it on every rung of the
+ * ladder (appsRuntimeState.isUnbuildable), and this app's turn has come.
  *
  * Only the reason is decided here. Whether it is SAFE to act on it is
  * appEvacuationSafety's question, and both must agree - a count has never been
@@ -3555,6 +3568,8 @@ async function unrunnableImageNow(appName, unrunnable) {
  *   registered specification, otherwise null.
  * @param {string|null} [deps.unsuited] Why this node is not the kind of node the
  *   app's registered specification asks for, otherwise null.
+ * @param {string|null} [deps.unbuildable] The components whose container this node cannot
+ *   rebuild, otherwise null.
  * @returns {Promise<{giveUp: boolean, reason: string, detail: string}>}
  */
 async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, deps = {}) {
@@ -3727,6 +3742,29 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
     }
     return {
       giveUp: false, reason: GiveUpReason.UNSUITED, code: verdict.code, detail: verdict.reason,
+    };
+  }
+
+  // An app a container of which this node cannot rebuild leaves the same way, so an
+  // image no node can pull costs the app one copy at most: the gap that copy leaves
+  // stays open, and holds the rest where they are.
+  if (deps.unbuildable) {
+    const verdict = handbackTurns.mayHandBack(
+      deps.turn.holders,
+      deps.turn.own,
+      minInstances,
+      deps.turn.pass,
+      residentialNodeDosService.TURN_MS,
+    );
+    if (verdict.ok) {
+      return {
+        giveUp: true,
+        reason: GiveUpReason.UNBUILDABLE,
+        detail: `this node cannot rebuild the container of ${deps.unbuildable}`,
+      };
+    }
+    return {
+      giveUp: false, reason: GiveUpReason.UNBUILDABLE, code: verdict.code, detail: verdict.reason,
     };
   }
 
@@ -3917,10 +3955,29 @@ async function checkAndRemoveApplicationInstance({
         };
       }
     };
+    // The components whose container this node cannot rebuild, or null. Only for an app
+    // that syncs data: the data of one that does not is on this node alone, and the safety
+    // gate does not ask about it.
+    const readUnbuildable = async (appName) => {
+      const installed = appsInstalled.find((app) => app.name === appName);
+      if (!mountParser.syncedComponentIdentifiers(installed).length) return null;
+      const identifiers = mountParser.componentIdentifiers(installed);
+      const unbuildable = await Promise.all(identifiers.map((identifier) => appsRuntimeState.isUnbuildable(identifier)));
+      return identifiers.filter((_identifier, index) => unbuildable[index]).join(', ') || null;
+    };
+    const readStanding = async (appName) => {
+      const placement = await readPlacement(appName);
+      try {
+        return { ...placement, unbuildable: await readUnbuildable(appName) };
+      } catch (error) {
+        log.warn(`Give-up-an-app pass: whether the containers of ${appName} can be rebuilt could not be read: ${error.message}`);
+        return { ...placement, unbuildable: null, unread: true };
+      }
+    };
     // Once per app per pass.
     const placementByApp = new Map();
     const placementOf = async (appName) => {
-      if (!placementByApp.has(appName)) placementByApp.set(appName, await readPlacement(appName));
+      if (!placementByApp.has(appName)) placementByApp.set(appName, await readStanding(appName));
       return placementByApp.get(appName);
     };
     // A stand-down for an app that left by any route has nothing left to hold,
@@ -3936,7 +3993,7 @@ async function checkAndRemoveApplicationInstance({
       // A placement that could not be read says nothing has changed: only an answer ends
       // a leave, and the owned turn below ends it for good.
       const stillLeaving = held && (evacuating || placement.misplaced !== null || placement.outgrown !== null
-        || placement.unsuited !== null || placement.unread);
+        || placement.unsuited !== null || placement.unbuildable !== null || placement.unread);
       if (!held) {
         standingDown.delete(identifier);
       } else if (!stillLeaving) {
@@ -3956,9 +4013,9 @@ async function checkAndRemoveApplicationInstance({
       const runningAppList = await registryManager.appLocation(installedApp.name);
       // eslint-disable-next-line no-await-in-loop
       const {
-        misplaced, outgrown, unsuited, unrunnable,
+        misplaced, outgrown, unsuited, unrunnable, unbuildable,
       } = await placementOf(installedApp.name);
-      const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
+      const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null || unbuildable !== null;
       const stoodDownHere = [...standingDown.keys()].some((identifier) => standDownOwner(identifier) === installedApp.name);
       if ((leaving || stoodDownHere) && own === null) {
         // eslint-disable-next-line no-await-in-loop
@@ -4006,6 +4063,7 @@ async function checkAndRemoveApplicationInstance({
         misplaced,
         outgrown,
         unsuited,
+        unbuildable,
       });
       // Every pass reports what it decided about every app it holds. Without
       // this the pass is invisible: it logs nothing at all when it has nothing
@@ -4071,6 +4129,11 @@ async function checkAndRemoveApplicationInstance({
             log.info(`${installedApp.name} not handed back: the image it was found unrunnable for is ${now}`);
             return NOT_ACTED;
           }
+        }
+        // A rebuild can have worked since the pass read the record; none runs from here on.
+        if (decision.reason === GiveUpReason.UNBUILDABLE && await readUnbuildable(installedApp.name) === null) {
+          log.info(`${installedApp.name} not handed back: its containers have been rebuilt`);
+          return NOT_ACTED;
         }
         const askSafety = (handedBack) => evacuationSafety.canSafelyRemoveApp(installedApp.name, {
           appLocation: registryManager.appLocation,
@@ -4521,8 +4584,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
       log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
       await appUninstaller.softUninstallApplication(appSpecifications.name, legacyId, appSpecifications, null, stopAppMonitoring);
-      if (shrinks) await volumeResizes.shrink(legacyId, appSpecifications.hdd);
-      else if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd);
+      if (shrinks) await volumeResizes.shrink(legacyId, appSpecifications.hdd, op.signal);
+      else if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd, op.signal);
     } finally {
       releaseVolumes();
     }
@@ -4692,9 +4755,9 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       // eslint-disable-next-line no-restricted-syntax
       for (const { appId, hdd } of resizes) {
         // eslint-disable-next-line no-await-in-loop
-        if (shrinkIds.has(appId)) await volumeResizes.shrink(appId, hdd);
+        if (shrinkIds.has(appId)) await volumeResizes.shrink(appId, hdd, op.signal);
         // eslint-disable-next-line no-await-in-loop
-        else await volumeResizes.settle(appId, hdd);
+        else await volumeResizes.settle(appId, hdd, op.signal);
       }
       releaseVolumes();
       await volumeResizes.settleWhileDown(appSpecifications, changedImages.map(({ specs }) => specs.name));
@@ -5043,17 +5106,33 @@ function holdsMemberHere(member, runHere) {
 }
 
 /**
- * The g: components whose copy here is not yet one this node may run them on. A
- * copy is ready when the syncthing monitor has marked it so, or its folder
- * already sends here - which covers a ready mark lost with the process.
+ * The g: components with no container on this node. A Docker that cannot answer names none.
+ * @param {Array<{identifier: string}>} members Components to check.
+ * @returns {Promise<string[]>}
+ */
+async function membersWithoutContainer(members) {
+  const actuals = await Promise.all(members.map(({ identifier }) => appReconciler.dockerActual(identifier)));
+  const missing = members.filter((_member, index) => actuals[index].reachable && actuals[index].exists === false)
+    .map(({ identifier }) => identifier);
+  missing.forEach((identifier) => fluxEventBus.count('masterSlave:decision', identifier, 'noContainer'));
+  return missing;
+}
+
+/**
+ * The g: components this node may not run yet: one with no container here, which the
+ * reconciler is rebuilding, or one whose copy is not ready. A node that cannot run the app
+ * is no primary of it, and leaves it to a holder that can. A copy is ready when the
+ * syncthing monitor has marked it so, or its folder already sends here - which covers
+ * a ready mark lost with the process.
  * @param {string} appName Global app name.
  * @param {Array<{identifier: string, appId: string}>} members Components to check.
  * @param {Map} receiveOnlyCache The syncthing monitor's per-folder state.
  * @returns {Promise<string[]>} identifiers of the components not ready
  */
 async function unreadyMembers(appName, members, receiveOnlyCache) {
-  const unmarked = members.filter((member) => !receiveOnlyCache.get(member.appId)?.restarted);
-  if (!unmarked.length) return [];
+  const unbuilt = await membersWithoutContainer(members);
+  const unmarked = members.filter((member) => !unbuilt.includes(member.identifier) && !receiveOnlyCache.get(member.appId)?.restarted);
+  if (!unmarked.length) return unbuilt;
   let folders = [];
   try {
     const configured = await syncthingServiceModule.getConfigFolders();
@@ -5061,7 +5140,7 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
   } catch (error) {
     log.error(`masterSlaveApps: Failed to check syncthing folder status for ${appName}: ${error.message}`);
   }
-  return unmarked
+  const unsynced = unmarked
     .filter((member) => {
       // Syncthing syncs the entire appId folder (includes all subdirectories)
       const sending = folders.some((folder) => folder.path === `${appsFolder}${member.appId}` && folder.type === 'sendreceive');
@@ -5069,6 +5148,111 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
       return !sending;
     })
     .map((member) => member.identifier);
+  return [...unbuilt, ...unsynced];
+}
+
+/**
+ * The holder an app may be left to: it can run all of it from whole copies, by its own word
+ * (holdersThatCanStart), and is connected and staying up. Its word does not cover what was written
+ * here and has not reached it, which this node's syncthing knows of each folder it has.
+ *
+ * A folder this node's syncthing does not have, or has paused, leaves the holder's word, for a
+ * copy with data in it. The syncthing monitor makes a missing folder again at each pass while its
+ * volume is mounted, so nothing written here goes unheard for longer than one pass.
+ * @param {object} installedApp Installed app specification, decrypted.
+ * @param {object[]} members The app's g: components.
+ * @param {string} localSocketAddr
+ * @returns {Promise<string|null>} Its socket address, or null while there is none.
+ */
+async function holderToTakeOver(installedApp, members, localSocketAddr) {
+  // eslint-disable-next-line global-require
+  const evacuationSafety = require('./appEvacuationSafety');
+  const locations = await registryManagerModule.appLocation(installedApp.name);
+  const able = await holdersThatCanStart(locations, localSocketAddr, members.map((member) => member.appId));
+  if (!able.length) return null;
+  const [departing, devices, connected, configured] = await Promise.all([
+    shuttingDownDevices(),
+    syncthingServiceModule.getConfigDevices(),
+    syncthingServiceModule.connectedDeviceIds(),
+    syncthingServiceModule.getConfigFolders(),
+  ]);
+  // A paused folder answers nothing of its peers: it is read as one this node's syncthing does not have.
+  const here = new Set(configured.filter((folder) => folder.paused !== true).map((folder) => folder.id));
+  const folders = evacuationSafety.syncedComponents(installedApp).filter((component) => component.syncMode === 'g');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const { ip, holdsData } of able) {
+    const device = devices.find(({ deviceID, name }) => socketAddressesMatch(ip, name) && connected.has(deviceID) && !departing.has(deviceID));
+    const exclude = new Set(devices.filter((other) => other !== device).map(({ deviceID }) => deviceID));
+    // eslint-disable-next-line no-await-in-loop
+    const whole = device ? await Promise.all(folders.map(async ({ folderId, unsyncedSubdirs }) => {
+      if (!here.has(folderId)) return holdsData[folderId];
+      return Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
+        || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs);
+    })) : [false];
+    if (whole.every(Boolean)) return ip;
+  }
+  return null;
+}
+
+/**
+ * Leaves an app a component of which cannot run here (runnableHere) to a holder that can run all
+ * of it. Its primary stands down, every g: component at once, as one node runs them all; a standby
+ * does not take the app over. While no holder can take it, this node goes on with what it can run.
+ * A g: component its operator stopped here keeps the app here: no other holder may start it.
+ *
+ * This node keeps the app and its repair, and is a standby like any other once every component can
+ * run. A folder that sent goes on sending until the syncthing monitor finds its component not held
+ * here and makes it receive, scanned first (primaryRole.holdAsStandby), so what was written here
+ * goes out; until then the other holders read this node as holding the app. One whose volume is not
+ * mounted is paused here, set to receive (primaryRole.pauseForVolumeAway): a scan would read its
+ * files as deleted, the monitor's mount check does not come to a folder that already receives, and
+ * left unpaused it reads to the other holders as a copy that has everything. Nothing is stopped
+ * unless syncthing confirms it.
+ * @param {object} installedApp Installed app specification, decrypted.
+ * @param {object[]} members The app's g: components.
+ * @param {string[]} runHere The components this node runs (runningHere).
+ * @param {string} localSocketAddr
+ * @returns {Promise<boolean>} Whether the app is left to another holder.
+ */
+async function leaveToAHolderThatCan(installedApp, members, runHere, localSocketAddr) {
+  if (members.some((member) => member.stop.stopped || primaryRole.inTransition(member.identifier))) return false;
+  const { name } = installedApp;
+  const { identifier } = members[0];
+  const held = members.filter((member) => holdsMemberHere(member, runHere));
+  const cannotRunHere = async () => (await runnableHere.readCannotRunHere())(installedApp);
+  try {
+    if (!(await cannotRunHere()).length) return false;
+    const holder = await holderToTakeOver(installedApp, members, localSocketAddr);
+    // Read again: a component can have been put right while the holders were asked.
+    const cannot = await cannotRunHere();
+    if (!cannot.length) return false;
+    const what = cannot.map((component) => `${component.identifier} (${component.reason})`).join(', ');
+    if (!holder) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'noHolderCanTakeOver');
+      log.info(`masterSlaveApps: app:${name} cannot run in full here - ${what} - and no other holder is shown able to take it over`);
+      return false;
+    }
+    if (!held.length) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'leftToAnotherHolder');
+      log.info(`masterSlaveApps: leaving app:${name} to ${holder}, as it cannot run in full here - ${what}`);
+      timeTostartNewMasterApp.delete(identifier);
+      return true;
+    }
+    const sends = new Set((await syncthingServiceModule.getConfigFolders()).map((folder) => folder.id));
+    const unmounted = held.filter((member) => volumeService.mountFault(member.appId) && sends.has(member.appId));
+    const demoted = await Promise.all(unmounted.map((member) => primaryRole.pauseForVolumeAway(member.appId)));
+    if (!demoted.every((response) => response?.status === 'success')) {
+      log.warn(`masterSlaveApps: app:${name} is not left to ${holder}: a folder over a volume that is not mounted here is not paused`);
+      return false;
+    }
+    log.warn(`masterSlaveApps: standing down as primary of app:${name} for ${holder}, as it cannot run in full here - ${what}`);
+    held.forEach((member) => appReconciler.setControllerDesired(member.identifier, 'stopped', 'the app cannot run in full here'));
+    fluxEventBus.publish('masterSlave:handedOver', { appName: name, cannotRun: cannot, holder });
+    return true;
+  } catch (error) {
+    log.warn(`masterSlaveApps: whether app:${name} can be left to another holder could not be read: ${error.message}`);
+    return false;
+  }
 }
 
 /**
@@ -5129,7 +5313,7 @@ async function startMissingMembers(appName, members, runHere, receiveOnlyCache, 
   if (!holdsHere && !unready.length) toStart.push(...missing);
   if (unready.length) {
     fluxEventBus.count('masterSlave:decision', identifier, 'notReady');
-    log.info(`masterSlaveApps: app:${appName} is ${namedPrimary ? 'registered as primary on FDM' : 'held here'} but not ready yet (syncthing not synced${members.length > 1 ? ` for ${unready.join(', ')}` : ''}), skipping start for this cycle`);
+    log.info(`masterSlaveApps: app:${appName} is ${namedPrimary ? 'registered as primary on FDM' : 'held here'} but not ready yet (no container, or syncthing not synced${members.length > 1 ? ` for ${unready.join(', ')}` : ''}), skipping start for this cycle`);
   }
   if (!toStart.length) return false;
   const others = await othersHold();
@@ -5302,6 +5486,7 @@ async function electApp(installedApp, { globalStateParam, axiosOptions, liveness
         // nothing to mastersRunningGSyncthingApps, so without this line the
         // two ways of having no entry stay indistinguishable.
         primaryElectionCheckedAt.set(identifier, Date.now());
+        if ((!ip || ipsMatch(localSocketAddr, ip)) && await leaveToAHolderThatCan(installedApp, members, runHere, localSocketAddr)) return;
         if ((!ip)) {
           log.info(`masterSlaveApps: app:${installedApp.name} has currently no primary set`);
           if (!runsHere) {
@@ -5313,7 +5498,7 @@ async function electApp(installedApp, { globalStateParam, axiosOptions, liveness
             const unready = await unreadyMembers(installedApp.name, members.filter((member) => member.free), globalStateParam.receiveOnlySyncthingAppsCache);
             if (unready.length) {
               fluxEventBus.count('masterSlave:decision', identifier, 'notReady');
-              log.info(`masterSlaveApps: app:${installedApp.name} is not ready yet (syncthing not synced${members.length > 1 ? ` for ${unready.join(', ')}` : ''}), skipping primary selection for this cycle`);
+              log.info(`masterSlaveApps: app:${installedApp.name} is not ready yet (no container, or syncthing not synced${members.length > 1 ? ` for ${unready.join(', ')}` : ''}), skipping primary selection for this cycle`);
               return;
             }
             // eslint-disable-next-line no-await-in-loop

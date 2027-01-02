@@ -10,6 +10,13 @@
  * says nothing of that. fluxd's mempool is lost when it restarts and its peers' are not, and
  * a confirmation whose answer never came was sent all the same.
  *
+ * fluxd announces a confirmation once, to the peers it holds as it is made, and a node
+ * whose address has just changed holds none it can reach. So while a confirmation of this
+ * node's waits in fluxd's mempool, FluxOS hands it to fluxd again at each new tip: fluxd
+ * announces a transaction it already holds to the peers it holds then, and a tip comes
+ * only from a peer fluxd can reach. A confirmation that has left fluxd's mempool unmined
+ * is not handed back: another is asked for in its place.
+ *
  * The confirmation is held in the store the caller gives, beside the node's own address,
  * and written before it is asked for, so a restart at any point finds it.
  */
@@ -19,6 +26,7 @@ const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnode
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const fluxEventBus = require('./utils/fluxEventBus');
 const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 
 // fluxd accepts a confirmation to another address this many blocks after the node's last.
@@ -65,6 +73,33 @@ async function inMempool(txid) {
 }
 
 /**
+ * @returns {Promise<number|null>} The height of fluxd's own tip; null when fluxd does not
+ *   answer.
+ */
+async function fluxdTip() {
+  const response = await daemonServiceUtils.executeCall('getBlockCount', [], { useCache: false });
+  return response?.status === 'success' && Number.isInteger(response.data) ? response.data : null;
+}
+
+/**
+ * Hands a confirmation that waits in fluxd's mempool to fluxd again, once for each tip
+ * fluxd reaches. The confirmation as fluxd made it (`offer`) is kept in the record beside
+ * the one followed, with the tip it was last handed over at.
+ * @param {{txid: string}} confirmation The confirmation followed.
+ * @param {{txid: string, raw: string, atTip: number}|null|undefined} offer
+ * @param {{write: function(object): Promise<void>}} store
+ * @returns {Promise<void>}
+ */
+async function offerAgain(confirmation, offer, store) {
+  if (!offer?.raw || offer.txid !== confirmation.txid) return;
+  const tip = await fluxdTip();
+  if (!tip || tip <= offer.atTip) return;
+  const response = await daemonServiceUtils.executeCall('sendRawTransaction', [offer.raw], { useCache: false });
+  fluxEventBus.count('ownListing:offeredAgain', confirmation.txid, response?.status === 'success' ? 'taken' : 'refused');
+  await store.write({ offer: { ...offer, atTip: tip } });
+}
+
+/**
  * Whether fluxd said it sent no confirmation. An answer that never came says nothing.
  * @param {object} result What createConfirmationTransaction answered.
  * @returns {boolean}
@@ -94,7 +129,11 @@ async function askForConfirmation(held, height, lastConfirmed, store) {
   const result = await daemonServiceFluxnodeRpcs.createConfirmationTransaction();
   if (result?.status === 'success' && result.data?.status !== 'Fail to send' && result.data?.txid) {
     log.info(`own listing - confirmation of ${held} sent: ${result.data.txid}`);
-    await store.write({ confirmation: { ...asking, txid: result.data.txid } });
+    if (!result.data.raw) log.warn(`own listing - fluxd gave no transaction with the confirmation of ${held}: it cannot be handed to fluxd again`);
+    await store.write({
+      confirmation: { ...asking, txid: result.data.txid },
+      offer: result.data.raw ? { txid: result.data.txid, raw: result.data.raw, atTip: (await fluxdTip()) ?? 0 } : null,
+    });
     return;
   }
   if (!refusedByFluxd(result)) {
@@ -195,8 +234,8 @@ function settleStep(held, record, chain) {
  * Reads the record once, decides the pass by settleStep, and writes it once.
  * @param {string} held The address the node holds.
  * @param {{read: function(): Promise<object|null>, write: function(object): Promise<void>}} store
- *   The node's own address record: `confirmation`, `minedElsewhere` and `askAfterHeight`
- *   are read and written here.
+ *   The node's own address record: `confirmation`, `minedElsewhere`, `askAfterHeight` and
+ *   `offer` are read and written here.
  * @returns {Promise<boolean>} Whether the chain lists the node at `held`, settled.
  */
 async function settleOwnListing(held, store) {
@@ -210,13 +249,17 @@ async function settleOwnListing(held, store) {
   const { confirmation } = record;
   const mayBePooled = Boolean(confirmation?.txid) && lastConfirmed <= confirmation.recordHeightBefore;
   const pooled = mayBePooled ? await inMempool(confirmation.txid) : false;
+  if (pooled === true) await offerAgain(confirmation, record.offer, store);
   const listedHere = Boolean(listed) && socketAddressesMatch(listed, held);
   const decidesAddresses = listedHere || (mayBePooled && pooled !== false) ? null : await fluxdConfirmsOwnAddress();
 
   const step = settleStep(held, record, {
     listed, lastConfirmed, height, pooled, decidesAddresses,
   });
-  if (JSON.stringify(step.record) !== JSON.stringify(listingFields(record))) await store.write(step.record);
+  if (JSON.stringify(step.record) !== JSON.stringify(listingFields(record))) {
+    // the confirmation as fluxd made it is kept only while that confirmation is followed
+    await store.write(step.record.confirmation || !record.offer ? step.record : { ...step.record, offer: null });
+  }
   if (step.ask) await askForConfirmation(held, height, lastConfirmed, store);
   return step.settled;
 }

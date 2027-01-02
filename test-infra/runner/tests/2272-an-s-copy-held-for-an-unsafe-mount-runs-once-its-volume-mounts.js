@@ -3,10 +3,10 @@
  * once the volume mounts.
  *
  * The node boots the way a reboot leaves it: FluxOS down, the app's container stopped,
- * and the volume's image unmountable (its superblock zeroed). The monitor's first pass
+ * and the volume's image unreadable. The monitor's first pass
  * after a start checks every syncing folder's mount and holds the copy stopped. An s:
  * component has no decider to say it may run again, so the hold must not outlive the
- * unsafe mount: once the superblock is back, the volume mounts and the copy starts.
+ * unsafe mount: once the image reads again, the volume mounts and the copy starts.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -17,7 +17,7 @@ import { pushTestApp } from '../framework/registry-helper.js';
 import {
   crashFluxos, releaseFluxos, stopAppContainer, isAppContainerRunning,
 } from '../framework/container.js';
-import { breakFolderVolume, restoreFolderVolume } from '../framework/volume-fixture.js';
+import { hideFolderVolume, showFolderVolume } from '../framework/volume-fixture.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { waitFor, waitForReconcileActuated } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -77,7 +77,7 @@ describe('an s: copy held for an unsafe mount runs once its volume mounts', func
     await crashFluxos(container, { hold: true });
     const stop = await stopAppContainer(container, appName);
     expect(stop.exitCode, `stopping ${appName}: ${stop.output}`).to.equal(0);
-    await breakFolderVolume(container, folder);
+    await hideFolderVolume(container, folder);
     const mark = client(BROKEN).getLastEventId();
     await releaseFluxos(container);
 
@@ -93,7 +93,7 @@ describe('an s: copy held for an unsafe mount runs once its volume mounts', func
   it('starts the copy once its volume mounts', async function () {
     this.timeout(300000);
     const mark = client(BROKEN).getLastEventId();
-    await restoreFolderVolume(client(BROKEN).container, folder);
+    await showFolderVolume(client(BROKEN).container, folder);
 
     await waitForReconcileActuated(client(BROKEN), identifier, 'started', 120000, { afterId: mark });
     expect(await isAppContainerRunning(client(BROKEN).container, appName), 'the copy once its volume mounts').to.equal(true);

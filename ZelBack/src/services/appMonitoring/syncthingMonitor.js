@@ -49,6 +49,7 @@ const folderStates = require('./folderStates');
 const mountCheckOwed = require('./mountCheckOwed');
 const askedFolders = require('./askedFolders');
 const volumeLooks = require('./volumeLooks');
+const mountedAnew = require('./mountedAnew');
 const primaryRole = require('../appLifecycle/primaryRole');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
@@ -60,6 +61,7 @@ const {
   ownCopyIsWhole,
   volumeHoldsItsData,
   VOLUME_WITHOUT_ITS_DATA,
+  getFolderSyncCompletion,
 } = require('./syncthingFolderStateMachine');
 const {
   monitorFolderHealth,
@@ -77,6 +79,9 @@ const UNUSED_DEVICE_KEEP_MS = 24 * 60 * 60 * 1000;
 
 // Folders left without syncthing's marker, each said once, when it starts.
 const markerNotMade = new Set();
+
+// Folders syncthing is scanning at this monitor's word, and has not answered for.
+const scanAsked = new Set();
 
 
 /**
@@ -105,9 +110,11 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, checkData) {
   const verify = checkData ? verifySendReceiveFolderSafety : verifyFolderMountSafety;
   let mountSafety = await verify(appId, appFolder);
   if (!mountSafety.isSafe && !mountSafety.isMounted) {
-    const mountAttempt = await volumeService.ensureAppVolumeMounted(appId);
-    // FluxOS is shrinking the volume and mounts it again itself: asked again on a later pass.
-    if (mountAttempt.reason === 'volume_reshaping') return { ...mountSafety, deferred: true };
+    // No check is waited for: it would hold up every other folder's pass, and the primary election
+    // behind the first one.
+    const mountAttempt = await volumeService.ensureAppVolumeMounted(appId, { awaitCheck: false });
+    // FluxOS is shrinking or checking the volume and mounts it again itself: asked again on a later pass.
+    if (['volume_reshaping', 'volume_checking'].includes(mountAttempt.reason)) return { ...mountSafety, deferred: true };
     if (['volume_file_missing', 'volume_removed_by_fluxos', 'volume_owed'].includes(mountAttempt.reason)) {
       return { ...mountSafety, volumeFileMissing: true };
     }
@@ -655,7 +662,8 @@ async function processContainerData(params) {
   // r: folder does: from a peer that has it, its component started then and not before,
   // and it is nudged, and in the end removed, when it cannot take it. One that is being
   // handed over is decided there too, where its hand-over ends.
-  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA || heldFor === DataHold.HANDING_OVER;
+  const receivesFirst = comesBackAsReceiving || heldFor === DataHold.VOLUME_LOST_ITS_DATA || heldFor === DataHold.VOLUME_REPAIRED
+    || heldFor === DataHold.HANDING_OVER;
   const syncFlags = receivesFirst && primaryContainerDataFlags.includes('s') ? 'r' : primaryContainerDataFlags;
 
   // Handle receive-only or global sync flags
@@ -748,6 +756,61 @@ async function processContainerData(params) {
     newFoldersConfiguration.push(syncthingFolder);
   }
   return cannotSync;
+}
+
+/**
+ * Whether a folder is, as syncthing holds it now, one brought up alone to have its own index read
+ * (syncthingFolderWrites.awaitsOwnIndexRead).
+ * @param {string} id Folder id.
+ * @returns {Promise<boolean>} true as well when syncthing's folders cannot be read
+ */
+async function haltedForItsOwnIndexRead(id) {
+  const folders = await Promise.resolve().then(() => syncthingService.getConfigFolders()).catch(() => null);
+  return !Array.isArray(folders) || syncthingFolderWrites.awaitsOwnIndexRead(folders.find((folder) => folder.id === id));
+}
+
+/**
+ * Has syncthing look again at the folders it put in error while their volume was away, now that
+ * the volume is mounted (mountedAnew). A folder that sends is scanned only once this pass found its
+ * data, as a scan publishes what is missing. One that is not looked at, that syncthing does not
+ * answer for, or that is halted to have its own index read, is left for the next pass.
+ * @param {object} pass
+ * @param {Set<string>} pass.configuredIds The folders syncthing has.
+ * @param {Set<string>} pass.unsafeFolderIds Held out of this pass.
+ * @param {Set<string>} pass.dataFoundIds As checkAppFolderMounts gives it.
+ * @param {function(string): boolean} pass.free Whether no operation has had the folder's app since the pass began.
+ * @returns {Promise<void>}
+ */
+async function scanFoldersMountedAnew({
+  configuredIds, unsafeFolderIds, dataFoundIds, free,
+}) {
+  await Promise.all(mountedAnew.ids().map(async (id) => {
+    if (!configuredIds.has(id)) {
+      mountedAnew.settle(id);
+      return;
+    }
+    if (scanAsked.has(id) || unsafeFolderIds.has(id) || !free(id)) return;
+    const sends = () => globalState.promotedFolderIds?.has(id);
+    if (sends() && !dataFoundIds.has(id)) return;
+    const status = await getFolderSyncCompletion(id);
+    if (!status) return;
+    if (status.state !== 'error') {
+      mountedAnew.settle(id);
+      return;
+    }
+    // Read again: the folder can have been turned to send meanwhile.
+    if (sends() && !dataFoundIds.has(id)) return;
+    // Halted on purpose, to have its own index read: there is nothing to scan it out of.
+    if (await haltedForItsOwnIndexRead(id)) return;
+    log.info(`syncthingAppsCore - ${id} is in error over a volume that is mounted again; asking syncthing to scan it`);
+    fluxEventBus.count('syncthing:folderPass', id, 'scannedMountedAnew');
+    scanAsked.add(id);
+    // Not waited for: a scan lasts as long as the volume is large.
+    syncthingService.scanFolder(id)
+      .then(() => mountedAnew.settle(id))
+      .catch((error) => log.warn(`syncthingAppsCore - ${id} was not scanned: ${error.message}`))
+      .finally(() => scanAsked.delete(id));
+  }));
 }
 
 /**
@@ -1091,6 +1154,8 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     const installedComponentIds = new Set(appOfFolder.keys());
     if (state.syncthingAppsFirstRun) {
       mountCheckOwed.owe(installedComponentIds);
+      // Syncthing runs on while FluxOS is down, so it may have seen a volume go that has come back.
+      installedComponentIds.forEach((id) => mountedAnew.note(id));
       mountCheckOwed.owe(allFolders
         .filter((folder) => folder.type === 'sendreceive' && ownedByUnreadableApp(folder.id))
         .map((folder) => folder.id));
@@ -1111,7 +1176,9 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     // Nor is one left running over a volume that is not mounted: what its index lists
     // cannot be looked at, and it goes out to its peers as a copy that runs.
     const volumeAwayIds = await foldersOverAVolumeAway(installedFolders);
-    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds, ...volumeAwayIds]);
+    // A folder that sends is not scanned after its volume was away before its data is found.
+    const mountedAnewIds = mountedAnew.ids().filter((id) => sendingFolderIds.has(id) && installedComponentIds.has(id));
+    const idsToVerify = new Set([...pendingFolderIds, ...mountCheckOwed.owedIds(), ...markerLostIds, ...volumeAwayIds, ...mountedAnewIds]);
     // What a folder that sends tells its peers is what its volume holds, and so is
     // what a folder without its marker would once it had one: both are checked
     // against the index, not only for their mount.
@@ -1205,18 +1272,20 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
           if (lostItsData) state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
           mountCheckDone(appId);
         } else if (patchResponse.data?.code === 'ERR_BAD_REQUEST') {
-          // 4xx: syncthing has no such folder. What that means turns entirely on
-          // ownership.
-          if (ownerIds.has(appId)) {
-            // An installed syncing component owns this id, so "no such folder"
-            // is a contradiction, not an answer: the demotion could not be
-            // applied, so the flag stays standing for the next pass. Nothing is
-            // recreated from here - the level loop rebuilds the folder once the
-            // mount is healthy, under the normal receiveonly machinery.
-            log.error(`syncthingAppsCore - SAFETY BLOCK: ${appId} folder over an unsafe mount (${reason}) is unknown to syncthing though an installed component syncs it; holding the container, flag stands`);
+          // 4xx: syncthing refused. For a component that syncs it is the folder list this
+          // pass read that says why.
+          if (ownerIds.has(appId) && allFolders.some((folder) => folder.id === appId)) {
+            // The folder is there and was not demoted: the flag stays standing, and the
+            // next pass tries again.
+            log.error(`syncthingAppsCore - SAFETY BLOCK: syncthing refused to demote ${appId} over an unsafe mount (${reason}); holding the container, flag stands`);
           } else {
-            // no installed component syncs this id - there is nothing to demote
-            // and nothing left to act on
+            // No such folder: nothing of it is sent, and the check has its outcome. For a
+            // component that syncs, the level loop makes the folder again once the volume
+            // is mounted, receiving, and it re-enters the promotion machinery from the start.
+            if (ownerIds.has(appId)) {
+              log.error(`syncthingAppsCore - SAFETY BLOCK: ${appId} is over an unsafe mount (${reason}) and syncthing has no folder for it; holding the container`);
+              state.receiveOnlySyncthingAppsCache.set(appId, { numberOfExecutions: 0 });
+            }
             mountCheckDone(appId);
           }
         } else {
@@ -1462,6 +1531,14 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
         folderCache.designatedLeader = true;
       }
     }
+
+    // After every write of the pass: a folder it made to receive is one that receives here.
+    await scanFoldersMountedAnew({
+      configuredIds: new Set(allFolders.map((folder) => folder.id)),
+      unsafeFolderIds,
+      dataFoundIds,
+      free: (id) => readStands(appOf(id)),
+    });
 
     // Check for folder errors in parallel
     const folderErrorChecks = await Promise.all(

@@ -1,4 +1,7 @@
 const { expect } = require('chai');
+const { VolumeDecision } = require('../../ZelBack/src/services/appLifecycle/unusableVolume');
+const { FilesystemCheck } = require('../../ZelBack/src/services/utils/volumeService');
+const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const sinon = require('sinon');
 const { resetGlobalState } = require('./fixtures/globalState');
@@ -60,6 +63,7 @@ describe('appReconciler tests', () => {
         state.bootContainerStateSettled = true;
         // the syncthing monitor has passed once since FluxOS started
         state.syncthingAppsFirstRun = false;
+        state.policyReady = true;
         return state;
       })(),
       appInspector: { startAppMonitoring: sinon.stub(), ensureAppMonitoring: sinon.stub(), stopAppMonitoring: sinon.stub() },
@@ -71,6 +75,8 @@ describe('appReconciler tests', () => {
         moveUnclaimedEntries: sinon.stub().resolves([]),
         // the heal will not destroy a container whose volume it cannot verify
         verifyAppVolumeMount: sinon.stub().resolves(true),
+        repairVolume: sinon.stub().resolves(FilesystemCheck.REPAIRED),
+        FilesystemCheck,
       },
       appsRuntimeState: {
         operatorStopState: sinon.stub().resolves({ stopped: false, force: false }),
@@ -78,6 +84,7 @@ describe('appReconciler tests', () => {
         operatorStoppedOrThrow: sinon.stub().resolves(false),
         restartWaitMs: sinon.stub().resolves(0),
         recordRestart: sinon.stub().resolves(),
+        recordRebuildFailure: sinon.stub().resolves(0),
         recordExit: sinon.stub().resolves(),
         setSuccessfullyStarted: sinon.stub().resolves(),
         // no stop asked of the container by default: an exit is judged as a death
@@ -105,6 +112,10 @@ describe('appReconciler tests', () => {
       appUninstaller: { removeAppLocally: sinon.stub().resolves() },
       appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), isNetworkMissingError: () => false, classifyVolumeFault },
       serviceHelper: { delay: sinon.stub().resolves() },
+      // a volume that does not mount decides nothing by default
+      unusableVolume: {
+        VolumeDecision, decide: sinon.stub().resolves(VolumeDecision.NONE), giveUp: sinon.stub(), mounted: sinon.stub(),
+      },
     };
 
     appReconciler = proxyquire('../../ZelBack/src/services/appMonitoring/appReconciler', {
@@ -118,6 +129,7 @@ describe('appReconciler tests', () => {
       '../appQuery/appQueryService': stubs.appQueryService,
       './containerHealthMonitor': stubs.containerHealthMonitor,
       '../appLifecycle/appUninstaller': stubs.appUninstaller,
+      '../appLifecycle/unusableVolume': stubs.unusableVolume,
       '../appTamperingDetectionService': stubs.appTamperingDetectionService,
       '../serviceHelper': stubs.serviceHelper,
       '../utils/appConstants': { localAppsInformation: 'zelappsinformation' },
@@ -125,6 +137,15 @@ describe('appReconciler tests', () => {
   });
 
   afterEach(() => { appReconciler.stop(); sinon.restore(); operationRegistry.clear(); });
+
+  // Turns the event loop until a pass started elsewhere has done its work.
+  const waitUntil = async (done) => {
+    for (let turn = 0; turn < 200 && !done(); turn += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setImmediate(resolve); });
+    }
+    expect(done(), 'the pass never came').to.equal(true);
+  };
 
   // resolves exactly when its .resolve() is called — lets tests await the real
   // completion signal of an async reconcile instead of guessing with timer ticks
@@ -688,6 +709,184 @@ describe('appReconciler tests', () => {
       expect(deferredLoud, 'should log the volume defer loudly').to.equal(true);
     });
 
+    describe('a volume that does not mount', () => {
+      const unmounted = (reason) => stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason });
+      const decided = (decision) => stubs.unusableVolume.decide.resolves(decision);
+
+      beforeEach(() => { localSpec = { name: 'App', version: 8, compose: [{ name: 'db', containerData: 'g:/data' }] }; });
+
+      [['g:/data', true], ['r:/data', true], ['s:/data', true], ['/data', false]].forEach(([containerData, synced]) => {
+        it(`is decided as ${synced ? 'synced' : 'unsynced'} data for ${containerData}`, async () => {
+          localSpec.compose[0].containerData = containerData;
+          unmounted('volume_damaged');
+          await appReconciler.reconcile('db_App');
+          sinon.assert.calledOnceWithMatch(stubs.unusableVolume.decide, { identifier: 'db_App', synced });
+        });
+      });
+
+      it('is decided by what the component is and why its volume did not mount', async () => {
+        unmounted('volume_file_missing');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.unusableVolume.decide, {
+          identifier: 'db_App', appName: 'App', synced: true, reason: 'volume_file_missing',
+        });
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        sinon.assert.notCalled(stubs.volumeService.repairVolume);
+        sinon.assert.notCalled(stubs.unusableVolume.mounted);
+      });
+
+      it('is told to the decision once it is mounted, so nothing of it is asked of the other holders any more', async () => {
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.unusableVolume.mounted, 'db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.decide);
+      });
+
+      it('has its app given up, and is not repaired', async () => {
+        unmounted('volume_file_missing');
+        decided(VolumeDecision.GIVE_UP);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.unusableVolume.giveUp, 'db_App', 'App', 'volume_file_missing');
+        sinon.assert.notCalled(stubs.volumeService.repairVolume);
+      });
+
+      it('is repaired holding the app, and passed again to mount', async () => {
+        const mountedAgain = deferred();
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.callsFake(async () => {
+          expect(operationRegistry.isHeld('App'), 'a backup could read the volume under repair').to.equal(true);
+          stubs.volumeService.ensureAppVolumeMounted.callsFake(async () => { mountedAgain.resolve(); return { mounted: true, alreadyMounted: false }; });
+          return FilesystemCheck.REPAIRED;
+        });
+        await appReconciler.reconcile('db_App');
+        await mountedAgain.promise;
+        sinon.assert.calledOnceWithExactly(stubs.volumeService.repairVolume, 'db_App', sinon.match.instanceOf(AbortSignal));
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+      });
+
+      it('has its app given up when the repair does not make it whole', async () => {
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.resolves(FilesystemCheck.DAMAGED);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithMatch(stubs.unusableVolume.giveUp, 'db_App', 'App');
+      });
+
+      it('is left as it is when the repair could not be made', async () => {
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.resolves(FilesystemCheck.UNANSWERED);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+      });
+
+      describe('whose repair does not finish', () => {
+        const waits = config.fluxapps.volumeRepairRetryMs;
+        let clock;
+
+        beforeEach(() => {
+          clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+          unmounted('volume_damaged');
+          decided(VolumeDecision.REPAIR);
+          stubs.volumeService.repairVolume.resolves(FilesystemCheck.FAILED);
+          localSpec = { name: 'App', version: 8, compose: [{ name: 'db', containerData: '/data' }] };
+        });
+
+        afterEach(() => clock.restore());
+
+        const triesAfter = async (ms) => {
+          await clock.tickAsync(ms);
+          await appReconciler.reconcile('db_App');
+          return stubs.volumeService.repairVolume.callCount;
+        };
+
+        it('is repaired again after each wait, by no pass before it, and has its app given up after the last', async () => {
+          expect(waits).to.have.lengthOf(2);
+          expect(waits[1], 'the waits grow').to.be.above(waits[0]);
+          expect(await triesAfter(0)).to.equal(1);
+          expect(await triesAfter(waits[0] - 1000), 'a pass inside the first wait').to.equal(1);
+          expect(await triesAfter(1000)).to.equal(2);
+          expect(await triesAfter(waits[1] - 1000), 'a pass inside the second wait').to.equal(2);
+          sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+          expect(await triesAfter(1000)).to.equal(3);
+          sinon.assert.called(stubs.unusableVolume.giveUp);
+          expect(await triesAfter(0), 'a pass before the app has gone').to.equal(3);
+          sinon.assert.alwaysCalledWithExactly(stubs.unusableVolume.giveUp, 'db_App', 'App', 'its repair did not finish in 3 tries');
+        });
+
+        // Synced data is repaired only when no other holder has any of it.
+        it('is repaired for as long as it takes when it holds the last copy of synced data', async () => {
+          const lastCopyWait = config.fluxapps.lastCopyRepairRetryMs;
+          localSpec.compose[0].containerData = 'g:/data';
+          await triesAfter(0);
+          await triesAfter(waits[0]);
+          expect(await triesAfter(waits[1])).to.equal(3);
+          expect(lastCopyWait, 'the waits grow').to.be.above(waits[1]);
+          for (let tries = 4; tries < 8; tries += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            expect(await triesAfter(lastCopyWait - 1000), 'a pass inside the wait').to.equal(tries - 1);
+            // eslint-disable-next-line no-await-in-loop
+            expect(await triesAfter(1000)).to.equal(tries);
+          }
+          sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        });
+
+        it('gives a synced copy up once another holder has the data, whatever tries it had', async () => {
+          localSpec.compose[0].containerData = 'g:/data';
+          await triesAfter(0);
+          decided(VolumeDecision.GIVE_UP);
+          expect(await triesAfter(waits[0])).to.equal(1);
+          sinon.assert.called(stubs.unusableVolume.giveUp);
+        });
+
+        it('keeps its app when a later try makes it whole, and counts from nothing if it is damaged again', async () => {
+          await triesAfter(0);
+          await triesAfter(waits[0]);
+          stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: true, alreadyMounted: true });
+          await appReconciler.reconcile('db_App');
+          unmounted('volume_damaged');
+          expect(await triesAfter(0), 'repaired at once').to.equal(3);
+          expect(await triesAfter(waits[0])).to.equal(4);
+          sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        });
+
+        it('forgets the tries of a component that was removed', async () => {
+          await triesAfter(0);
+          appReconciler.forgetDesiredState('db_App');
+          expect(await triesAfter(0)).to.equal(2);
+        });
+      });
+
+      it('is no longer repaired once its app is to be removed, which does not wait for the repair', async () => {
+        const repairing = deferred();
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        stubs.volumeService.repairVolume.callsFake((identifier, signal) => new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve(FilesystemCheck.UNANSWERED));
+          repairing.resolve();
+        }));
+        const pass = appReconciler.reconcile('db_App');
+        await repairing.promise;
+        const removed = sinon.stub().resolves();
+        await operationRegistry.submit('App', 'remove', removed, { owner: 'test' });
+        sinon.assert.calledOnce(removed);
+        await pass;
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+      });
+
+      it('is not repaired while a backup or restore holds its app', async () => {
+        const done = deferred();
+        const backup = operationRegistry.submit('App', 'backup', () => done.promise, { owner: 'test' });
+        unmounted('volume_damaged');
+        decided(VolumeDecision.REPAIR);
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.volumeService.repairVolume);
+        sinon.assert.notCalled(stubs.unusableVolume.giveUp);
+        done.resolve();
+        await backup;
+      });
+    });
+
     it('honors a pending stop even when the data volume cannot be mounted (mount-safety hold)', async () => {
       // a stop takes nothing from the app dir; deferring it left the incident's
       // container running over the gutted volume with the hold unenforceable
@@ -1101,7 +1300,7 @@ describe('appReconciler tests', () => {
       await appReconciler.reconcile('www_App');
 
       sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
-      sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRestart, 'www_App');
+      sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRebuildFailure, 'www_App');
       expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'recreation_failed')).to.be.true;
       sinon.assert.calledWithMatch(publish, 'reconciler:actuated', { identifier: 'www_App', action: 'recreateFailedKept' });
     });
@@ -1119,7 +1318,116 @@ describe('appReconciler tests', () => {
       await appReconciler.reconcile('www_App');
 
       sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
-      sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRestart, 'www_App');
+      sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRebuildFailure, 'www_App');
+    });
+
+    // A synced component's copy holds the owner's data before the component has run here.
+    describe('a synced app no component of which has run here', () => {
+      const missing = (compose) => {
+        localSpec = { name: 'App', version: 8, compose };
+        stubs.appQueryService.installedApps.withArgs('App').resolves({ status: 'success', data: [localSpec] });
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('Container not found'));
+        stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+        stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('registry unavailable'));
+      };
+      const passed = async (identifier) => {
+        await waitUntil(() => stubs.appsRuntimeState.recordRebuildFailure.called || stubs.appUninstaller.removeAppLocally.called);
+        sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
+        sinon.assert.calledWith(stubs.appsRuntimeState.recordRebuildFailure, identifier);
+      };
+
+      [
+        ['a g: standby', 'g:/data', 'stopped'],
+        ['a g: component the election has not decided', 'g:/data', null],
+        ['a g: component just elected', 'g:/data', 'running'],
+        ['an r: copy still receiving', 'r:/data', 'stopped'],
+        ['an r: copy just synced', 'r:/data', 'running'],
+        ['an s: copy', 's:/data', null],
+      ].forEach(([what, containerData, verdict]) => {
+        it(`is kept when the rebuild of ${what} fails`, async () => {
+          missing([{ name: 'db', containerData }]);
+
+          if (verdict) appReconciler.setControllerDesired('db_App', verdict, 'test');
+          else await appReconciler.reconcile('db_App');
+
+          await passed('db_App');
+        });
+      });
+
+      it('is kept when the rebuild of a component of it that does not sync fails', async () => {
+        missing([{ name: 'www', containerData: '/data' }, { name: 'db', containerData: 'g:/data' }]);
+
+        await appReconciler.reconcile('www_App');
+
+        await passed('www_App');
+      });
+    });
+
+    it('keeps an app that never ran here when the component its recreate fails for is stopped by its owner', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+      stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('boom'));
+      stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnce(stubs.containerHealthMonitor.recreateMissingContainers);
+      sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
+      sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRebuildFailure, 'www_App');
+    });
+
+    it('removes nothing when the installed specification cannot be decrypted', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+      stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('boom'));
+      stubs.appQueryService.installedApps.withArgs('App').callsFake(async () => {
+        stubs.appQueryService.decryptEnterpriseApps.callsFake(async (apps) => ({ readable: [], unreadable: apps, inPlace: apps }));
+        return { status: 'success', data: [localSpec] };
+      });
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledWith(stubs.appQueryService.installedApps, 'App');
+      sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
+    });
+
+    // The images this node may not run are named in the network policy.
+    describe('before the network policy is confirmed', () => {
+      beforeEach(() => {
+        stubs.globalState.policyReady = false;
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+        stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+      });
+
+      it('rebuilds nothing, and counts and records no failure', async () => {
+        await appReconciler.reconcile('www_App');
+
+        sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+        sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+        sinon.assert.notCalled(stubs.appsRuntimeState.recordRebuildFailure);
+      });
+
+      it('rebuilds every component that waited, once it is', async () => {
+        localSpec = { name: 'App', version: 8, compose: [{ name: 'www', containerData: '/data' }, { name: 'db', containerData: 'g:/data' }] };
+        await appReconciler.reconcile('www_App');
+        await appReconciler.reconcile('db_App');
+
+        stubs.globalState.policyReady = true;
+        // one app, one rebuild at a time: the second waits for the first to let go
+        await appReconciler.start();
+        await waitUntil(() => stubs.containerHealthMonitor.recreateMissingContainers.callCount >= 2);
+
+        const rebuilt = stubs.containerHealthMonitor.recreateMissingContainers.getCalls().map((call) => call.args[0]);
+        expect(rebuilt).to.include.members(['www_App', 'db_App']);
+      });
+
+      it('makes no volume a component is owed', async () => {
+        stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+
+        await appReconciler.reconcile('www_App');
+
+        sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+      });
     });
 
     it('removes nothing when the installed specification cannot be read', async () => {
@@ -1350,6 +1658,117 @@ describe('appReconciler tests', () => {
       await appReconciler.reconcile('db_App');
       expect(stubs.dockerService.appDockerStop.calledOnceWith('db_App')).to.be.true;
       expect(stubs.dockerService.appDockerStart.called).to.be.false;
+    });
+
+    describe('a missing container is rebuilt whatever the run decision', () => {
+      beforeEach(() => {
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('Container db_App not found'));
+        stubs.dockerService.dockerListContainers.resolves([]);
+      });
+
+      it('rebuilds a g: component no controller has elected, without starting it', async () => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] };
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.containerHealthMonitor.recreateMissingContainers, 'db_App', { start: false, signal: sinon.match.instanceOf(AbortSignal) });
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+
+      it('rebuilds an r: copy no controller has elected, without starting it', async () => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'r:/data' }] };
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.containerHealthMonitor.recreateMissingContainers, 'db_App', { start: false, signal: sinon.match.instanceOf(AbortSignal) });
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+
+      it('rebuilds a standby a controller holds stopped, without starting it', async () => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] };
+        stubs.globalState.bootContainerStateSettled = false;
+        appReconciler.setControllerDesired('db_App', 'stopped', 'masterSlave standby');
+        stubs.globalState.bootContainerStateSettled = true;
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.containerHealthMonitor.recreateMissingContainers, 'db_App', { start: false, signal: sinon.match.instanceOf(AbortSignal) });
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+
+      it('rebuilds a component its operator stopped, without starting it', async () => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: '/data' }] };
+        stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnceWithExactly(stubs.containerHealthMonitor.recreateMissingContainers, 'db_App', { start: false, signal: sinon.match.instanceOf(AbortSignal) });
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+    });
+
+    describe('a node held out of service', () => {
+      const { DOCKER_USERNS_REMAP, DOCKER_FLOOR } = nodeDosState.StickyDosOwner;
+      const missing = () => {
+        stubs.dockerService.dockerContainerInspect.rejects(new Error('Container db_App not found'));
+        stubs.dockerService.dockerListContainers.resolves([]);
+      };
+
+      beforeEach(() => { localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: '/data' }] }; });
+      afterEach(() => { [DOCKER_USERNS_REMAP, DOCKER_FLOOR].forEach((owner) => nodeDosState.clearStickyDos(owner)); });
+
+      [DOCKER_USERNS_REMAP, DOCKER_FLOOR].forEach((owner) => {
+        it(`rebuilds no missing container, nor calls it vanished, held by ${owner}`, async () => {
+          missing();
+          nodeDosState.setStickyDos(owner, 'held');
+          await appReconciler.reconcile('db_App');
+          sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+          sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+        });
+      });
+
+      it('makes no volume it owes a component', async () => {
+        missing();
+        stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+      });
+
+      it('leaves a volume that does not mount to the removal of its app', async () => {
+        stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_file_missing' });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.unusableVolume.decide);
+      });
+
+      it('starts no stopped container', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 1 } });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+        expect(await appReconciler.desiredRunState('db_App')).to.deep.equal({ desired: null, reason: 'nodeHeld', force: false });
+      });
+
+      it('leaves a running container to the removal of its app', async () => {
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStop);
+      });
+
+      it('still stops a component its operator stopped', async () => {
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running' } });
+        stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.reconcile('db_App');
+        sinon.assert.calledOnce(stubs.dockerService.appDockerStop);
+      });
+
+      it('rebuilds what is missing once the hold is lifted', async () => {
+        const rebuilt = deferred();
+        missing();
+        stubs.appQueryService.installedApps.resolves({ status: 'success', data: [localSpec] });
+        stubs.containerHealthMonitor.recreateMissingContainers.callsFake(async () => { rebuilt.resolve(); });
+        nodeDosState.setStickyDos(DOCKER_FLOOR, 'held');
+        await appReconciler.start();
+        await appReconciler.reconcile('db_App');
+        sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+
+        nodeDosState.clearStickyDos(DOCKER_FLOOR);
+        await rebuilt.promise;
+      });
     });
 
     // controllerDesired is in-memory, so a FluxOS restart wipes it while the
@@ -1840,6 +2259,71 @@ describe('appReconciler tests', () => {
       expect(started, 'both enterprise components must be swept and reconciled to a start').to.have.members(['c1_EntApp', 'c2_EntApp']);
     });
 
+    // The sweep stands in for the passes and events missed before it.
+    describe('one that cannot read the installed apps', () => {
+      const RETRY_MS = 5000;
+      let clock;
+      let started;
+      const readable = () => stubs.appQueryService.installedApps.resolves({ status: 'success', data: [localSpec] });
+      const sweepErrors = () => stubs.log.error.getCalls().filter((call) => /sweep could not read/.test(call.args[0]));
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        started = [];
+        stubs.dockerService.appDockerStart.callsFake(async (id) => { started.push(id); });
+        stubs.appQueryService.installedApps.resolves({ status: 'error', data: { message: 'database unavailable' } });
+      });
+
+      it('is made again until it can', async () => {
+        await appReconciler.enqueueAll('reconnect');
+        await clock.tickAsync(RETRY_MS);
+        await flush();
+        expect(started).to.deep.equal([]);
+
+        readable();
+        await clock.tickAsync(RETRY_MS);
+        await flush();
+
+        expect(started).to.deep.equal(['www_App']);
+        expect(sweepErrors(), 'said once').to.have.lengthOf(1);
+        const reads = stubs.appQueryService.installedApps.callCount;
+        await clock.tickAsync(10 * RETRY_MS);
+        expect(stubs.appQueryService.installedApps.callCount, 'made, and not again').to.equal(reads);
+      });
+
+      it('is made again when the components could not be told', async () => {
+        readable();
+        stubs.appQueryService.decryptEnterpriseApps.onFirstCall().rejects(new Error('benchmark not answering'));
+
+        await appReconciler.enqueueAll('reconnect');
+        await clock.tickAsync(RETRY_MS);
+        await flush();
+
+        expect(started).to.deep.equal(['www_App']);
+      });
+
+      it('has one retry waiting, however many ask', async () => {
+        await appReconciler.enqueueAll('reconnect');
+        await appReconciler.enqueueAll('hourly');
+        await clock.tickAsync(RETRY_MS);
+        sinon.assert.calledThrice(stubs.appQueryService.installedApps);
+      });
+
+      it('is not made again once another was made, nor after the reconciler stops', async () => {
+        await appReconciler.enqueueAll('reconnect');
+        readable();
+        await appReconciler.enqueueAll('hourly');
+        await clock.tickAsync(10 * RETRY_MS);
+        sinon.assert.calledTwice(stubs.appQueryService.installedApps);
+
+        stubs.appQueryService.installedApps.resolves({ status: 'error', data: { message: 'database unavailable' } });
+        await appReconciler.enqueueAll('reconnect');
+        appReconciler.stop();
+        await clock.tickAsync(10 * RETRY_MS);
+        sinon.assert.calledThrice(stubs.appQueryService.installedApps);
+      });
+    });
+
     it('falls back to the app\'s docker containers when decryption fails - reconciles queue and defer', async () => {
       const stored = {
         name: 'EntApp', version: 8, enterprise: 'CIPHERTEXT', hash: 'h1', compose: [],
@@ -1918,6 +2402,20 @@ describe('appReconciler tests', () => {
       await appReconciler.enqueueAll('test');
       await flush();
       expect(started).to.deep.equal(['Legacy']);
+    });
+  });
+
+  describe('while the Docker connected is not checked', () => {
+    it('acts on nothing and reads nothing, and acts again once it is', async () => {
+      stubs.globalState.dockerChecked.close('test');
+      await appReconciler.reconcile('www_App');
+      expect(stubs.dockerService.dockerContainerInspect.called).to.be.false;
+      expect(stubs.dockerService.appDockerStart.called).to.be.false;
+
+      stubs.globalState.dockerChecked.open('test');
+      await appReconciler.reconcile('www_App');
+      expect(stubs.dockerService.dockerContainerInspect.called).to.be.true;
+      expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
     });
   });
 
@@ -2166,6 +2664,24 @@ describe('appReconciler tests', () => {
       clock.tick(61 * 1000);
       await appReconciler.reconcile(id);
     };
+
+    it('keeps the container while the network policy is unconfirmed, as it could not be recreated', async () => {
+      stubs.globalState.policyReady = false;
+
+      await healPasses();
+
+      sinon.assert.notCalled(stubs.dockerService.appDockerForceRemove);
+      sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+    });
+
+    it('counts a recreate that fails as a failed rebuild, paced by the heal ladder', async () => {
+      stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('registry unavailable'));
+
+      await healPasses();
+
+      sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRebuildFailure, 'www_App', { paced: true });
+      sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
+    });
 
     it('leaves a running, properly-attached container alone and clears any heal state', async () => {
       stubs.dockerService.isContainerDetachedFromNetwork.returns(false);

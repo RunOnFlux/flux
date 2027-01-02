@@ -193,6 +193,20 @@ export async function scanFolder(client, folderId) {
   if (r.exitCode !== 0) throw new Error(`syncthing-real: scan of ${folderId} failed: ${r.stderr || r.output}`);
 }
 
+/**
+ * Has the daemon scan a folder whose volume is away, and returns once it has the folder in
+ * error: without its marker a folder is read no further.
+ * @param {object} client
+ * @param {string} folderId
+ * @returns {Promise<void>}
+ */
+export async function scanIntoError(client, folderId) {
+  await scanFolder(client, folderId);
+  await waitFor(async () => (await getFolderStatus(client, folderId)).state === 'error', {
+    timeout: 60000, interval: 1000, label: `syncthing has ${folderId} in error`,
+  });
+}
+
 // What is actually on disk inside the folder, which is the only thing that
 // settles whether data moved. The index can describe files a node does not have.
 export async function listFolderFiles(client, path) {
@@ -363,6 +377,23 @@ export async function stopWatching(client, folderId) {
   await patchFolderConfig(client, folderId, { fsWatcherEnabled: false });
   await scanFolder(client, folderId);
   if ((await getFolderConfig(client, folderId)).fsWatcherEnabled !== false) throw new Error(`syncthing-real: the watch of ${folderId} is still on`);
+}
+
+// Takes a folder out of the node's daemon's config, its data and its peers left as they are.
+export async function removeFolderConfig(client, folderId) {
+  const key = await apiKey(client);
+  const r = await execInContainer(client.container,
+    `curl -sS -f -X DELETE -H "X-API-Key: ${key}" "http://127.0.0.1:8384/rest/config/folders/${encodeURIComponent(folderId)}"`);
+  if (r.exitCode !== 0) throw new Error(`syncthing-real: removal of ${folderId} failed: ${r.stderr || r.output}`);
+}
+
+// Limits what the node's daemon sends to every peer, the fleet's own network included, so a
+// large file stays part-sent for as long as a test needs. 0 lifts the limit.
+export async function limitSendRate(client, kibPerSecond) {
+  const key = await apiKey(client);
+  const r = await execInContainer(client.container,
+    `curl -sS -f -X PATCH -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '{"maxSendKbps":${kibPerSecond},"limitBandwidthInLan":${kibPerSecond > 0}}' "http://127.0.0.1:8384/rest/config/options"`);
+  if (r.exitCode !== 0) throw new Error(`syncthing-real: limiting the send rate failed: ${r.stderr || r.output}`);
 }
 
 // The daemon's own event log since `since`, optionally of named types - e.g.

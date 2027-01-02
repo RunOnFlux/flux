@@ -31,6 +31,7 @@ const primaryRole = require('../../ZelBack/src/services/appLifecycle/primaryRole
 const primaryRoleChanges = require('../../ZelBack/src/services/appLifecycle/primaryRoleChanges');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 const syncthingFolderStateMachine = require('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine');
+const runnableHere = require('../../ZelBack/src/services/appLifecycle/runnableHere');
 const { RECONNECT_GRACE_MS } = require('../../ZelBack/src/services/appMonitoring/peerFolderLiveness');
 const { PeerComponent } = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
@@ -47,6 +48,7 @@ const registryManager = require('../../ZelBack/src/services/appDatabase/registry
 const appControllerModule = require('../../ZelBack/src/services/appManagement/appController');
 const appInspector = require('../../ZelBack/src/services/appManagement/appInspector');
 const volumeService = require('../../ZelBack/src/services/utils/volumeService');
+const volumeTurn = require('../../ZelBack/src/services/utils/volumeTurn');
 const dockerServiceModule = require('../../ZelBack/src/services/dockerService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
@@ -83,6 +85,7 @@ describe('advancedWorkflows tests', () => {
     sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
     // nothing holds any component's data, unless a test says something does
     sinon.stub(appsRuntimeState, 'isRestoreUnfinished').resolves(false);
+    sinon.stub(appsRuntimeState, 'forgetRepair').resolves();
     sinon.stub(appsRuntimeState, 'dataHold').resolves(null);
     sinon.stub(appsRuntimeState, 'releaseDataHold').resolves(null);
     // the node has room for every app, unless a test says it does not
@@ -2104,7 +2107,7 @@ describe('advancedWorkflows tests', () => {
           await runPass();
 
           sinon.assert.notCalled(promote);
-          expect(linesMatching(logInfo, `not ready yet (syncthing not synced for ${WEB})`)).to.have.lengthOf(1);
+          expect(linesMatching(logInfo, `not ready yet (no container, or syncthing not synced for ${WEB})`)).to.have.lengthOf(1);
         });
 
         // A peer running only the later component is the app's primary: starting
@@ -3761,6 +3764,382 @@ describe('advancedWorkflows tests', () => {
 
       sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'notReady');
       sinon.assert.neverCalledWith(count, 'masterSlave:decision', appName, 'staggerBooked');
+    });
+
+    describe('a node whose container of the app is gone', () => {
+      const GONE = { reachable: true, exists: false, running: false, exitCode: null };
+      let promote;
+
+      beforeEach(() => {
+        promote = sinon.stub(primaryRole, 'promote').returns(true);
+        sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      });
+
+      [
+        ['while FDM names none', 'gonenoprimary', () => fdmNoPrimary()],
+        ['when FDM names it', 'gonenamedprimary', () => ({ data: { status: 'success', data: { ips: ['192.168.1.5'] } } })],
+      ].forEach(([when, appName, fdmAnswer]) => {
+        it(`does not become its primary ${when}, and does once the container is back`, async () => {
+          const runPass = electionFixture(appName);
+          serviceHelperStub.resolves(fdmAnswer());
+          dockerActualStub.resolves(GONE);
+
+          await runPass();
+          sinon.assert.notCalled(promote);
+
+          dockerActualStub.resolves({ ...GONE, exists: true });
+          await runPass();
+          sinon.assert.calledOnceWithExactly(promote, appName, `flux${appName}`);
+        });
+      });
+    });
+
+    describe('an app a component of which cannot run here', () => {
+      const APP = 'unbuiltapp';
+      const DB = `db_${APP}`;
+      const WEB = `web_${APP}`;
+      const SELF = '192.168.1.5:16127';
+      const PEER = '192.168.1.90:16127';
+      const OTHER = '192.168.1.91:16137';
+      const CACHE = `cache_${APP}`;
+      const REASON = 'the app cannot run in full here';
+      let setDesired;
+      let publish;
+      let committed;
+      let cannotRun;
+      let locks;
+      let missing;
+      // What each holder signs that it could start, and holds in full, by address.
+      let startable;
+      let whole;
+      // What this node's syncthing has, and is connected to.
+      let folders;
+      let paused;
+      let connected;
+
+      const namesNode = (ip) => ({ data: { status: 'success', data: { ips: [ip] } } });
+      const runPass = () => advancedWorkflows.masterSlaveApps(globalState, sinon.stub().resolves({
+        status: 'success',
+        data: [{
+          name: APP,
+          version: 8,
+          compose: [{ name: 'cache', containerData: '/c' }, { name: 'db', containerData: 'g:/d' }, { name: 'web', containerData: 'g:/w' }],
+        }],
+      }), https);
+      const stoodDown = (holder = PEER, cannot = cannotRun) => {
+        expect(setDesired.args).to.deep.equal([[DB, 'stopped', REASON], [WEB, 'stopped', REASON]]);
+        sinon.assert.calledWith(publish, 'masterSlave:handedOver', { appName: APP, cannotRun: cannot, holder });
+      };
+
+      beforeEach(() => {
+        committed = [DB, WEB];
+        cannotRun = [{ identifier: WEB, reason: 'container_not_rebuilt' }];
+        locks = {};
+        missing = [WEB];
+        startable = { [PEER]: { [`flux${DB}`]: true, [`flux${WEB}`]: false }, [OTHER]: {} };
+        folders = [`flux${DB}`, `flux${WEB}`];
+        paused = [];
+        connected = new Set(['P', 'O']);
+        whole = { [PEER]: [`flux${DB}`, `flux${WEB}`], [OTHER]: [] };
+        serviceHelperStub.resolves(fdmNoPrimary());
+        fluxNetworkHelperStub.resolves(SELF);
+        dockerServiceStub.callsFake((identifier) => `flux${identifier}`);
+        registryManagerStub.resolves([SELF, PEER, OTHER].map((ip, n) => ({ name: APP, ip, runningSince: `2026-01-01T00:0${n}:00.000Z` })));
+        syncthingServiceStub.callsFake(async () => folders.map((id) => ({
+          id, path: `/apps/${id}`, type: 'receiveonly', paused: paused.includes(id),
+        })));
+        sinon.stub(syncthingService, 'connectedDeviceIds').callsFake(async () => connected);
+        syncthingDevicesStub.resolves([{ deviceID: 'P', name: PEER }, { deviceID: 'O', name: OTHER }]);
+        dockerActualStub.callsFake(async (identifier) => ({
+          reachable: true, exists: !missing.includes(identifier), running: !missing.includes(identifier),
+        }));
+        peerIdentityService.askSigned.callsFake(async (ip) => ({
+          verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer: { held: [], decided: [], startable: startable[ip] },
+        }));
+        sinon.stub(syncthingFolderStateMachine, 'findSyncedPeer').callsFake(async (folder, { exclude }) => (
+          [[PEER, 'P'], [OTHER, 'O']].some(([ip, device]) => whole[ip].includes(folder) && !exclude.has(device)) ? { deviceID: 'x' } : null));
+        sinon.stub(syncthingFolderStateMachine, 'folderHoldsNothing').resolves(false);
+        sinon.stub(appsRuntimeState, 'operatorStopState').callsFake(async (identifier) => locks[identifier] ?? UNLOCKED);
+        sinon.stub(runnableHere, 'readCannotRunHere').callsFake(async () => () => cannotRun);
+        sinon.stub(appReconciler, 'committedIdentifiers').callsFake(() => committed);
+        sinon.stub(appReconciler, 'hasControllerOpinion').returns(true);
+        setDesired = sinon.stub(appReconciler, 'setControllerDesired');
+        publish = sinon.stub(fluxEventBus, 'publish');
+        sinon.stub(primaryRole, 'promote').returns(true);
+        sinon.stub(primaryRole, 'holdAsPrimary').resolves();
+        sinon.stub(primaryRole, 'demoteForSafety').resolves({ status: 'success' });
+        sinon.stub(primaryRole, 'pauseForVolumeAway').resolves({ status: 'success' });
+        sinon.stub(volumeService, 'mountFault').returns(null);
+      });
+
+      it('stops every g: component of the app while FDM names no primary', async () => {
+        await runPass();
+
+        stoodDown();
+        sinon.assert.notCalled(primaryRole.promote);
+      });
+
+      it('stops them while FDM names this node', async () => {
+        serviceHelperStub.resolves(namesNode('192.168.1.5'));
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      it('takes a holder further down the list when the first cannot start the app', async () => {
+        startable = { [PEER]: {}, [OTHER]: startable[PEER] };
+        whole = { [PEER]: [], [OTHER]: whole[PEER] };
+
+        await runPass();
+
+        stoodDown(OTHER);
+      });
+
+      it('takes a folder that holds nothing as held in full', async () => {
+        whole[PEER] = [`flux${WEB}`];
+        syncthingFolderStateMachine.folderHoldsNothing.withArgs(`flux${DB}`).resolves(true);
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      [
+        ['every component can run', () => { cannotRun = []; }],
+        ['the component can run again once the holders have answered', () => {
+          runnableHere.readCannotRunHere.onSecondCall().resolves(() => []);
+        }],
+        ['no holder can start every g: component', () => { startable[PEER] = { [`flux${DB}`]: true }; }],
+        ['no holder says what it could start', () => { startable[PEER] = undefined; }],
+        ['the holder that can start it lacks part of one component\'s data', () => { whole[PEER] = [`flux${DB}`]; }],
+        ['one holder has the data and another the containers', () => { whole = { [PEER]: [], [OTHER]: whole[PEER] }; }],
+        ['the holder that can take over is not connected', () => { connected = new Set(['O']); }],
+        ['the holder that can take over is shutting down', () => { shuttingDownNodesStub.resolves([PEER]); }],
+        ['its operator stopped a g: component here', () => { locks[DB] = LOCKED; }],
+        ['a g: component is changing its role', () => { sinon.stub(primaryRole, 'inTransition').withArgs(DB).returns('promoting'); }],
+        ['what can run here cannot be read', () => { runnableHere.readCannotRunHere.rejects(new Error('database unavailable')); }],
+      ].forEach(([when, arrange]) => {
+        it(`stops nothing when ${when}`, async () => {
+          arrange();
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+          sinon.assert.neverCalledWith(publish, 'masterSlave:handedOver');
+        });
+      });
+
+      it('asks nobody whether it could take the app over while every component can run', async () => {
+        cannotRun = [];
+
+        await runPass();
+
+        sinon.assert.notCalled(syncthingFolderStateMachine.findSyncedPeer);
+      });
+
+      describe('over a volume that is not mounted', () => {
+        beforeEach(() => {
+          missing = [];
+          cannotRun = [{ identifier: WEB, reason: 'loop_unavailable' }];
+          volumeService.mountFault.withArgs(`flux${WEB}`).returns('loop_unavailable');
+        });
+
+        // The monitor's mount check does not come to a folder that receives, and one left unpaused reads to the other holders as a whole copy.
+        it('pauses that folder, and no other, before it stops anything', async () => {
+          await runPass();
+
+          sinon.assert.calledOnceWithExactly(primaryRole.pauseForVolumeAway, `flux${WEB}`);
+          expect(primaryRole.pauseForVolumeAway.calledBefore(setDesired)).to.equal(true);
+          sinon.assert.notCalled(primaryRole.demoteForSafety);
+          stoodDown();
+        });
+
+        it('stops nothing while syncthing does not confirm it', async () => {
+          primaryRole.pauseForVolumeAway.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('leaves that folder as it is while no other holder can take the app over', async () => {
+          startable = { [PEER]: {}, [OTHER]: {} };
+
+          await runPass();
+
+          sinon.assert.notCalled(primaryRole.pauseForVolumeAway);
+        });
+      });
+
+      // A paused folder answers nothing of the other holders, whatever its index held.
+      describe('with a folder this node\'s syncthing has paused', () => {
+        beforeEach(() => {
+          missing = [];
+          cannotRun = [{ identifier: WEB, reason: 'mount_host_refused' }];
+          volumeService.mountFault.withArgs(`flux${WEB}`).returns('mount_host_refused');
+          paused = [`flux${WEB}`];
+          whole[PEER] = [`flux${DB}`];
+          startable[PEER][`flux${WEB}`] = true;
+        });
+
+        it('takes the word of a holder whose whole copy holds data, and has the folder paused and set to receive', async () => {
+          await runPass();
+
+          stoodDown();
+          sinon.assert.calledOnceWithExactly(primaryRole.pauseForVolumeAway, `flux${WEB}`);
+          sinon.assert.neverCalledWith(syncthingFolderStateMachine.findSyncedPeer, `flux${WEB}`);
+        });
+
+        it('stops nothing for a holder whose copy holds none', async () => {
+          startable[PEER][`flux${WEB}`] = false;
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('asks its own syncthing again once the folder is no longer paused', async () => {
+          paused = [];
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+          sinon.assert.calledWith(syncthingFolderStateMachine.findSyncedPeer, `flux${WEB}`);
+        });
+      });
+
+      describe('with a folder this node\'s syncthing does not have', () => {
+        beforeEach(() => {
+          missing = [];
+          cannotRun = [{ identifier: WEB, reason: 'mount_host_refused' }];
+          volumeService.mountFault.withArgs(`flux${WEB}`).returns('mount_host_refused');
+          folders = [`flux${DB}`];
+          whole[PEER] = [`flux${DB}`];
+          startable[PEER][`flux${WEB}`] = true;
+        });
+
+        it('takes the word of a holder whose whole copy holds data, and has no folder to make receive', async () => {
+          await runPass();
+
+          stoodDown();
+          sinon.assert.notCalled(primaryRole.pauseForVolumeAway);
+        });
+
+        it('stops nothing for a holder whose copy holds none', async () => {
+          startable[PEER][`flux${WEB}`] = false;
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('stops nothing for a holder this node is not connected to', async () => {
+          connected = new Set();
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+
+        it('stops nothing while syncthing cannot say which folders it has', async () => {
+          syncthingServiceStub.rejects(new Error('connect ECONNREFUSED'));
+
+          await runPass();
+
+          sinon.assert.notCalled(setDesired);
+        });
+      });
+
+      it('stops the g: components for one that does not sync', async () => {
+        missing = [];
+        cannotRun = [{ identifier: CACHE, reason: 'volume_damaged' }];
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      // The syncthing monitor has stopped the one over the volume: the other still runs here.
+      it('stops the g: component that is left when another was stopped over its volume', async () => {
+        missing = [];
+        committed = [DB];
+        cannotRun = [{ identifier: WEB, reason: 'mount_host_refused' }];
+
+        await runPass();
+
+        expect(setDesired.args).to.deep.equal([[DB, 'stopped', REASON]]);
+      });
+
+      // After a FluxOS restart no decision is recorded for a container that runs.
+      it('stops one that runs here with no decision recorded', async () => {
+        missing = [];
+        committed = [];
+        appReconciler.hasControllerOpinion.returns(false);
+        cannotRun = [{ identifier: CACHE, reason: 'loop_unavailable' }];
+
+        await runPass();
+
+        stoodDown();
+      });
+
+      describe('on a standby', () => {
+        let count;
+
+        beforeEach(() => {
+          committed = [];
+          missing = [];
+          cannotRun = [{ identifier: CACHE, reason: 'loop_unavailable' }];
+          dockerActualStub.callsFake(async () => ({ reachable: true, exists: true, running: false }));
+          [DB, WEB].forEach((identifier) => globalState.receiveOnlySyncthingAppsCache.set(`flux${identifier}`, { restarted: true }));
+          count = sinon.stub(fluxEventBus, 'count');
+        });
+
+        it('does not take the app over while another holder can', async () => {
+          await runPass();
+
+          sinon.assert.notCalled(primaryRole.promote);
+          sinon.assert.notCalled(setDesired);
+          sinon.assert.calledWith(count, 'masterSlave:decision', DB, 'leftToAnotherHolder');
+        });
+
+        it('takes it over while no holder can, with what it can run', async () => {
+          startable = { [PEER]: {}, [OTHER]: {} };
+
+          await runPass();
+
+          expect(primaryRole.promote.args.map(([identifier]) => identifier)).to.deep.equal([DB, WEB]);
+        });
+
+        it('takes it over while what can run here cannot be read', async () => {
+          runnableHere.readCannotRunHere.rejects(new Error('database unavailable'));
+
+          await runPass();
+
+          expect(primaryRole.promote.args.map(([identifier]) => identifier)).to.deep.equal([DB, WEB]);
+        });
+
+        it('takes it over once every component can run', async () => {
+          cannotRun = [];
+
+          await runPass();
+
+          expect(primaryRole.promote.args.map(([identifier]) => identifier)).to.deep.equal([DB, WEB]);
+        });
+      });
+
+      it('leaves it to the ordinary stand-down when FDM names another node', async () => {
+        const standDown = sinon.stub(primaryRole, 'standDown').returns(true);
+        serviceHelperStub.resolves(namesNode('192.168.1.90'));
+        const names = Object.keys(startable[PEER]);
+        const answer = { held: names, decided: names, startable: startable[PEER] };
+        peerIdentityService.askSigned.callsFake(async () => ({ verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer }));
+
+        await runPass();
+
+        sinon.assert.notCalled(setDesired);
+        sinon.assert.calledTwice(standDown);
+      });
     });
 
     it('counts a pass FDM names this node primary on while its folder is not ready yet', async () => {
@@ -5472,6 +5851,22 @@ describe('advancedWorkflows tests', () => {
         volGlobalState.receiveOnlySyncthingAppsCache.has(identifier),
         'an aborted pre-flight stripped the synced-mark of an app whose data is intact',
       ).to.equal(true);
+    });
+
+    it('lets nothing else mount the volume from the moment it has its own name', async () => {
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/utils/volumeService'), 'recordNewVolumeImage').resolves();
+      const busy = {};
+      sinon.stub(serviceHelper, 'runCommand').callsFake(async (cmd, opts) => {
+        if (!(cmd in busy)) busy[cmd] = volumeTurn.heldOn(identifier)?.busy;
+        return cmd === 'mount' ? { error: new Error('stopped at the mount') } : commandsSucceed(cmd, opts);
+      });
+
+      const failure = await advancedWorkflows.createAppVolume(component, 'TestApp', true, null).catch((error) => error);
+
+      expect(failure.message).to.equal('stopped at the mount');
+      expect(busy).to.include({ mke2fs: undefined, mv: 'volume_reshaping', mount: 'volume_reshaping' });
+      expect(volumeTurn.heldOn(identifier), 'given back by an install that failed').to.equal(undefined);
     });
 
     // The node decides the UUID rather than reading one back, so the pair it
@@ -8222,7 +8617,7 @@ describe('advancedWorkflows tests', () => {
         await updateInstalledApps();
 
         sinon.assert.calledOnceWithExactly(volumeService.checkResize, 'fluxmyapp', 10);
-        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxmyapp', 10);
+        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxmyapp', 10, sinon.match.instanceOf(AbortSignal));
         sinon.assert.callOrder(softUninstall, volumeService.resizeVolume, softInstall);
         sinon.assert.calledWithMatch(softInstall, sinon.match.any, 'myapp', false, null, sinon.match.any, { imagePulled: true });
         sinon.assert.notCalled(hardUninstall);
@@ -8451,7 +8846,7 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp');
         expect(hardUninstallComponent.firstCall.args[6], 'db, which the update drops, came down owed a volume').to.equal(undefined);
         sinon.assert.calledOnceWithMatch(softUninstallComponent, 'myapp', 'fluxweb_myapp');
-        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxweb_myapp', web.hdd + 5);
+        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxweb_myapp', web.hdd + 5, sinon.match.instanceOf(AbortSignal));
         sinon.assert.callOrder(softUninstallComponent, replaceRow, volumeService.resizeVolume);
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
         expect(updated()[0]).to.deep.include({ dropped: ['db'], replaced: ['web'] });
@@ -8553,7 +8948,7 @@ describe('advancedWorkflows tests', () => {
           await updateInstalledApps();
 
           expect(identifiers(softUninstallComponent)).to.deep.equal(['fluxweb_myapp', DB]);
-          sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, DB, shrunk.hdd);
+          sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, DB, shrunk.hdd, sinon.match.instanceOf(AbortSignal));
           expect(softUninstallComponent.lastCall.calledBefore(volumeService.resizeVolume.firstCall)).to.equal(true);
           expect(volumeService.resizeVolume.firstCall.calledBefore(installApplicationSoft.firstCall)).to.equal(true);
           expect(updated()[0].replaced).to.deep.equal(['db', 'web']);
@@ -10760,6 +11155,114 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
 
     standsDownWhileLeaving(() => ownTurn(), () => unsuited.resolves(null));
+  });
+
+  describe('leaving a synced app a container of which this node cannot rebuild', () => {
+    const PASS_S = 1320;
+    let isUnbuildable;
+
+    const turnOwnedBy = (key) => {
+      let turn = residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
+      while (!handbackTurns.ownsTurn(HOLDERS, holderOf(key), turn)) turn += 1;
+      return turn;
+    };
+    const passInto = (turn, offsetS) => {
+      const time = ((turn * residentialNodeDosService.TURN_MS) / 1000) + offsetS;
+      return { ...GIVE_UP_PASS, time, previousTime: time - PASS_S };
+    };
+    const ownTurn = () => passInto(turnOwnedBy(OWN_KEY), 2 * PASS_S);
+    const installedAs = (compose) => {
+      const spec = {
+        name: 'appone', version: 8, instances: 3, hash: 'samehash', compose,
+      };
+      dbHelper.findInDatabase.resolves([spec]);
+      registryManager.getApplicationGlobalSpecifications.resolves(spec);
+    };
+
+    beforeEach(() => {
+      installedAs([{ name: 'www', containerData: '/data' }, { name: 'db', containerData: 'g:/data' }]);
+      registryManager.appLocation.resolves(locations('5.6.7.8:16127', '9.9.9.9:16127', LOCAL));
+      isUnbuildable = sinon.stub(appsRuntimeState, 'isUnbuildable').resolves(false);
+      isUnbuildable.withArgs('db_appone').resolves(true);
+    });
+
+    it('removes the app in a turn it owns', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      expect(appUninstaller.removeAppLocally.firstCall.args[0]).to.equal('appone');
+    });
+
+    it('removes it for a component that does not sync, too', async () => {
+      isUnbuildable.withArgs('db_appone').resolves(false);
+      isUnbuildable.withArgs('www_appone').resolves(true);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+    });
+
+    it('waits while another holder owns the turn', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(turnOwnedBy('key-b'), 2 * PASS_S));
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps the copy the safety gate refuses to let go', async () => {
+      evacuationSafety.canSafelyRemoveApp.resolves({ safe: false, code: 'NO_SYNCED_PEER', reason: 'no peer' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(evacuationSafety.canSafelyRemoveApp);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app that syncs nothing', async () => {
+      installedAs([{ name: 'db', containerData: '/data' }]);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app whose containers this node can rebuild', async () => {
+      isUnbuildable.withArgs('db_appone').resolves(false);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app whose container was rebuilt after the pass read its record', async () => {
+      isUnbuildable.withArgs('db_appone').onSecondCall().resolves(false);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledTwice(isUnbuildable.withArgs('db_appone'));
+      sinon.assert.notCalled(evacuationSafety.canSafelyRemoveApp);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('keeps an app whose record cannot be read', async () => {
+      isUnbuildable.withArgs('db_appone').rejects(new Error('database unavailable'));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    it('names UNBUILDABLE, and holds while the app is short of its count', async () => {
+      const decision = await advancedWorkflows.reasonToGiveUpApp(
+        { name: 'appone', instances: 3 },
+        locations(LOCAL, '5.6.7.8:16127'),
+        LOCAL,
+        { turn: { ...TURN, holders: HOLDERS.slice(0, 2) }, unbuildable: 'db_appone' },
+      );
+
+      expect(decision).to.include({ giveUp: false, reason: advancedWorkflows.GiveUpReason.UNBUILDABLE, code: 'BELOW_INSTANCE_COUNT' });
+    });
+
+    standsDownWhileLeaving(() => ownTurn(), () => isUnbuildable.withArgs('db_appone').resolves(false));
   });
 
   describe('leaving an app whose geolocation no longer admits this node', () => {

@@ -169,6 +169,23 @@ async function installedAppSpecs(query = {}) {
 }
 
 /**
+ * The installed component a docker app identifier names, with its app. Rejects when the installed
+ * apps cannot be read.
+ * @param {string} identifier
+ * @returns {Promise<{app: object, component: object}|undefined>} undefined when no app whose
+ *   specification can be read has it
+ */
+async function installedComponent(identifier) {
+  const bare = dockerService.getBaseAppName(identifier);
+  const names = [...new Set([identifier, bare].map((name) => name.slice(name.lastIndexOf('_') + 1)))];
+  const { readable } = await decryptEnterpriseApps(await installedAppSpecs({ name: { $in: names } }), { formatSpecs: false });
+  const owners = readable.flatMap((app) => (Array.isArray(app.compose)
+    ? app.compose.map((component) => ({ app, component, name: `${component.name}_${app.name}` }))
+    : [{ app, component: app, name: app.name }]));
+  return owners.find(({ name }) => dockerService.getAppIdentifier(name) === identifier);
+}
+
+/**
  * The names of the file mounts in a component's volume, as the installed
  * specification of its app gives them: its own and the files other components
  * mount from it.
@@ -177,16 +194,25 @@ async function installedAppSpecs(query = {}) {
  */
 async function fileMountNames(identifier) {
   try {
-    const bare = dockerService.getBaseAppName(identifier);
-    const names = [...new Set([identifier, bare].map((name) => name.slice(name.lastIndexOf('_') + 1)))];
-    const { readable } = await decryptEnterpriseApps(await installedAppSpecs({ name: { $in: names } }), { formatSpecs: false });
-    const owners = readable.flatMap((app) => (Array.isArray(app.compose)
-      ? app.compose.map((component) => ({ app, component, name: `${component.name}_${app.name}` }))
-      : [{ app, component: app, name: app.name }]));
-    const owner = owners.find(({ name }) => dockerService.getAppIdentifier(name) === identifier);
+    const owner = await installedComponent(identifier);
     return (owner && mountParser.volumeMountsOf(owner.app, owner.component)?.files) ?? null;
   } catch (error) {
     log.warn(`fileMountNames - the file mounts of ${identifier} could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Whether syncthing replicates a component's volume, by its specification.
+ * @param {string} identifier Docker app identifier.
+ * @returns {Promise<boolean|null>} null when its specification cannot be read
+ */
+async function replicates(identifier) {
+  try {
+    const owner = await installedComponent(identifier);
+    return owner ? Boolean(mountParser.getComponentSyncMode(owner.component.containerData)) : null;
+  } catch (error) {
+    log.warn(`replicates - the specification of ${identifier} could not be read: ${error.message}`);
     return null;
   }
 }
@@ -407,19 +433,19 @@ async function sendingFolderIds() {
 }
 
 /**
- * The container names of the g: components of each installed app that has more
- * than one, anchor first (mountParser.anchorComponentIdentifier).
+ * Each installed app that has a g: component, with the container names of those it
+ * has, anchor first (mountParser.anchorComponentIdentifier).
  *
  * Throws when the installed apps cannot be read.
- * @returns {Promise<string[][]>}
+ * @returns {Promise<Array<{app: object, names: string[]}>>}
  */
-async function multiComponentElectedApps() {
+async function electedApps() {
   const installed = await installedApps();
   if (installed.status !== 'success') throw new Error('the installed apps cannot be read');
   const { inPlace } = await decryptEnterpriseApps(installed.data);
   return inPlace
-    .map((app) => mountParser.gComponentIdentifiers(app).map((identifier) => dockerService.getAppIdentifier(identifier)))
-    .filter((names) => names.length > 1);
+    .map((app) => ({ app, names: mountParser.gComponentIdentifiers(app).map((identifier) => dockerService.getAppIdentifier(identifier)) }))
+    .filter(({ names }) => names.length > 0);
 }
 
 /**
@@ -430,13 +456,13 @@ async function multiComponentElectedApps() {
  * anchor has not started yet, has stopped on its own, or failed to start -
  * holds nothing, and it starts the app beside it.
  * @param {string[]} holding Container names.
- * @param {string[][]} apps As multiComponentElectedApps.
+ * @param {Array<{names: string[]}>} apps As electedApps.
  * @returns {string[]}
  */
 function withAnchors(holding, apps) {
   const names = new Set(holding);
-  apps.forEach((members) => {
-    if (members.some((name) => names.has(name))) names.add(members[0]);
+  apps.forEach((elected) => {
+    if (elected.names.some((name) => names.has(name))) names.add(elected.names[0]);
   });
   return [...names];
 }
@@ -450,18 +476,80 @@ function withAnchors(holding, apps) {
  * component of (withAnchors).
  *
  * Throws when the lock store or the installed apps cannot be read.
- * @returns {Promise<{decided: string[], held: string[]}|null>} null while
- *   syncthing cannot say which folders send here
+ * @returns {Promise<{decided: string[], held: string[], apps: object[]}|null>}
+ *   `apps` as electedApps; null while syncthing cannot say which folders send here
  */
 async function holdingsAccount() {
   const sending = await sendingFolderIds();
   if (sending === null) return null;
   const decided = await ownHoldings();
-  const apps = await multiComponentElectedApps();
+  const apps = await electedApps();
   return {
     decided: withAnchors(decided, apps),
     held: withAnchors([...decided, ...sending], apps),
+    apps,
   };
+}
+
+// Whether this node's whole copy of a folder holds data, by folder: syncthing is asked once in
+// this time however often peers ask.
+const WHOLE_COPY_TTL_MS = 5000;
+const wholeCopies = new Map();
+
+/**
+ * Whether this node's copy of a folder holds data of the owner's, when it is whole: it has
+ * everything its syncthing has heard of. A receiving folder whose files are gone from its disk
+ * needs nothing, as syncthing takes that for a change of this node's own: it counts them in
+ * receiveOnlyChangedDeletes alone.
+ * @param {string} folderId
+ * @param {number} now Monotonic ms.
+ * @returns {Promise<boolean|null>} null for a copy that is not whole, or while syncthing cannot say.
+ */
+async function wholeCopyHoldsData(folderId, now) {
+  const known = wholeCopies.get(folderId);
+  if (known && now - known.at < WHOLE_COPY_TTL_MS) return known.holdsData;
+  // eslint-disable-next-line global-require
+  const { getFolderSyncCompletion } = require('../appMonitoring/syncthingFolderStateMachine');
+  const status = await getFolderSyncCompletion(folderId);
+  const whole = status?.state === 'idle' && status.needTotalItems === 0 && !status.receiveOnlyChangedDeletes
+    && status.ownedEmptyFiles !== null;
+  const holdsData = whole ? status.globalBytes > 0 || status.ownedEmptyFiles > 0 : null;
+  wholeCopies.set(folderId, { holdsData, at: now });
+  return holdsData;
+}
+
+/**
+ * The g: components this node could start and does not hold: each has a container
+ * here, no operator stop, a whole copy of its data that nothing holds, and nothing keeps
+ * any component of its app from running here (runnableHere). What a node that cannot run an
+ * app asks before it leaves it to this one.
+ * @param {{held: string[], apps: Array<{app: object, names: string[]}>}} account As holdingsAccount.
+ * @param {number} now Monotonic ms.
+ * @returns {Promise<Object<string, boolean>|undefined>} Whether each one's copy holds data, by
+ *   container name; undefined while docker or the records cannot say
+ */
+async function startableComponents({ held, apps }, now) {
+  try {
+    // eslint-disable-next-line global-require
+    const runnableHere = require('../appLifecycle/runnableHere');
+    const [containers, stopped, cannotRunHere] = await Promise.all([
+      dockerService.dockerListContainers(true),
+      appsRuntimeState.operatorStoppedIdentifiers(),
+      runnableHere.readCannotRunHere(),
+    ]);
+    const built = new Set(containers.flatMap((container) => (container.Names || []).map((name) => name.replace(/^\//, ''))));
+    const unavailable = new Set([...held, ...stopped.map((identifier) => dockerService.getAppIdentifier(identifier))]);
+    const candidates = apps.filter(({ app }) => !cannotRunHere(app).length)
+      .flatMap((elected) => elected.names).filter((name) => built.has(name) && !unavailable.has(name));
+    // A folder whose index was dropped reads idle and in need of nothing until the other holders' lists arrive.
+    const holds = await Promise.all(candidates.map((name) => appsRuntimeState.dataHold(name)));
+    const names = candidates.filter((name, index) => !holds[index]);
+    const holdsData = await Promise.all(names.map((name) => wholeCopyHoldsData(name, now)));
+    return Object.fromEntries(names.map((name, index) => [name, holdsData[index]]).filter(([, holds]) => holds !== null));
+  } catch (error) {
+    log.warn(`heldComponents - which components could start here cannot be read: ${error.message}`);
+    return undefined;
+  }
 }
 
 /**
@@ -533,12 +621,13 @@ const HELD_FOR_PEERS_TTL_MS = 1000;
 let heldForPeers = null;
 
 /**
- * heldComponents as a peer asks it: `{ held, decided }` (see holdingsAccount),
- * signed over the challenge the request body carries.
+ * heldComponents as a peer asks it: `{ held, decided }` (see holdingsAccount) and
+ * `startable` (see startableComponents), signed over the challenge the request
+ * body carries.
  *
  * @param {object} req Request.
  * @param {object} res Response.
- * @returns {Promise<object>} Message carrying the signed `{ held, decided }`.
+ * @returns {Promise<object>} Message carrying the signed `{ held, decided, startable }`.
  */
 async function heldComponentsAnswer(req, res) {
   try {
@@ -550,9 +639,10 @@ async function heldComponentsAnswer(req, res) {
     if (!heldForPeers || now - heldForPeers.at >= HELD_FOR_PEERS_TTL_MS) {
       const account = await holdingsAccount();
       if (!account) return res.json(notKnownYet());
-      heldForPeers = { ...account, at: now };
+      const { held, decided } = account;
+      heldForPeers = { answer: { held, decided, startable: await startableComponents(account, now) }, at: now };
     }
-    return res.json(messageHelper.createDataMessage(await seal({ held: heldForPeers.held, decided: heldForPeers.decided })));
+    return res.json(messageHelper.createDataMessage(await seal(heldForPeers.answer)));
   } catch (error) {
     log.error(error);
     return res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));
@@ -1164,6 +1254,7 @@ module.exports = {
   holdingsAccount,
   installedAppSpecs,
   fileMountNames,
+  replicates,
   installedApps,
   installedAppsListedAt,
   decryptEnterpriseApps,

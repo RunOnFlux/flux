@@ -267,6 +267,22 @@ describe('crontabAndMountsCleanup tests', () => {
       expect(result.failed).to.have.lengthOf(0);
     });
 
+    // Boot removes every app at its deadline, and a check lasts as long as its volume is large.
+    it('waits for no check of a volume, and mounts the volumes after it', async () => {
+      stubInstalledApps([{ name: 'app1', version: 3 }, { name: 'app2', version: 3 }]);
+      dockerServiceMock.getAppIdentifier.withArgs('app1').returns('fluxapp1');
+      dockerServiceMock.getAppIdentifier.withArgs('app2').returns('fluxapp2');
+      volumeServiceMock.ensureAppVolumeMounted.withArgs('fluxapp1', { awaitCheck: false }).resolves({ mounted: false, reason: 'volume_checking' });
+      volumeServiceMock.ensureAppVolumeMounted.withArgs('fluxapp2', { awaitCheck: false }).resolves({ mounted: true, alreadyMounted: false });
+
+      const result = await crontabAndMountsCleanup.ensureInstalledAppVolumesMounted();
+
+      expect(result).to.deep.equal({
+        mounted: ['fluxapp2'], alreadyMounted: [], checking: ['fluxapp1'], failed: [],
+      });
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
     // One fact, one name, whichever of the two found it: the reconciler calls a
     // missing image `volume_missing`, and a boot that calls the same thing
     // something else scores it twice and splits every fleet query in half.

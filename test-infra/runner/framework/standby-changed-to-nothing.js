@@ -20,7 +20,6 @@ import {
 export { A, B };
 export const SYNC_MS = 300000;
 const ABSENCE_GRACE_S = 120;
-const PHANTOM = 'phantom_index_empty_disk';
 const CONTENT = 'written-by-the-primary';
 const FILE_MOUNT = 'settings.ini';
 const CHANGE_FIGURES = ['receiveOnlyChangedFiles', 'receiveOnlyChangedDirectories', 'receiveOnlyChangedSymlinks', 'receiveOnlyChangedDeletes'];
@@ -160,35 +159,10 @@ export function standbyChangedToNothing(getEnv) {
       .catch((error) => { throw new Error(`${error.message}; it says ${JSON.stringify(says)}`); });
   }
 
-  // How many times the standby was refused, as a seed and as a synced copy, over a stale index.
-  const seedRefusals = (app) => client(A).getDecisionCount('syncthing:seedRefused', app.folder, PHANTOM);
-  const promotionRefusals = (app) => client(A).getDecisionCount('syncthing:promotionRefused', app.folder, PHANTOM);
-
   // The times the standby's folder turned to send since `since`. Read from the event:
   // a folder that sends for a moment and is turned back is missed by a look at its type.
   const turnedToSend = (app, since) => client(A).getEventBuffer()
     .filter((e) => e.id > since && e.event === 'syncthing:folderWritable' && e.data?.folder === app.folder).length;
-
-  /**
-   * Waits until the standby, named by FDM, has decided whether its folder may send,
-   * and expects that it was refused, by the count given, and has neither sent since
-   * `since` nor runs the app.
-   * @param {object} app
-   * @param {function(object): Promise<number>} refusals seedRefusals or promotionRefusals.
-   * @param {number} since The standby's last event id before its FluxOS started.
-   */
-  async function expectStaysReceiving(app, refusals, since) {
-    await waitFor(async () => (await refusals(app)) > 0 || turnedToSend(app, since) > 0, {
-      timeout: SYNC_MS, interval: 1000, label: `${app.name}: the standby FDM names has decided whether its folder may send`,
-    });
-    expect(turnedToSend(app, since), 'times the standby\'s folder turned to send').to.equal(0);
-    expect(await refusals(app), 'times the folder was refused as a stale index').to.be.above(0);
-    // The refusal has the folder's own index dropped: syncthing does not hold the folder
-    // for the moment between its removal and its return.
-    await waitFor(async () => Boolean(await folderType(A, app)), { timeout: 60000, interval: 500, label: `${app.name}: syncthing holds the standby's folder` });
-    expect(await folderType(A, app), 'the standby\'s folder').to.equal('receiveonly');
-    expect(await isUp(A, app), 'the standby runs the app on what it holds').to.equal(false);
-  }
 
   const holds = (i, app) => Promise.all(app.data.map((file) => readPath(client(i), `${app.root}/${file}`)));
   const whole = (app) => app.data.map(() => CONTENT);
@@ -272,7 +246,7 @@ export function standbyChangedToNothing(getEnv) {
   }
 
   return {
-    apps, boot, changeOnStandby, folderType, isUp, seedRefusals, promotionRefusals, expectStaysReceiving, expectTakesTheOtherHoldersCopy,
+    apps, boot, changeOnStandby, folderType, isUp, expectTakesTheOtherHoldersCopy,
     expectStaysHeldWhileThePrimarysFluxosIsDown, expectHealsOnceThePrimaryAnswersAndTakesOver,
   };
 }

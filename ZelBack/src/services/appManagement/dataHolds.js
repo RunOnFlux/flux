@@ -22,6 +22,13 @@ const DataHold = Object.freeze({
   // owner's start does not release it: the app would write on files that are behind,
   // and the later write would replace the newer file on every holder.
   HANDING_OVER: 'handingOver',
+  // The filesystem of the volume was repaired, which can leave out files nobody deleted.
+  // Released once no file another holder has is missing: at once when none was, and
+  // otherwise when they are back from a holder that has them all; by a restore that
+  // finishes, or a new volume. What the app last wrote here is kept through it. Its
+  // owner's start does not release it: the folder would send the missing files as
+  // deletions to every other holder.
+  VOLUME_REPAIRED: 'volumeRepaired',
 });
 
 // What each hold is, in the words of whoever has to say it, and how it ranks.
@@ -56,6 +63,14 @@ const HOLDS = Object.freeze({
     counter: 'syncthing:handingOver',
     rank: 0,
     sends: true,
+  }),
+  [DataHold.VOLUME_REPAIRED]: Object.freeze({
+    told: 'its volume was repaired and may lack files another instance has',
+    ownerTold: 'its volume was repaired and may lack files another instance has: it starts once none is missing, or restore it',
+    backup: (names) => `Refused: the volume of ${names} was repaired and may lack files another instance has. It can be backed up once none is missing.`,
+    counter: 'syncthing:volumeRepaired',
+    rank: 1,
+    sends: false,
   }),
 });
 

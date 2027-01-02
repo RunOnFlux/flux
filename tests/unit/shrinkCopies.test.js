@@ -25,6 +25,7 @@ describe('shrinkCopies', () => {
   let clock;
   let settled;
   let budget;
+  let fetched;
 
   // Lets every pass that is due run, each taking passMs[i] of the clock.
   const drain = async () => {
@@ -46,6 +47,8 @@ describe('shrinkCopies', () => {
     budget = 10000;
     settled = sinon.stub();
     shrinkCopies.configure({ lastPassBudgetMs: () => budget, settled });
+    fetched = Promise.resolve(true);
+    sinon.stub(volumeExecutor, 'fetchImage').callsFake(() => fetched);
     sinon.stub(volumeService, 'shrinkPlan').callsFake(async () => plan);
     sinon.stub(volumeService, 'makeShrinkCopy').resolves(COPY);
     sinon.stub(volumeService, 'removeShrinkCopy').resolves();
@@ -104,6 +107,52 @@ describe('shrinkCopies', () => {
     await drain();
 
     expect(shrinkCopies.methodFor(APP_ID)).to.equal('inPlace');
+  });
+
+  describe('on a node that does not hold the file operation image', () => {
+    let arrive;
+
+    beforeEach(() => { fetched = new Promise((resolve) => { arrive = resolve; }); });
+
+    it('waits for the image, however long it takes, with nothing made on the disk, then copies', async () => {
+      expect(await shrinkCopies.prepare('myapp', 'h1', shrinks)).to.equal('copying');
+      await drain();
+      clock.tick(60 * 60 * 1000);
+      shrinkCopies.onBlock();
+      await drain();
+      expect(await shrinkCopies.prepare('myapp', 'h1', shrinks)).to.equal('copying');
+      sinon.assert.notCalled(volumeService.makeShrinkCopy);
+      sinon.assert.notCalled(volumeExecutor.copyVolume);
+      sinon.assert.notCalled(settled);
+
+      arrive(true);
+      await drain();
+      sinon.assert.calledOnce(volumeService.makeShrinkCopy);
+      expect(shrinkCopies.methodFor(APP_ID)).to.equal('copy');
+      sinon.assert.calledOnceWithExactly(settled, 'myapp');
+      sinon.assert.calledOnce(volumeExecutor.fetchImage);
+    });
+
+    it('gives way to a shrink in place when the image cannot be had, with nothing made on the disk', async () => {
+      await shrinkCopies.prepare('myapp', 'h1', shrinks);
+      arrive(false);
+      await drain();
+      expect(shrinkCopies.methodFor(APP_ID)).to.equal('inPlace');
+      sinon.assert.notCalled(volumeService.makeShrinkCopy);
+      sinon.assert.calledOnceWithExactly(settled, 'myapp');
+    });
+
+    [true, false].forEach((held) => {
+      it(`does nothing for an update given up meanwhile, whether the image comes or not (${held})`, async () => {
+        await shrinkCopies.prepare('myapp', 'h1', shrinks);
+        await shrinkCopies.cancel(APP_ID);
+        arrive(held);
+        await drain();
+        expect(shrinkCopies.jobOf(APP_ID)).to.equal(null);
+        sinon.assert.notCalled(volumeService.makeShrinkCopy);
+        sinon.assert.notCalled(settled);
+      });
+    });
   });
 
   it('copies nothing when there is no room for the copy: shrunk in place', async () => {

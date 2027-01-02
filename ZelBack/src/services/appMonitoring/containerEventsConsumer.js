@@ -1,39 +1,57 @@
 const log = require('../../lib/log');
 const dockerService = require('../dockerService');
+const fluxNetworkHelper = require('../fluxNetworkHelper');
 const globalState = require('../utils/globalState');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appReconciler = require('./appReconciler');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 // Consumes Docker's container events for the reconciler. A 'die' becomes "this
 // component needs reconciling"; a 'stop' records that something asked Docker to
 // stop the container, which is how the reconciler tells a run that was stopped
 // from one that died (both can exit 137). All restart decisions (restart policy,
 // exit code, backoff, operator-stop, in-progress operations) live in
-// appReconciler. On stream reconnect every component is swept, to catch
-// containers orphaned while the stream was down (e.g. a dockerd restart
+// appReconciler. Once a new stream's Docker is checked every component is swept, to
+// catch containers orphaned while there was no stream (e.g. a dockerd restart
 // underneath a running FluxOS); a stop missed meanwhile is judged as a death.
 
-let eventStream = null;
+// The connection to Docker: { stream, checked }, or null while there is none. The stream
+// is a local socket that drops only when Docker stops, so a live one is one Docker
+// process, and `checked` is what is known of that process: an answer that arrives after
+// its connection is lost is written to a connection nothing reads.
+let connection = null;
 let stopped = false;
 let subscribing = false; // a subscribe is mid-await (its stream not yet assigned)
 let resubscribeTimer = null; // exactly one pending resubscribe, however many signals fired
 let lineBuf = '';
-let hasConnected = false;
 
-const RESUBSCRIBE_DELAY_MS = 10000;
+// Docker announces nothing when it comes back, so the subscribe is retried, at
+// a delay doubling from the first to the last of these and reset once a Docker
+// has been checked.
+const RESUBSCRIBE_FIRST_DELAY_MS = 1000;
+const RESUBSCRIBE_MAX_DELAY_MS = 5000;
+let resubscribeDelayMs = RESUBSCRIBE_FIRST_DELAY_MS;
 
-// Every way a stream can die ('error', 'end', a raw 'close', or a failed
-// subscribe) funnels here, and the timer guard collapses them: one outage
-// produces exactly one new stream. Unguarded, error+end firing together
-// doubled the stream - and every die event was then handled twice.
+// The reconciler acts only under the Docker connected now, and only once it is checked.
+function updateDockerChecked(reason) {
+  if (connection?.checked) globalState.dockerChecked.open(reason);
+  else globalState.dockerChecked.close(reason);
+}
+
+// Every way a connection can end (its stream's 'error', 'end' or raw 'close', a failed
+// subscribe, a check Docker did not answer) funnels here: one ending produces exactly
+// one resubscribe, however many signals tell of it.
 function scheduleResubscribe(reason) {
-  if (stopped || resubscribeTimer || eventStream) return;
-  log.warn(`containerEventsConsumer - event stream ${reason}; resubscribing in ${RESUBSCRIBE_DELAY_MS / 1000}s`);
-  resubscribeTimer = setTimeout(() => {
+  if (stopped || resubscribeTimer || connection) return;
+  const delayMs = resubscribeDelayMs;
+  resubscribeDelayMs = Math.min(delayMs * 2, RESUBSCRIBE_MAX_DELAY_MS);
+  log.warn(`containerEventsConsumer - event stream ${reason}; resubscribing in ${delayMs / 1000}s`);
+  resubscribeTimer = setTimeout(async () => {
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.DOCKER_EVENTS_BEFORE_RESUBSCRIBE, 'docker');
     resubscribeTimer = null;
     // eslint-disable-next-line no-use-before-define
     subscribe();
-  }, RESUBSCRIBE_DELAY_MS);
+  }, delayMs);
 }
 
 function isFluxContainer(name) {
@@ -78,26 +96,63 @@ function handleContainerEvent(event) {
   return event.Action === 'stop' ? handleContainerStop(event) : handleContainerDie(event);
 }
 
+// Ends a connection. A signal from one already ended ends nothing else.
+function lose(own, reason) {
+  if (connection !== own) return;
+  connection = null;
+  updateDockerChecked(reason);
+  scheduleResubscribe(reason);
+}
+
+/**
+ * Checks the Docker behind a new connection for what the node's apps need of it, then
+ * has every component passed: the reconciler acted on none while there was no checked
+ * Docker, and no die event was heard while there was no stream. Docker takes up its
+ * user namespace setting only when it starts, so once per connection is enough. A
+ * Docker that does not answer ends the connection, and the next is checked in turn.
+ * @param {{stream: object, checked: boolean}} own
+ * @returns {Promise<void>}
+ */
+async function checkDocker(own) {
+  const info = await dockerService.dockerInfo().catch((err) => {
+    log.error(`containerEventsConsumer - Docker did not answer its check: ${err.message}`);
+    return null;
+  });
+  if (!info) {
+    lose(own, 'not checked');
+    own.stream.destroy();
+    return;
+  }
+  own.checked = true;
+  if (stopped || connection !== own) return;
+  // Holds the node out of service under a Docker that remaps, before a pass may act.
+  fluxNetworkHelper.checkDockerUserNamespace(info.SecurityOptions ?? []);
+  resubscribeDelayMs = RESUBSCRIBE_FIRST_DELAY_MS;
+  updateDockerChecked('checked');
+  if (!globalState.bootContainerStateSettled) return;
+  log.info('containerEventsConsumer - Docker connected and checked, reconciling all components');
+  appReconciler.enqueueAll('reconnect').catch((err) => {
+    log.error(`containerEventsConsumer - reconnect reconcile failed: ${err.message}`);
+  });
+}
+
 async function subscribe() {
-  if (eventStream || subscribing) return;
+  if (connection || subscribing) return;
   subscribing = true;
   lineBuf = '';
+  let own = null;
 
   try {
     const stream = await dockerService.dockerGetEvents({
       filters: { type: ['container'], event: ['die', 'stop'] },
     });
-    eventStream = stream;
+    own = { stream, checked: false };
+    connection = own;
 
-    // handlers are scoped to THIS stream: a late signal from an already
-    // replaced stream must not retire its healthy successor
-    const onGone = (reason) => {
-      if (eventStream === stream) eventStream = null;
-      scheduleResubscribe(reason);
-    };
+    const onGone = (reason) => lose(own, reason);
 
     stream.on('data', (buf) => {
-      if (stopped || eventStream !== stream) return;
+      if (stopped || connection !== own) return;
       lineBuf += buf.toString();
       const lines = lineBuf.split('\n');
       lineBuf = lines.pop();
@@ -123,27 +178,20 @@ async function subscribe() {
     stream.on('close', () => onGone('closed'));
 
     log.info('containerEventsConsumer - listening for container die and stop events');
-
-    // a re-established stream may have missed die events while it was down;
-    // reconcile every component from actual state to catch orphans
-    if (hasConnected && globalState.bootContainerStateSettled) {
-      log.info('containerEventsConsumer - stream reconnected, reconciling all components');
-      appReconciler.enqueueAll('reconnect').catch((err) => {
-        log.error(`containerEventsConsumer - reconnect reconcile failed: ${err.message}`);
-      });
-    }
-    hasConnected = true;
   } catch (err) {
     log.error(`containerEventsConsumer - failed to subscribe to docker events: ${err.message}`);
     scheduleResubscribe('subscribe failed');
   } finally {
     subscribing = false;
   }
+  // After the subscribe has ended: a connection lost while it is checked is
+  // subscribed again without waiting for the check.
+  if (own) await checkDocker(own);
 }
 
 async function start() {
   stopped = false;
-  hasConnected = false;
+  resubscribeDelayMs = RESUBSCRIBE_FIRST_DELAY_MS;
   await subscribe();
 }
 
@@ -153,9 +201,11 @@ function stop() {
     clearTimeout(resubscribeTimer);
     resubscribeTimer = null;
   }
-  if (eventStream) {
-    eventStream.destroy();
-    eventStream = null;
+  if (connection) {
+    const { stream } = connection;
+    connection = null;
+    updateDockerChecked('stopped');
+    stream.destroy();
   }
 }
 

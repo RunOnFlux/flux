@@ -349,6 +349,7 @@ async function dataHold(rawIdentifier) {
     at: Number.isFinite(state.dataHoldAt) ? state.dataHoldAt : null,
     scanned: state.dataHoldScanned === true,
     indexUnread: state.dataHoldIndexUnread === true,
+    ...(stored === DataHold.VOLUME_REPAIRED && { keepsFiles: state.dataHoldKeepsFiles === true }),
   };
 }
 
@@ -379,6 +380,24 @@ async function setHoldScanned(identifier, hold) {
 }
 
 /**
+ * Has a hold wait for another scan of the folder before anything is read of it: what syncthing
+ * ignores there is about to change. Rejects when the write fails, and nothing may be changed then.
+ * @param {string} identifier
+ * @param {{reason: string, at: number}} hold The hold, as dataHold read it; not a restore's.
+ * @param {boolean} keepsFiles Whether files of the folder are held back from a revert from here on.
+ * @returns {Promise<boolean>} false when the hold is no longer the one that stands.
+ */
+async function setHoldUnscanned(identifier, hold, keepsFiles) {
+  const result = await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier: canonical(identifier), dataHoldReason: hold.reason, dataHoldAt: hold.at },
+    { $set: { dataHoldScanned: false, dataHoldKeepsFiles: keepsFiles, updatedAt: Date.now() } },
+  );
+  return result?.matchedCount > 0;
+}
+
+/**
  * Tells the folder's entry whether anything holds the component's data now.
  * @param {string} identifier Canonical identifier.
  * @returns {Promise<void>}
@@ -389,7 +408,7 @@ async function followHold(identifier) {
 
 // What a document carries when no hold but a restore's stands.
 const NO_DATA_HOLD = Object.freeze({
-  dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, dataHoldIndexUnread: false,
+  dataHoldReason: null, dataHoldAt: null, dataHoldScanned: false, dataHoldIndexUnread: false, dataHoldKeepsFiles: false,
 });
 
 /**
@@ -427,7 +446,12 @@ async function storeHoldsNotStored() {
     try {
       // eslint-disable-next-line no-await-in-loop
       await setFields(identifier, {
-        dataHoldReason: hold.reason, dataHoldAt: hold.at, dataHoldScanned: false, dataHoldIndexUnread: hold.indexUnread,
+        ...NO_DATA_HOLD,
+        dataHoldReason: hold.reason,
+        dataHoldAt: hold.at,
+        dataHoldIndexUnread: hold.indexUnread,
+        // of a volume without its data nothing is the app's
+        ...(hold.reason === DataHold.VOLUME_LOST_ITS_DATA ? { changesAreTheApps: false } : {}),
       });
       if (holdsNotStored.get(identifier) === hold) holdsNotStored.delete(identifier);
     } catch (error) {
@@ -460,6 +484,15 @@ async function holdData(rawIdentifier, reason, { indexUnread = false } = {}) {
   }
   if (holdsNotStored.has(identifier)) await storeHoldsNotStored();
   return !holdsNotStored.has(identifier);
+}
+
+/**
+ * @param {string} rawIdentifier
+ * @returns {boolean} Whether what holds the component's data, if anything, is stored:
+ *   false while it is held from memory alone (storeHoldsNotStored).
+ */
+function holdIsStored(rawIdentifier) {
+  return !holdsNotStored.has(canonical(rawIdentifier));
 }
 
 /**
@@ -579,6 +612,21 @@ async function operatorHeldIdentifiers() {
         { operatorStoppedAsPrimary: { $exists: false }, operatorStartRequested: { $ne: true } },
       ],
     },
+    { projection: { _id: 0, identifier: 1 } },
+  );
+  return docs.map((doc) => doc.identifier).filter(Boolean);
+}
+
+/**
+ * Components locked down on this node by their operator, whatever the lock holds. Throws
+ * when the locks cannot be read.
+ * @returns {Promise<string[]>} bare component identifiers, unprefixed
+ */
+async function operatorStoppedIdentifiers() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { operatorStopped: true },
     { projection: { _id: 0, identifier: 1 } },
   );
   return docs.map((doc) => doc.identifier).filter(Boolean);
@@ -812,20 +860,88 @@ async function isRemovedByFluxOs(rawIdentifier) {
   return state?.removedByFluxOs === true;
 }
 
+// How long until a rebuild that fails counts again.
+function rebuildFailureWaitMs(state, now) {
+  const failures = state?.failedRebuilds ?? 0;
+  if (failures === 0) return 0;
+  const index = Math.min(failures, BACKOFF_DELAYS_MS.length - 1);
+  return Math.max(0, BACKOFF_DELAYS_MS[index] - (now - state.lastFailedRebuildAt));
+}
+
+/**
+ * Records that the component's missing container could not be rebuilt, and answers how long to
+ * wait before the next try: the crash ladder's waits, one rung per failure.
+ *
+ * Passes come from the election, sweeps and owners as well as from that wait, so a failure
+ * inside the wait of the one before is not another: the failures counted are spread over the
+ * ladder, whatever asked for the tries. Kept across a FluxOS restart, and cleared once the
+ * container exists.
+ *
+ * @param {string} identifier
+ * @param {{paced?: boolean}} [options] paced: the caller waited out a ladder of its own before
+ *   this try, so its failure counts.
+ * @returns {Promise<number>} ms until the next try.
+ */
+async function recordRebuildFailure(identifier, { paced = false } = {}) {
+  try {
+    const state = await getState(identifier);
+    const now = Date.now();
+    const waitMs = rebuildFailureWaitMs(state, now);
+    if (waitMs > 0 && !paced) return waitMs;
+    const counted = {
+      failedRebuilds: Math.min((state?.failedRebuilds ?? 0) + 1, BACKOFF_DELAYS_MS.length),
+      lastFailedRebuildAt: now,
+    };
+    await setFields(identifier, counted);
+    return rebuildFailureWaitMs(counted, now);
+  } catch (err) {
+    log.error(`appsRuntimeState - a failed rebuild of ${identifier} was not recorded: ${err.message}`);
+    return 0;
+  }
+}
+
+/**
+ * The components on this node whose container is gone and could not be rebuilt. Rejects when the
+ * records cannot be read.
+ *
+ * @returns {Promise<string[]>} bare component identifiers, unprefixed
+ */
+async function failedRebuildIdentifiers() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { failedRebuilds: { $gt: 0 } },
+    { projection: { _id: 0, identifier: 1 } },
+  );
+  return docs.map((doc) => doc.identifier).filter(Boolean);
+}
+
+/**
+ * Whether this node cannot build the component's container: every rung of the ladder has gone
+ * by with its rebuild failing. Rejects when the record cannot be read.
+ *
+ * @param {string} identifier
+ * @returns {Promise<boolean>}
+ */
+async function isUnbuildable(identifier) {
+  const state = await getState(identifier);
+  return (state?.failedRebuilds ?? 0) >= BACKOFF_DELAYS_MS.length;
+}
+
 /**
  * Records that the component's container exists on this node: from now on its
- * absence is one to account for, and a removal FluxOS recorded is over. Reads
- * first, so a container already recorded costs a lookup, not a write. A record
- * that fails is written by the next create, or the next pass that finds the
- * container.
+ * absence is one to account for, and a removal FluxOS recorded and the rebuilds
+ * that failed are over. Reads first, so a container already recorded costs a
+ * lookup, not a write. A record that fails is written by the next create, or the
+ * next pass that finds the container.
  *
  * @param {string} identifier
  */
 async function recordContainerCreated(identifier) {
   try {
     const state = await getState(identifier);
-    if (state?.containerCreated === true && state?.removedByFluxOs !== true) return;
-    await setFields(identifier, { containerCreated: true, removedByFluxOs: false });
+    if (state?.containerCreated === true && state?.removedByFluxOs !== true && !state?.failedRebuilds) return;
+    await setFields(identifier, { containerCreated: true, removedByFluxOs: false, failedRebuilds: 0 });
   } catch (err) {
     log.error(`appsRuntimeState - that the container of ${identifier} exists was not recorded: ${err.message}`);
   }
@@ -924,8 +1040,59 @@ async function remove(rawIdentifier) {
 }
 
 /**
- * Records where this node put a component's volume image and the filesystem
- * UUID it stamped that image with.
+ * Records that e2fsck may have corrected the filesystem of a component's volume, so that files can
+ * be missing from it that nobody deleted (true, set before the run), or that it did not (false).
+ * Rejects when the write fails.
+ * @param {string} identifier
+ * @param {boolean} repaired
+ * @returns {Promise<void>}
+ */
+async function setFilesystemRepaired(identifier, repaired) {
+  await setFields(identifier, { filesystemRepaired: repaired });
+}
+
+/**
+ * @param {string} rawIdentifier
+ * @returns {Promise<boolean>} Whether files can be missing from the component's volume since a
+ *   repair of its filesystem. Rejects when the read fails.
+ */
+async function isFilesystemRepaired(rawIdentifier) {
+  return (await getState(rawIdentifier))?.filesystemRepaired === true;
+}
+
+/**
+ * Records whether what a component's folder has changed of its own is its app's: its component ran
+ * until its volume was repaired, where a joining copy's has not run yet. Rejects when the write fails.
+ * @param {string} identifier
+ * @param {boolean} areTheApps
+ * @returns {Promise<void>}
+ */
+async function setChangesAreTheApps(identifier, areTheApps) {
+  await setFields(identifier, { changesAreTheApps: areTheApps });
+}
+
+/**
+ * @param {string} rawIdentifier
+ * @returns {Promise<boolean>} As setChangesAreTheApps recorded it. Rejects when the read fails.
+ */
+async function changesAreTheApps(rawIdentifier) {
+  return (await getState(rawIdentifier))?.changesAreTheApps === true;
+}
+
+/**
+ * Forgets what a repair left on record of a component's volume: its data has been replaced.
+ * Rejects when the write fails.
+ * @param {string} identifier
+ * @returns {Promise<void>}
+ */
+async function forgetRepair(identifier) {
+  await setFields(identifier, { filesystemRepaired: false, changesAreTheApps: false });
+}
+
+/**
+ * Records where this node put a component's volume image, the filesystem
+ * UUID it stamped that image with, and the UUID of the host filesystem that
+ * holds it.
  *
  * The node chooses the path and the UUID, so this is the node's own account of
  * its storage: what it made, and where. It belongs beside the other facts this
@@ -935,10 +1102,20 @@ async function remove(rawIdentifier) {
  * @param {string} identifier Component identifier or docker app id.
  * @param {string} volumeImagePath Absolute path of the image.
  * @param {string|null} volumeFsUuid Filesystem UUID inside the image.
+ * @param {string|null} [hostFilesystem] The host filesystem holding the image
+ *   (volumeService.filesystemIdentity); null when it is not known.
  */
-async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
+async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid, hostFilesystem = null) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null, comingBackSince: null, comingBackFromSending: false,
+    volumeImagePath,
+    volumeFsUuid: volumeFsUuid || null,
+    volumeHostFilesystem: hostFilesystem || null,
+    volumeImageRemovedByFluxOs: false,
+    volumeOwed: false,
+    resizeOwed: null,
+    shrinkIntent: null,
+    comingBackSince: null,
+    comingBackFromSending: false,
   });
 }
 
@@ -991,6 +1168,17 @@ async function isComingBack(rawIdentifier) {
  */
 async function clearComingBack(rawIdentifier) {
   await dbHelper.updateOneInDatabase(collection(), appsRuntimeState, { identifier: canonical(rawIdentifier) }, { $set: { comingBackSince: null, comingBackFromSending: false } });
+}
+
+/**
+ * Records the host filesystem that holds the image already recorded for a component,
+ * and nothing else: what the component's volume is owed stands (setVolumeImage clears
+ * it, as a new volume is owed nothing).
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string} hostFilesystem
+ */
+async function setVolumeHostFilesystem(identifier, hostFilesystem) {
+  await setFields(identifier, { volumeHostFilesystem: hostFilesystem });
 }
 
 /**
@@ -1200,7 +1388,7 @@ async function resizesOwed() {
  */
 async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed = false } = {}) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
+    volumeImagePath, volumeFsUuid: null, volumeHostFilesystem: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
   });
 }
 
@@ -1215,7 +1403,8 @@ async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed
  * one. This does not go through getState for that reason.
  *
  * @param {string} rawIdentifier Component identifier or docker app id.
- * @returns {Promise<{path: string, fsUuid: string|null, removedByFluxOs: boolean}|null>}
+ * @returns {Promise<{path: string, fsUuid: string|null, hostFilesystem: string|null, removedByFluxOs: boolean}|null>}
+ *   hostFilesystem is null while it is not known (setVolumeHostFilesystem).
  *   removedByFluxOs: FluxOS deleted the image at the path (setVolumeImageRemovedByFluxOs)
  * @throws When the state cannot be read.
  */
@@ -1232,6 +1421,7 @@ async function getVolumeImage(rawIdentifier) {
   return {
     path: state.volumeImagePath,
     fsUuid: state.volumeFsUuid || null,
+    hostFilesystem: state.volumeHostFilesystem || null,
     removedByFluxOs: state.volumeImageRemovedByFluxOs === true,
   };
 }
@@ -1291,6 +1481,7 @@ async function prepareCollection() {
         ...(image ? {
           volumeImagePath: image.volumeImagePath,
           volumeFsUuid: image.volumeFsUuid || null,
+          volumeHostFilesystem: image.volumeHostFilesystem || null,
           volumeImageRemovedByFluxOs: image.volumeImageRemovedByFluxOs === true,
           shrinkIntent: image.shrinkIntent || null,
         } : {}),
@@ -1304,6 +1495,8 @@ async function prepareCollection() {
         removedByFluxOs: twins.some((t) => t.removedByFluxOs === true),
         // an unfinished shrink anywhere leaves the filesystem to be checked before it is mounted
         shrinkingInPlace: twins.some((t) => t.shrinkingInPlace === true),
+        // a repair anywhere can have left files out
+        filesystemRepaired: twins.some((t) => t.filesystemRepaired === true),
         // an unfinished restore anywhere holds the component: starting it on a
         // half-replaced folder is the harm, and the owner can start it
         ...(restore ? {
@@ -1368,13 +1561,16 @@ module.exports = {
   isRestoreUnfinished,
   dataHold,
   setHoldScanned,
+  setHoldUnscanned,
   setRestoreUnfinished,
   holdData,
+  holdIsStored,
   recordVolumeLostItsData,
   recordOwnIndexRead,
   storeHoldsNotStored,
   releaseDataHold,
   operatorHeldIdentifiers,
+  operatorStoppedIdentifiers,
   recordRestart,
   requestRestart,
   recordRestartGeneration,
@@ -1386,6 +1582,9 @@ module.exports = {
   clearNetworkHeal,
   setRemovedByFluxOs,
   isRemovedByFluxOs,
+  recordRebuildFailure,
+  failedRebuildIdentifiers,
+  isUnbuildable,
   recordContainerCreated,
   recordExit,
   setSuccessfullyStarted,
@@ -1393,9 +1592,15 @@ module.exports = {
   recordStopRequested,
   stopRequestedSince,
   setVolumeImage,
+  setVolumeHostFilesystem,
   setShrinkIntent,
   getShrinkIntent,
   setShrinkingInPlace,
+  setFilesystemRepaired,
+  isFilesystemRepaired,
+  setChangesAreTheApps,
+  changesAreTheApps,
+  forgetRepair,
   getShrinkingInPlace,
   setSwitchingFrom,
   switchesInProgress,

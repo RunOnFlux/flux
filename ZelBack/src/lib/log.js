@@ -57,6 +57,10 @@ function writeToFile(filepath, args) {
 
   const content = ensureString(args.message || args);
 
+  // Each line opens the file, which a full disk or a process out of files refuses. FluxOS exits on
+  // an error nothing handles.
+  stream.on('error', (error) => console.error(`${path.basename(filepath)} was not written (${error.message}): ${content}`));
+
   fileSizeCache[filepath] += Buffer.byteLength(content);
 
   stream.write(`${new Date().toISOString()}          ${content}\n`);

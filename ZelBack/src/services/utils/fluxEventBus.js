@@ -107,6 +107,9 @@ const Checkpoint = Object.freeze({
   // A spawner attempt has chosen its app and made its claim, and has not yet
   // taken the spawner's lock for its install. Keyed by the app name.
   SPAWNER_BEFORE_INSTALL: 'spawner:beforeInstall',
+  // The Docker event stream was lost and its next subscribe is due, and has not
+  // been made. Keyed by 'docker'.
+  DOCKER_EVENTS_BEFORE_RESUBSCRIBE: 'dockerEvents:beforeResubscribe',
   // A give-up pass has decided to remove an app and its safety gate has let it,
   // and the removal has not started: for a hand-back, the chain height is not yet
   // checked either. Keyed by the app name.
@@ -208,6 +211,9 @@ const Checkpoint = Object.freeze({
   // has found the folder the one checked, and has not yet sent the revert. Keyed
   // by folder id.
   SYNCTHING_BEFORE_LOCAL_CHANGE_REVERT_SENT: 'syncthing:beforeLocalChangeRevertSent',
+  // The heal of a folder whose data is held has found a holder to revert to, and has
+  // not sent the revert. Keyed by folder id.
+  SYNCTHING_BEFORE_HELD_REVERT: 'syncthing:beforeHeldRevert',
   // The syncthing monitor has reached a receive-only folder and not yet measured
   // what this node holds in it. Keyed by folder id.
   SYNCTHING_BEFORE_HOLDINGS: 'syncthing:beforeHoldings',

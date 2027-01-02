@@ -3,6 +3,7 @@ const operationRegistry = require('../../ZelBack/src/services/utils/operationReg
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+const runnableHere = require('../../ZelBack/src/services/appLifecycle/runnableHere');
 const appReconciler = require('../../ZelBack/src/services/appMonitoring/appReconciler');
 const primaryRoleChanges = require('../../ZelBack/src/services/appLifecycle/primaryRoleChanges');
 
@@ -287,6 +288,31 @@ describe('appQueryService tests', () => {
         expect(again.unreadable, 'the spec is still reported unreadable').to.deep.equal([enterpriseApp]);
         expect(enterpriseHelperStub.checkAndDecryptAppSpecs.callCount, 'the cached failure answers without re-hitting benchd').to.equal(1);
       });
+    });
+  });
+
+  describe('replicates', () => {
+    const installed = (...apps) => {
+      dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('appsDatabase') });
+      dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => apps.filter((app) => query.name.$in.includes(app.name)));
+    };
+
+    it('says of each component whether its specification has syncthing replicate its volume', async () => {
+      installed({
+        name: 'shop',
+        version: 8,
+        compose: [{ name: 'db', containerData: 'r:/data' }, { name: 'files', containerData: 's:/data' }, { name: 'game', containerData: 'g:/data' }, { name: 'web', containerData: '/www' }],
+      }, { name: 'old', version: 3, containerData: 's:/data' });
+      expect(await Promise.all(['fluxdb_shop', 'fluxfiles_shop', 'fluxgame_shop', 'fluxold', 'fluxweb_shop'].map((id) => appQueryService.replicates(id))))
+        .to.deep.equal([true, true, true, true, false]);
+    });
+
+    it('answers null for a component none installed has, one whose specification does not decrypt, and a table that cannot be read', async () => {
+      installed({ name: 'shop', version: 8, enterprise: 'CIPHERTEXT', hash: 'replicates1', compose: [] });
+      expect(await appQueryService.replicates('fluxdb_other')).to.equal(null);
+      expect(await appQueryService.replicates('fluxdb_shop')).to.equal(null);
+      dbHelperStub.findInDatabase.rejects(new Error('database down'));
+      expect(await appQueryService.replicates('fluxdb_shop')).to.equal(null);
     });
   });
 
@@ -915,6 +941,7 @@ describe('appQueryService tests', () => {
     let nowNs = 10n ** 15n;
     const res = () => ({ json: sinon.stub().returnsArg(0) });
     const sealWith = (seal) => peerIdentityServiceStub.answerSealer.returns(seal);
+    let cannotRun;
 
     beforeEach(() => {
       installedAppsAre([]);
@@ -923,6 +950,9 @@ describe('appQueryService tests', () => {
       dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxwww_App'] }]);
       sinon.stub(appReconciler, 'committedIdentifiers').returns([]);
       sinon.stub(appsRuntimeState, 'operatorHeldIdentifiers').resolves([]);
+      sinon.stub(appsRuntimeState, 'operatorStoppedIdentifiers').resolves([]);
+      cannotRun = [];
+      sinon.stub(runnableHere, 'readCannotRunHere').callsFake(async () => (app) => cannotRun.filter((identifier) => identifier.endsWith(`_${app.name}`)));
       messageHelperStub.createDataMessage.callsFake((data) => ({ status: 'success', data }));
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
       sealWith((fields) => Promise.resolve({ ...fields, sealed: true }));
@@ -933,7 +963,12 @@ describe('appQueryService tests', () => {
 
       const answer = await appQueryService.heldComponentsAnswer(req, res());
 
-      expect(answer).to.deep.equal({ status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], sealed: true } });
+      expect(answer).to.deep.equal({
+        status: 'success',
+        data: {
+          held: ['fluxwww_App'], decided: ['fluxwww_App'], startable: {}, sealed: true,
+        },
+      });
       sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'held', req.body);
     });
 
@@ -968,6 +1003,128 @@ describe('appQueryService tests', () => {
       expect(answer.data.decided).to.deep.equal(['fluxwww_App']);
     });
 
+    describe('what it could start', () => {
+      // Containers here, up or down, and the ones that are up.
+      const containers = (all, up = []) => {
+        const listed = (names) => names.map((name) => ({ Names: [`/${name}`] }));
+        dockerServiceStub.dockerListContainers.callsFake(async (every) => listed(every ? all : up));
+      };
+      const startable = async () => (await appQueryService.heldComponentsAnswer({}, res())).data.startable;
+
+      // Each copy as syncthing gives it, whole unless a case says otherwise.
+      let copies;
+      let held;
+
+      beforeEach(() => {
+        installedAppsAre([twoElected, oneElected]);
+        nowNs += 10n ** 10n;
+        copies = {};
+        held = {};
+        sinon.stub(appsRuntimeState, 'dataHold').callsFake(async (name) => held[name] ?? null);
+        stateMachineStub.getFolderSyncCompletion = sinon.stub().callsFake(async (folder) => ({
+          state: 'idle', needTotalItems: 0, globalBytes: 7, ownedEmptyFiles: 0, ...copies[folder],
+        }));
+      });
+
+      it('names each g: component whose container is here and down, and no other component', async () => {
+        containers(['fluxcache_App', 'fluxdb_App', 'fluxweb_App', 'fluxweb_Solo']);
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true, fluxweb_App: true });
+      });
+
+      it('leaves out one it holds', async () => {
+        containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo'], ['fluxgame_Solo']);
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true, fluxweb_App: true });
+      });
+
+      it('leaves out one whose data is held, and says nothing of them while a hold cannot be read', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        held.fluxweb_App = { reason: 'volumeLostItsData', at: 1, scanned: false };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+
+        nowNs += 10n ** 10n;
+        appsRuntimeState.dataHold.rejects(new Error('database down'));
+        expect(await startable()).to.equal(undefined);
+      });
+
+      it('leaves out one its operator stopped', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        appsRuntimeState.operatorStoppedIdentifiers.resolves(['web_App']);
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+      });
+
+      it('says whether each whole copy holds data, and leaves out one that is not whole', async () => {
+        containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo']);
+        copies.fluxdb_App = { globalBytes: 0 };
+        copies.fluxweb_App = { needTotalItems: 1 };
+        copies.fluxgame_Solo = { state: 'syncing' };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: false });
+      });
+
+      // As syncthing 2.1.7 gives it once such a folder is scanned: idle, and in need of nothing.
+      it('leaves out a copy whose files are gone from its disk while it receives', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        copies.fluxweb_App = { globalBytes: 5000, localBytes: 0, receiveOnlyChangedDeletes: 1 };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+      });
+
+      it('takes the owner\'s empty files for data, and leaves out a copy whose empty files cannot be told apart', async () => {
+        containers(['fluxdb_App', 'fluxweb_App']);
+        copies.fluxdb_App = { globalBytes: 0, ownedEmptyFiles: 2 };
+        copies.fluxweb_App = { globalBytes: 0, ownedEmptyFiles: null };
+
+        expect(await startable()).to.deep.equal({ fluxdb_App: true });
+      });
+
+      it('leaves out a copy syncthing cannot answer for', async () => {
+        containers(['fluxgame_Solo']);
+        stateMachineStub.getFolderSyncCompletion.resolves(null);
+
+        expect(await startable()).to.deep.equal({});
+      });
+
+      it('asks syncthing for a copy once in five seconds, however often it is asked', async () => {
+        containers(['fluxgame_Solo']);
+        await startable();
+        nowNs += 4n * 10n ** 9n;
+        await startable();
+        sinon.assert.calledOnce(stateMachineStub.getFolderSyncCompletion);
+
+        nowNs += 10n ** 9n;
+        await startable();
+        sinon.assert.calledTwice(stateMachineStub.getFolderSyncCompletion);
+      });
+
+      it('leaves out every g: component of an app a component of which cannot run here', async () => {
+        containers(['fluxdb_App', 'fluxweb_App', 'fluxgame_Solo']);
+        cannotRun = ['cache_App'];
+
+        expect(await startable()).to.deep.equal({ fluxgame_Solo: true });
+      });
+
+      it('says nothing of it while what cannot run here cannot be read', async () => {
+        containers(['fluxgame_Solo']);
+        runnableHere.readCannotRunHere.rejects(new Error('no primary available'));
+
+        expect(await startable()).to.equal(undefined);
+      });
+
+      it('says nothing of it, and still what it holds, while the stops cannot be read', async () => {
+        containers(['fluxgame_Solo'], ['fluxgame_Solo']);
+        appsRuntimeState.operatorStoppedIdentifiers.rejects(new Error('no primary available'));
+
+        const answer = await appQueryService.heldComponentsAnswer({}, res());
+
+        expect(answer.data.startable).to.equal(undefined);
+        expect(answer.data.decided).to.deep.equal(['fluxgame_Solo']);
+      });
+    });
+
     it('answers that it cannot say yet, unsigned, while syncthing cannot say which folders send here', async () => {
       syncthingServiceStub.getConfigFolders.rejects(new Error('connect ECONNREFUSED'));
       const seal = sinon.spy((fields) => Promise.resolve(fields));
@@ -984,12 +1141,12 @@ describe('appQueryService tests', () => {
       await appQueryService.heldComponentsAnswer({}, res());
       nowNs += 999n * 10n ** 6n;
       await appQueryService.heldComponentsAnswer({}, res());
-      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(1);
       expect(syncthingServiceStub.getConfigFolders.callCount).to.equal(1);
+      const { callCount } = dockerServiceStub.dockerListContainers;
 
       nowNs += 10n ** 6n;
       await appQueryService.heldComponentsAnswer({}, res());
-      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(2);
+      expect(dockerServiceStub.dockerListContainers.callCount).to.equal(2 * callCount);
       expect(syncthingServiceStub.getConfigFolders.callCount).to.equal(2);
     });
 

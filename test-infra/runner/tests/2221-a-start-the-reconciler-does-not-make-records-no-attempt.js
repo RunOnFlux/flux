@@ -13,7 +13,7 @@ import { setSynced, resetSyncState, injectSyncthingEvent } from '../framework/sy
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes, seedSyncScopedData } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
-import { appId, destroyVolume } from '../framework/volume-fixture.js';
+import { appId, hideFolderVolume } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -91,7 +91,7 @@ describe('a start the reconciler does not make records no attempt', function () 
     // The volume goes away and mount safety stops the component, writing its
     // opinion while the pass is held.
     const beforeBreak = client.getLastEventId();
-    await destroyVolume(client.container, appName);
+    await hideFolderVolume(client.container, appId(appName));
     await injectSyncthingEvent({ ip, type: 'FolderErrors', data: { folder, errors: [{ error: 'folder marker missing' }] } });
     await waitForReconcilerDesiredChanged(client, identifier, 'stopped', 120000, { afterId: beforeBreak });
 

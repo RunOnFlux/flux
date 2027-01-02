@@ -34,7 +34,7 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { DataHold, HOLDS } = require('../appManagement/dataHolds');
 const operationRegistry = require('../utils/operationRegistry');
 const { checkDirectoryHasContent, checkDirectoryHasSyncScopedContent, isSyncedPayloadName } = require('./volumeContents');
-const { heldLines } = require('../appSystem/syncthingIgnorePolicy');
+const syncthingIgnorePolicy = require('../appSystem/syncthingIgnorePolicy');
 const primaryRole = require('../appLifecycle/primaryRole');
 const { componentStateOnOtherHolders, PeerComponent } = require('./peerComponent');
 
@@ -124,7 +124,7 @@ function noteSafetyObservation(appId, observation, logFn, message) {
  *   to treat unreadable as empty and seed over data nobody could see.
  */
 async function localHoldings(folderId) {
-  const lines = await heldLines(folderId);
+  const lines = await syncthingIgnorePolicy.heldLines(folderId);
   if (!lines) return null;
   let bytes = 0;
   let newestModified = 0;
@@ -194,7 +194,7 @@ async function folderHoldsNothing(folderId, options = {}) {
   if (!status || status.globalBytes !== 0 || status.ownedEmptyFiles !== 0 || status.state !== 'idle') return false;
   const holdings = options.holdings === undefined ? await localHoldings(folderId) : options.holdings;
   if (!holdings || holdings.bytes !== 0) return false;
-  const lines = await heldLines(folderId);
+  const lines = await syncthingIgnorePolicy.heldLines(folderId);
   if (!lines) return false;
   const volume = `${appsFolder}${folderId}`;
   if (!(await isPathMounted(volume))) return false;
@@ -316,6 +316,48 @@ function ownCopyIsWholeWithoutBytes(syncStatus) {
 const VOLUME_WITHOUT_ITS_DATA = 'phantom_index_empty_disk';
 
 /**
+ * Whether the data syncthing's index lists for a folder is missing from a volume.
+ * @param {string} appId - App ID (also the syncthing folder id)
+ * @param {string} folderPath - Where the volume is mounted, which need not be the folder's own path
+ * @param {object} syncStatus getFolderSyncCompletion's answer
+ * @param {function(): Promise<string[]|null>} [readLines] The folder's ignore lines, null when
+ *   they are not known; syncthing's when not given.
+ * @returns {Promise<{missing: boolean|null, unreadable?: boolean}>} missing is null when it
+ *   could not be established; unreadable when that is because the volume could not be read
+ */
+async function indexedDataMissing(appId, folderPath, syncStatus, readLines = () => syncthingIgnorePolicy.heldLines(appId)) {
+  // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
+  if (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0)) return { missing: false };
+  // Syncthing counts an empty file as a file, so a copy without bytes can still list
+  // files. The ones a volume holds before its app has written anything are its file
+  // mounts', which the node makes and the specification names; any other is the
+  // owner's data. Which they are is not known: the folder is left as it stands, as it
+  // is when its lines are not known.
+  let fileMountNames = null;
+  if (ownCopyIsWholeWithoutBytes(syncStatus)) {
+    if (syncStatus.localFiles === 0) return { missing: false };
+    fileMountNames = await appQueryService.fileMountNames(appId);
+    const nodesOwn = fileMountNames && await fileMounts.emptyFilesIndexed(appId, fileMountNames);
+    if (!nodesOwn) return { missing: null };
+    if (syncStatus.localFiles <= nodesOwn.local) return { missing: false };
+  }
+
+  // The index claims files, so it is answered by files on disk, on the same terms:
+  // any file below a directory the app mounts, and where file mounts are kept one with
+  // bytes, or, of an index of empty files alone, one the specification does not name.
+  // The directories and the file mounts' empty files that FluxOS builds the volume from
+  // survive a wipe, so counting them would answer every volume the same way and decide
+  // nothing.
+  // Which names the index counts is not known until syncthing has said which lines
+  // it holds: the folder is left as it stands, as it is when the volume cannot be read.
+  const lines = await readLines();
+  if (!lines) return { missing: null };
+  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false, fileMountNames });
+  if (!dataCheck.hasContent && !dataCheck.readable) return { missing: null, unreadable: true };
+  return { missing: !dataCheck.hasContent };
+}
+
+/**
  * Full safety check for a folder that is (or is about to be) sendreceive.
  * On top of the mount check, detects a stale ("phantom") index over an empty
  * volume: the cluster's index claims data, the disk holds none, and this node's
@@ -347,43 +389,17 @@ async function verifySendReceiveFolderSafety(appId, folderPath, { syncStatus: de
 
   const syncStatus = decidedOn === undefined ? await getFolderSyncCompletion(appId) : decidedOn;
   if (!syncStatus) return { ...result, undecided: true };
-  // Nothing indexed is nothing to lose. An index of empty files holds no bytes and is not that.
-  if (syncStatus.globalBytes === 0 && !(syncStatus.globalFiles > 0)) return result;
-  // Syncthing counts an empty file as a file, so a copy without bytes can still list
-  // files. The ones a volume holds before its app has written anything are its file
-  // mounts', which the node makes and the specification names; any other is the
-  // owner's data. Which they are is not known: the folder is left as it stands, as it
-  // is when its lines are not known.
-  let fileMountNames = null;
-  if (ownCopyIsWholeWithoutBytes(syncStatus)) {
-    if (syncStatus.localFiles === 0) return result;
-    fileMountNames = await appQueryService.fileMountNames(appId);
-    const nodesOwn = fileMountNames && await fileMounts.emptyFilesIndexed(appId, fileMountNames);
-    if (!nodesOwn) return { ...result, undecided: true };
-    if (syncStatus.localFiles <= nodesOwn.local) return result;
-  }
-
-  // The index claims files, so it is answered by files on disk, on the same terms:
-  // any file below a directory the app mounts, and where file mounts are kept one with
-  // bytes, or, of an index of empty files alone, one the specification does not name.
-  // The directories and the file mounts' empty files that FluxOS builds the volume from
-  // survive a wipe, so counting them would answer every volume the same way and decide
-  // nothing.
-  // Which names the index counts is not known until syncthing has said which lines
-  // it holds: the folder is left as it stands, as it is when the volume cannot be read.
-  const lines = await heldLines(appId);
-  if (!lines) return { ...result, undecided: true };
-  const dataCheck = await checkDirectoryHasSyncScopedContent(folderPath, lines, { countDirs: false, fileMountNames });
+  const { missing, unreadable } = await indexedDataMissing(appId, folderPath, syncStatus);
   // An empty reading is acted on only where it is an answer. A volume no process on
   // this node could read says nothing about what it holds, and demoting on it stops a
   // running app over the node's own blindness - so it is reported as the fault it is,
   // and the folder is left as it stands.
-  if (!dataCheck.hasContent && !dataCheck.readable) {
+  if (unreadable) {
     noteSafetyObservation(appId, 'volume_unreadable', log.error, `verifySendReceiveFolderSafety - ${appId} volume could not be read even as root; the index claims ${syncStatus.globalBytes} bytes in ${syncStatus.globalFiles} files and nothing on this node can confirm or deny it.`);
     await appTamperingDetectionService.recordEvent(appId, 'volume_unreadable', 'Volume could not be read as root; mount safety undecidable');
-    return { ...result, undecided: true };
   }
-  if (!dataCheck.hasContent) {
+  if (missing === null) return { ...result, undecided: true };
+  if (missing) {
     result.isSafe = false;
     result.reason = VOLUME_WITHOUT_ITS_DATA;
     log.error(`verifySendReceiveFolderSafety - CRITICAL: ${appId} index claims ${syncStatus.globalBytes} bytes in ${syncStatus.globalFiles} files but the disk holds none of them - stale index over an empty volume; sendreceive would broadcast deletions.`);
@@ -452,7 +468,7 @@ async function probeFolderSyncCompletion(folderId) {
     // so a folder of empty directories would read as holding data.
     const {
       globalFileBytes: globalBytes = 0, globalFiles = 0, inSyncFileBytes: inSyncBytes = 0, state,
-      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles, needFiles,
+      localFileBytes: localBytes = null, needFileBytes: needBytes = null, localFiles, needFiles, needTotalItems,
       receiveOnlyChangedFiles, receiveOnlyChangedDirectories, receiveOnlyChangedSymlinks,
       receiveOnlyChangedDeletes, receiveOnlyChangedBytes,
     } = await syncthingService.getDbStatusInFileBytes(folderId);
@@ -495,6 +511,9 @@ async function probeFolderSyncCompletion(folderId) {
       // What this node has yet to take of the cluster's files, by their number;
       // undefined when syncthing gave no such figure.
       needFiles,
+      // What it has yet to take of every kind, deletes included; undefined when
+      // syncthing gave no such figure.
+      needTotalItems,
       state,
       // local additions/modifications in a receiveonly folder; invisible to the
       // completion metrics above (they only count cluster data). Each of the five
@@ -1204,6 +1223,7 @@ async function statusScannedSinceHold(appId, hold) {
  */
 async function revertHeld(appId, syncStatus, why) {
   log.warn(`healHeldFolder - ${appId} ${why}`);
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_HELD_REVERT, appId);
   try {
     await syncthingFolderWrites.exclusive([appId], async () => messageHelper.dataOrThrow(await syncthingService.dbRevert(appId)));
     fluxEventBus.publish('syncthing:localChangesReverted', {
@@ -1468,7 +1488,10 @@ async function findHolderNeedingNothing(folderId) {
  */
 async function healHandingOver(appId, syncStatus, counter) {
   if (syncStatus.isSynced && syncStatus.needFiles === 0) {
-    return releaseHeld(appId, counter, 'caughtUp', 'has taken the data it could not take');
+    if (!(await releaseHeld(appId, counter, 'caughtUp', 'has taken the data it could not take'))) return false;
+    // Its folder has sent what it held of its own.
+    await appsRuntimeState.setChangesAreTheApps(appId, false).catch((error) => log.warn(`healHeldFolder - ${appId}: its changes stay on record as its app's: ${error.message}`));
+    return true;
   }
   const holder = await findHolderNeedingNothing(appId);
   if (!holder) {
@@ -1480,11 +1503,116 @@ async function healHandingOver(appId, syncStatus, counter) {
   return HANDED_OVER;
 }
 
+// syncthing's FlagLocalReceiveOnly: the cluster's version of an item is this node's own change.
+const ONLY_OUR_CHANGE = 8;
+const FILES_ASKED_AT_ONCE = 8;
+const OWN_CHANGES_PAGE = 1000;
+
+/**
+ * Every change of its own a receiving folder holds, as syncthing counted them at its last scan.
+ * @param {string} appId Folder id.
+ * @returns {Promise<object[]|null>} null when they could not be read to the end
+ */
+async function ownChanges(appId) {
+  try {
+    const changes = [];
+    for (let page = 1; ; page += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const batch = (await syncthingService.getDbLocalChanged(appId, page, OWN_CHANGES_PAGE))?.files;
+      // syncthing answers no list for a folder that has none
+      if (!Array.isArray(batch)) return changes;
+      changes.push(...batch);
+      if (batch.length < OWN_CHANGES_PAGE) return changes;
+    }
+  } catch (error) {
+    log.warn(`healHeldFolder - ${appId}: what it holds of its own could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Whether another holder lists any of these items, which this node has as deleted.
+ * @param {string} appId Folder id.
+ * @param {string[]} names
+ * @returns {Promise<boolean|null>} null when it could not be read
+ */
+async function listedElsewhere(appId, names) {
+  try {
+    for (let start = 0; start < names.length; start += FILES_ASKED_AT_ONCE) {
+      // eslint-disable-next-line no-await-in-loop
+      const items = await Promise.all(names.slice(start, start + FILES_ASKED_AT_ONCE).map((name) => syncthingService.getDbFile(appId, name)));
+      // eslint-disable-next-line no-bitwise
+      if (items.some((item) => item?.global && !item.global.deleted && !((item.global.localFlags ?? 0) & ONLY_OUR_CHANGE))) return true;
+    }
+    return false;
+  } catch (error) {
+    log.warn(`healHeldFolder - ${appId}: whether another holder has what is missing could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * The heal of a volume whose filesystem was repaired. A file the repair left out is counted as a
+ * deletion of this node's own, as one the app deleted is; both come back from a holder that has
+ * them. Everything else the folder holds of its own is what its app last wrote, and is held back
+ * from the revert, which takes the whole folder.
+ *
+ * One step a pass, each decided on a scan finished since the last:
+ *
+ *   nothing missing that another holder lists | files held back are let back; with none, released
+ *                                             | once the folder needs no file
+ *   something is, and no peer has it all      | waits
+ *   something is, beside files of the app's   | the files are held back
+ *   something is, and nothing else is a file  | reverted
+ *
+ * What syncthing ignores changes only once the hold is stored as unscanned, so a FluxOS restart
+ * between any two steps begins again with a scan: a revert asked for while files held back are
+ * being let back would take them.
+ * @param {string} appId Folder id.
+ * @param {object} syncStatus getFolderSyncCompletion's answer
+ * @param {string} counter
+ * @param {{reason: string, at: number, keepsFiles: boolean}} hold
+ * @returns {Promise<boolean>} true once the hold is released
+ */
+async function healRepairedVolume(appId, syncStatus, counter, hold) {
+  const stays = (why) => {
+    fluxEventBus.count(counter, appId, why);
+    return false;
+  };
+  const letBack = async () => {
+    if (await appsRuntimeState.setHoldUnscanned(appId, hold, false)) await syncthingIgnorePolicy.letBack(appId);
+    return stays('held');
+  };
+  // Held back by a process that has ended: the converge has let them back since, unscanned.
+  if (hold.keepsFiles && !syncthingIgnorePolicy.holdsBack(appId)) return letBack();
+
+  const changes = await ownChanges(appId);
+  if (!changes) return stays('held');
+  const missing = await listedElsewhere(appId, changes.filter((item) => item.deleted).map((item) => item.name));
+  if (missing === null) return stays('held');
+  if (!missing) {
+    if (syncthingIgnorePolicy.holdsBack(appId)) return letBack();
+    // A file that was reverted is no deletion of this copy's, and is not here until it is pulled.
+    if (syncStatus.needFiles !== 0) return stays('held');
+    return releaseHeld(appId, counter, 'healed', 'lacks no file another holder has');
+  }
+  if (!(await findSyncedPeer(appId))) return stays('noSource');
+  // A folder is never held back: that would hold back what is missing below it.
+  const files = changes.filter((item) => !item.deleted && item.type !== 'FILE_INFO_TYPE_DIRECTORY').map((item) => item.name);
+  if (files.length) {
+    if (await appsRuntimeState.setHoldUnscanned(appId, hold, true)) await syncthingIgnorePolicy.holdBack(appId, files);
+    return stays('held');
+  }
+  await revertHeld(appId, syncStatus, 'lacks files its peers hold since its volume was repaired; taking them back');
+  return stays('held');
+}
+
 // How each hold heals, given a status that describes the disk as the hold found it.
 const HEALS = Object.freeze({
   [DataHold.RESTORE_UNFINISHED]: healFromAPeer,
   [DataHold.VOLUME_LOST_ITS_DATA]: healLostVolume,
   [DataHold.HANDING_OVER]: healHandingOver,
+  [DataHold.VOLUME_REPAIRED]: healRepairedVolume,
 });
 
 /**
@@ -1520,7 +1648,20 @@ async function healHolding(appId, others) {
     fluxEventBus.count(counter, appId, 'held');
     return false;
   }
-  return HEALS[hold.reason](appId, syncStatus, counter, hold.reason === DataHold.VOLUME_LOST_ITS_DATA ? others ?? null : undefined);
+  // Every other heal reverts all the folder holds of its own.
+  if (hold.reason !== DataHold.VOLUME_REPAIRED && syncthingIgnorePolicy.holdsBack(appId)) {
+    await syncthingIgnorePolicy.letBack(appId);
+    fluxEventBus.count(counter, appId, 'held');
+    return false;
+  }
+  // What each heal goes by besides the status: the other holders' word, or the hold itself.
+  const goesBy = { [DataHold.VOLUME_LOST_ITS_DATA]: others ?? null, [DataHold.VOLUME_REPAIRED]: hold }[hold.reason];
+  try {
+    return await HEALS[hold.reason](appId, syncStatus, counter, goesBy);
+  } catch (error) {
+    log.error(`healHeldFolder - ${appId}: ${error.message}; it stays held`);
+    return false;
+  }
 }
 
 /**
@@ -1603,10 +1744,12 @@ function receiveOnlyChanges(syncStatus) {
  *    earlier writes as primary included, and a revert has nothing to restore them
  *    from. Whether a holder runs it is asked on every pass that would revert, so a
  *    folder kept while none did is reverted once one does.
- * A folder every holder writes to (s:) is never reverted here: while its volume holds
- * its data a change made here is the app's, until that can be said the folder is
- * neither reverted nor promoted, and a volume found without its data has the
- * component's data held (appsRuntimeState.recordVolumeLostItsData), whose heal reverts it.
+ * A folder whose own changes are its app's is never reverted here: while its volume holds
+ * its data a change made here is the app's, until that can be said the folder is neither
+ * reverted nor promoted, and a volume found without its data has the component's data held
+ * (appsRuntimeState.recordVolumeLostItsData), whose heal reverts it. That is a folder every
+ * holder writes to (s:), and an r: folder that was sending when it was held from sending: its
+ * component ran until then, where a joining copy's has not yet.
  * A kept folder's changes do not hold the node back from taking over: promoted, it
  * publishes them. Which changes the folder holds comes from localChangeCheck, and is
  * acted on only while the folder is still the one it was checked against. Until then,
@@ -1623,8 +1766,8 @@ function receiveOnlyChanges(syncStatus) {
  * @param {Function} options.isCurrent - Whether `folderCache` is still the folder's entry
  * @param {Function|null} options.othersRunTheApp - What the app's other holders are doing
  *   with it, as a PeerComponent state; null when every holder runs it
- * @param {Function|null} [options.volumeHoldsItsData] - For a folder every holder
- *   writes to, whether its volume holds its data (volumeHoldsItsData); null for any other
+ * @param {Function|null} [options.volumeHoldsItsData] - For a folder whose own changes
+ *   are its app's, whether its volume holds its data (volumeHoldsItsData); null for any other
  * @returns {Promise<boolean>} True when the folder has local changes it does not
  *   keep: a revert was asked for, whether to revert cannot be said yet, or its data
  *   is now held
@@ -1658,7 +1801,7 @@ async function revertLocalChangesIfSynced(appId, syncStatus, folderCache, { isCu
       return true;
     }
     delete cache.waitingOnData;
-    if (held) return keep('volumeHoldsItsData', 'is written by every holder and its volume holds its data');
+    if (held) return keep('volumeHoldsItsData', 'holds changes of its app\'s and its volume holds its data');
     await holdForLostVolume(appId);
     return true;
   }
@@ -1845,6 +1988,8 @@ async function nudgeOrRemoveStalled({
  * @param {Function} [params.onHealed] Called once this pass releases that hold.
  * @param {boolean} [params.everyHolderWrites] Whether the folder is one every holder
  *   writes to (s:), which is reverted only when its volume has lost its data.
+ * @param {Object} params.cache The folder's entry. `heldWhileSending` on it says the
+ *   folder was sending when it was held from sending, and goes when it is promoted.
  * @returns {Promise<Object>} Updated folder config and cache
  */
 async function handleReceiveOnlyTransition(params) {
@@ -1865,6 +2010,22 @@ async function handleReceiveOnlyTransition(params) {
   } = params;
 
   const folderPath = syncthingFolder.path || `${appsFolder}${appId}/appdata`;
+  // A g: folder's own changes are judged by who runs the app (othersRunTheApp).
+  const recordedAsTheApps = await appsRuntimeState.changesAreTheApps(appId).catch((error) => {
+    log.warn(`handleReceiveOnlyTransition - ${appId}: whether its changes are its app's could not be read: ${error.message}; left as it is this pass`);
+    return null;
+  });
+  if (recordedAsTheApps === null) {
+    decideType(syncthingFolder, containerDataFlags, 'receiveonly');
+    return { syncthingFolder, cache };
+  }
+  const ownChangesAreTheApps = everyHolderWrites || ((cache.heldWhileSending === true || recordedAsTheApps) && !containerDataFlags.includes('g'));
+  // Sent, a change is the cluster's.
+  const forgetHowItWasHeld = async () => {
+    delete cache.heldWhileSending;
+    if (!recordedAsTheApps) return;
+    await appsRuntimeState.setChangesAreTheApps(appId, false).catch((error) => log.warn(`handleReceiveOnlyTransition - ${appId}: its changes stay on record as its app's: ${error.message}`));
+  };
   // This process may have started after the record was written.
   if (heldFor) folderStates.dataHeld(appId, true);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SYNCTHING_BEFORE_HOLDINGS, appId);
@@ -1906,7 +2067,8 @@ async function handleReceiveOnlyTransition(params) {
   // local change of its own; until then it stays receiveonly and not ready, whatever
   // else this cycle would decide. A copy held for a lost volume that cannot take the
   // data is nudged, and in the end removed, as any copy that receives is; none of
-  // its changes is the app's.
+  // its changes is the app's. One held for a repaired volume is nudged and stays: it
+  // holds what its app last wrote, which no peer has.
   if (heldFor) {
     const lostVolume = heldFor === DataHold.VOLUME_LOST_ITS_DATA;
     const others = lostVolume ? await otherHoldersOf(appId, runningAppList, localSocketAddr, liveness, cache) : undefined;
@@ -1919,11 +2081,12 @@ async function handleReceiveOnlyTransition(params) {
     }
     if (healed !== true) {
       decideType(syncthingFolder, containerDataFlags, HOLDS[heldFor].sends ? 'sendreceive' : 'receiveonly');
-      if (lostVolume && syncStatus && !syncStatus.isSynced) {
-        // it cannot take the data only from a holder shown to have it
-        const aSourceHasData = Boolean(others && await findSyncedPeer(appId, { exclude: others.notSources }));
+      const repairedVolume = heldFor === DataHold.VOLUME_REPAIRED;
+      if ((lostVolume || repairedVolume) && syncStatus && !syncStatus.isSynced) {
+        // a copy held for a lost volume can take the data only from a holder shown to have it
+        const aSourceHasData = lostVolume ? Boolean(others && await findSyncedPeer(appId, { exclude: others.notSources })) : aPeerHasData;
         return nudgeOrRemoveStalled({
-          appId, cache, syncStatus, aPeerHasData: aSourceHasData, syncthingFolder, keepsItsOwnChanges: async () => false,
+          appId, cache, syncStatus, aPeerHasData: aSourceHasData, syncthingFolder, keepsItsOwnChanges: async () => repairedVolume,
         });
       }
       return { syncthingFolder, cache };
@@ -2200,6 +2363,7 @@ async function handleReceiveOnlyTransition(params) {
     }
 
     cache.restarted = true;
+    await forgetHowItWasHeld();
     return { syncthingFolder, cache };
   }
 
@@ -2260,6 +2424,7 @@ async function handleReceiveOnlyTransition(params) {
           requestStart(appId, 'syncthing empty cluster join');
         }
         cache.restarted = true;
+        await forgetHowItWasHeld();
         return { syncthingFolder, cache };
       }
     }
@@ -2297,7 +2462,7 @@ async function handleReceiveOnlyTransition(params) {
     if (await revertLocalChangesIfSynced(appId, syncStatus, cache, {
       isCurrent: () => receiveOnlySyncthingAppsCache.get(appId) === cache,
       othersRunTheApp,
-      volumeHoldsItsData: everyHolderWrites ? () => volumeHoldsItsData(appId, folderPath, syncStatus) : null,
+      volumeHoldsItsData: ownChangesAreTheApps ? () => volumeHoldsItsData(appId, folderPath, syncStatus) : null,
     })) {
       return { syncthingFolder, cache };
     }
@@ -2323,6 +2488,7 @@ async function handleReceiveOnlyTransition(params) {
         requestStart(appId, 'syncthing synced start');
       }
       cache.restarted = true;
+      await forgetHowItWasHeld();
       return { syncthingFolder, cache };
     }
 
@@ -2332,8 +2498,9 @@ async function handleReceiveOnlyTransition(params) {
       syncStatus,
       aPeerHasData,
       syncthingFolder,
-      // An s: folder's own changes are the app's data while its volume holds what the index lists.
-      keepsItsOwnChanges: async () => everyHolderWrites && receiveOnlyChanges(syncStatus) > 0
+      // Where a folder's own changes are its app's, they are the app's data while its volume holds
+      // what the index lists.
+      keepsItsOwnChanges: async () => ownChangesAreTheApps && receiveOnlyChanges(syncStatus) > 0
         && (await volumeHoldsItsData(appId, folderPath, syncStatus)) !== false,
       handsOver: true,
     });
@@ -2658,6 +2825,7 @@ module.exports = {
   ownCopyIsWhole,
   volumeHoldsItsData,
   VOLUME_WITHOUT_ITS_DATA,
+  indexedDataMissing,
   findSyncedPeer,
   folderHoldsNothing,
   isPathMounted,

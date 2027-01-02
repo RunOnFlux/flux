@@ -13,14 +13,14 @@
  *   - the app's only data, its file mount, emptied under both of its names.
  * In each, the standby's own index then holds no file bytes, records no deletion
  * and needs nothing: one change figure alone, a different one in each app, says the
- * copy is not the cluster's. FDM then names the standby and its FluxOS starts. With
- * no holder serving the folder, the standby is elected to seed it, and a seed's own
- * changes are what it seeds: nothing reverts them first. Its folder must stay
- * receiving. Then the primary's syncthing comes back without its FluxOS: the data is
- * listed again, and nobody on the primary says what its volume holds, so the standby
- * stays as it is. Then the primary's FluxOS starts and answers: the standby's changes
- * are reverted to the primary's copy, and it takes the apps over with the data whole
- * on both.
+ * copy is not the cluster's. FDM then names the standby and its FluxOS starts. It
+ * finds each volume mounted and looks at it before anything uses it: the volume holds
+ * none of its data, so its data is held before the folder can be elected to seed, and
+ * a seed's own changes are what it would seed. Its folder must stay receiving. Then
+ * the primary's syncthing comes back without its FluxOS: the data is listed again, and
+ * nobody on the primary says what its volume holds, so the standby stays as it is. Then
+ * the primary's FluxOS starts and answers: the standby's changes are reverted to the
+ * primary's copy, and it takes the apps over with the data whole on both.
  *
  * A standby already judged whole is not judged again when it is elected, so the
  * change is made before its FluxOS starts.
@@ -31,6 +31,7 @@
  * A = the standby, B = the primary, C = holds nothing.
  */
 import { describe, it, before } from 'mocha';
+import { expect } from 'chai';
 import { crashFluxos, releaseFluxos, stopAppContainer } from '../framework/container.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor } from '../framework/wait.js';
@@ -44,6 +45,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // A machine that dies closes none of its connections, so the standby's syncthing
 // holds them until its own receive timeout (5 min).
 const DISCONNECT_MS = 10 * 60 * 1000;
+const PASSES = 4;
 
 describe('a standby whose data was changed to nothing does not seed over the primary\'s', function () {
   let env;
@@ -85,9 +87,22 @@ describe('a standby whose data was changed to nothing does not seed over the pri
   });
 
   fleet.apps.forEach((app) => {
-    it(`stays receiving when elected to seed: ${app.figure} alone says the copy is not the cluster's`, async function () {
+    it(`is held before it can be elected to seed, whatever ${app.figure} counts: its volume holds no data`, async function () {
       this.timeout(2 * SYNC_MS);
-      await fleet.expectStaysReceiving(app, fleet.seedRefusals, startedAt);
+      const held = await client(A).waitForEvent('dataHold:set', (d) => d.identifier === app.identifier, SYNC_MS, { afterId: startedAt });
+      expect(held.data.reason, 'why its data is held').to.equal('volumeLostItsData');
+      const heldPasses = () => client(A).getDecisionCount('syncthing:volumeLostItsData', app.folder, 'held');
+      const from = await heldPasses();
+      await waitFor(async () => (await heldPasses()) >= from + PASSES, {
+        timeout: SYNC_MS, interval: 1000, label: `${app.name}: ${PASSES} more passes of the monitor that found it held`,
+      });
+      const sinceStart = (event, matches) => client(A).getEventBuffer()
+        .filter((e) => e.id > startedAt && e.event === event && matches(e.data ?? {})).map((e) => e.data);
+      expect(await client(A).getDecisionCount('syncthing:seedRefused', app.folder, 'phantom_index_empty_disk'), 'times it was elected to seed, and refused').to.equal(0);
+      expect(sinceStart('syncthing:folderWritable', (d) => d.folder === app.folder), 'times its folder turned to send').to.deep.equal([]);
+      expect(sinceStart('dataHold:released', (d) => d.identifier === app.identifier), 'releases of its hold with no holder to take the data from').to.deep.equal([]);
+      expect(await fleet.folderType(A, app), 'the standby\'s folder').to.equal('receiveonly');
+      expect(await fleet.isUp(A, app), 'the standby runs the app on what it holds').to.equal(false);
     });
   });
 

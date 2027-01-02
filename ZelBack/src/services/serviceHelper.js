@@ -5,6 +5,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const execFile = util.promisify(require('node:child_process').execFile);
+const { spawn } = require('node:child_process');
 
 const axios = require('axios').default;
 
@@ -509,6 +510,124 @@ function ipInSubnet(ip, subnet) {
 }
 
 /**
+ * Asks a command that runs as root to end. An unprivileged FluxOS cannot signal it, so root does:
+ * `pid` is the sudo that runs the command, and passes the signal on to it.
+ *
+ * Sent from a process group of its own. sudo 1.9.9, which Ubuntu 22.04 has, drops a signal that
+ * comes from its command's own group, which is FluxOS's for everything FluxOS starts.
+ * @param {number} pid
+ * @returns {void} Not waited for. A signal that could not be sent is logged.
+ */
+function terminateAsRoot(pid) {
+  const failed = (error) => log.error(`terminateAsRoot - process ${pid} was not asked to end: ${error.message}`);
+  // A spawn short of processes or files emits its error, and one short of memory throws it.
+  try {
+    spawn('sudo', ['kill', '-TERM', String(pid)], { detached: true, stdio: 'ignore' }).on('error', failed);
+  } catch (error) {
+    failed(error);
+  }
+}
+
+/**
+ * Runs a command that may print any amount and take any time: its output is read and
+ * dropped as it arrives, and it has no time limit. A limit on either stops the largest
+ * inputs first, for work whose size follows its data.
+ *
+ * argv throughout, no shell: a path is never parsed as syntax.
+ *
+ * `signal` stops the command and settles the call at once, with the signal's
+ * reason as the error. The command's end is not waited for: one waiting on a disk
+ * that does not answer ends only when the disk does, whatever it is sent.
+ *
+ * @param {string} userCmd - Command to run
+ * @param {object} options - runAsRoot, params, signal, logError
+ * @returns {Promise<{error: Error|null, stderr: string, code: number|null}>}
+ *   `code` is the command's exit status, null when it left none or was not waited for.
+ */
+async function runStreamingCommand(userCmd, options = {}) {
+  const {
+    runAsRoot = false, params = [], signal = null, logError,
+  } = options;
+
+  const res = { error: null, stderr: '', code: null };
+
+  if (signal?.aborted) {
+    res.error = signal.reason;
+    return res;
+  }
+
+  if (!userCmd) {
+    res.error = new Error('Command must be present');
+    return res;
+  }
+
+  if (!Array.isArray(params) || !params.every((p) => typeof p === 'string' || typeof p === 'number')) {
+    res.error = new Error('Invalid params for command, must be an Array of strings');
+    return res;
+  }
+
+  const args = params.map(String);
+  let cmd = userCmd;
+  if (runAsRoot) {
+    args.unshift(userCmd);
+    cmd = 'sudo';
+  }
+
+  log.debug(`Run Cmd (streaming): ${cmd} ${args.join(' ')}`);
+
+  return new Promise((resolve) => {
+    // A spawn short of memory throws its error; any other emits it, below.
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      res.error = error;
+      if (logError !== false) log.error(error);
+      resolve(res);
+      return;
+    }
+
+    let settled = false;
+    // Enough of stderr to explain a failure, and no more: a command that fails
+    // on every entry must not be able to grow this without limit.
+    const STDERR_CAP = 8192;
+
+    const stop = () => {
+      if (runAsRoot) terminateAsRoot(child.pid);
+      else child.kill();
+      // eslint-disable-next-line no-use-before-define
+      finish(signal.reason);
+    };
+
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', stop);
+      res.error = error;
+      if (error && logError !== false) log.error(error);
+      resolve(res);
+    };
+
+    child.on('error', finish);
+    // One short of files is given no output to read.
+    if (!child.stdout || !child.stderr) return;
+
+    child.stdout.resume();
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (!settled && res.stderr.length < STDERR_CAP) res.stderr += chunk;
+    });
+
+    signal?.addEventListener('abort', stop, { once: true });
+
+    child.on('close', (code) => {
+      if (!settled) res.code = code;
+      finish(code === 0 ? null : new Error(`command exited with code ${code}`));
+    });
+  });
+}
+
+/**
  * Whether this process has a mount namespace of its own (a systemd unit with
  * PrivateMounts=, PrivateTmp=, ExtensionImages= and the like). Mounts made in
  * such a namespace are invisible to the host and to the container engine.
@@ -767,6 +886,7 @@ module.exports = {
   parseSemver,
   randomDelayMs,
   runCommand,
+  runStreamingCommand,
   inPrivateMountNamespace,
   semverAtLeast,
   validIpv4Address,

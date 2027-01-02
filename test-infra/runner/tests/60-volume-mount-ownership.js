@@ -7,7 +7,10 @@ import { buildSeedableApp, buildSeedableEnterpriseApp } from '../framework/seed-
 import {
   waitFor, waitForReconcileActuated, waitForFolderTakenOn, waitForAppRemoved, assertNoEvent,
 } from '../framework/wait.js';
-import { bootAndPeer, seedSyncthingApp, seedSyncScopedData, installOnNodes } from '../framework/reconciler-suite.js';
+import {
+  bootAndPeer, seedSyncthingApp, seedSyncScopedData, installOnNodes, stopOverHiddenVolume,
+} from '../framework/reconciler-suite.js';
+import { dbClient } from '../framework/db-client.js';
 import { setSynced, resetSyncState } from '../framework/syncthing-control.js';
 import { getSubnetConfig, REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -25,8 +28,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //  - a legacy @reboot entry left by an older FluxOS is removed on start
 //  - writes to an unmounted app dir fail (chattr +i) instead of landing on the
 //    host filesystem, and FluxOS self-heals the mount without a restart
-//  - an app whose backing image is GONE stays inert: no start, no structure
-//    recreated on the bare dir
+//  - an app whose backing image cannot be read stays inert: no start, no
+//    structure recreated on the bare dir
 //  - uninstall deletes the backing image WITHOUT a crontab entry to parse
 //    (old code orphaned the image when the entry was missing)
 //  - a legacy @reboot entry whose volume CANNOT be mounted is KEPT - it is the
@@ -94,7 +97,7 @@ describe('FluxOS-owned volume mounting (no crontab) + inert unmounted app dirs',
   const ts = Date.now();
   const syncName = `e2evolsync${ts}`; // r: app on node 0 (invariants, self-heal, legacy cleanup)
   const rebootName = `e2evolboot${ts}`; // plain app on node 1 (reboot remount regression)
-  const inertName = `e2evolinert${ts}`; // plain app on node 2 (missing image stays inert)
+  const inertName = `e2evolinert${ts}`; // plain app on node 2 (unreadable image stays inert)
   const rmName = `e2evolrm${ts}`; // plain app on node 3 (uninstall deletes image)
   const entName = `e2evolent${ts}`; // ENTERPRISE app on node 4 (reboot remount for the encrypted-compose class)
   const syncIdentifier = `${syncName}_${syncName}`;
@@ -261,24 +264,15 @@ describe('FluxOS-owned volume mounting (no crontab) + inert unmounted app dirs',
     expect(await crontabVolumeEntries(client.container)).to.equal(0);
   });
 
-  it('holds an app inert when its backing image is missing: no start, nothing written to the bare dir', async function () {
+  it('holds an app inert while its backing image cannot be read: no start, nothing written to the bare dir', async function () {
     this.timeout(180000);
     const client = env.clients[2];
     const dir = appDir(inertName);
-    await waitFor(() => isUp(client, inertName), { timeout: 60000, interval: 2000, label: 'running before image loss' });
+    await waitFor(() => isUp(client, inertName), { timeout: 60000, interval: 2000, label: 'running before the image is unreadable' });
 
     const afterId = client.getLastEventId();
-    // Demolish the volume BEFORE stopping the container: the die event triggers
-    // an immediate reconcile, so the broken state must fully exist when it
-    // fires (a die over a still-healthy volume gets re-mounted and restarted by
-    // the self-heal instead of reported unavailable). The lazy unmount detaches
-    // the host dir under the running container without emitting any event.
-    const r = await execInContainer(client.container,
-      `umount -l ${dir} && rm -f ${volFile(inertName)} && docker stop ${appId(inertName)} >/dev/null 2>&1`);
-    expect(r.exitCode, `teardown failed: ${r.output}`).to.equal(0);
-
     // the reconciler must report the unavailable volume and never start
-    await waitForReconcileActuated(client, inertIdentifier, 'volumeUnavailable', 90000, { afterId });
+    await stopOverHiddenVolume(client, inertName);
     await assertNoEvent(client, 'reconciler:actuated', (d) => d.identifier === inertIdentifier && d.action === 'started', 15000);
     expect(await isUp(client, inertName)).to.equal(false);
 
@@ -289,10 +283,9 @@ describe('FluxOS-owned volume mounting (no crontab) + inert unmounted app dirs',
 
   it('keeps a legacy @reboot entry across FluxOS restart while its volume cannot be mounted', async function () {
     this.timeout(240000);
-    // continues on node 2: the previous test deleted the app's backing image,
-    // so its volume cannot mount. A legacy entry seeded now must SURVIVE the
-    // startup cleanup - it is only superseded once the FluxOS-owned mount
-    // demonstrably works, and here it demonstrably cannot.
+    // continues on node 2, whose app has an image that cannot be read. A legacy
+    // entry seeded now must SURVIVE the startup cleanup - it is only superseded
+    // once the FluxOS-owned mount works, and here it does not.
     const client = env.clients[2];
     const c2 = client.container;
     const entry = `@reboot while [ ! -f ${volFile(inertName)} ]; do sleep 5; done && sudo mount -o loop ${volFile(inertName)} ${appDir(inertName)} #${appId(inertName)}`;
@@ -307,6 +300,7 @@ describe('FluxOS-owned volume mounting (no crontab) + inert unmounted app dirs',
 
     expect(await crontabVolumeEntries(c2)).to.equal(1);
     expect(await isUp(client, inertName)).to.equal(false);
+    expect(await dbClient(3).localAppNames(), 'the app is no longer installed').to.include(inertName);
   });
 
   it('uninstall deletes the discovered backing image with NO crontab entry to parse (orphan regression)', async function () {

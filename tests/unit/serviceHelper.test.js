@@ -587,6 +587,170 @@ describe('serviceHelper tests', () => {
     });
   });
 
+  describe('runStreamingCommand tests', () => {
+    // eslint-disable-next-line global-require
+    const { EventEmitter } = require('node:events');
+    function fakeChild(pid) {
+      const child = new EventEmitter();
+      child.pid = pid;
+      child.stdout = new EventEmitter();
+      child.stdout.resume = sinon.stub();
+      child.stderr = new EventEmitter();
+      child.stderr.setEncoding = sinon.stub();
+      child.kill = sinon.stub().returns(true);
+      return child;
+    }
+
+    function loadWithSpawn(spawnStub) {
+      return proxyquire('../../ZelBack/src/services/serviceHelper', {
+        '../../../config/userconfig': adminConfig,
+        'node:util': utilFake,
+        'node:child_process': { spawn: spawnStub },
+      });
+    }
+
+    const isKill = (args) => args[0] === 'sudo' && args[1][0] === 'kill';
+    const killCalls = (spawnStub) => spawnStub.getCalls().filter((c) => isKill(c.args));
+    // Gives the command under test its child, and each kill what `kill` makes.
+    const spawning = (child, kill = () => new EventEmitter()) => sinon.stub()
+      .callsFake((...args) => (isKill(args) ? kill() : child));
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('ends a root command as root, from a process group of its own', async () => {
+      const removal = new AbortController();
+      const child = fakeChild(4242);
+      const spawnStub = spawning(child);
+      const pending = loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal, logError: false });
+
+      removal.abort(new Error('the app is being removed'));
+      await pending;
+
+      expect(killCalls(spawnStub).map((c) => c.args)).to.deep.equal([['sudo', ['kill', '-TERM', '4242'], { detached: true, stdio: 'ignore' }]]);
+      sinon.assert.notCalled(child.kill);
+    });
+
+    it('ends an unprivileged command directly', async () => {
+      const removal = new AbortController();
+      const child = fakeChild(4243);
+      const spawnStub = spawning(child);
+      const pending = loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { signal: removal.signal, logError: false });
+
+      removal.abort(new Error('the app is being removed'));
+      await pending;
+
+      sinon.assert.calledOnce(child.kill);
+      expect(killCalls(spawnStub)).to.deep.equal([]);
+    });
+
+    // A spawn short of processes emits its error, unhandled unless something listens; one short of
+    // memory throws it.
+    [
+      ['emits its failure', () => { const kill = new EventEmitter(); process.nextTick(() => kill.emit('error', new Error('spawn EAGAIN'))); return kill; }],
+      ['throws', () => { throw new Error('spawn ENOMEM'); }],
+    ].forEach(([how, kill]) => {
+      it(`settles a root command that is stopped when the kill ${how}`, async () => {
+        const removal = new AbortController();
+        const reason = new Error('the app is being removed');
+        const logged = sinon.spy(log, 'error');
+        const pending = loadWithSpawn(spawning(fakeChild(4246), kill)).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal, logError: false });
+
+        removal.abort(reason);
+
+        expect((await pending).error).to.equal(reason);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        sinon.assert.calledOnce(logged.withArgs(sinon.match('was not asked to end')));
+      });
+    });
+
+    [
+      ['throws', () => { throw new Error('spawn ENOMEM'); }],
+      ['is given no output', () => { const child = new EventEmitter(); Promise.resolve().then(() => child.emit('error', new Error('spawn EMFILE'))); return child; }],
+    ].forEach(([how, unstartable]) => {
+      it(`settles with the error of a command that ${how} as it starts`, async () => {
+        const res = await loadWithSpawn(sinon.stub().callsFake(unstartable)).runStreamingCommand('e2fsck', { logError: false });
+
+        expect(res.error.message).to.match(/^spawn E/);
+        expect(res.code).to.equal(null);
+      });
+    });
+
+    it('reads what the command prints without keeping it, and keeps the start of what it says went wrong', async () => {
+      const child = fakeChild(4248);
+      const pending = loadWithSpawn(sinon.stub().returns(child)).runStreamingCommand('e2fsck', { logError: false });
+      sinon.assert.calledOnce(child.stdout.resume);
+      child.stderr.emit('data', 'x'.repeat(9000));
+      child.stderr.emit('data', 'more');
+      child.emit('close', 1);
+
+      const res = await pending;
+
+      expect(res).to.have.all.keys('error', 'stderr', 'code');
+      expect(res.stderr).to.equal('x'.repeat(9000));
+    });
+
+    // A child that ends with a status, or with a signal and none.
+    [[0, null], [1, null], [12, null], [null, 'SIGKILL']].forEach(([status, killedBy]) => {
+      it(`tells the exit status of a command that ended with ${killedBy ?? status}`, async () => {
+        const child = fakeChild(4250);
+        const pending = loadWithSpawn(sinon.stub().returns(child)).runStreamingCommand('e2fsck', { logError: false });
+        child.emit('close', status, killedBy);
+        const res = await pending;
+        expect(res.code).to.equal(status);
+        expect(Boolean(res.error)).to.equal(status !== 0);
+      });
+    });
+
+    it('tells no exit status for a command that never started', async () => {
+      const child = fakeChild(undefined);
+      const pending = loadWithSpawn(sinon.stub().returns(child)).runStreamingCommand('e2fsck', { logError: false });
+      const missing = Object.assign(new Error('spawn e2fsck ENOENT'), { code: 'ENOENT' });
+      child.emit('error', missing);
+      child.emit('close', -2);
+      const res = await pending;
+      expect(res.code).to.equal(null);
+      expect(res.error).to.equal(missing);
+    });
+
+    it('is stopped by its signal as root, and does not wait for a command that will not end', async () => {
+      const removal = new AbortController();
+      const reason = new Error('the app is being removed');
+      const child = fakeChild(4251);
+      const spawnStub = spawning(child);
+      const pending = loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal, logError: false });
+
+      removal.abort(reason);
+      const res = await pending; // the child has not closed
+
+      expect(res.error).to.equal(reason);
+      expect(res.code).to.equal(null);
+      expect(killCalls(spawnStub).map((call) => call.args[1])).to.deep.equal([['kill', '-TERM', '4251']]);
+      child.emit('close', 32);
+      expect(res.code, 'an answer already given').to.equal(null);
+    });
+
+    it('does not start a command whose signal has already gone', async () => {
+      const reason = new Error('the app is being removed');
+      const spawnStub = sinon.stub();
+      const res = await loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { signal: AbortSignal.abort(reason) });
+      expect(res.error).to.equal(reason);
+      sinon.assert.notCalled(spawnStub);
+    });
+
+    it('sends nothing to a command that has ended when its signal goes later', async () => {
+      const removal = new AbortController();
+      const child = fakeChild(4252);
+      const spawnStub = spawning(child);
+      const pending = loadWithSpawn(spawnStub).runStreamingCommand('e2fsck', { runAsRoot: true, signal: removal.signal });
+      child.emit('close', 0);
+      await pending;
+      removal.abort(new Error('the app is being removed'));
+      expect(killCalls(spawnStub)).to.have.lengthOf(0);
+    });
+  });
+
   describe('parseSemver tests', () => {
     [
       ['20.8.0', '20.8.0'],

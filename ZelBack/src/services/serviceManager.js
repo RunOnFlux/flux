@@ -28,6 +28,7 @@ const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
 const localRemovalQueue = require('./appLifecycle/localRemovalQueue');
+const volumeUnmountWatch = require('./utils/volumeUnmountWatch');
 const appController = require('./appManagement/appController');
 const monitoringOrchestrator = require('./appMonitoring/monitoringOrchestrator');
 const portManager = require('./appNetwork/portManager');
@@ -49,6 +50,8 @@ const { AppSyncOrchestrator } = require('./appMessaging/appSyncOrchestrator');
 const tempMessageHold = require('./appMessaging/tempMessageHold');
 const messageStore = require('./appMessaging/messageStore');
 const crontabAndMountsCleanup = require('./appLifecycle/crontabAndMountsCleanup');
+const checkedVolume = require('./appLifecycle/checkedVolume');
+const volumeLook = require('./appMonitoring/volumeLook');
 const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
 const syncthingIgnorePolicy = require('./appSystem/syncthingIgnorePolicy');
 const networkRecovery = require('./appSystem/networkRecovery');
@@ -421,6 +424,7 @@ async function startFluxFunctions() {
     // version found and the version required.
     fluxNetworkHelper.checkDockerVersionAllowed(await dockerService.dockerVersion().then((version) => version.Version, () => null));
     await fluxNetworkHelper.checkCgroupsAllowed(dockerInfo?.CgroupDriver ?? null);
+    fluxNetworkHelper.checkDockerUserNamespace(dockerInfo?.SecurityOptions ?? null);
     // Before any work that a restart would cut short: a registration that
     // needs its kill timeout raised restarts FluxOS, and this waits for it.
     await fluxService.ensurePm2KillTimeout();
@@ -707,6 +711,20 @@ async function startFluxFunctions() {
     syncthingIgnorePolicy.setOnReplicationChanged((folderId) => appReconciler.enqueue(folderId));
     // an app the registry stops listing is removed here and its removal told to peers
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
+    // a volume whose check outlasted the caller that started it
+    volumeService.setOnUnawaitedCheckEnded(checkedVolume.settled);
+    // a replicated volume, before it is mounted where syncthing sees it
+    volumeService.setVolumeLook(volumeLook);
+    // a volume unmounted under a running node is reconciled as it goes, and every volume once
+    // the watch has missed a while; before boot settles its own pass over them is still to come
+    volumeUnmountWatch.start({
+      onUnmount: (appId) => appReconciler.enqueue(appId),
+      onRestarted: () => {
+        if (!globalState.bootContainerStateSettled) return;
+        appReconciler.enqueueAll('unmountWatchRestarted')
+          .catch((error) => log.error(`volumeUnmountWatch - the volumes were not looked at after a gap: ${error.message}`));
+      },
+    });
     // the node's address moved, so every app that survived it has to come up on
     // the new one - asked for durably here rather than driven from the network
     // layer, which sits underneath the reconciler and cannot require it

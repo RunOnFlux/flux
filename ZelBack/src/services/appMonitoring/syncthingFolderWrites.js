@@ -516,7 +516,8 @@ async function judgePausedVolume(folderId, { at } = {}) {
   const verdict = await (async () => {
     const held = await dataHoldReason(folderId);
     if (held === null) return Unpause.WAIT;
-    if (held && !HOLDS[held].sends) return Unpause.AS_RECEIVER;
+    // one held from memory alone is not yet on record: a FluxOS restart would lose it
+    if (held && !HOLDS[held].sends) return appsRuntimeState.holdIsStored(folderId) ? Unpause.AS_RECEIVER : Unpause.WAIT;
     if (at === undefined && pausedHere.has(folderId)) return Unpause.AS_WRITTEN;
     const runs = await containerRuns(folderId);
     if (runs === null) return Unpause.WAIT;
@@ -1135,12 +1136,15 @@ function pauseForVolumeAway(folderId) {
   return exclusive([folderId], async () => {
     // read before the write; a folder that cannot be read is paused all the same
     const typeBefore = (await folderConfig(folderId))?.type ?? null;
-    // eslint-disable-next-line no-unused-vars
     const recordBefore = globalState.receiveOnlySyncthingAppsCache.get(folderId) ?? null;
     const response = await syncthingService.adjustConfigFolders('patch', { type: 'receiveonly', paused: true }, folderId);
     if (response.status !== 'success') return response;
     recordType(folderId, 'receiveonly');
-    globalState.receiveOnlySyncthingAppsCache.set(folderId, { numberOfExecutions: 0 });
+    // The record says whether the folder was sending when its volume went: its component
+    // ran until then, so what it has changed is its app's. A folder paused again while it
+    // still receives keeps what its record said.
+    const heldWhileSending = typeBefore === 'sendreceive' || recordBefore?.restarted === true || recordBefore?.heldWhileSending === true;
+    globalState.receiveOnlySyncthingAppsCache.set(folderId, { numberOfExecutions: 0, heldWhileSending });
     // stored as well: a FluxOS started before the copy sends again reads it there
     await appsRuntimeState.recordComingBack(folderId, { fromSending: typeBefore === 'sendreceive' })
       .catch((error) => log.error(`Syncthing folder ${folderId} is paused for a volume that is away, and that its copy is coming back could not be stored: ${error.message}`));

@@ -58,6 +58,8 @@ const OTHER = 2;
 const HOLDERS = [HOLDER, OTHER];
 const SYNC_MS = 240000;
 const BEFORE_OWN_INDEX_READ = 'syncthing:beforeOwnIndexRead';
+// Why the look at a volume has a component stopped as it pauses the folder (volumeLook.pausedFirst).
+const PAUSED_BY_THE_LOOK = 'its volume is looked at before its folder is used';
 // Locations outlive the time the node is down.
 const LOCATION_TTL_S = 30 * 60;
 
@@ -286,7 +288,9 @@ describe('a folder found paused', function () {
     }
     expect({ listsData: await ownIndexRead(bare, 'listsData'), listsNothing: await ownIndexRead(bare, 'listsNothing') }, `${bare.name}: what its own index was read as`)
       .to.deep.equal({ listsData: 0, listsNothing: 1 });
-    expect(await client(HOLDER).getDecisionCount('syncthing:folderPass', between.folderId, 'ownIndexRead'), `canary: ${between.name}: passes that went on from a folder found alone`).to.equal(1);
+    // The FluxOS that starts next looks at each volume before its monitor runs: the one folder it finds unpaused is the one left alone, which it pauses.
+    expect(since(second, 'reconciler:desiredChanged', (d) => d.state === 'stopped' && d.reason === PAUSED_BY_THE_LOOK).map((e) => e.data.identifier),
+      `canary: ${between.name}: the components whose folder the FluxOS that started next found unpaused, and paused`).to.deep.equal([between.identifier]);
     expect(since(second, 'dataHold:released', () => true).map((e) => e.data.identifier).sort(), 'holds released').to.deep.equal(subjects.map((a) => a.identifier).sort());
     await Promise.all(subjects.map((a) => a.strays.types([HOLDER], ['sendreceive'], `${a.name}: its folder sends again`)));
     await keep();

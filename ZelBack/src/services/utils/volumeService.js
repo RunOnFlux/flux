@@ -14,8 +14,10 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const log = require('../../lib/log');
 const fluxEventBus = require('./fluxEventBus');
+const mountedAnew = require('../appMonitoring/mountedAnew');
+const volumeTurn = require('./volumeTurn');
 const {
-  appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, APP_VOLUME_MOUNT_OPTIONS,
+  appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, volumeLookPath, APP_VOLUME_MOUNT_OPTIONS,
 } = require('./appConstants');
 
 /**
@@ -304,9 +306,9 @@ async function placementVolumesInGib() {
  *
  * @returns {Promise<Array<object>>} mount rows from deviceHelper
  */
-async function eligibleHostMounts() {
-  const mounts = await deviceHelper.listMountedFilesystems();
-  return mounts.filter((mount) => isSearchableFilesystem(mount) && mount.target !== '/');
+async function eligibleHostMounts(mounts = null) {
+  const listed = mounts || await deviceHelper.listMountedFilesystems();
+  return listed.filter((mount) => isSearchableFilesystem(mount) && mount.target !== '/');
 }
 
 /**
@@ -394,7 +396,7 @@ async function isPathMounted(dirPath) {
  * is the owner's signed specification and holds nothing this node observed.
  *
  * @param {string} identifier Component identifier or docker app id.
- * @returns {Promise<{path: string, fsUuid: string|null}|null>} Null when this
+ * @returns {Promise<{path: string, fsUuid: string|null, hostFilesystem: string|null}|null>} Null when this
  *   node recorded no image.
  * @throws When the record cannot be read.
  */
@@ -419,7 +421,8 @@ async function recordedVolumeImage(identifier) {
  * @param {string|null} fsUuid Filesystem UUID inside the image.
  */
 async function recordVolumeImage(identifier, volumeFile, fsUuid) {
-  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid).catch((error) => {
+  const hostFilesystem = await hostFilesystemOf(volumeFile);
+  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid, hostFilesystem).catch((error) => {
     log.warn(`recordVolumeImage - could not record ${volumeFile} for ${identifier}: ${error.message}`);
   });
 }
@@ -441,7 +444,55 @@ async function recordVolumeImage(identifier, volumeFile, fsUuid) {
  * @throws when the record cannot be written.
  */
 async function recordNewVolumeImage(identifier, volumeFile, fsUuid) {
-  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid);
+  await appsRuntimeState.setVolumeImage(identifier, volumeFile, fsUuid, await hostFilesystemOf(volumeFile));
+}
+
+/**
+ * What a host filesystem is known by across a reboot: its UUID, or the name of one that
+ * has none, as a ZFS dataset is named. A device path is not one: the kernel hands those
+ * out anew at each boot, and what is on such a device has a UUID, so one reported
+ * without it was not read.
+ * @param {{uuid: ?string, source: string}} mount
+ * @returns {string|null} Null when it is not known.
+ */
+function filesystemIdentity({ uuid, source }) {
+  if (uuid) return uuid;
+  const name = String(source || '').split('[')[0];
+  return name && !name.startsWith('/') ? name : null;
+}
+
+/**
+ * The host filesystem holding a path (filesystemIdentity), or null when it cannot be read.
+ * @param {string} target Absolute path.
+ * @returns {Promise<string|null>}
+ */
+async function hostFilesystemOf(target) {
+  const res = await serviceHelper.runCommand('findmnt', {
+    logError: false, params: ['--json', '--output', 'SOURCE,UUID', '--target', target],
+  });
+  if (res.error) return null;
+  try {
+    const [mount] = JSON.parse(res.stdout).filesystems;
+    return filesystemIdentity(mount);
+  } catch (error) {
+    log.warn(`hostFilesystemOf - the filesystem holding ${target} could not be read: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Records the host filesystem of an image whose record does not name it. One that cannot
+ * be read is left for the next mount check.
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string} volumeFile The image, at its recorded path.
+ * @returns {Promise<void>}
+ */
+async function recordHostFilesystem(identifier, volumeFile) {
+  const hostFilesystem = await hostFilesystemOf(volumeFile);
+  if (!hostFilesystem) return;
+  await appsRuntimeState.setVolumeHostFilesystem(identifier, hostFilesystem).catch((error) => {
+    log.warn(`recordHostFilesystem - could not record ${hostFilesystem} for ${identifier}: ${error.message}`);
+  });
 }
 
 /**
@@ -653,9 +704,95 @@ async function wouldShrink(appId, sizeGib) {
 
 const SHRINK_IMAGE_SUFFIX = '.shrink';
 
-// The docker app ids of the volumes this process is shrinking, in place or by a copy: the shrink
-// unmounts each and alone mounts it again (ensureAppVolumeMounted refuses it meanwhile).
-const reshaping = new Set();
+// What the check of a volume that did not mount found, by docker app id: CLEAN, so the host refuses the
+// mount, or DAMAGED. Each attempt that follows tries the mount and not the check, which reads through
+// the whole filesystem and says the same until something changes it. A volume put right by hand
+// mounts at the next attempt. Forgotten once the volume is mounted, repaired in full, or deleted. A
+// check that did not finish found nothing, and is made again.
+const lastFound = new Map();
+
+// Why a volume is not mounted, by docker app id, as the last attempt to mount it answered.
+const mountFaults = new Map();
+
+/**
+ * @param {string} appId Docker app identifier.
+ * @returns {string|null} Why the component's volume is not mounted, null when it is or nothing has
+ *   tried to mount it.
+ */
+function mountFault(appId) {
+  return mountFaults.get(appId) ?? null;
+}
+
+/**
+ * Forgets what the last check of a volume found and why it was not mounted, for a volume that is
+ * being deleted: the component's next one is another.
+ * @param {string} appId Docker app identifier.
+ */
+function forgetVolume(appId) {
+  // eslint-disable-next-line no-use-before-define
+  judged.delete(appId);
+  lastFound.delete(appId);
+  mountFaults.delete(appId);
+}
+
+/**
+ * What a check of a volume's filesystem says.
+ * CLEAN: nothing is wrong with it. REPAIRED: it was damaged, and is whole. DAMAGED: this check
+ * does not make it whole. FAILED: e2fsck ran and did not finish, which says nothing of the
+ * filesystem. UNANSWERED: it was not run, as something holds the image, or it was stopped.
+ */
+const FilesystemCheck = Object.freeze({
+  CLEAN: 'clean', REPAIRED: 'repaired', DAMAGED: 'damaged', FAILED: 'failed', UNANSWERED: 'unanswered',
+});
+
+// What e2fsck is asked to do. PREEN: the repairs it makes unasked. FULL: every repair. Both can end
+// in a whole filesystem with files missing (checkAndRepair). READ: nothing but look.
+const FsckMode = Object.freeze({ PREEN: '-p', FULL: '-y', READ: '-n' });
+
+// e2fsck's exit status is a set of bits: 1 and 2 say errors were corrected, 4 that errors are
+// left. Every bit above those says the run itself did not finish: 8 it failed (short of memory,
+// a disk that answers with errors), 32 it was stopped, 128 it could not start.
+const E2FSCK_ERRORS_LEFT = 4;
+const E2FSCK_HIGHEST_FINISHED = 7;
+
+// The fields read of an ext4 superblock, by their offset in it.
+const SUPERBLOCK_BYTES = 1024;
+const SUPERBLOCK_MAGIC = 0xEF53;
+const SuperblockField = Object.freeze({
+  BLOCKS_LOW: 4, LOG_BLOCK_SIZE: 24, MAGIC: 56, INCOMPATIBLE_FEATURES: 96, BLOCKS_HIGH: 336,
+});
+const FEATURE_64BIT = 0x80;
+
+// Why a volume did not mount, by what becomes of its app (appLifecycle/unusableVolume). Every
+// other reason describes the node, or work of FluxOS's own, and may pass.
+// Not on this node, or on a disk that is lost or failing: there is nothing here to repair. An
+// absent disk is not waited for. systemd starts FluxOS once every disk in fstab is mounted, waits
+// for each itself, and starts no FluxOS when one does not come. One absent after that is taken as
+// gone.
+const VOLUME_LOST_REASONS = new Set([
+  'volume_file_missing', 'volume_incomplete_install', 'volume_image_unrecognised', 'host_filesystem_absent', 'host_filesystem_readonly',
+]);
+// Here, and not made whole by the check FluxOS makes by itself: it left errors, or did not finish. A
+// check that does not finish is not waited on. The app is down meanwhile, and what follows for a
+// damaged volume loses nothing by it: the app is given up only for a whole copy on another node,
+// and a full repair finds nothing to do on a filesystem that is whole.
+const VOLUME_DAMAGED_REASONS = new Set(['volume_damaged', 'mount_failed', 'volume_check_failed', 'volume_check_unfinished']);
+
+/**
+ * @param {string} reason From ensureAppVolumeMounted, with or without a ': detail' suffix.
+ * @returns {boolean} Whether the volume is lost to this node.
+ */
+function isVolumeLost(reason) {
+  return VOLUME_LOST_REASONS.has(String(reason).split(':')[0]);
+}
+
+/**
+ * @param {string} reason As isVolumeLost takes it.
+ * @returns {boolean} Whether the volume is here and damaged.
+ */
+function isVolumeDamaged(reason) {
+  return VOLUME_DAMAGED_REASONS.has(String(reason).split(':')[0]);
+}
 
 /**
  * The smaller image a shrink copies a volume into: beside the image, so the rename that puts it
@@ -812,6 +949,20 @@ async function loopDevicesOf(image) {
 }
 
 /**
+ * The loop devices of an image that something uses: a mount, a container's own mount of it
+ * included, or a filesystem tool. One nothing uses, as a FluxOS restart during a repair leaves, is
+ * detached. Detaching one in use only has it go with its last user, which a mount asks for already.
+ * @param {string} image
+ * @returns {Promise<string[]>} As loopDevicesOf.
+ */
+async function loopDevicesInUse(image) {
+  const attached = await loopDevicesOf(image);
+  if (!attached.length) return attached;
+  await asRoot('losetup', ['-d', ...attached.map((line) => line.split(':')[0])]); // eslint-disable-line no-use-before-define
+  return loopDevicesOf(image);
+}
+
+/**
  * Puts a filled copy in place of a component's volume, with nothing running on either: unmounts
  * the copy and the volume, records the copy's UUID as the intent, renames the copy over the image,
  * records the image, and mounts it. Before the rename a failure leaves the volume mounted again as
@@ -822,12 +973,7 @@ async function loopDevicesOf(image) {
  * @returns {Promise<void>}
  */
 async function swapInShrinkCopy(appId, image, copy) {
-  reshaping.add(appId);
-  try {
-    await swapInShrinkCopyHeld(appId, image, copy);
-  } finally {
-    reshaping.delete(appId);
-  }
+  await volumeTurn.hold(appId, 'volume_reshaping', () => swapInShrinkCopyHeld(appId, image, copy));
 }
 
 async function swapInShrinkCopyHeld(appId, image, copy) {
@@ -846,7 +992,7 @@ async function swapInShrinkCopyHeld(appId, image, copy) {
   if (error) throw new Error(`the volume of ${appId} could not be unmounted: ${error.message}`);
   // Something still holding the old filesystem (a container that mounts it and was not taken
   // down) would keep writing to it after the copy replaced it.
-  const holders = await loopDevicesOf(image).catch((failure) => [failure.message]);
+  const holders = await loopDevicesInUse(image).catch((failure) => [failure.message]);
   if (holders.length) {
     await remountVolume();
     throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
@@ -866,7 +1012,7 @@ async function swapInShrinkCopyHeld(appId, image, copy) {
     throw new Error(`the copy of ${appId}'s volume could not be put in its place: ${error.message}`);
   }
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_BEFORE_RECORD, appId);
-  await appsRuntimeState.setVolumeImage(appId, image, copy.fsUuid);
+  await appsRuntimeState.setVolumeImage(appId, image, copy.fsUuid, await hostFilesystemOf(image));
   await asRoot('rmdir', [copy.mountPoint]);
   await remountVolume();
   if (!await isPathMounted(volumeMount)) throw new Error(`the shrunk volume of ${appId} could not be mounted`);
@@ -888,7 +1034,7 @@ async function resolveShrinkIntent(appId) {
   if (!recorded?.path) return;
   const carried = await imageFsUuid(recorded.path);
   if (carried === intent) {
-    await appsRuntimeState.setVolumeImage(appId, recorded.path, intent);
+    await appsRuntimeState.setVolumeImage(appId, recorded.path, intent, await hostFilesystemOf(recorded.path));
     log.info(`resolveShrinkIntent - ${appId}'s shrunk image was in place; recorded`);
   } else if (carried && carried === recorded.fsUuid) {
     await appsRuntimeState.setShrinkIntent(appId, null);
@@ -902,6 +1048,208 @@ async function asRoot(command, params, options = {}) {
 }
 
 /**
+ * Runs a filesystem tool on an image through a loop device of its own.
+ *
+ * Linux gives a block device to one user at a time: while e2fsck or resize2fs has it, a mount of
+ * the image and a second tool are refused, and while the volume is mounted, in any namespace, the
+ * tool is. It does not for a file, which a tool and a mount can both write to. volumeTurn keeps
+ * FluxOS's own work apart; this holds for everything else, and for a tool that outlives a FluxOS
+ * restart.
+ *
+ * --nooverlap gives the device the image has when it has one, which is what makes every user meet
+ * on it. Detached while a tool that will not end still has it, it goes when the tool does.
+ * @param {string} image
+ * @param {function(string): Promise<*>} run Given the device.
+ * @returns {Promise<*>} What `run` returns. Rejects when the image could not be attached.
+ */
+async function onLoopDevice(image, run) {
+  const attached = await serviceHelper.runCommand('losetup', { runAsRoot: true, params: ['--nooverlap', '-f', '--show', image], logError: false });
+  const device = String(attached.stdout || '').trim();
+  if (attached.error || !device) throw new Error(`${image} could not be attached to a loop device: ${attached.error?.message ?? 'none was given'}`);
+  try {
+    return await run(device);
+  } finally {
+    await asRoot('losetup', ['-d', device]);
+  }
+}
+
+/**
+ * Whether a device is mounted, as this process sees the mount table.
+ * @param {string} device
+ * @returns {Promise<boolean>} False when it cannot be told.
+ */
+async function isDeviceMounted(device) {
+  const mountinfo = await fs.readFile('/proc/self/mountinfo', 'utf8').catch(() => '');
+  return mountinfo.split('\n').some((entry) => entry.split(' - ')[1]?.split(' ')[1] === device);
+}
+
+/**
+ * Runs e2fsck over a volume's image. Every check and repair of a volume goes through here, so
+ * that one rule decides what a run says.
+ *
+ * Only a run that finished says anything of the filesystem. A repair stopped part way leaves one
+ * that reads as broken, and that the same repair makes whole when it is let finish. An app whose
+ * data is nowhere else is removed when its repair ends in DAMAGED, so a run that did not finish is
+ * FAILED.
+ *
+ * The run has no limit on its time, its output or its silence. All three follow the size of the
+ * data: a repair prints a line or more per damaged file, and nothing at all while it copies a
+ * large one. A limit would cut off the largest volumes first, and leave them broken. systemd and
+ * Kubernetes set none on their checks either.
+ *
+ * A disk that stops answering is not a reason for one. The kernel times out a request to a
+ * physical disk, and e2fsck then fails. It waits without end for a virtual disk, but where FluxOS
+ * shares that disk with its apps it waits too, and no limit kept here could act. `signal` is the
+ * way out in every case: a removal stops the run, having no use for the filesystem.
+ * @param {string} mode One of FsckMode.
+ * @param {string} image
+ * @param {AbortSignal|null} [signal] Stops the run.
+ * @returns {Promise<string>} One of FilesystemCheck.
+ */
+async function runE2fsck(mode, image, signal = null) {
+  if (signal?.aborted) return FilesystemCheck.UNANSWERED;
+  let mounted = false;
+  let result;
+  try {
+    result = await onLoopDevice(image, async (device) => {
+      // Streamed, as the output is not wanted and can be far larger than a buffer for it.
+      const run = await serviceHelper.runStreamingCommand('e2fsck', {
+        runAsRoot: true, params: ['-f', mode, device], signal, logError: false,
+      });
+      // Something outside FluxOS, as an old @reboot job, can mount the volume first.
+      if (run.error) mounted = await isDeviceMounted(device);
+      return run;
+    });
+  } catch (error) {
+    log.warn(`runE2fsck - ${error.message}`);
+    return FilesystemCheck.UNANSWERED;
+  }
+  const { code, error } = result;
+  if (signal?.aborted || mounted) return FilesystemCheck.UNANSWERED;
+  if (!Number.isInteger(code) || code > E2FSCK_HIGHEST_FINISHED) {
+    log.warn(`runE2fsck - e2fsck ${mode} of ${image} did not finish: ${error?.message}`);
+    return FilesystemCheck.FAILED;
+  }
+  if (code >= E2FSCK_ERRORS_LEFT) return FilesystemCheck.DAMAGED;
+  return code === 0 ? FilesystemCheck.CLEAN : FilesystemCheck.REPAIRED;
+}
+
+/**
+ * Runs an e2fsck that can correct a component's volume, with that on record from before it starts:
+ * a repair leaves out the files it could not save, in either mode, and says so nowhere. The record
+ * goes only when this run found nothing to correct or was not made, and an earlier one stands.
+ * @param {string} appId
+ * @param {string} mode PREEN or FULL of FsckMode.
+ * @param {string} image
+ * @param {AbortSignal|null} [signal] Stops the run.
+ * @returns {Promise<string>} One of FilesystemCheck; UNANSWERED, and no run, when it could not be recorded.
+ */
+async function checkAndRepair(appId, mode, image, signal = null) {
+  let before;
+  try {
+    before = await appsRuntimeState.isFilesystemRepaired(appId);
+    if (!before) await appsRuntimeState.setFilesystemRepaired(appId, true);
+  } catch (error) {
+    log.error(`checkAndRepair - the filesystem of ${appId} is not checked, as a repair of it could not be recorded: ${error.message}`);
+    return FilesystemCheck.UNANSWERED;
+  }
+  const found = await runE2fsck(mode, image, signal);
+  const untouched = found === FilesystemCheck.CLEAN || (found === FilesystemCheck.UNANSWERED && !signal?.aborted);
+  if (!before && untouched) {
+    await appsRuntimeState.setFilesystemRepaired(appId, false).catch((error) => {
+      log.warn(`checkAndRepair - the filesystem of ${appId} stays recorded as repaired, which it is not: ${error.message}`);
+    });
+  }
+  return found;
+}
+
+/**
+ * Where an image can hold its filesystem's superblock: the first, and the copies ext4 keeps at the
+ * start of block groups 1 and the powers of 3, 5 and 7. The block size sets how large a group is,
+ * and an image that has lost its superblock does not say it, so every one is covered.
+ * @param {number} imageBytes
+ * @returns {number[]} Offsets in the image.
+ */
+function superblockOffsets(imageBytes) {
+  const offsets = [SUPERBLOCK_BYTES];
+  for (let blockSize = 1024; blockSize <= 65536; blockSize *= 2) {
+    const groupBytes = blockSize * 8 * blockSize;
+    const groups = [1];
+    [3, 5, 7].forEach((base) => {
+      for (let group = base; group * groupBytes < imageBytes; group *= base) groups.push(group);
+    });
+    // Block 0 is left free for a boot sector, so with blocks this small every group starts one later.
+    groups.forEach((group) => offsets.push(group * groupBytes + (blockSize === 1024 ? blockSize : 0)));
+  }
+  return offsets.filter((offset) => offset + SUPERBLOCK_BYTES <= imageBytes);
+}
+
+/**
+ * Whether an image holds nothing a repair can start from: no superblock is left in it, or every
+ * one left is of a filesystem larger than the image, whose end is gone. e2fsck fails on both, with
+ * the exit status it has for a run short of memory, so the image is asked instead of e2fsck.
+ * @param {string} image
+ * @returns {Promise<boolean>} Rejects when the image cannot be read, which says nothing of it.
+ */
+async function isBeyondRepair(image) {
+  const file = await fs.open(image, 'r');
+  try {
+    const { size } = await file.stat();
+    // eslint-disable-next-line no-restricted-syntax
+    for (const offset of superblockOffsets(size)) {
+      // eslint-disable-next-line no-await-in-loop
+      const { buffer } = await file.read(Buffer.alloc(SUPERBLOCK_BYTES), 0, SUPERBLOCK_BYTES, offset);
+      if (buffer.readUInt16LE(SuperblockField.MAGIC) === SUPERBLOCK_MAGIC) {
+        // eslint-disable-next-line no-bitwise
+        const high = buffer.readUInt32LE(SuperblockField.INCOMPATIBLE_FEATURES) & FEATURE_64BIT ? buffer.readUInt32LE(SuperblockField.BLOCKS_HIGH) : 0;
+        const blocks = high * 2 ** 32 + buffer.readUInt32LE(SuperblockField.BLOCKS_LOW);
+        if (blocks * 1024 * 2 ** buffer.readUInt32LE(SuperblockField.LOG_BLOCK_SIZE) <= size) return false;
+      }
+    }
+    return true;
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * Runs resize2fs over the image of an unmounted volume. It has no limit on its time, for the
+ * reason runE2fsck has none: a shrink moves every block beyond the new size, and one stopped part
+ * way leaves a filesystem that needs a full repair.
+ * @param {string} image
+ * @param {string[]} size The new size as resize2fs takes it, or nothing for the size of the image.
+ * @param {AbortSignal|null} signal Stops the run.
+ * @returns {Promise<Error|null>}
+ */
+async function runResize2fs(image, size, signal) {
+  try {
+    const { error, stderr } = await onLoopDevice(image, (device) => serviceHelper.runStreamingCommand('resize2fs', {
+      runAsRoot: true, params: [device, ...size], signal, logError: false,
+    }));
+    return error && new Error(`${error.message} ${stderr}`.trim());
+  } catch (error) {
+    return error;
+  }
+}
+
+/**
+ * @param {string} found One of FilesystemCheck.
+ * @returns {boolean} Whether the filesystem is known to be whole.
+ */
+function isWhole(found) {
+  return found === FilesystemCheck.CLEAN || found === FilesystemCheck.REPAIRED;
+}
+
+/**
+ * @param {AbortSignal|null} signal The caller's.
+ * @param {object} turn The turn held on the volume (volumeTurn).
+ * @returns {AbortSignal} Aborts when either does.
+ */
+function stopsWith(signal, turn) {
+  return signal ? AbortSignal.any([signal, turn.signal]) : turn.signal;
+}
+
+/**
  * Brings a component's volume to the size an update gives it, keeping what it holds. The component
  * is stopped. A volume grows mounted; one that shrinks is unmounted, checked and shrunk, and mounted
  * again whether or not it shrank. An unmount leaves the filesystem in use in every container that has
@@ -909,10 +1257,16 @@ async function asRoot(command, params, options = {}) {
  * holds it against file operations (volumeExecutor.reserveVolume).
  * @param {string} appId
  * @param {number} sizeGib
+ * @param {AbortSignal|null} [signal] Stops the resize, for a removal of the app. The volume is then
+ *   left unmounted, and rejected with the signal's reason.
  * @returns {Promise<('unchanged'|'grown'|'shrunk')>} Rejects when the volume cannot be brought to
  *   the size; it then holds what it held, at its old size.
  */
-async function resizeVolume(appId, sizeGib) {
+async function resizeVolume(appId, sizeGib, signal = null) {
+  return volumeTurn.hold(appId, 'volume_reshaping', (turn) => resizeVolumeHeld(appId, sizeGib, stopsWith(signal, turn)), { signal });
+}
+
+async function resizeVolumeHeld(appId, sizeGib, signal) {
   const { path: image } = await getVolumeFilePath(appId);
   if (!image) throw new Error(`the volume of ${appId} could not be found`);
   const target = sizeGib * BYTES_PER_GIB;
@@ -926,11 +1280,12 @@ async function resizeVolume(appId, sizeGib) {
     const loop = await mountedLoopDevice(mountPoint);
     if (loop) {
       error = await asRoot('losetup', ['-c', `/dev/${loop}`]);
-      if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true });
+      // The kernel grows a mounted filesystem itself, in a request that nothing stops part way.
+      if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true, timeout: 0 });
     } else {
-      error = await asRoot('e2fsck', ['-f', '-p', image]);
-      if (error && error.code === 1) error = null;
-      if (!error) error = await asRoot('resize2fs', [image]);
+      const found = await checkAndRepair(appId, FsckMode.PREEN, image, signal);
+      error = isWhole(found) ? await runResize2fs(image, [], signal) : new Error(`its check says ${found}`);
+      signal?.throwIfAborted();
     }
     if (error) throw new Error(`the filesystem of ${appId} could not be grown: ${error.message}`);
     if (target === size) return 'unchanged';
@@ -939,12 +1294,7 @@ async function resizeVolume(appId, sizeGib) {
   }
 
   await appsRuntimeState.setShrinkingInPlace(appId, true);
-  reshaping.add(appId);
-  try {
-    await shrinkInPlace(appId, image, mountPoint, sizeGib);
-  } finally {
-    reshaping.delete(appId);
-  }
+  await shrinkInPlace(appId, image, mountPoint, sizeGib, signal);
   log.info(`resizeVolume - ${appId} shrunk to ${sizeGib} GB`);
   return 'shrunk';
 }
@@ -954,14 +1304,15 @@ async function resizeVolume(appId, sizeGib) {
  * place (appsRuntimeState.setShrinkingInPlace). The record is cleared and the volume mounted again
  * once the filesystem is whole: shrunk, untouched, or checked clean after a resize2fs that failed.
  * One that does not check clean keeps the record and stays unmounted, for the check before its
- * next mount.
+ * next mount, and so does one whose shrink was stopped.
  * @param {string} appId
  * @param {string} image
  * @param {string} mountPoint
  * @param {number} sizeGib
+ * @param {AbortSignal} signal Stops the shrink.
  * @returns {Promise<void>}
  */
-async function shrinkInPlace(appId, image, mountPoint, sizeGib) {
+async function shrinkInPlace(appId, image, mountPoint, sizeGib, signal) {
   const wasMounted = await isPathMounted(mountPoint);
   if (wasMounted) {
     const error = await asRoot('umount', [mountPoint], { hostMountNamespace: true });
@@ -974,30 +1325,28 @@ async function shrinkInPlace(appId, image, mountPoint, sizeGib) {
   try {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_IN_PLACE, appId);
     // A filesystem something still holds (a container mounting it) is not shrunk under it.
-    const holders = await loopDevicesOf(image).catch((failure) => [failure.message]);
+    const holders = await loopDevicesInUse(image).catch((failure) => [failure.message]);
     if (holders.length) throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
-    let error = await asRoot('e2fsck', ['-f', '-p', image]);
-    if (error && error.code === 1) error = null;
-    if (error) throw new Error(`the filesystem of ${appId} could not be checked: ${error.message}`);
+    const found = await checkAndRepair(appId, FsckMode.PREEN, image, signal);
+    signal?.throwIfAborted();
+    if (!isWhole(found)) throw new Error(`the filesystem of ${appId} does not check clean: ${found}`);
     whole = false;
-    error = await asRoot('resize2fs', [image, `${sizeGib}G`]);
+    let error = await runResize2fs(image, [`${sizeGib}G`], signal);
+    signal?.throwIfAborted();
     if (error) throw new Error(`the filesystem of ${appId} does not shrink to ${sizeGib} GB: ${error.message}`);
     whole = true;
     error = await asRoot('truncate', ['-s', `${sizeGib}G`, image]);
     if (error) throw new Error(`the volume of ${appId} could not be truncated to ${sizeGib} GB: ${error.message}`);
   } finally {
-    if (!whole) {
-      // resize2fs refuses most shrinks before it changes anything; one it stopped part way leaves a
-      // filesystem the check does not pass.
-      let error = await asRoot('e2fsck', ['-f', '-p', image]);
-      if (error && error.code === 1) error = null;
-      whole = !error;
-    }
+    // resize2fs refuses most shrinks before it changes anything; one it stopped part way leaves a
+    // filesystem the check does not pass. A check the signal stops passes nothing.
+    if (!whole || signal?.aborted) whole = isWhole(await checkAndRepair(appId, FsckMode.PREEN, image, signal));
     if (whole) {
       await appsRuntimeState.setShrinkingInPlace(appId, false).catch((failure) => {
         log.error(`resizeVolume - the end of the shrink of ${appId} could not be recorded, so it is checked before its next mount: ${failure.message}`);
       });
-      if (wasMounted) {
+      // One that a check corrected is looked at first, by the mount the reconciler makes.
+      if (wasMounted && !(await appsRuntimeState.isFilesystemRepaired(appId).catch(() => true))) {
         const error = await asRoot('mount', ['-o', APP_VOLUME_MOUNT_OPTIONS, image, mountPoint], { hostMountNamespace: true });
         if (error) log.error(`resizeVolume - the volume of ${appId} could not be mounted again: ${error.message}`);
         else await useDirectIo(mountPoint);
@@ -1009,23 +1358,119 @@ async function shrinkInPlace(appId, image, mountPoint, sizeGib) {
 }
 
 /**
+ * Whether anything uses a volume image: a loop device, as a container's own mount of the volume
+ * keeps one after the volume is unmounted here, or a filesystem tool run on the file itself, which
+ * no device shows. True when it cannot be told: repairing a filesystem in use destroys it.
+ * @param {string} image
+ * @returns {Promise<boolean>}
+ */
+async function isImageInUse(image) {
+  const devices = await loopDevicesInUse(image).catch((error) => [error.message]);
+  if (devices.length) return true;
+  const escaped = image.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tools = await serviceHelper.runCommand('pgrep', { params: ['-f', `(resize2fs|e2fsck) .*${escaped}`], logError: false });
+  return tools.error?.code !== 1;
+}
+
+/**
+ * Checks the filesystem of an unmounted volume and makes the repairs e2fsck makes unasked (e2fsck -p).
+ * @param {string} appId
+ * @param {string} image
+ * @param {AbortSignal} signal Stops the check.
+ * @returns {Promise<string>} One of FilesystemCheck.
+ */
+async function checkFilesystem(appId, image, signal) {
+  if (await isImageInUse(image)) return FilesystemCheck.UNANSWERED;
+  return checkAndRepair(appId, FsckMode.PREEN, image, signal);
+}
+
+/**
+ * Repairs the filesystem of a volume in full (e2fsck -y), for a volume the check that loses
+ * nothing did not make whole. It can end in a whole filesystem that has lost files, up to all of
+ * them, and does not say so: only for data there is no other copy of, which a synced folder
+ * would otherwise have its peers delete too.
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {AbortSignal|null} [signal] Stops the repair, for a removal of the app.
+ * @returns {Promise<string>} REPAIRED when the filesystem is whole now, DAMAGED when a finished
+ *   repair left it broken or the image holds nothing to repair, FAILED when the repair did not
+ *   finish, UNANSWERED when it was not made.
+ */
+async function repairVolume(identifier, signal = null) {
+  const appId = dockerService.getAppIdentifier(identifier);
+  if (volumeTurn.heldOn(appId)?.busy) return FilesystemCheck.UNANSWERED;
+  try {
+    return await volumeTurn.hold(appId, 'volume_checking', (turn) => repairVolumeHeld(appId, stopsWith(signal, turn)), { signal });
+  } catch (error) {
+    if (signal?.aborted) return FilesystemCheck.UNANSWERED;
+    throw error;
+  }
+}
+
+async function repairVolumeHeld(appId, signal) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image || await isImageInUse(image)) return FilesystemCheck.UNANSWERED;
+  log.warn(`repairVolume - repairing the filesystem of ${appId} in full`);
+  const failed = async () => {
+    const beyondRepair = await isBeyondRepair(image).catch((error) => {
+      log.warn(`repairVolume - what is left of the filesystem of ${appId} could not be read: ${error.message}`);
+      return false;
+    });
+    return beyondRepair ? FilesystemCheck.DAMAGED : FilesystemCheck.FAILED;
+  };
+  lastFound.delete(appId);
+  const repair = await checkAndRepair(appId, FsckMode.FULL, image, signal);
+  // The filesystem is not checked after a repair that did not finish: it reads as broken then,
+  // whether or not it can be repaired.
+  if (repair === FilesystemCheck.FAILED) return failed();
+  if (repair === FilesystemCheck.UNANSWERED) return repair;
+  // Asked again of the filesystem as it is now: what the repair says of its own work also
+  // counts what it found and could not correct.
+  const left = await runE2fsck(FsckMode.READ, image, signal);
+  if (left === FilesystemCheck.CLEAN) {
+    fluxEventBus.publish('volume:repaired', { identifier: appId, full: true });
+    return FilesystemCheck.REPAIRED;
+  }
+  // A look corrects nothing, so an answer that says it did is none.
+  if (left === FilesystemCheck.FAILED || left === FilesystemCheck.REPAIRED) return failed();
+  return left;
+}
+
+/**
+ * Checks a volume the kernel knows for a filesystem and did not mount.
+ * @param {string} appId
+ * @param {string} image
+ * @param {object} turn The turn held on the volume (volumeTurn).
+ * @returns {Promise<string>} One of FilesystemCheck.
+ */
+async function checkUnmountedVolume(appId, image, turn) {
+  if (lastFound.has(appId)) return lastFound.get(appId);
+  turn.markBusy('volume_checking');
+  const found = await checkFilesystem(appId, image, turn.signal);
+  if (found === FilesystemCheck.CLEAN || found === FilesystemCheck.DAMAGED) lastFound.set(appId, found);
+  if (found === FilesystemCheck.REPAIRED) {
+    log.warn(`ensureAppVolumeMounted - the filesystem of ${appId} was damaged, and is repaired`);
+    fluxEventBus.publish('volume:repaired', { identifier: appId, full: false });
+  }
+  return found;
+}
+
+/**
  * Settles a shrink in place that a FluxOS restart cut short (appsRuntimeState.setShrinkingInPlace):
  * the filesystem is checked and repaired before anything mounts it. A resize2fs or e2fsck still
  * running on the image is waited for.
  * @param {string} appId
  * @param {string} image
+ * @param {object} turn The turn held on the volume (volumeTurn).
  * @returns {Promise<string|null>} null once the filesystem is whole, otherwise why it is not mounted
  */
-async function settleCutShrink(appId, image) {
-  const escaped = image.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const running = await serviceHelper.runCommand('pgrep', { params: ['-f', `(resize2fs|e2fsck) .*${escaped}`], logError: false });
-  if (!running.error) return 'volume_reshaping';
-  if (running.error.code !== 1) return 'volume_reshaping';
-  let error = await asRoot('e2fsck', ['-f', '-p', image]);
-  if (error && error.code === 1) error = null;
-  if (error) {
-    log.error(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, does not check clean: ${error.message}`);
-    return 'volume_check_failed';
+async function settleCutShrink(appId, image, turn) {
+  if (await isImageInUse(image)) return 'volume_reshaping';
+  turn.markBusy('volume_checking');
+  const found = await checkAndRepair(appId, FsckMode.PREEN, image, turn.signal);
+  if (found === FilesystemCheck.UNANSWERED) return 'volume_reshaping';
+  if (!isWhole(found)) {
+    log.error(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, does not check clean: ${found}`);
+    return found === FilesystemCheck.DAMAGED ? 'volume_check_failed' : 'volume_check_unfinished';
   }
   await appsRuntimeState.setShrinkingInPlace(appId, false);
   log.info(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, checked clean`);
@@ -1112,9 +1557,10 @@ async function getVolumeFilePath(appId) {
   // thing. It travels with a found path too, where it says which question the
   // search left open rather than why it came up short.
 
+  let mounted = null;
   try {
-    const mounts = await eligibleHostMounts();
-    mounts.forEach((mount) => {
+    mounted = await deviceHelper.listMountedFilesystems();
+    (await eligibleHostMounts(mounted)).forEach((mount) => {
       candidates.push(path.join(mount.target, volumeFileName));
     });
   } catch (error) {
@@ -1165,6 +1611,12 @@ async function getVolumeFilePath(appId) {
     return {
       path: found, conclusive: true, blocked, recorded, recordSettled,
     };
+  }
+
+  // A search cannot rule an image out of a filesystem that is not mounted.
+  if (!blocked && recorded?.hostFilesystem && mounted && !mounted.some((mount) => filesystemIdentity(mount) === recorded.hostFilesystem)) {
+    blocked = 'host_filesystem_absent';
+    log.warn(`getVolumeFilePath - ${appId}'s image was on filesystem ${recorded.hostFilesystem}, which is not mounted, so the image is not ruled out`);
   }
 
   return {
@@ -1283,17 +1735,135 @@ async function volumeOwed(appId) {
   });
 }
 
+// The volumes whose top folder this process has settled since each was mounted. Mounting one
+// takes it off: another image may be at the path.
+const topLevelsFixed = new Set();
+
 /**
  * Ensures an app component's data volume is loop-mounted at its app dir - the
  * level-based desired state FluxOS itself owns (a rw mount replays a dirty
  * ext4 journal automatically). Idempotent: a mounted volume is a no-op. Never
  * deletes anything: content found on the bare mountpoint is shadowed by the
  * mount, loudly, so it stays recoverable underneath.
- * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
+ * While other work has the volume, the answer is that it does (volume_checking, volume_reshaping,
+ * volume_removed_by_fluxos). While another caller mounts it, the answer is what comes of that.
+ * @param {string} appId Docker app identifier.
+ * @param {object} options
+ * @param {boolean} options.awaitCheck As ensureAppVolumeMounted takes it.
  * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
  */
-async function mountAppVolume(identifier) {
-  const appId = dockerService.getAppIdentifier(identifier);
+async function mountAppVolume(appId, { awaitCheck }) {
+  const held = volumeTurn.heldOn(appId);
+  if (held) return held.answer;
+  const mounting = volumeTurn.hold(appId, null, async (turn) => {
+    const result = await mountVolumeHeld(appId, turn);
+    if (result.mounted && !result.alreadyMounted) {
+      topLevelsFixed.delete(path.join(appsFolder, appId));
+      mountedAnew.note(appId);
+    }
+    turn.tell(result);
+    return result;
+  });
+  if (awaitCheck) return mounting;
+  // Taken in the step above, as nothing held it.
+  const turn = volumeTurn.heldOn(appId);
+  const first = await Promise.race([mounting, turn.busied]);
+  if (turn.busy) reportUnawaitedCheck(appId, mounting);
+  return first;
+}
+
+let onUnawaitedCheckEnded = () => {};
+
+/**
+ * @param {function(string, {mounted: boolean, imageMoved?: boolean, reason?: string}): (void|Promise<void>)} callback
+ *   Given the docker app id and what came of the mount, once a check no caller waited for has ended.
+ */
+function setOnUnawaitedCheckEnded(callback) {
+  onUnawaitedCheckEnded = callback;
+}
+
+async function reportUnawaitedCheck(appId, mounting) {
+  try {
+    const result = await mounting;
+    log.info(`ensureAppVolumeMounted - the check of ${appId} has ended: ${result.mounted ? 'mounted' : result.reason}`);
+    await onUnawaitedCheckEnded(appId, result);
+  } catch (error) {
+    log.error(`ensureAppVolumeMounted - what the check of ${appId} led to was not carried out: ${error.message}`);
+  }
+}
+
+let volumeLook = null;
+// The volumes this process has judged since each was mounted, or found mounted.
+const judged = new Set();
+
+/**
+ * @param {object} look What a volume is judged by before syncthing can see it (appMonitoring/volumeLook).
+ * @param {function(string): Promise<boolean>} look.needed Whether a component's volume is looked at.
+ * @param {function(string, string): Promise<{wait?: boolean, whilePaused?: boolean}>} look.judge Given
+ *   the docker app id and where the volume is mounted, for the look or in place when this process
+ *   finds it mounted: whether it may be mounted in place, or used where it is.
+ * @param {function(string, function(): Promise<object>): Promise<object|null>} look.mountWhilePaused
+ *   Runs a mount with the folder held paused; null when the folder is not paused.
+ */
+function setVolumeLook(look) {
+  volumeLook = look;
+}
+
+/**
+ * Unmounts a volume from where it was looked at. Two mounts of one image are never left to meet: a
+ * volume whose look has not ended is not mounted in place.
+ * @param {string} lookPoint
+ * @returns {Promise<string|null>} Why the look could not be ended, null once it is.
+ */
+async function endLook(lookPoint) {
+  if (!await isPathMounted(lookPoint)) return null;
+  const error = await asRoot('umount', [lookPoint], { hostMountNamespace: true });
+  if (!error) return null;
+  log.error(`ensureAppVolumeMounted - ${lookPoint} could not be unmounted: ${error.message}`);
+  return `volume_look_not_ended: ${error.message}`;
+}
+
+/**
+ * Readies the place a volume is looked at. A look a FluxOS restart cut short is ended first.
+ * @param {string} lookPoint
+ * @returns {Promise<string|null>} Why the volume cannot be looked at, null when it can.
+ */
+async function readyLook(lookPoint) {
+  const notEnded = await endLook(lookPoint);
+  if (notEnded) return notEnded;
+  const error = await asRoot('mkdir', ['-p', lookPoint]);
+  return error ? `mount_point_unavailable: ${error.message}` : null;
+}
+
+/**
+ * @param {string} appId Docker app identifier.
+ * @returns {function(Error): {wait: boolean}} What a judge that fails has said: nothing, so it is asked again.
+ */
+function notJudged(appId) {
+  return (error) => {
+    log.error(`ensureAppVolumeMounted - whether the volume of ${appId} holds its data could not be established: ${error.message}`);
+    return { wait: true };
+  };
+}
+
+/**
+ * Judges a volume mounted for a look, ends the look, and mounts it in place when it may be.
+ * @param {string} appId Docker app identifier.
+ * @param {string} lookPoint Where it is mounted.
+ * @param {function(): Promise<{error: Error|null}>} mountInPlace
+ * @returns {Promise<{reason?: string, mountRes?: {error: Error|null}}>} The mount in place, or why
+ *   there was none.
+ */
+async function mountOnceLookedAt(appId, lookPoint, mountInPlace) {
+  const verdict = await volumeLook.judge(appId, lookPoint).catch(notJudged(appId));
+  const notEnded = await endLook(lookPoint);
+  if (notEnded) return { reason: notEnded };
+  if (verdict.wait) return { reason: 'volume_data_not_established' };
+  const mountRes = verdict.whilePaused ? await volumeLook.mountWhilePaused(appId, mountInPlace) : await mountInPlace();
+  return mountRes ? { mountRes } : { reason: 'volume_data_not_established' };
+}
+
+async function mountVolumeHeld(appId, turn) {
   const mountPoint = path.join(appsFolder, appId);
 
   await resolveShrinkIntent(appId).catch((error) => {
@@ -1301,6 +1871,7 @@ async function mountAppVolume(identifier) {
   });
 
   if (await isPathMounted(mountPoint)) {
+    lastFound.delete(appId);
     // The stamp is checked when THIS node mounts the volume, below. One already
     // mounted is trusted as it is: a mismatch found here could not be acted on -
     // unmounting a running app's volume destroys its live data - and re-reading
@@ -1341,12 +1912,17 @@ async function mountAppVolume(identifier) {
         const stamp = await imageFsUuid(backing);
         if (!known || stamp) await recordVolumeImage(appId, backing, stamp);
       }
+    } else if (known && !known.hostFilesystem && await mountedImagePath(mountPoint) === known.path) {
+      await recordHostFilesystem(appId, known.path);
     }
     await useDirectIo(mountPoint);
+    if (!judged.has(appId) && await volumeLook?.needed(appId)) {
+      const verdict = await volumeLook.judge(appId, mountPoint).catch(notJudged(appId));
+      if (verdict.wait) return { mounted: false, reason: 'volume_data_not_established' };
+    }
+    judged.add(appId);
     return { mounted: true, alreadyMounted: true };
   }
-
-  if (reshaping.has(appId)) return { mounted: false, reason: 'volume_reshaping' };
 
   const discovered = await getVolumeFilePath(appId);
   if (!discovered.path) {
@@ -1380,7 +1956,7 @@ async function mountAppVolume(identifier) {
     return { mounted: false, reason: 'record_unreadable' };
   }
   if (shrinkCut) {
-    const unsettled = await settleCutShrink(appId, volumeFile);
+    const unsettled = await settleCutShrink(appId, volumeFile, turn);
     if (unsettled) return { mounted: false, reason: unsettled };
   }
 
@@ -1470,9 +2046,34 @@ async function mountAppVolume(identifier) {
     }
   }
 
-  const mountRes = await serviceHelper.runCommand('mount', {
-    runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, mountPoint], logError: false,
+  // Syncthing acts on a volume within seconds of its mount: it takes what the other holders wrote,
+  // and a folder that sends has them delete what is missing. So a replicated volume is first mounted
+  // where syncthing has no folder, with the options of the mount in place: one that left the
+  // filesystem's journal alone would not show what the app wrote last.
+  const lookPoint = await volumeLook?.needed(appId) ? path.join(volumeLookPath, appId) : null;
+  if (lookPoint) {
+    const notReady = await readyLook(lookPoint);
+    if (notReady) return { mounted: false, reason: notReady };
+  }
+  const mountImage = (target) => serviceHelper.runCommand('mount', {
+    runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, target], logError: false,
   });
+  let mountRes = await mountImage(lookPoint ?? mountPoint);
+  let kind = null;
+  let found = null;
+  const loopMachinery = !mountRes.error || await fs.access('/dev/loop-control').then(() => true).catch(() => false);
+  if (mountRes.error && loopMachinery && !await isPathMounted(mountPoint)) {
+    kind = await imageFsType(volumeFile).catch((error) => {
+      log.warn(`ensureAppVolumeMounted - ${volumeFile} could not be probed (${error.message}), so the mount failure is not laid at the image`);
+      return 'unprobed';
+    });
+    // The kernel knows the filesystem and does not mount it: damaged, as a power cut
+    // leaves one, or refused for a reason of the host's. The check tells which.
+    if (kind === 'ext4') {
+      found = await checkUnmountedVolume(appId, volumeFile, turn);
+      if (found === FilesystemCheck.REPAIRED) mountRes = await mountImage(lookPoint ?? mountPoint);
+    }
+  }
   if (mountRes.error) {
     // another actor (e.g. a legacy @reboot job on its last boot) may have
     // mounted in between - that is success, not an error
@@ -1487,7 +2088,6 @@ async function mountAppVolume(identifier) {
     // cannot tell "no free device" from "not permitted to ask": a host fault
     // suppresses the only record an overwritten image ever gets, so the
     // narrow, positively-established case is the only one that may claim it.
-    const loopMachinery = await fs.access('/dev/loop-control').then(() => true).catch(() => false);
     if (!loopMachinery) {
       return { mounted: false, reason: 'loop_unavailable' };
     }
@@ -1502,10 +2102,8 @@ async function mountAppVolume(identifier) {
     // image is scored against the operator. The probe runs through the same
     // sudo and the same fork the mount just failed on, so the case where it
     // cannot answer is the case this is asked in.
-    const kind = await imageFsType(volumeFile).catch((error) => {
-      log.warn(`ensureAppVolumeMounted - ${volumeFile} could not be probed (${error.message}), so the mount failure is not laid at the image`);
-      return 'unprobed';
-    });
+    if (found === FilesystemCheck.DAMAGED) return { mounted: false, reason: 'volume_damaged' };
+    if (found === FilesystemCheck.FAILED) return { mounted: false, reason: 'volume_check_unfinished' };
     if (kind) {
       return { mounted: false, reason: `mount_host_refused: ${mountRes.error.message}` };
     }
@@ -1526,7 +2124,19 @@ async function mountAppVolume(identifier) {
     return { mounted: false, reason: `volume_incomplete_install: ${mountRes.error.message}` };
   }
 
+  if (lookPoint) {
+    const looked = await mountOnceLookedAt(appId, lookPoint, () => mountImage(mountPoint));
+    if (looked.reason) return { mounted: false, reason: looked.reason };
+    if (looked.mountRes.error) {
+      if (await isPathMounted(mountPoint)) return { mounted: true, alreadyMounted: true };
+      log.error(`ensureAppVolumeMounted - failed to mount ${volumeFile} at ${mountPoint}: ${looked.mountRes.error.message}`);
+      return { mounted: false, reason: `mount_host_refused: ${looked.mountRes.error.message}` };
+    }
+  }
+
   log.info(`ensureAppVolumeMounted - mounted ${volumeFile} at ${mountPoint}`);
+  judged.add(appId);
+  lastFound.delete(appId);
   await useDirectIo(mountPoint);
   // An image found by the search is recorded now that it is known to mount, so
   // the search runs once for it and the lookup answers ever after.
@@ -1538,6 +2148,8 @@ async function mountAppVolume(identifier) {
   if (!atRecordedPath || !stamped.fsUuid) {
     const stamp = await imageFsUuid(volumeFile);
     if (!atRecordedPath || stamp) await recordVolumeImage(appId, volumeFile, stamp);
+  } else if (!stamped.hostFilesystem) {
+    await recordHostFilesystem(appId, volumeFile);
   }
   // An image this node recorded a place for, found somewhere else. The stamp
   // is only a claim about the recorded path, so the one that just mounted was
@@ -1549,10 +2161,6 @@ async function mountAppVolume(identifier) {
   const imageMoved = Boolean(stamped) && stamped.path !== volumeFile;
   return { mounted: true, alreadyMounted: false, imageMoved };
 }
-
-// The mounted volumes whose top folder this process has settled. A volume this
-// process mounts is settled whatever this says: another image may be at the path.
-const topLevelsFixed = new Set();
 
 /**
  * Puts the top folder of a volume just mounted at an app's path as it is kept
@@ -1570,17 +2178,10 @@ async function settleMountedVolume(mountPoint) {
   topLevelsFixed.add(mountPoint);
 }
 
-/**
- * mountAppVolume, and the mounted volume's top folder as it is kept between
- * starts (volumeTopLevel): a volume whose top folder cannot be fixed is not one a
- * container may be given.
- * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
- * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
- */
-async function ensureAppVolumeMounted(identifier) {
-  const result = await mountAppVolume(identifier);
+async function mountWithTopFolder(appId, options) {
+  const result = await mountAppVolume(appId, options);
   if (!result.mounted) return result;
-  const mountPoint = path.join(appsFolder, dockerService.getAppIdentifier(identifier));
+  const mountPoint = path.join(appsFolder, appId);
   if (result.alreadyMounted && topLevelsFixed.has(mountPoint)) return result;
   try {
     await settleMountedVolume(mountPoint);
@@ -1588,6 +2189,25 @@ async function ensureAppVolumeMounted(identifier) {
     log.error(`ensureAppVolumeMounted - ${error.message}`);
     return { mounted: false, reason: `top_folder_not_fixed: ${error.message}` };
   }
+  return result;
+}
+
+/**
+ * mountAppVolume, and the mounted volume's top folder as it is kept between
+ * starts (volumeTopLevel): a volume whose top folder cannot be fixed is not one a
+ * container may be given. Why it is not mounted is kept for mountFault.
+ * @param {string} identifier Component identifier (comp_app), app name, or docker app id.
+ * @param {object} [options]
+ * @param {boolean} [options.awaitCheck] False for a caller with other volumes or apps to see to: a
+ *   mount that has to check the filesystem first answers volume_checking as the check starts. The
+ *   check goes on, and what comes of it is given to setOnUnawaitedCheckEnded's callback.
+ * @returns {Promise<{mounted: boolean, alreadyMounted?: boolean, reason?: string}>}
+ */
+async function ensureAppVolumeMounted(identifier, { awaitCheck = true } = {}) {
+  const appId = dockerService.getAppIdentifier(identifier);
+  const result = await mountWithTopFolder(appId, { awaitCheck });
+  if (result.mounted) mountFaults.delete(appId);
+  else mountFaults.set(appId, result.reason);
   return result;
 }
 
@@ -1844,6 +2464,10 @@ async function ensureMountPathsExist(appSpecifications, appName, isComponent, fu
 }
 
 module.exports = {
+  FilesystemCheck,
+  isVolumeDamaged,
+  isVolumeLost,
+  repairVolume,
   verifyAppVolumeMount,
   placementVolumesInGib,
   isOnReadOnlyFilesystem,
@@ -1863,6 +2487,10 @@ module.exports = {
   swapInShrinkCopy,
   removeShrinkCopy,
   removeShrinkLeftovers,
+  setOnUnawaitedCheckEnded,
+  setVolumeLook,
+  forgetVolume,
+  mountFault,
   resolveShrinkIntent,
   shrinkMountPoint,
   imageFsType,

@@ -202,6 +202,7 @@ export function nodeClient(nodeNum) {
         'appSwapPool:chunkRemoved',
         'appSwapPool:chunkKept',
         'masterSlave:started',
+        'masterSlave:handedOver',
         'masterSlave:operatorStartSettled',
         'stream:gap',
         'boot:settled',
@@ -284,6 +285,7 @@ export function nodeClient(nodeNum) {
         'update:retry',
         'update:settled',
         'app:componentRedeployed',
+        'app:volumeUnusable', 'volume:repaired', 'volume:repairUnfinished',
         'app:specStored',
         'app:running',
         // what this node records of when it took each app it holds
@@ -330,7 +332,7 @@ export function nodeClient(nodeNum) {
         // Every gate's edges (utils/asyncGate): opened, closed, closed for its
         // grace (`network`: the network lost), and that grace forgotten.
         ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
-          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase',
+          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase', 'dockerChecked',
           'appDatabaseSynced', 'appMessagesWritten']
           .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         // App messages the local database did not write, dropped unwritten.
@@ -392,6 +394,9 @@ export function nodeClient(nodeNum) {
         'syncthing:localChangesKept',
         'syncthing:localChangesChecked',
         'syncthing:devicesResumed',
+        'syncthing:identityClash', 'syncthing:identityClaimRefused',
+        'syncthing:identityRegenerated',
+        'syncthing:sharedIdentitySeen',
         'pm2:killTimeoutRaiseFailed',
         'pm2:killTimeoutUnchanged',
         'pm2:killTimeoutRaiseUnanswered',

@@ -243,6 +243,8 @@ module.exports = {
     complianceRemovalSpacingMs: 2000,
     complianceRetryBaseMs: 2000,
     complianceRetryMaxMs: 20000,
+    volumeRepairRetryMs: [10000, 40000],
+    lastCopyRepairRetryMs: 60000,
     forceRemovalIntervalMs: 120000,
     installCollisionWaitMs: 5000,
     portTestBindDelayMs: 100,

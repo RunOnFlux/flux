@@ -31,10 +31,11 @@ describe('appsRuntimeState tests', () => {
       // wrong projection answers [] to an election in production while every
       // test stays green.
       findInDatabase: async (_db, _coll, query = {}, options = {}) => {
-        // $or, $ne and $exists as mongo reads them: $ne matches a field that is absent.
+        // $or, $ne, $gt and $exists as mongo reads them: $ne matches a field that is absent.
         const matches = (doc, clause) => Object.entries(clause).every(([field, value]) => {
           if (field === '$or') return value.some((alternative) => matches(doc, alternative));
           if (value && typeof value === 'object' && '$ne' in value) return doc[field] !== value.$ne;
+          if (value && typeof value === 'object' && '$gt' in value) return doc[field] > value.$gt;
           if (value && typeof value === 'object' && '$exists' in value) return (field in doc) === value.$exists;
           return doc[field] === value;
         });
@@ -308,6 +309,19 @@ describe('appsRuntimeState tests', () => {
       expect(hold.scanned).to.equal(false);
     });
 
+    it('says a hold is not stored while it is held from memory alone, without trying to store it', async () => {
+      expect(appsRuntimeState.holdIsStored('www_App'), 'nothing held').to.equal(true);
+      writeFails = true;
+      await appsRuntimeState.recordVolumeLostItsData('www_App');
+      writeFails = false;
+
+      expect(appsRuntimeState.holdIsStored('www_App')).to.equal(false);
+      expect(store.has('www_App'), 'the asking stored it').to.equal(false);
+
+      await appsRuntimeState.storeHoldsNotStored();
+      expect(appsRuntimeState.holdIsStored('www_App')).to.equal(true);
+    });
+
     it('stores a finding held from memory on a later call, with the time it was made', async () => {
       writeFails = true;
       await appsRuntimeState.recordVolumeLostItsData('www_App');
@@ -516,6 +530,15 @@ describe('appsRuntimeState tests', () => {
 
         expect((await appsRuntimeState.operatorStopState('www_App')).asPrimary).to.equal(false);
       });
+    });
+
+    it('operatorStoppedIdentifiers lists every lock, a standby\'s included', async () => {
+      await appsRuntimeState.setOperatorStopped('www_App', true, { asPrimary: true });
+      await appsRuntimeState.setOperatorStopped('db_App', true);
+      await appsRuntimeState.setOperatorStopped('web_App', true);
+      await appsRuntimeState.setOperatorStopped('web_App', false);
+
+      expect((await appsRuntimeState.operatorStoppedIdentifiers()).sort()).to.deep.equal(['db_App', 'www_App']);
     });
 
     // The set, not one component at a time. This is what a peer is told this node
@@ -1365,6 +1388,18 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(true);
     });
 
+    it('is still owed, as is a size, once the disk of its image is recorded', async () => {
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeOwed('www_App');
+      await appsRuntimeState.setResizeOwed('www_App', 40);
+      await appsRuntimeState.setVolumeHostFilesystem('fluxwww_App', 'disk-1');
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(true);
+      expect(await appsRuntimeState.getResizeOwed('www_App')).to.equal(40);
+      expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-1', hostFilesystem: 'disk-1', removedByFluxOs: false,
+      });
+    });
+
     it('is no longer owed once an image is recorded for the component', async () => {
       await appsRuntimeState.setVolumeOwed('www_App');
       await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
@@ -1395,11 +1430,11 @@ describe('appsRuntimeState tests', () => {
 
   describe('an image FluxOS deletes', () => {
     it('is read back with the path it was deleted from and no stamp', async () => {
-      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1', 'disk-1');
       await appsRuntimeState.setVolumeImageRemovedByFluxOs('fluxwww_App', '/dat/fluxwww_AppFLUXFSVOL');
 
       expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
-        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: null, removedByFluxOs: true,
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: null, hostFilesystem: null, removedByFluxOs: true,
       });
     });
 
@@ -1429,7 +1464,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-2');
 
       expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
-        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', removedByFluxOs: false,
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', hostFilesystem: null, removedByFluxOs: false,
       });
       expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
     });
@@ -1453,6 +1488,67 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('rebuilds of a missing container that failed', () => {
+    const { BACKOFF_DELAYS_MS } = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+    let clock;
+    beforeEach(() => { clock = sinon.useFakeTimers({ now: 1_000_000_000, toFake: ['Date'] }); });
+    afterEach(() => clock.restore());
+
+    const failures = async () => (await appsRuntimeState.getState('www_App')).failedRebuilds;
+
+    it('waits a rung longer after each', async () => {
+      const waits = [];
+      for (let rung = 1; rung <= BACKOFF_DELAYS_MS.length; rung += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        const wait = await appsRuntimeState.recordRebuildFailure('www_App');
+        waits.push(wait);
+        clock.tick(wait);
+      }
+      expect(waits).to.deep.equal([...BACKOFF_DELAYS_MS.slice(1), BACKOFF_DELAYS_MS.at(-1)]);
+    });
+
+    it('is unbuildable once every rung has gone by, and not before', async () => {
+      for (let rung = 1; rung < BACKOFF_DELAYS_MS.length; rung += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        clock.tick(await appsRuntimeState.recordRebuildFailure('www_App'));
+      }
+      expect(await appsRuntimeState.isUnbuildable('www_App')).to.equal(false);
+
+      await appsRuntimeState.recordRebuildFailure('www_App');
+
+      expect(await appsRuntimeState.isUnbuildable('www_App')).to.equal(true);
+    });
+
+    // Passes come from the election, sweeps and owners too.
+    it('does not count a failure inside the wait of the one before, and answers what is left of it', async () => {
+      const wait = await appsRuntimeState.recordRebuildFailure('www_App');
+      clock.tick(1000);
+
+      expect(await appsRuntimeState.recordRebuildFailure('www_App')).to.equal(wait - 1000);
+      expect(await failures()).to.equal(1);
+    });
+
+    it('counts a failure its caller paced', async () => {
+      await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
+      await appsRuntimeState.recordRebuildFailure('www_App', { paced: true });
+
+      expect(await failures()).to.equal(2);
+    });
+
+    it('lists a component from its first failed rebuild until its container exists', async () => {
+      await appsRuntimeState.recordContainerCreated('db_App');
+      expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal([]);
+      await appsRuntimeState.recordRebuildFailure('fluxwww_App');
+      expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal(['www_App']);
+      await appsRuntimeState.recordContainerCreated('www_App');
+      expect(await appsRuntimeState.failedRebuildIdentifiers()).to.deep.equal([]);
+    });
+
+    it('a component with no record is buildable', async () => {
+      expect(await appsRuntimeState.isUnbuildable('nope_App')).to.equal(false);
+    });
+  });
+
   describe('removedByFluxOs (FluxOS took the container down)', () => {
     it('persists the record and reads it back', async () => {
       await appsRuntimeState.setRemovedByFluxOs('fluxwww_App', true);
@@ -1468,6 +1564,15 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordContainerCreated('www_App');
       expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.false;
       expect((await appsRuntimeState.getState('www_App')).containerCreated).to.be.true;
+    });
+
+    it('ends the failed rebuilds once the container exists', async () => {
+      await appsRuntimeState.recordContainerCreated('www_App');
+      await appsRuntimeState.recordRebuildFailure('www_App');
+
+      await appsRuntimeState.recordContainerCreated('www_App');
+
+      expect((await appsRuntimeState.getState('www_App')).failedRebuilds).to.equal(0);
     });
 
     it('a read failure rejects rather than answering "not FluxOS"', async () => {
@@ -1762,15 +1867,15 @@ describe('appsRuntimeState tests', () => {
       expect(upserts[0].set.removedByFluxOs, 'a removal FluxOS made would read as tampering').to.equal(true);
     });
 
-    it('takes the image path and its stamp from the same twin', async () => {
+    it('takes the image path, its stamp and its disk from the same twin', async () => {
       docs = [
         {
-          identifier: 'www_App', volumeImagePath: '/mnt/old.img', volumeFsUuid: 'u-old', updatedAt: 1000,
+          identifier: 'www_App', volumeImagePath: '/mnt/old.img', volumeFsUuid: 'u-old', volumeHostFilesystem: 'disk-old', updatedAt: 1000,
         },
         // a stamp with no path beside it: merged field-wise this newer value
         // lands on the older twin's path, describing an image that never was
         {
-          identifier: 'www_App', volumeFsUuid: 'u-orphan', updatedAt: 9000,
+          identifier: 'www_App', volumeFsUuid: 'u-orphan', volumeHostFilesystem: 'disk-orphan', updatedAt: 9000,
         },
       ];
 
@@ -1779,6 +1884,7 @@ describe('appsRuntimeState tests', () => {
       const merged = upserts[0].set;
       expect(merged.volumeImagePath).to.equal('/mnt/old.img');
       expect(merged.volumeFsUuid, 'the stamp came from a twin that named another image').to.equal('u-old');
+      expect(merged.volumeHostFilesystem, 'the disk came from a twin that named another image').to.equal('disk-old');
     });
 
     it('carries a volume owed through the merge', async () => {

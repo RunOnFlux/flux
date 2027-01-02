@@ -10,6 +10,7 @@ const { expect } = chai;
 // and `code` is what tells "not there" from "could not look". A fixture
 // without it exercises the wrong branch.
 const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+const mountedAnew = require('../../ZelBack/src/services/appMonitoring/mountedAnew');
 
 describe('volumeService tests', () => {
   const APPS_FOLDER = '/test/apps/folder/';
@@ -28,11 +29,32 @@ describe('volumeService tests', () => {
   let tamperStub;
   let logStub;
   let volumeService;
+  // The device a filesystem tool is given, and the images attached and devices detached for it.
+  // Answered here, so that no test's own behaviours have to know of them.
+  const LOOP = '/dev/loop9';
+  let toolLoops;
 
   beforeEach(() => {
     dockerServiceStub = { getAppIdentifier: sinon.stub() };
+    toolLoops = { attached: [], detached: [], refused: false };
+    const loopAnswer = ({ params }) => {
+      if (params[0] === '--nooverlap') {
+        toolLoops.attached.push(params.at(-1));
+        return toolLoops.refused ? { error: new Error('no free loop device'), stdout: '', stderr: '' } : { error: null, stdout: `${LOOP}\n`, stderr: '' };
+      }
+      if (params[0] !== '-d') return null;
+      toolLoops.detached.push(...params.slice(1));
+      return { error: null, stdout: '', stderr: '' };
+    };
     // runCommand defaults to success ({ error: null }); tests override as needed
-    serviceHelperStub = { runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }) };
+    serviceHelperStub = {
+      runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }),
+      // Answered by the behaviours given for runCommand, and seen among its calls.
+      runStreamingCommand: async (command, options) => {
+        const { error } = await serviceHelperStub.runCommand(command, options);
+        return { error, stderr: '', idleKilled: false, code: error ? error.code ?? null : 0 };
+      },
+    };
     mountParserStub = {
       parseContainerData: sinon.stub(),
       getRequiredLocalPaths: sinon.stub(),
@@ -53,6 +75,7 @@ describe('volumeService tests', () => {
         access: sinon.stub(),
         readdir: sinon.stub().resolves([]),
         readFile: sinon.stub().rejects(new Error('no mountinfo')),
+        open: sinon.stub().rejects(Object.assign(new Error('denied'), { code: 'EACCES' })),
         // A mount point is a directory unless a test says otherwise: that is
         // what makes it somewhere a volume image can be written.
         stat: sinon.stub().resolves({ isDirectory: () => true }),
@@ -79,11 +102,14 @@ describe('volumeService tests', () => {
     appsRuntimeStateStub = {
       getVolumeImage: sinon.stub().resolves(null),
       setVolumeImage: sinon.stub().resolves(),
+      setVolumeHostFilesystem: sinon.stub().resolves(),
       isVolumeOwed: sinon.stub().resolves(false),
       getShrinkIntent: sinon.stub().resolves(null),
       setShrinkIntent: sinon.stub().resolves(),
       getShrinkingInPlace: sinon.stub().resolves(false),
       setShrinkingInPlace: sinon.stub().resolves(),
+      isFilesystemRepaired: sinon.stub().resolves(false),
+      setFilesystemRepaired: sinon.stub().resolves(),
     };
     tamperStub = { recordEvent: sinon.stub().resolves() };
     logStub = {
@@ -92,7 +118,10 @@ describe('volumeService tests', () => {
 
     volumeService = proxyquire('../../ZelBack/src/services/utils/volumeService', {
       '../dockerService': dockerServiceStub,
-      '../serviceHelper': serviceHelperStub,
+      '../serviceHelper': {
+        runCommand: async (command, options) => (command === 'losetup' && loopAnswer(options)) || serviceHelperStub.runCommand(command, options),
+        runStreamingCommand: (...args) => serviceHelperStub.runStreamingCommand(...args),
+      },
       './mountParser': mountParserStub,
       // The real APP_VOLUME_MOUNT_OPTIONS, not a placeholder: the assertion
       // below is what stops nosuid/nodev being dropped, so a stubbed value
@@ -102,6 +131,7 @@ describe('volumeService tests', () => {
         appVolumesPath: APP_VOLUMES,
         legacyAppVolumesPath: LEGACY_APP_VOLUMES,
         volumeShrinkPath: '/test/flux/volumeshrink',
+        volumeLookPath: '/test/flux/volumelook',
         APP_VOLUME_MOUNT_OPTIONS: require('../../ZelBack/src/services/utils/appConstants').APP_VOLUME_MOUNT_OPTIONS,
       },
       '../../lib/log': logStub,
@@ -944,8 +974,8 @@ describe('volumeService tests', () => {
         expect(commands()).to.deep.equal([
           ['umount', MOUNT],
           ['losetup', '-j', IMAGE],
-          ['e2fsck', '-f', '-p', IMAGE],
-          ['resize2fs', IMAGE, '3G'],
+          ['e2fsck', '-f', '-p', LOOP],
+          ['resize2fs', LOOP, '3G'],
           ['truncate', '-s', '3G', IMAGE],
           ['mount', '-o', 'loop,nosuid,nodev', IMAGE, MOUNT],
         ]);
@@ -1032,6 +1062,91 @@ describe('volumeService tests', () => {
 
         expect(callsFor('mount')).to.have.lengthOf(0);
         sinon.assert.neverCalledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxweb_app', false);
+      });
+
+      [['grown', 10], ['shrunk', 3]].forEach(([how, size]) => {
+        ['before', 'during'].forEach((came) => {
+          it(`is mounted by nothing else while it is ${how}, for a caller that came ${came} it`, async () => {
+            const until = async (ready) => {
+              for (let i = 0; i < 500 && !ready(); i += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+              expect(Boolean(ready()), 'the case got as far as it needs').to.equal(true);
+            };
+            let finish;
+            let release;
+            let mountsDuring = 0;
+            dockerServiceStub.getAppIdentifier.returns('fluxweb_app');
+            fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves('');
+            fsStub.promises.readdir.resolves([]);
+            if (came === 'before') fsStub.promises.readdir.onFirstCall().callsFake(() => new Promise((resolve) => { release = () => resolve([]); }));
+            const refused = { error: new Error('refused'), stdout: '', stderr: '' };
+            serviceHelperStub.runCommand.callsFake(async (command) => {
+              if (command === 'mountpoint') return refused;
+              if (command === 'mount' && finish) mountsDuring += 1;
+              if (command === 'pgrep') return { error: Object.assign(new Error('none'), { code: 1 }), stdout: '', stderr: '' };
+              if (command === 'resize2fs') {
+                await new Promise((resolve) => { finish = resolve; });
+                finish = null;
+              }
+              return { error: null, stdout: '', stderr: '' };
+            });
+            let caller;
+            if (came === 'before') {
+              caller = volumeService.ensureAppVolumeMounted('web_app');
+              await until(() => release);
+            }
+            const resize = volumeService.resizeVolume('fluxweb_app', size);
+            if (came === 'before') release();
+            await until(() => finish);
+            const during = await volumeService.ensureAppVolumeMounted('web_app');
+            await caller;
+            finish();
+            await resize;
+            expect(during).to.deep.equal({ mounted: false, reason: 'volume_reshaping' });
+            expect(mountsDuring).to.equal(0);
+          });
+        });
+      });
+
+      it('is given all the time it takes', async () => {
+        const streamed = sinon.spy(serviceHelperStub, 'runStreamingCommand');
+        await volumeService.resizeVolume('fluxweb_app', 3);
+        expect(streamed.getCalls().map(({ args: [command] }) => command)).to.deep.equal(['e2fsck', 'resize2fs']);
+        streamed.getCalls().forEach(({ args: [, options] }) => expect(options).to.not.have.any.keys('timeout', 'idleTimeout'));
+
+        await volumeService.resizeVolume('fluxweb_app', 10);
+        expect(callsFor('resize2fs').at(-1).args[1]).to.include({ timeout: 0 });
+      });
+
+      ['e2fsck', 'resize2fs'].forEach((during) => {
+        it(`is stopped by its signal during ${during}, and leaves the volume unmounted and recorded as shrinking`, async () => {
+          const removal = new AbortController();
+          const reason = new Error('the app is being removed');
+          serviceHelperStub.runCommand.callsFake(async (command, options) => {
+            if (command === during) removal.abort(reason);
+            if (['e2fsck', 'resize2fs'].includes(command)) expect(options.signal.aborted, `whether ${command} is stopped`).to.equal(command === during);
+            return { error: command === during ? reason : null, stdout: '', stderr: '' };
+          });
+
+          const failure = await volumeService.resizeVolume('fluxweb_app', 3, removal.signal).catch((error) => error);
+
+          expect(failure).to.equal(reason);
+          expect(callsFor('mount')).to.have.lengthOf(0);
+          expect(callsFor('truncate')).to.have.lengthOf(0);
+          sinon.assert.neverCalledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxweb_app', false);
+        });
+
+        it(`is stopped by its signal during ${during} of a volume that grows unmounted`, async () => {
+          const removal = new AbortController();
+          const reason = new Error('the app is being removed');
+          fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves('');
+          serviceHelperStub.runCommand.callsFake(async (command, options) => {
+            if (command === during) removal.abort(reason);
+            if (['e2fsck', 'resize2fs'].includes(command)) expect(options.signal.aborted, `whether ${command} is stopped`).to.equal(command === during);
+            return { error: command === during ? reason : null, stdout: '', stderr: '' };
+          });
+
+          expect(await volumeService.resizeVolume('fluxweb_app', 10, removal.signal).catch((error) => error)).to.equal(reason);
+        });
       });
 
       it('brings the filesystem to the size its image has, which a resize cut short leaves behind', async () => {
@@ -1146,6 +1261,8 @@ describe('volumeService tests', () => {
       beforeEach(() => { mounted.add(COPY_MOUNT); });
 
       it('unmounts both, records the intent, renames the copy over the image, records it and mounts it', async () => {
+        serviceHelperStub.runCommand.withArgs('findmnt').resolves({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' });
+
         await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
 
         expect(commands()).to.deep.equal([
@@ -1154,12 +1271,13 @@ describe('volumeService tests', () => {
           ['umount', MOUNT],
           ['losetup', '-j', IMAGE],
           ['mv', '-f', COPY, IMAGE],
+          ['findmnt', '--json', '--output', 'SOURCE,UUID', '--target', IMAGE],
           ['rmdir', COPY_MOUNT],
           ['mount', '-o', 'loop,nosuid,nodev', IMAGE, MOUNT],
         ]);
         expect(appsRuntimeStateStub.setShrinkIntent.calledOnceWith('fluxweb_app', 'new-uuid')).to.equal(true);
         expect(appsRuntimeStateStub.setShrinkIntent.calledBefore(serviceHelperStub.runCommand.withArgs('mv'))).to.equal(true);
-        expect(appsRuntimeStateStub.setVolumeImage.calledOnceWith('fluxweb_app', IMAGE, 'new-uuid')).to.equal(true);
+        sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeImage, 'fluxweb_app', IMAGE, 'new-uuid', 'dat-uuid');
         expect(serviceHelperStub.runCommand.withArgs('mv').calledBefore(appsRuntimeStateStub.setVolumeImage)).to.equal(true);
       });
 
@@ -1171,6 +1289,19 @@ describe('volumeService tests', () => {
         mounted.add(COPY_MOUNT);
         topLevelStub.settleTopLevel.rejects(new Error('The top folder of fluxweb_app could not be fixed'));
         await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
+      });
+
+      it('lets nothing else mount the volume from its unmount until the copy is in place', async () => {
+        dockerServiceStub.getAppIdentifier.returns('fluxweb_app');
+        const meanwhile = [];
+        serviceHelperStub.runCommand.callsFake(async (command) => {
+          if (command === 'mv') meanwhile.push(await volumeService.ensureAppVolumeMounted('web_app'));
+          return { error: null, stdout: '', stderr: '' };
+        });
+
+        await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy).catch(() => {});
+
+        expect(meanwhile).to.deep.equal([{ mounted: false, reason: 'volume_reshaping' }]);
       });
 
       it('puts nothing in place over a filesystem something still holds, and mounts the volume again', async () => {
@@ -1246,10 +1377,11 @@ describe('volumeService tests', () => {
         appsRuntimeStateStub.getShrinkIntent.resolves('new-uuid');
         blkid('new-uuid');
         mounted.clear();
+        serviceHelperStub.runCommand.withArgs('findmnt').resolves({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' });
 
         await volumeService.ensureAppVolumeMounted('web_app');
 
-        expect(appsRuntimeStateStub.setVolumeImage.firstCall.args).to.deep.equal(['fluxweb_app', IMAGE, 'new-uuid']);
+        expect(appsRuntimeStateStub.setVolumeImage.firstCall.args).to.deep.equal(['fluxweb_app', IMAGE, 'new-uuid', 'dat-uuid']);
         expect(appsRuntimeStateStub.setVolumeImage.calledBefore(serviceHelperStub.runCommand.withArgs('mount'))).to.equal(true);
       });
     });
@@ -1285,6 +1417,160 @@ describe('volumeService tests', () => {
         expect(removed).to.not.include(IMAGE);
         expect(callsFor('rmdir').map((call) => call.args[1].params)).to.deep.equal([[COPY_MOUNT]]);
       });
+    });
+  });
+
+  // An image this node recorded on a filesystem that is not mounted has not been
+  // ruled out: the disk may not be up yet, and a rebuild over it would abandon it.
+  describe('the host filesystem an image was recorded on', () => {
+    const recordedOnDisk2 = { path: '/mnt/disk2/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: 'disk2-uuid' };
+
+    it('does not rule an image out while that filesystem is not mounted', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves(recordedOnDisk2);
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sda1', target: '/dat', uuid: 'dat-uuid' }]);
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.getVolumeFilePath('fluxapp1');
+
+      expect(result.path).to.equal(null);
+      expect(result.conclusive).to.equal(false);
+      expect(result.blocked).to.equal('host_filesystem_absent');
+    });
+
+    it('rules it out once that filesystem is mounted and the image is not on it', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves(recordedOnDisk2);
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sdb1', target: '/mnt/disk2', uuid: 'disk2-uuid' }]);
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.getVolumeFilePath('fluxapp1');
+
+      expect(result.path).to.equal(null);
+      expect(result.conclusive).to.equal(true);
+    });
+
+    it('knows a filesystem with no UUID by its name', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ ...recordedOnDisk2, hostFilesystem: 'tank/apps' });
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: 'rpool/ROOT', target: '/dat', uuid: null }]);
+      fsStub.promises.access.rejects(enoent());
+      expect((await volumeService.getVolumeFilePath('fluxapp1')).blocked).to.equal('host_filesystem_absent');
+
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: 'tank/apps', target: '/mnt/disk2', uuid: null }]);
+      expect((await volumeService.getVolumeFilePath('fluxapp1')).conclusive).to.equal(true);
+    });
+
+    it('records a dataset by its name, and no device path nor what could not be read', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
+      fsStub.promises.readFile.withArgs('/sys/block/loop0/loop/backing_file', 'utf8').resolves('/mnt/data/fluxapp1FLUXFSVOL\n');
+      const answers = [
+        { error: new Error('findmnt failed'), stdout: '' },
+        { error: null, stdout: 'not json' },
+        { error: null, stdout: '{"filesystems":[{"source":"/dev/sdb1","uuid":null}]}' },
+        { error: null, stdout: '{"filesystems":[{"source":"tank/apps[/fluxos]","uuid":null}]}' },
+      ];
+      dispatchRunCommand({ findmnt: async () => answers.shift() });
+      for (let check = 1; check <= 3; check += 1) await volumeService.ensureAppVolumeMounted('app1'); // eslint-disable-line no-await-in-loop
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeHostFilesystem);
+
+      await volumeService.ensureAppVolumeMounted('app1');
+      sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeHostFilesystem, 'fluxapp1', 'tank/apps');
+    });
+
+    it('records the filesystem alone of an image it mounts whose record does not name it', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'image-uuid\n', stderr: '' }),
+        findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+
+      expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeHostFilesystem, 'fluxapp1', 'dat-uuid');
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeImage);
+    });
+
+    it('names no filesystem for a volume mounted from another image than the one recorded', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
+      fsStub.promises.readFile.withArgs('/sys/block/loop0/loop/backing_file', 'utf8').resolves('/elsewhere/fluxapp1FLUXFSVOL\n');
+      dispatchRunCommand({ findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' }) });
+      await volumeService.ensureAppVolumeMounted('app1');
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeHostFilesystem);
+    });
+
+    it('rules it out as before for a record that names no filesystem', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/disk2/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.getVolumeFilePath('fluxapp1');
+
+      expect(result.conclusive).to.equal(true);
+    });
+
+    it('reports a volume as not mounted for the host, not as gone', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves(recordedOnDisk2);
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sda1', target: '/dat', uuid: 'dat-uuid' }]);
+      dispatchRunCommand({ mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }) });
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'host_filesystem_absent' });
+    });
+
+    it('records the filesystem an image is on when it records the image', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves(null);
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sda1', target: '/dat', uuid: 'dat-uuid' }]);
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'found-uuid\n', stderr: '' }),
+        findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"dat-uuid"}]}', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+
+      await volumeService.ensureAppVolumeMounted('app1');
+
+      sinon.assert.calledWith(appsRuntimeStateStub.setVolumeImage, 'fluxapp1', '/dat/fluxapp1FLUXFSVOL', 'found-uuid', 'dat-uuid');
+    });
+
+    it('records the filesystem alone of a mounted image whose record does not name it', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: null });
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8')
+        .resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
+      fsStub.promises.readFile.withArgs('/sys/block/loop0/loop/backing_file', 'utf8')
+        .resolves('/mnt/data/fluxapp1FLUXFSVOL\n');
+      dispatchRunCommand({
+        blkid: async () => ({ error: null, stdout: 'image-uuid\n', stderr: '' }),
+        findmnt: async () => ({ error: null, stdout: '{"filesystems":[{"source":"/dev/sda1","uuid":"data-uuid"}]}', stderr: '' }),
+      });
+
+      await volumeService.ensureAppVolumeMounted('app1');
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeStateStub.setVolumeHostFilesystem, 'fluxapp1', 'data-uuid');
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeImage);
+    });
+
+    it('leaves a mounted image\'s record alone once it names the filesystem', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/mnt/data/fluxapp1FLUXFSVOL', fsUuid: 'image-uuid', hostFilesystem: 'data-uuid' });
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8')
+        .resolves(mountinfoWith(`${APPS_FOLDER}fluxapp1`));
+
+      await volumeService.ensureAppVolumeMounted('app1');
+
+      sinon.assert.notCalled(appsRuntimeStateStub.setVolumeImage);
     });
   });
 
@@ -1479,6 +1765,7 @@ describe('volumeService tests', () => {
     });
 
     it('switches a volume it mounts', async () => {
+      mountedAnew.ids().forEach(mountedAnew.settle);
       dockerServiceStub.getAppIdentifier.returns('fluxapp1');
       deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sda1', target: '/dat' }]);
       fsStub.promises.access.rejects(enoent());
@@ -1496,8 +1783,13 @@ describe('volumeService tests', () => {
       const result = await volumeService.ensureAppVolumeMounted('app1');
 
       expect(result).to.include({ mounted: true, alreadyMounted: false });
+      expect(mountedAnew.ids(), 'noted for the syncthing monitor').to.deep.equal(['fluxapp1']);
       expect(losetupCalls()).to.have.length(1);
       expect(callsFor('mount')[0].callId).to.be.lessThan(losetupCalls()[0].callId);
+
+      mountedAnew.settle('fluxapp1');
+      expect((await volumeService.ensureAppVolumeMounted('app1')).alreadyMounted).to.equal(true);
+      expect(mountedAnew.ids(), 'one that was mounted already').to.deep.equal([]);
     });
 
     // A node upgrading with its apps up has every volume mounted buffered. The
@@ -1584,7 +1876,7 @@ describe('volumeService tests', () => {
 
         expect(result).to.deep.include({ mounted: true });
         const [check] = callsFor('e2fsck');
-        expect(check.args[1].params).to.deep.equal(['-f', '-p', IMAGE]);
+        expect(check.args[1].params).to.deep.equal(['-f', '-p', LOOP]);
         expect(check.calledBefore(callsFor('mount')[0])).to.equal(true);
         sinon.assert.calledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxapp1', false);
       });
@@ -1610,6 +1902,24 @@ describe('volumeService tests', () => {
         expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_check_failed' });
         expect(callsFor('mount')).to.have.lengthOf(0);
         sinon.assert.notCalled(appsRuntimeStateStub.setShrinkingInPlace);
+      });
+
+      [8, 32, 137, null].forEach((code) => {
+        it(`is not mounted, and is repaired or given up as a damaged one, when its check did not finish (exit ${code})`, async () => {
+          dispatchRunCommand({
+            mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+            pgrep: async () => ({ error: Object.assign(new Error('no process'), { code: 1 }), stdout: '', stderr: '' }),
+            e2fsck: async () => ({ error: Object.assign(new Error('did not finish'), { code }), stdout: '', stderr: '' }),
+          });
+
+          const { mounted, reason } = await volumeService.ensureAppVolumeMounted('app1');
+
+          expect({ mounted, reason }).to.deep.equal({ mounted: false, reason: 'volume_check_unfinished' });
+          expect(volumeService.isVolumeDamaged(reason)).to.equal(true);
+          expect(volumeService.isVolumeLost(reason)).to.equal(false);
+          expect(callsFor('mount')).to.have.lengthOf(0);
+          sinon.assert.notCalled(appsRuntimeStateStub.setShrinkingInPlace);
+        });
       });
     });
 
@@ -1973,6 +2283,659 @@ describe('volumeService tests', () => {
       expect(result.reason).to.include('mount_host_refused');
     });
 
+    describe('a volume that is looked at before it is mounted in place', () => {
+      const IMAGE = '/dat/fluxapp1FLUXFSVOL';
+      const IN_PLACE = `${APPS_FOLDER}fluxapp1`;
+      const LOOK = '/test/flux/volumelook/fluxapp1';
+      const failed = (message) => ({ error: Object.assign(new Error(message), { code: 32 }), stdout: '', stderr: '' });
+      const ok = { error: null, stdout: '', stderr: '' };
+      let mounted;
+      let steps;
+      let answers;
+      let look;
+
+      beforeEach(() => {
+        mounted = new Set();
+        steps = [];
+        answers = { mount: () => ok, umount: () => ok, e2fsck: () => ok };
+        fsStub.promises.access.rejects(enoent());
+        fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+        fsStub.promises.access.withArgs(IMAGE).resolves();
+        fsStub.promises.readdir.resolves([]);
+        fsStub.promises.readFile.withArgs('/proc/self/mountinfo', 'utf8').callsFake(async () => mountinfoWith('/', ...mounted));
+        dispatchRunCommand({
+          mount: async ({ params }) => {
+            const answer = answers.mount(params.at(-1));
+            if (!answer.error) { mounted.add(params.at(-1)); steps.push(`mount ${params.at(-1)}`); }
+            return answer;
+          },
+          umount: async ({ params }) => {
+            const answer = answers.umount();
+            if (!answer.error) { mounted.delete(params[0]); steps.push(`umount ${params[0]}`); }
+            return answer;
+          },
+          blkid: async () => ({ error: null, stdout: 'ext4\n', stderr: '' }),
+          pgrep: async () => ({ error: Object.assign(new Error('none'), { code: 1 }), stdout: '', stderr: '' }),
+          e2fsck: async () => { steps.push('e2fsck'); return answers.e2fsck(); },
+        });
+        look = {
+          needed: sinon.stub().resolves(true),
+          judge: sinon.stub().callsFake(async (appId, at) => { steps.push(`judge ${at}`); return {}; }),
+          mountWhilePaused: sinon.stub().callsFake(async (appId, mount) => { steps.push('while paused'); return mount(); }),
+        };
+        volumeService.setVolumeLook(look);
+      });
+
+      const waited = { mounted: false, reason: 'volume_data_not_established' };
+
+      it('is mounted elsewhere, judged and unmounted there, and only then mounted in place', async () => {
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.include({ mounted: true, alreadyMounted: false });
+        expect(steps).to.deep.equal([`mount ${LOOK}`, `judge ${LOOK}`, `umount ${LOOK}`, `mount ${IN_PLACE}`]);
+        expect(callsFor('mount').map((call) => call.args[1].params.slice(0, 3))).to.deep.equal(Array(2).fill(['-o', 'loop,nosuid,nodev', IMAGE]));
+      });
+
+      it('is mounted in place at once when it needs no look', async () => {
+        look.needed.resolves(false);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+        expect(steps).to.deep.equal([`mount ${IN_PLACE}`]);
+      });
+
+      it('is judged where it is, once, when this process finds it mounted', async () => {
+        mounted.add(IN_PLACE);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true, alreadyMounted: true });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true, alreadyMounted: true });
+        expect(steps).to.deep.equal([`judge ${IN_PLACE}`]);
+      });
+
+      it('is not given to anything while that judge waits, and is judged again when asked again', async () => {
+        mounted.add(IN_PLACE);
+        look.judge.onFirstCall().resolves({ wait: true });
+        look.judge.onSecondCall().rejects(new Error('unexpected'));
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+      });
+
+      it('is not judged again once this process has looked at it and mounted it', async () => {
+        await volumeService.ensureAppVolumeMounted('app1');
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(look.judge.args.map(([, at]) => at)).to.deep.equal([LOOK]);
+      });
+
+      it('is judged again as another volume once it was deleted', async () => {
+        await volumeService.ensureAppVolumeMounted('app1');
+        volumeService.forgetVolume('fluxapp1');
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(look.judge.args.map(([, at]) => at)).to.deep.equal([LOOK, IN_PLACE]);
+      });
+
+      it('is not mounted in place while it has to wait, and is looked at again when asked again', async () => {
+        look.judge.onFirstCall().resolves({ wait: true });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(mounted.size).to.equal(0);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+      });
+
+      it('is neither lost nor damaged while it waits', () => {
+        ['volume_data_not_established', 'volume_look_not_ended: target is busy'].forEach((reason) => {
+          expect(volumeService.isVolumeLost(reason)).to.equal(false);
+          expect(volumeService.isVolumeDamaged(reason)).to.equal(false);
+        });
+      });
+
+      it('waits when it could not be judged', async () => {
+        look.judge.rejects(new Error('unexpected'));
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(mounted.size).to.equal(0);
+      });
+
+      it('is mounted holding its folder paused when it is judged so', async () => {
+        look.judge.resolves({ whilePaused: true });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+        expect(steps).to.deep.equal([`mount ${LOOK}`, `umount ${LOOK}`, 'while paused', `mount ${IN_PLACE}`]);
+      });
+
+      it('waits when its folder is no longer paused', async () => {
+        look.judge.resolves({ whilePaused: true });
+        look.mountWhilePaused.resolves(null);
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal(waited);
+        expect(mounted.size).to.equal(0);
+      });
+
+      it('is not mounted in place while the look cannot be unmounted', async () => {
+        answers.umount = () => failed('target is busy');
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_look_not_ended: target is busy' });
+        expect([...mounted]).to.deep.equal([LOOK]);
+      });
+
+      it('has a look a restart cut short ended first', async () => {
+        mounted.add(LOOK);
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(steps.slice(0, 2)).to.deep.equal([`umount ${LOOK}`, `mount ${LOOK}`]);
+      });
+
+      it('is left for that look after a shrink whose check corrected it', async () => {
+        mounted.add(IN_PLACE);
+        fsStub.promises.stat.resolves({ size: 20 * 1024 ** 3, isDirectory: () => true });
+        appsRuntimeStateStub.isFilesystemRepaired.resolves(true);
+        await volumeService.resizeVolume('fluxapp1', 10).catch(() => {});
+        expect(steps.filter((step) => step.includes(IN_PLACE))).to.deep.equal([`umount ${IN_PLACE}`]);
+      });
+
+      it('is looked at after the repair of a filesystem that did not mount', async () => {
+        let tries = 0;
+        answers.mount = () => { tries += 1; return tries === 1 ? failed('structure needs cleaning') : ok; };
+        answers.e2fsck = () => ({ error: Object.assign(new Error('exit 1'), { code: 1 }), stdout: '', stderr: '' });
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+        expect(steps).to.deep.equal(['e2fsck', `mount ${LOOK}`, `judge ${LOOK}`, `umount ${LOOK}`, `mount ${IN_PLACE}`]);
+      });
+
+      it('says why when the mount in place is refused after the look', async () => {
+        answers.mount = (target) => (target === LOOK ? ok : failed('no free loop device'));
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'mount_host_refused: no free loop device' });
+      });
+    });
+
+    describe('a filesystem the kernel knows and does not mount', () => {
+      const IMAGE = '/dat/fluxapp1FLUXFSVOL';
+      const exits = (code) => ({ error: code ? Object.assign(new Error(`exit ${code}`), { code }) : null, stdout: '', stderr: '' });
+      let mounts;
+      let checks;
+      let behaviours;
+      const ran = (command) => serviceHelperStub.runCommand.getCalls().filter((call) => call.args[0] === command).map((call) => call.args[1].params);
+
+      beforeEach(() => {
+        dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+        mounts = [exits(32)];
+        checks = [exits(0)];
+        const next = (answers) => (answers.length > 1 ? answers.shift() : answers[0]);
+        behaviours = {
+          mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+          mount: async () => next(mounts),
+          blkid: async () => ({ error: null, stdout: 'ext4\n', stderr: '' }),
+          losetup: async () => exits(0),
+          pgrep: async () => exits(1),
+          e2fsck: async () => next(checks),
+        };
+        dispatchRunCommand(behaviours);
+        fsStub.promises.access.rejects(enoent());
+        fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+        fsStub.promises.access.withArgs(IMAGE).resolves();
+        fsStub.promises.readdir.resolves([]);
+      });
+
+      [1, 2, 3].forEach((code) => {
+        it(`is mounted once the check has repaired it (exit ${code})`, async () => {
+          mounts = [exits(32), exits(0)];
+          checks = [exits(code)];
+          expect(await volumeService.ensureAppVolumeMounted('app1')).to.include({ mounted: true });
+          expect(ran('e2fsck'), 'only the repairs it makes unasked').to.deep.equal([['-f', '-p', LOOP]]);
+        });
+      });
+
+      describe('on record as repaired', () => {
+        const records = () => appsRuntimeStateStub.setFilesystemRepaired.getCalls().map((call) => call.args);
+        const mount = () => volumeService.ensureAppVolumeMounted('app1');
+
+        it('is so from before the run, and stays so when the run corrected something', async () => {
+          mounts = [exits(32), exits(0)];
+          checks = [exits(1)];
+          await mount();
+          expect(records()).to.deep.equal([['fluxapp1', true]]);
+          const run = serviceHelperStub.runCommand.getCalls().find((call) => call.args[0] === 'e2fsck');
+          expect(appsRuntimeStateStub.setFilesystemRepaired.firstCall.calledBefore(run)).to.equal(true);
+        });
+
+        it('stays so when the run left errors or did not finish', async () => {
+          checks = [exits(4)];
+          await mount();
+          expect(records()).to.deep.equal([['fluxapp1', true]]);
+        });
+
+        it('is so no more when the run found nothing to correct', async () => {
+          await mount();
+          expect(records()).to.deep.equal([['fluxapp1', true], ['fluxapp1', false]]);
+        });
+
+        it('keeps the record of an earlier repair, whatever this run finds', async () => {
+          appsRuntimeStateStub.isFilesystemRepaired.resolves(true);
+          await mount();
+          expect(records()).to.deep.equal([]);
+        });
+
+        it('is not checked while that cannot be recorded, and is not taken for damaged', async () => {
+          appsRuntimeStateStub.setFilesystemRepaired.rejects(new Error('database down'));
+          const { reason } = await mount();
+          expect(ran('e2fsck')).to.deep.equal([]);
+          expect(volumeService.isVolumeDamaged(reason) || volumeService.isVolumeLost(reason)).to.equal(false);
+        });
+
+        it('is so for a repair in full too', async () => {
+          checks = [exits(1), exits(0)];
+          await volumeService.repairVolume('app1');
+          expect(records()).to.deep.equal([['fluxapp1', true]]);
+        });
+      });
+
+      it('is damaged when the check leaves errors', async () => {
+        checks = [exits(4)];
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+        expect(ran('mount')).to.have.length(1);
+      });
+
+      it('is the host\'s to answer for when the check finds nothing wrong, and is not checked again until it has mounted', async () => {
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        expect(ran('e2fsck')).to.have.length(1);
+
+        mounts = [exits(0)];
+        expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
+        mounts = [exits(32)];
+        await volumeService.ensureAppVolumeMounted('app1');
+        expect(ran('e2fsck')).to.have.length(2);
+      });
+
+      describe('for a caller that waits for no check', () => {
+        const pass = () => volumeService.ensureAppVolumeMounted('app1', { awaitCheck: false });
+        let finishCheck;
+        let ended;
+
+        beforeEach(() => {
+          finishCheck = null;
+          ended = Promise.withResolvers();
+          volumeService.setOnUnawaitedCheckEnded((appId, result) => ended.resolve({ appId, result }));
+          dispatchRunCommand({
+            ...behaviours,
+            e2fsck: () => new Promise((resolve) => { finishCheck = (code) => resolve(exits(code)); }),
+          });
+        });
+        afterEach(() => volumeService.setOnUnawaitedCheckEnded(() => {}));
+
+        it('is being checked, and mounts once the check has repaired it', async () => {
+          mounts = [exits(32), exits(0)];
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+          await until(() => finishCheck);
+          expect(ran('mount'), 'not mounted beside its check').to.have.length(1);
+
+          finishCheck(1);
+
+          const { appId, result } = await ended.promise;
+          expect(appId).to.equal('fluxapp1');
+          expect(result).to.include({ mounted: true });
+          expect(ran('mount')).to.have.length(2);
+        });
+
+        it('is told damaged once the check ends so', async () => {
+          await pass();
+          await until(() => finishCheck);
+
+          finishCheck(4);
+
+          expect((await ended.promise).result).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+        });
+
+        it('is being checked after a shrink cut short, too', async () => {
+          appsRuntimeStateStub.getShrinkingInPlace.resolves(true);
+          mounts = [exits(0)];
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+          await until(() => finishCheck);
+
+          finishCheck(0);
+
+          expect((await ended.promise).result).to.include({ mounted: true });
+        });
+
+        it('is answered with the mount itself when nothing has to be checked', async () => {
+          let told = false;
+          volumeService.setOnUnawaitedCheckEnded(() => { told = true; });
+          mounts = [exits(0)];
+
+          expect(await pass()).to.include({ mounted: true, alreadyMounted: false });
+          await new Promise((resolve) => { setImmediate(resolve); });
+
+          expect(told).to.equal(false);
+        });
+      });
+
+      describe('found damaged, and left alone', () => {
+        const pass = () => volumeService.ensureAppVolumeMounted('app1');
+
+        beforeEach(async () => {
+          checks = [exits(4)];
+          expect((await pass()).reason).to.equal('volume_damaged');
+        });
+
+        it('is tried again without being checked again', async () => {
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+          expect(await pass()).to.deep.equal({ mounted: false, reason: 'volume_damaged' });
+          expect(ran('e2fsck')).to.have.length(1);
+          expect(ran('mount')).to.have.length(3);
+        });
+
+        it('is checked again when it is another volume, the last one deleted', async () => {
+          volumeService.forgetVolume('fluxapp1');
+          checks = [exits(0)];
+          expect((await pass()).reason).to.include('mount_host_refused');
+          expect(ran('e2fsck')).to.have.length(2);
+        });
+
+        it('mounts once it was put right by hand, and is checked when it is damaged again', async () => {
+          mounts = [exits(0)];
+          expect(await pass()).to.include({ mounted: true });
+          mounts = [exits(32)];
+          await pass();
+          expect(ran('e2fsck')).to.have.length(2);
+        });
+
+        it('is checked when it does not mount after something else had it mounted', async () => {
+          dispatchRunCommand({ ...behaviours, mountpoint: async () => exits(0) });
+          expect(await pass()).to.include({ mounted: true, alreadyMounted: true });
+          dispatchRunCommand(behaviours);
+          await pass();
+          expect(ran('e2fsck')).to.have.length(2);
+        });
+
+        it('is checked when it does not mount after a full repair', async () => {
+          checks = [exits(1), exits(0), exits(4)];
+          expect(await volumeService.repairVolume('app1')).to.equal('repaired');
+          await pass();
+          expect(ran('e2fsck').map(([, mode]) => mode)).to.deep.equal(['-p', '-y', '-n', '-p']);
+        });
+      });
+
+      it('is checked again when its check did not finish', async () => {
+        checks = [exits(8), exits(4)];
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.equal('volume_check_unfinished');
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.equal('volume_damaged');
+        expect(ran('e2fsck')).to.have.length(2);
+      });
+
+      it('is repaired or given up as a damaged one when its check does not finish', async () => {
+        for (const failed of [exits(8), exits(32), exits(127), { error: Object.assign(new Error('timed out'), { killed: true }), stdout: '' }]) {
+          checks = [failed];
+          // eslint-disable-next-line no-await-in-loop
+          const { mounted, reason } = await volumeService.ensureAppVolumeMounted('app1');
+          expect({ mounted, reason }).to.deep.equal({ mounted: false, reason: 'volume_check_unfinished' });
+          expect(volumeService.isVolumeDamaged(reason)).to.equal(true);
+        }
+      });
+
+      it('is not touched while anything uses the image, nor when that cannot be told', async () => {
+        const inUse = { losetup: async () => ({ error: null, stdout: `/dev/loop3: []: (${IMAGE})\n` }) };
+        const unasked = { losetup: async () => exits(5) };
+        const toolRunning = { pgrep: async () => exits(0) };
+        for (const holder of [inUse, unasked, toolRunning]) {
+          dispatchRunCommand({ ...behaviours, ...holder });
+          // eslint-disable-next-line no-await-in-loop
+          expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+          // eslint-disable-next-line no-await-in-loop
+          expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        }
+        expect(ran('e2fsck')).to.have.length(0);
+      });
+
+      const until = async (ready) => {
+        for (let i = 0; i < 500 && !ready(); i += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+        expect(Boolean(ready()), 'the case got as far as it needs').to.equal(true);
+      };
+      // The first caller stops just short of its mount until it is let go.
+      const holdFirstCaller = () => {
+        const held = {};
+        fsStub.promises.readdir.onFirstCall().callsFake(() => new Promise((resolve) => { held.release = () => resolve([]); }));
+        return held;
+      };
+
+      it('is mounted by no caller while it is repaired, one that came before the repair included', async () => {
+        const early = holdFirstCaller();
+        let finishRepair;
+        const mountsDuringRepair = [];
+        dispatchRunCommand({
+          ...behaviours,
+          mount: async () => { mountsDuringRepair.push(Boolean(finishRepair)); return exits(32); },
+          e2fsck: ({ params }) => (params.includes('-y') ? new Promise((resolve) => { finishRepair = () => resolve(exits(0)); }) : exits(0)),
+        });
+        const first = volumeService.ensureAppVolumeMounted('app1');
+        await until(() => early.release);
+        const repair = volumeService.repairVolume('app1');
+        for (let i = 0; i < 50; i += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+        expect(Boolean(finishRepair), 'the repair waits for the caller that has the volume').to.equal(false);
+        early.release();
+        await first;
+        await until(() => finishRepair);
+        const later = await volumeService.ensureAppVolumeMounted('app1');
+        const after = await volumeService.ensureAppVolumeMounted('app1');
+        finishRepair();
+        expect(await repair).to.equal('repaired');
+        expect([later, after]).to.deep.equal(Array(2).fill({ mounted: false, reason: 'volume_checking' }));
+        expect(mountsDuringRepair).to.deep.equal([false]);
+      });
+
+      it('is mounted once for callers that come together, and only the one that mounted says it was moved', async () => {
+        mounts = [exits(0)];
+        appsRuntimeStateStub.getVolumeImage.resolves({ path: '/elsewhere/fluxapp1FLUXFSVOL', fsUuid: 'a' });
+        const early = holdFirstCaller();
+        const callers = [1, 2, 3].map(() => volumeService.ensureAppVolumeMounted('app1'));
+        await until(() => early.release);
+        early.release();
+        const [first, ...others] = await Promise.all(callers);
+        expect(first).to.include({ mounted: true, imageMoved: true });
+        expect(others).to.deep.equal(Array(2).fill({ mounted: true, alreadyMounted: true }));
+        expect(ran('mount')).to.have.length(1);
+      });
+
+      it('is checked once for callers that come together after a shrink cut short', async () => {
+        appsRuntimeStateStub.getShrinkingInPlace.resolves(true);
+        let running = 0;
+        let most = 0;
+        dispatchRunCommand({
+          ...behaviours,
+          mount: async () => exits(0),
+          e2fsck: async () => {
+            running += 1;
+            most = Math.max(most, running);
+            await new Promise((resolve) => { setImmediate(resolve); });
+            running -= 1;
+            return exits(0);
+          },
+        });
+        const answers = await Promise.all([volumeService.ensureAppVolumeMounted('app1'), volumeService.ensureAppVolumeMounted('app1')]);
+        expect(most).to.equal(1);
+        expect(ran('e2fsck')).to.have.length(1);
+        expect(answers.map(({ mounted, reason }) => ({ mounted, reason }))).to.deep.equal([{ mounted: true, reason: undefined }, { mounted: false, reason: 'volume_checking' }]);
+      });
+
+      it('is checked and repaired through a loop device of the image, detached whatever comes of it', async () => {
+        checks = [exits(4)];
+        await volumeService.ensureAppVolumeMounted('app1');
+        await volumeService.repairVolume('app1');
+        expect(toolLoops.attached).to.deep.equal([IMAGE, IMAGE, IMAGE]);
+        expect(toolLoops.detached).to.deep.equal([LOOP, LOOP, LOOP]);
+        serviceHelperStub.runCommand.resetHistory();
+        const removal = new AbortController();
+        dispatchRunCommand({ ...behaviours, e2fsck: async () => { removal.abort(new Error('removed')); return { error: removal.signal.reason, stdout: '' }; } });
+        await volumeService.repairVolume('app1', removal.signal);
+        expect(toolLoops.detached, 'after one that was stopped').to.have.length(4);
+      });
+
+      it('is not checked nor repaired when no loop device can be had, which says nothing of it', async () => {
+        toolLoops.refused = true;
+        expect((await volumeService.ensureAppVolumeMounted('app1')).reason).to.include('mount_host_refused');
+        expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        expect(ran('e2fsck')).to.have.length(0);
+        expect(toolLoops.detached).to.have.length(0);
+      });
+
+      it('is not called damaged when something outside FluxOS mounted it before the check had it', async () => {
+        checks = [exits(8)];
+        fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves(`31 29 7:9 / /elsewhere rw shared:1 - ext4 ${LOOP} rw\n`);
+        expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves(`31 29 7:9 / ${LOOP} rw shared:1 - ext4 /dev/loop1 rw\n`);
+        expect(await volumeService.repairVolume('app1'), 'another device').to.equal('failed');
+      });
+
+      it('is freed of a device nothing uses, and repaired', async () => {
+        const listed = [`/dev/loop3: []: (${IMAGE})\n/dev/loop4: []: (${IMAGE})\n`, ''];
+        dispatchRunCommand({ ...behaviours, losetup: async () => ({ error: null, stdout: listed.shift() ?? '' }) });
+        checks = [exits(1), exits(0)];
+        expect(await volumeService.repairVolume('app1')).to.equal('repaired');
+        expect(toolLoops.detached.slice(0, 2)).to.deep.equal(['/dev/loop3', '/dev/loop4']);
+      });
+
+      it('is checked by one caller at a time, and mounted by none meanwhile', async () => {
+        let finish;
+        dispatchRunCommand({ ...behaviours, e2fsck: () => new Promise((resolve) => { finish = () => resolve(exits(4)); }) });
+        const first = volumeService.ensureAppVolumeMounted('app1');
+        while (!finish) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_checking' });
+        expect(await volumeService.repairVolume('app1')).to.equal('unanswered');
+        finish();
+        expect((await first).reason).to.equal('volume_damaged');
+      });
+
+      describe('repairVolume', () => {
+        it('repairs in full, and believes the filesystem rather than the repair', async () => {
+          checks = [exits(1), exits(0)];
+          expect(await volumeService.repairVolume('app1')).to.equal('repaired');
+          expect(ran('e2fsck')).to.deep.equal([['-f', '-y', LOOP], ['-f', '-n', LOOP]]);
+        });
+
+        it('says so when the filesystem is still broken, whatever the repair said', async () => {
+          for (const repair of [exits(0), exits(1), exits(4), exits(5)]) {
+            checks = [repair, exits(4)];
+            // eslint-disable-next-line no-await-in-loop
+            expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+          }
+        });
+
+        [8, 9, 12, 32, 33, 127, 128, 137, null].forEach((code) => {
+          it(`says nothing of a filesystem whose repair did not finish (exit ${code}), however broken it looks`, async () => {
+            checks = [{ error: Object.assign(new Error('did not finish'), { code }), stdout: '' }, exits(4)];
+            expect(await volumeService.repairVolume('app1')).to.equal('failed');
+            expect(ran('e2fsck')).to.deep.equal([['-f', '-y', LOOP]]);
+          });
+        });
+
+        it('says nothing of a filesystem the look after the repair did not finish on', async () => {
+          for (const left of [exits(1), exits(8), exits(12), { error: new Error('spawn failed'), stdout: '' }]) {
+            checks = [exits(1), left];
+            // eslint-disable-next-line no-await-in-loop
+            expect(await volumeService.repairVolume('app1')).to.equal('failed');
+          }
+        });
+
+        describe('that did not finish, by what is left in the image', () => {
+          const GIB = 1024 ** 3;
+          const superblock = (bytes, blockSize, { magic = 0xEF53, wide = false } = {}) => {
+            const block = Buffer.alloc(1024);
+            const blocks = bytes / blockSize;
+            block.writeUInt16LE(magic, 56);
+            block.writeUInt32LE(Math.log2(blockSize / 1024), 24);
+            block.writeUInt32LE(blocks % 2 ** 32, 4);
+            // What a filesystem without the 64-bit feature holds there means something else.
+            block.writeUInt32LE(wide ? Math.floor(blocks / 2 ** 32) : 0xFFFFFFFF, 336);
+            if (wide) block.writeUInt32LE(0x80, 96);
+            return block;
+          };
+          let close;
+          const imageHolds = (size, blocks = {}) => {
+            close = sinon.stub().resolves();
+            fsStub.promises.open.withArgs(IMAGE, 'r').resolves({
+              close,
+              stat: async () => ({ size }),
+              read: async (buffer, at, length, offset) => {
+                (blocks[offset] ?? Buffer.alloc(length)).copy(buffer, at, 0, length);
+                return { bytesRead: length, buffer };
+              },
+            });
+          };
+
+          beforeEach(() => { checks = [exits(8)]; });
+
+          it('is damaged for good when no superblock is left', async () => {
+            imageHolds(10 * GIB);
+            expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+            sinon.assert.calledOnce(close);
+          });
+
+          it('is damaged for good when the look after it does not finish and no superblock is left', async () => {
+            checks = [exits(1), exits(8)];
+            imageHolds(10 * GIB);
+            expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+          });
+
+          // The blocks mke2fs names as backups for an image of that size and block size.
+          [
+            [4096, 840, [32768, 98304, 163840, 229376, 294912, 819200, 884736, 1605632, 2654208, 4096000, 7962624, 11239424, 20480000, 23887872, 71663616, 78675968, 102400000, 214990848]],
+            [4096, 1, [32768, 98304, 163840, 229376]],
+            [2048, 20, [16384, 49152, 81920, 114688, 147456, 409600, 442368, 802816, 1327104, 2048000, 3981312, 5619712, 10240000]],
+            [1024, 5, [8193, 24577, 40961, 57345, 73729, 204801, 221185, 401409, 663553, 1024001, 1990657, 2809857, 5120001]],
+          ].forEach(([blockSize, gib, backups]) => {
+            it(`may still be repaired from any one superblock left, of ${gib} GiB in blocks of ${blockSize}`, async () => {
+              for (const offset of [1024, ...backups.map((block) => block * blockSize)]) {
+                imageHolds(gib * GIB, { [offset]: superblock(gib * GIB, blockSize) });
+                // eslint-disable-next-line no-await-in-loop
+                expect(await volumeService.repairVolume('app1'), `left at ${offset}`).to.equal('failed');
+                sinon.assert.calledOnce(close);
+              }
+            });
+          });
+
+          it('is damaged for good when the image is shorter than every superblock says', async () => {
+            const whole = superblock(10 * GIB, 4096);
+            const larger = { 1024: whole, [32768 * 4096]: whole };
+            imageHolds(5 * GIB, larger);
+            expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+            imageHolds(5 * GIB, { ...larger, [98304 * 4096]: superblock(5 * GIB, 4096) });
+            expect(await volumeService.repairVolume('app1'), 'one that fits is left').to.equal('failed');
+          });
+
+          it('reads the whole size of a filesystem of more than 2^32 blocks', async () => {
+            const size = 5 * 2 ** 42;
+            imageHolds(size - 4096, { 1024: superblock(size, 1024, { wide: true }) });
+            expect(await volumeService.repairVolume('app1')).to.equal('damaged');
+            imageHolds(size, { 1024: superblock(size, 1024, { wide: true }) });
+            expect(await volumeService.repairVolume('app1')).to.equal('failed');
+          });
+
+          it('is not judged when the image cannot be read', async () => {
+            expect(await volumeService.repairVolume('app1'), 'not opened').to.equal('failed');
+            imageHolds(10 * GIB);
+            const file = await fsStub.promises.open(IMAGE, 'r');
+            file.read = async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };
+            expect(await volumeService.repairVolume('app1'), 'a read failed').to.equal('failed');
+            sinon.assert.calledOnce(close);
+          });
+        });
+
+        it('is run with no limit on its time, its output or its silence', async () => {
+          checks = [exits(1), exits(0)];
+          const limits = sinon.spy(serviceHelperStub, 'runStreamingCommand');
+          await volumeService.repairVolume('app1');
+          expect(limits.callCount).to.equal(2);
+          limits.getCalls().forEach(({ args: [, options] }) => expect(options).to.not.have.any.keys('timeout', 'idleTimeout', 'maxBuffer'));
+        });
+
+        it('is stopped by its signal, in the repair and in the look after it', async () => {
+          for (const during of ['-y', '-n']) {
+            const removal = new AbortController();
+            dispatchRunCommand({
+              ...behaviours,
+              e2fsck: async ({ params, signal }) => {
+                expect(signal.aborted).to.equal(false);
+                if (params[1] !== during) return exits(1);
+                removal.abort(new Error('removed'));
+                expect(signal.aborted).to.equal(true);
+                return { error: signal.reason, stdout: '' };
+              },
+            });
+            // eslint-disable-next-line no-await-in-loop
+            expect(await volumeService.repairVolume('app1', removal.signal)).to.equal('unanswered');
+            expect(ran('e2fsck').at(-1)[1]).to.equal(during);
+          }
+        });
+      });
+    });
+
     // The probe runs through the same sudo and the same fork the mount just
     // failed on, so the case where it cannot answer is the case it is asked
     // in. An unanswered probe is not evidence that the image is at fault, and
@@ -2184,6 +3147,51 @@ describe('volumeService tests', () => {
       expect((await volumeService.ensureAppVolumeMounted('app1')).mounted).to.equal(true);
 
       sinon.assert.calledThrice(topLevelStub.settleTopLevel);
+    });
+
+    // The one that did not mount it is told it is mounted already, of a volume whose top folder
+    // was fixed when another mount was there.
+    it('is fixed for each caller of a mount made again', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      await volumeService.ensureAppVolumeMounted('app1');
+      topLevelStub.settleTopLevel.resetHistory();
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1' });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'ours-1\n', stderr: '' }),
+      });
+      fsStub.promises.access.resolves();
+
+      const results = await Promise.all([volumeService.ensureAppVolumeMounted('app1'), volumeService.ensureAppVolumeMounted('app1')]);
+
+      expect(results.map(({ mounted, alreadyMounted }) => [mounted, alreadyMounted])).to.deep.equal([[true, false], [true, true]]);
+      expect(topLevelStub.settleTopLevel.callCount).to.equal(2);
+    });
+
+    it('a volume that is not mounted has its reason kept until it is mounted', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      const failing = async () => {
+        topLevelStub.settleTopLevel.rejects(new Error('Operation not supported'));
+        await volumeService.ensureAppVolumeMounted('app1');
+      };
+      expect(volumeService.mountFault('fluxapp1')).to.equal(null);
+
+      await failing();
+      expect(volumeService.mountFault('fluxapp1')).to.equal('top_folder_not_fixed: Operation not supported');
+
+      topLevelStub.settleTopLevel.resolves();
+      await volumeService.ensureAppVolumeMounted('app1');
+      expect(volumeService.mountFault('fluxapp1')).to.equal(null);
+    });
+
+    it('a volume that is deleted leaves no reason behind', async () => {
+      dockerServiceStub.getAppIdentifier.returns('fluxapp1');
+      topLevelStub.settleTopLevel.rejects(new Error('Operation not supported'));
+      await volumeService.ensureAppVolumeMounted('app1');
+
+      volumeService.forgetVolume('fluxapp1');
+
+      expect(volumeService.mountFault('fluxapp1')).to.equal(null);
     });
 
     it('a volume whose top folder cannot be fixed is not reported mounted', async () => {

@@ -4,6 +4,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const dbHelper = require('../dbHelper');
 const serviceHelper = require('../serviceHelper');
 const dockerService = require('../dockerService');
+const nodeDosState = require('../nodeDosState');
 const volumeService = require('../utils/volumeService');
 const mountParser = require('../utils/mountParser');
 const globalState = require('../utils/globalState');
@@ -16,6 +17,7 @@ const appQueryService = require('../appQuery/appQueryService');
 const containerHealthMonitor = require('./containerHealthMonitor');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const sharedVolumes = require('../appLifecycle/sharedVolumes');
+const unusableVolume = require('../appLifecycle/unusableVolume');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const { localAppsInformation } = require('../utils/appConstants');
 
@@ -96,6 +98,7 @@ let stopped = false; // set by stop(): nothing is enqueued or retried until star
 let heldForDatabase = false;
 let stopDatabaseWatch = null;
 let stopReleaseWatch = null;
+let stopServiceWatch = null;
 
 // while an install/remove/redeploy/backup/restore or a deliberate stop owns a
 // container, defer and re-check shortly (the operation also re-enqueues on
@@ -114,9 +117,8 @@ const MANAGED_RETRY_MS = 5000;
 // permanent fault from becoming a five-second log loop forever.
 const UNHANDLED_FAILURE_RETRIES = 3;
 
-// an unmountable volume usually means its host filesystem is still coming up
-// (e.g. the encrypted data partition after a reboot) - retry on a pace that
-// won't spam, and keep deferring until it mounts
+// How often a volume that did not mount is tried again, when its app is neither repaired nor given
+// up for it: what stands in the way is the node's own trouble, or FluxOS's own work, and may pass.
 const VOLUME_MOUNT_RETRY_MS = 30 * 1000;
 
 // identifiers whose missing backing image was already recorded as a tampering
@@ -126,6 +128,28 @@ const VOLUME_MOUNT_RETRY_MS = 30 * 1000;
 // component: an image that goes missing and an image that is replaced are
 // different events, and noting one must not swallow the other.
 const volumeFaultNoted = new Map();
+
+// id -> { count, retryAt } of the full repairs of its volume that did not finish, one after
+// another, and when the next may start (monotonicMs). In memory: after a FluxOS restart the count
+// starts again, which costs a few more tries and never an app.
+const unfinishedRepairs = new Map();
+// The waits between those tries. One repair that did not finish is not enough to give an app up: a
+// shortage of memory passes, and the next try makes the volume whole. A failing disk does not pass,
+// and the app is down meanwhile, so the waits are minutes and the tries end.
+const VOLUME_REPAIR_RETRY_MS = config.fluxapps.volumeRepairRetryMs;
+// Not for the last copy of synced data, which giving the app up would delete for every holder. It is
+// tried again at this wait for as long as it takes, and no other holder starts the app without it.
+const LAST_COPY_REPAIR_RETRY_MS = config.fluxapps.lastCopyRepairRetryMs;
+
+/**
+ * How long a volume whose repair did not finish waits for its next try.
+ * @param {number} count The tries that did not finish.
+ * @param {boolean} lastCopy Whether the volume holds the last copy of synced data.
+ * @returns {number|null} null when it is not tried again.
+ */
+function repairWaitMs(count, lastCopy) {
+  return VOLUME_REPAIR_RETRY_MS[count - 1] ?? (lastCopy ? LAST_COPY_REPAIR_RETRY_MS : null);
+}
 
 // A running container attached to NO network (a stale libnetwork endpoint left
 // by an earlier failed start) is healed by recreating it (force-remove + fresh
@@ -201,6 +225,11 @@ const networkPrunedNoted = new Set();
 // spec lookup and all in-memory state (controllerDesired/backoff/runtime) keyed
 // consistently no matter which decider triggered the reconcile.
 const canonical = (id) => dockerService.getBaseAppName(id);
+
+// A clock that a change of the system's time does not move.
+function monotonicMs() {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
 
 // --- restart policy ------------------------------------------------------
 // getRestartPolicy is the ONLY place the policy source lives. Today it returns
@@ -284,7 +313,7 @@ async function getLocalComponentSpec(identifier) {
     }
   }
   return {
-    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', isS: syncMode === 's', invalidSpec, invalidReason,
+    appSpec, comp, isG: syncMode === 'g', isR: syncMode === 'r', isS: syncMode === 's', isSynced: syncMode !== null, invalidSpec, invalidReason,
   };
 }
 
@@ -376,6 +405,9 @@ const CONSTRUCTING = new Set(['install', 'remove', 'redeploy', 'rebuild']);
 // app to end
 const awaitingRelease = new Map();
 
+// Component identifiers whose rebuild waits for the network policy to be confirmed.
+const awaitingPolicy = new Set();
+
 /**
  * Whether the component's app is being built or torn down: an install, removal,
  * redeploy or rebuild of that app holds it, or a removal of it is pending - the
@@ -400,15 +432,28 @@ function deferUntilReleased(identifier) {
 }
 
 /**
+ * Whether this node is held out of service, by any owner. A held node is giving its
+ * apps up, so nothing is rebuilt or started on it. A stop is still carried out.
+ * @returns {boolean}
+ */
+function nodeHeld() {
+  return nodeDosState.getStickyDosMessage() !== null;
+}
+
+/**
  * Runs a rebuild of the component's container as an operation on its app: taken
  * now or refused, and while it runs nothing else runs on the app. Refused, the
  * component is passed again once the app is free; stopped by a removal, it ends
- * and the removal runs.
+ * and the removal runs. Not run on a node held out of service.
  * @param {string} identifier
  * @param {function(object): Promise<void>} rebuild Given the operation.
  * @returns {Promise<void>}
  */
 async function rebuildHolding(identifier, rebuild) {
+  if (nodeHeld()) {
+    fluxEventBus.count('reconciler:held', identifier, 'nodeHeld');
+    return;
+  }
   const mainAppName = identifier.split('_')[1] || identifier;
   try {
     await operationRegistry.submit(mainAppName, 'rebuild', rebuild, { owner: `appReconciler ${identifier}` });
@@ -424,6 +469,30 @@ async function rebuildHolding(identifier, rebuild) {
     }
     throw error;
   }
+}
+
+function passAwaitingPolicy() {
+  const identifiers = [...awaitingPolicy];
+  awaitingPolicy.clear();
+  identifiers.forEach((identifier) => enqueue(identifier)); // eslint-disable-line no-use-before-define
+}
+
+/**
+ * rebuildHolding for a rebuild that creates a container. The blocked images are in the network
+ * policy, so none is created before this node has confirmed it: the component is passed again
+ * once it has.
+ * @param {string} identifier
+ * @param {function(object): Promise<void>} rebuild Given the operation.
+ * @returns {Promise<void>}
+ */
+async function rebuildContainer(identifier, rebuild) {
+  if (!globalState.policyReady) {
+    if (!awaitingPolicy.size) globalState.waitForPolicyReady().then(passAwaitingPolicy);
+    awaitingPolicy.add(identifier);
+    fluxEventBus.count('reconciler:deferred', identifier, 'policyUnconfirmed');
+    return;
+  }
+  await rebuildHolding(identifier, rebuild);
 }
 
 // An install, redeploy or removal takes down every component of its app, so once
@@ -534,6 +603,7 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
     }
     if (globalState.receivingFolderIds.has(dockerService.getAppIdentifier(identifier))) return { desired: null, reason: 'awaitsItsFolderToSend', force: false };
   }
+  if (desired && nodeHeld()) return { desired: null, reason: 'nodeHeld', force: false };
   // A start alone waits: one that runs keeps the volume it was started on, and one
   // with no container is created. The syncthing monitor has the component looked at
   // again once the volume has caught up.
@@ -549,9 +619,9 @@ async function effectiveDesiredRunning(identifier, spec, actual) {
  * why — the same spec read, docker probe and policy a reconcile pass uses, so a
  * caller reporting on an operator command never re-derives the decision.
  *
- * `desired` is null for a g:/r: component whose decider has not spoken, and for a
- * stopped one whose shared volume is still catching up: the
- * reconciler takes no action, which is neither running nor stopped.
+ * `desired` is null for a g:/r: component whose decider has not spoken, for one that would
+ * run on a node held out of service, and for a stopped one whose shared volume is still
+ * catching up: the reconciler takes no action, which is neither running nor stopped.
  *
  * Throws what getLocalComponentSpec throws — a transient spec read is not an
  * answer, and reporting one as "not running" would tell an operator their app
@@ -570,30 +640,40 @@ async function desiredRunState(rawIdentifier, actual) {
 }
 
 /**
+ * Whether an app one of whose containers could not be rebuilt is a failed install, to be
+ * removed: the component is meant to run, and no component of the app has run here.
+ *
+ * An app that syncs data is never one. Its copy holds the owner's data before any component has
+ * run - a standby's, or one still receiving - so whether the copy may go is the give-up pass's
+ * question, which asks what the other holders hold.
+ *
+ * Rejects when a record or the installed specification cannot be read.
+ * @param {string} mainAppName
+ * @param {string} identifier The component not rebuilt, counted whatever the specification names.
+ * @returns {Promise<boolean>}
+ */
+async function isFailedInstall(mainAppName, identifier) {
+  const { desired } = await desiredRunState(identifier);
+  if (desired !== true) return false;
+  const installed = await appQueryService.installedApps(mainAppName);
+  if (installed?.status !== 'success') throw new Error(`the installed specification of ${mainAppName} could not be read`);
+  const { readable, unreadable } = await appQueryService.decryptEnterpriseApps(installed.data, { formatSpecs: false });
+  if (unreadable.length) throw new Error(`the installed specification of ${mainAppName} could not be decrypted`);
+  if (readable.some((app) => mountParser.syncedComponentIdentifiers(app).length > 0)) return false;
+  const ids = new Set([identifier, ...readable.flatMap(mountParser.componentIdentifiers)]);
+  const states = await Promise.all([...ids].map((id) => appsRuntimeState.getState(id)));
+  return !states.some((state) => state?.hasSuccessfullyStarted === true);
+}
+
+/**
  * Recreates a vanished container (no Docker event fires for absence), recording
- * the tampering signals. When the recreate fails, a component that has run on
- * this node is kept, down, and retried on the restart ladder; the app of one that
- * never ran here is removed, as a step of the rebuild.
+ * the tampering signals. When the recreate fails, the app is kept, the component
+ * down and its recreate tried again (appsRuntimeState.recordRebuildFailure), unless
+ * it is a failed install, which is removed as a step of the rebuild.
  * @param {string} identifier
  * @param {object} op The rebuild operation holding the app.
  * @returns {Promise<void>}
  */
-/**
- * Whether any component of an app has run here: its own runtime record, or that of
- * any component the installed specification names.
- * Rejects when a record or the installed specification cannot be read.
- * @param {string} mainAppName
- * @param {string} identifier The component asking, counted whatever the specification names.
- * @returns {Promise<boolean>}
- */
-async function appHasRunHere(mainAppName, identifier) {
-  const installed = await appQueryService.installedApps(mainAppName);
-  if (installed?.status !== 'success') throw new Error(`the installed specification of ${mainAppName} could not be read`);
-  const ids = new Set([identifier, ...await componentIdsOf(installed.data)]);
-  const states = await Promise.all([...ids].map((id) => appsRuntimeState.getState(id)));
-  return states.some((state) => state?.hasSuccessfullyStarted === true);
-}
-
 async function recreateMissing(identifier, op) {
   const mainAppName = identifier.split('_')[1] || identifier;
 
@@ -662,23 +742,20 @@ async function recreateMissing(identifier, op) {
     if (appTamperingDetectionService.isNetworkMissingError(err.message)) {
       await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Docker network missing during recreation: ${err.message}`);
     }
-    // An app with a component that has run here is kept, the failed component down
-    // and its recreate retried on the ladder: a recreate that fails (an image that
-    // cannot be pulled, a bad update) is no reason to delete an established app and
-    // its data. An app none of whose components has run here is a failed install,
-    // and is removed. A record that cannot be read decides nothing.
-    let ranHere;
+    // A recreate that fails (an image that cannot be pulled, a bad update) is no
+    // reason to delete an established app and its data. A record that cannot be
+    // read decides nothing.
+    let failedInstall;
     try {
-      ranHere = await appHasRunHere(mainAppName, identifier);
+      failedInstall = await isFailedInstall(mainAppName, identifier);
     } catch (stateError) {
-      log.warn(`appReconciler - whether ${mainAppName} has run here could not be read (${stateError.message}); retrying, not removing`);
+      log.warn(`appReconciler - whether ${mainAppName} is a failed install could not be read (${stateError.message}); retrying, not removing`);
       scheduleRetry(identifier, MANAGED_RETRY_MS);
       return;
     }
-    if (ranHere) {
-      await appsRuntimeState.recordRestart(identifier);
-      const keptWait = Math.max(await appsRuntimeState.restartWaitMs(identifier).catch(() => 0), MANAGED_RETRY_MS);
-      log.warn(`appReconciler - ${identifier} could not be recreated but ${mainAppName} has run here; kept down, retrying in ${Math.round(keptWait / 1000)}s`);
+    if (!failedInstall) {
+      const keptWait = Math.max(await appsRuntimeState.recordRebuildFailure(identifier), MANAGED_RETRY_MS);
+      log.warn(`appReconciler - ${identifier} could not be recreated; ${mainAppName} is kept, retrying in ${Math.round(keptWait / 1000)}s`);
       fluxEventBus.publish('reconciler:actuated', { identifier, action: 'recreateFailedKept', waitMs: keptWait });
       scheduleRetry(identifier, keptWait);
       return;
@@ -725,6 +802,7 @@ async function recreateForNetworkHeal(identifier, op) {
       networkPrunedNoted.add(identifier);
       await appTamperingDetectionService.recordEvent(mainAppName, 'network_pruned', `Docker network missing while recreating ${identifier}: ${err.message}`).catch(() => {});
     }
+    await appsRuntimeState.recordRebuildFailure(identifier, { paced: true });
     scheduleRetry(identifier, MANAGED_RETRY_MS);
   }
 }
@@ -886,7 +964,7 @@ async function healDetachedNetwork(identifier, mainAppName, spec) {
   }
   // The remove and the recreate are one rebuild, an operation on the app: a backup
   // or restore reads and replaces the volume it rebuilds the container over.
-  await rebuildHolding(identifier, (op) => clearStaleEndpoint(identifier, mainAppName, op));
+  await rebuildContainer(identifier, (op) => clearStaleEndpoint(identifier, mainAppName, op));
 }
 
 /**
@@ -1013,10 +1091,78 @@ function sendingCopy(identifier) {
   return sending.has(dockerService.getAppIdentifier(identifier)) ? 'sending' : 'received';
 }
 
+/**
+ * Repairs the volume of a component that did not mount, or gives its app up
+ * (unusableVolume). A repair is an operation on the app, as it writes to the volume a
+ * backup or restore reads and replaces, and a removal of the app stops it. One that does not
+ * finish is made again after repairWaitMs, and the app is given up when no try is left. A node held out of service is giving its apps up.
+ * @param {string} identifier
+ * @param {string} mainAppName
+ * @param {object} spec As getLocalComponentSpec gives it.
+ * @param {string} reason Why the volume did not mount.
+ * @returns {Promise<boolean>} Whether the component is settled: false leaves the mount to be
+ *   tried again.
+ */
+async function settleUnusableVolume(identifier, mainAppName, spec, reason) {
+  if (nodeHeld()) return false;
+  const decision = await unusableVolume.decide({
+    identifier, appName: mainAppName, synced: spec.isSynced, reason,
+  });
+  if (decision === unusableVolume.VolumeDecision.GIVE_UP) {
+    unusableVolume.giveUp(identifier, mainAppName, reason);
+    return true;
+  }
+  if (decision !== unusableVolume.VolumeDecision.REPAIR) return false;
+  const unfinished = unfinishedRepairs.get(identifier);
+  // A synced volume is repaired only when every other holder says it holds none of the data.
+  const triesSpent = (count) => repairWaitMs(count, spec.isSynced) === null;
+  const giveUpUnfinished = (count) => unusableVolume.giveUp(identifier, mainAppName, `its repair did not finish in ${count} tries`);
+  // Its app is on its way out: a pass that comes before it has gone asks for that again, and repairs nothing.
+  if (unfinished && triesSpent(unfinished.count)) {
+    giveUpUnfinished(unfinished.count);
+    return true;
+  }
+  const waitMs = unfinished ? unfinished.retryAt - monotonicMs() : 0;
+  if (waitMs > 0) {
+    scheduleRetry(identifier, waitMs); // eslint-disable-line no-use-before-define
+    return true;
+  }
+  let outcome = null;
+  await rebuildHolding(identifier, async (op) => { outcome = await volumeService.repairVolume(identifier, op.signal); });
+  if (outcome === volumeService.FilesystemCheck.FAILED) {
+    const count = (unfinished?.count ?? 0) + 1;
+    if (triesSpent(count)) {
+      unfinishedRepairs.set(identifier, { count, retryAt: 0 });
+      giveUpUnfinished(count);
+      return true;
+    }
+    const nextMs = repairWaitMs(count, spec.isSynced);
+    log.warn(`appReconciler - try ${count} at repairing the volume of ${identifier} did not finish; next in ${Math.round(nextMs / 1000)}s`);
+    unfinishedRepairs.set(identifier, { count, retryAt: monotonicMs() + nextMs });
+    fluxEventBus.publish('volume:repairUnfinished', { identifier, count, retryMs: nextMs });
+    scheduleRetry(identifier, nextMs); // eslint-disable-line no-use-before-define
+    return true;
+  }
+  if (outcome === volumeService.FilesystemCheck.REPAIRED) {
+    enqueue(identifier); // eslint-disable-line no-use-before-define
+    return true;
+  }
+  if (outcome === volumeService.FilesystemCheck.DAMAGED) {
+    unusableVolume.giveUp(identifier, mainAppName, 'its filesystem could not be repaired');
+    return true;
+  }
+  return false;
+}
+
 // --- the reconcile -------------------------------------------------------
 
 async function reconcile(rawIdentifier) {
   const identifier = canonical(rawIdentifier);
+  // Every component is passed again once Docker is checked (containerEventsConsumer).
+  if (!globalState.dockerChecked.ready) {
+    fluxEventBus.count('reconciler:deferred', identifier, 'dockerUnchecked');
+    return;
+  }
   if (isManagedElsewhere(identifier)) {
     fluxEventBus.count('reconciler:deferred', identifier, 'managedElsewhere');
     deferManaged(identifier);
@@ -1070,7 +1216,7 @@ async function reconcile(rawIdentifier) {
     if (owedActual.reachable && !owedActual.exists) {
       fluxEventBus.publish('reconciler:actuated', { identifier, action: 'volumeOwed' });
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
-      await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
+      await rebuildContainer(identifier, (op) => rebuildMissing(identifier, op));
       return;
     }
   }
@@ -1134,6 +1280,7 @@ async function reconcile(rawIdentifier) {
         `Volume for ${identifier} not mountable: ${volumeMount.reason}`,
       );
     }
+    if (await settleUnusableVolume(identifier, mainAppName, spec, volumeMount.reason)) return;
     scheduleRetry(identifier, VOLUME_MOUNT_RETRY_MS);
     return;
   }
@@ -1160,6 +1307,8 @@ async function reconcile(rawIdentifier) {
   await volumeService.moveUnclaimedEntries(spec.appSpec, spec.comp, identifier)
     .catch((error) => log.warn(`appReconciler - ${identifier} unclaimed entries not moved: ${error.message}`));
   volumeFaultNoted.delete(identifier);
+  unfinishedRepairs.delete(identifier);
+  unusableVolume.mounted(identifier);
   if (volumeMount.imageMoved) {
     await appTamperingDetectionService.recordEvent(mainAppName, 'volume_image_moved', `Volume image for ${identifier} was found somewhere other than where this node recorded it`);
   }
@@ -1245,14 +1394,26 @@ async function reconcile(rawIdentifier) {
   // The container exists: its absence from now on is one to account for.
   if (actual.exists) await appsRuntimeState.recordContainerCreated(identifier);
 
+  // An installed component has a container whether or not it is meant to run, so
+  // a missing one is rebuilt, created and not started, before any run decision.
+  if (!actual.exists) {
+    // The recreate is an operation on the app, taken only while nothing else holds
+    // it - a backup or restore included: a recreate that cannot find the volume
+    // mounted rebuilds it, under the archive being read or the data being replaced.
+    // The checkpoint stands before the app is taken.
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
+    await rebuildContainer(identifier, (op) => rebuildMissing(identifier, op));
+    return;
+  }
+
   // what this pass decides from: a start is carried out only while no opinion has
   // been written since (writeIfUnchanged's rule)
   const opinionWrites = controllerDesired.writes(identifier);
   const { desired, reason, force } = await effectiveDesiredRunning(identifier, spec, actual);
 
-  // null = no controller opinion yet for a g:/r: component, or a volume it mounts is
-  // still catching up: neither start nor stop, leave the container in its current
-  // state until the decider speaks.
+  // null = no controller opinion yet for a g:/r: component, a node held out of service, or
+  // a volume it mounts still catching up: neither start nor stop, leave the container in its
+  // current state until the decider speaks or the hold is lifted.
   if (desired === null) {
     fluxEventBus.count('reconciler:held', identifier, reason);
     return;
@@ -1352,16 +1513,6 @@ async function reconcile(rawIdentifier) {
       return; // running and properly attached (heal state was cleared above)
     }
     await healDetachedNetwork(identifier, mainAppName, spec);
-    return;
-  }
-
-  if (!actual.exists) {
-    // The recreate is an operation on the app, taken only while nothing else holds
-    // it - a backup or restore included: a recreate that cannot find the volume
-    // mounted rebuilds it, under the archive being read or the data being replaced.
-    // The checkpoint stands before the app is taken.
-    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
-    await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
     return;
   }
 
@@ -1686,13 +1837,40 @@ async function componentIdsOf(installed) {
   return ids;
 }
 
+let sweepRetry = null; // the one pending retry of a sweep that could not read the installed apps
+let sweepFailed = false; // said once, until a sweep is made
+
+function retrySweep(reason, error) {
+  if (stopped || sweepRetry) return;
+  if (!sweepFailed) log.error(`appReconciler - the ${reason} sweep could not read the installed apps (${error.message}); trying until it can`);
+  sweepFailed = true;
+  sweepRetry = setTimeout(() => {
+    sweepRetry = null;
+    enqueueAll(reason); // eslint-disable-line no-use-before-define
+  }, MANAGED_RETRY_MS);
+  if (sweepRetry.unref) sweepRetry.unref();
+}
+
 /**
- * Enqueue every installed component (hourly tick / reconnect / boot drift).
+ * Enqueue every installed component (hourly tick / reconnect / boot drift). A sweep stands in for
+ * the passes and events that were missed before it, so one that cannot read the installed apps is
+ * made again until it can.
+ * @param {string} [reason]
+ * @returns {Promise<void>} Once the sweep is made, or is to be made again.
  */
 async function enqueueAll(reason = 'resync') {
-  const res = await appQueryService.installedApps();
-  if (!res || res.status !== 'success') return;
-  const ids = await componentIdsOf(res.data);
+  let ids;
+  try {
+    const res = await appQueryService.installedApps();
+    if (res?.status !== 'success') throw new Error(res?.data?.message ?? 'no answer');
+    ids = await componentIdsOf(res.data);
+  } catch (error) {
+    retrySweep(reason, error);
+    return;
+  }
+  clearTimeout(sweepRetry);
+  sweepRetry = null;
+  sweepFailed = false;
   // canonicalised to the bare component identifier by enqueue
   ids.forEach((id) => enqueue(id));
   fluxEventBus.publish('reconciler:swept', { reason, count: ids.length });
@@ -2049,6 +2227,7 @@ function forgetDesiredState(rawIdentifier) {
   // noted maps, have a new fault swallowed as one already recorded.
   unhandledFailures.delete(identifier);
   volumeFaultNoted.delete(identifier);
+  unfinishedRepairs.delete(identifier);
   networkDetachedNoted.delete(identifier);
   networkPrunedNoted.delete(identifier);
   detachedSince.delete(identifier);
@@ -2095,6 +2274,11 @@ async function start() {
     stopAnswering();
     stopCurrent();
   };
+  // What a hold left undone is taken up once the node is back in service.
+  stopServiceWatch = nodeDosState.clearOfDos.onChange((clear) => {
+    // eslint-disable-next-line no-use-before-define
+    if (clear) enqueueAll('inService').catch((err) => log.error(`appReconciler - reconciling back in service: ${err.message}`));
+  });
   await globalState.waitForBootContainerStateSettled();
   // drain everything enqueued during boot now that daemon/DB are ready
   drainPending();
@@ -2121,7 +2305,12 @@ function stop() {
   operationRegistry.setBeforeRun(null);
   stopReleaseWatch?.();
   stopReleaseWatch = null;
+  stopServiceWatch?.();
+  stopServiceWatch = null;
   awaitingRelease.clear();
+  awaitingPolicy.clear();
+  clearTimeout(sweepRetry);
+  sweepRetry = null;
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();

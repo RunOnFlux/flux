@@ -17,6 +17,7 @@ describe('ownListing tests', () => {
   let mempool;
   let networkInfo;
   let height;
+  let tip;
 
   const listedAt = (ip, lastConfirmed) => status.resolves({ status: 'success', data: { ip, last_confirmed_height: lastConfirmed } });
 
@@ -29,7 +30,9 @@ describe('ownListing tests', () => {
     status = sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus');
     create = sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction')
       .resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'tx1' } });
-    mempool = sinon.stub(daemonServiceUtils, 'executeCall').withArgs('getRawMemPool', [false], { useCache: false }).resolves({ status: 'success', data: [] });
+    const call = sinon.stub(daemonServiceUtils, 'executeCall');
+    mempool = call.withArgs('getRawMemPool', [false], { useCache: false }).resolves({ status: 'success', data: [] });
+    tip = call.withArgs('getBlockCount', [], { useCache: false }).resolves({ status: 'success', data: 1000 });
     networkInfo = sinon.stub(daemonServiceNetworkRpcs, 'getNetworkInfo').resolves({ status: 'success', data: {} });
     height = sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1000);
   });
@@ -355,6 +358,105 @@ describe('ownListing tests', () => {
     it('asks nothing where fluxd decides the address, or does not say', () => {
       expect(ownListing.settleStep(A, {}, fluxd({ decidesAddresses: true })).ask).to.equal(false);
       expect(ownListing.settleStep(A, {}, fluxd({ decidesAddresses: null })).ask).to.equal(false);
+    });
+  });
+
+  describe('a confirmation that waits in fluxd\'s mempool', () => {
+    let resend;
+    const raw = '0500deadbeef';
+    const pooledAt = (offerTip) => {
+      record.confirmation = {
+        address: A, txid: 'tx1', askedAtHeight: 996, recordHeightBefore: 900,
+      };
+      record.offer = { txid: 'tx1', raw, atTip: offerTip };
+      mempool.resolves({ status: 'success', data: ['tx1'] });
+      listedAt(B, 900);
+    };
+
+    beforeEach(() => {
+      resend = daemonServiceUtils.executeCall.withArgs('sendRawTransaction', [raw], { useCache: false }).resolves({ status: 'success', data: 'tx1' });
+    });
+
+    it('is kept as fluxd made it, with the tip it was made at', async () => {
+      create.resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'tx1', raw } });
+      listedAt(B, 900);
+
+      await ownListing.settleOwnListing(A, store);
+
+      expect(record.offer).to.deep.equal({ txid: 'tx1', raw, atTip: 1000 });
+    });
+
+    it('is not handed to fluxd again while fluxd\'s tip stands', async () => {
+      pooledAt(1000);
+
+      await ownListing.settleOwnListing(A, store);
+      await ownListing.settleOwnListing(A, store);
+
+      sinon.assert.notCalled(resend);
+    });
+
+    it('is handed to fluxd again once for each tip fluxd reaches, and no other is asked for', async () => {
+      pooledAt(1000);
+      tip.resolves({ status: 'success', data: 1001 });
+
+      await ownListing.settleOwnListing(A, store);
+      await ownListing.settleOwnListing(A, store);
+      sinon.assert.calledOnce(resend);
+      expect(record.offer.atTip).to.equal(1001);
+
+      tip.resolves({ status: 'success', data: 1002 });
+      await ownListing.settleOwnListing(A, store);
+      sinon.assert.calledTwice(resend);
+      sinon.assert.notCalled(create);
+    });
+
+    it('is not handed to fluxd again once it is gone from the mempool', async () => {
+      pooledAt(1000);
+      tip.resolves({ status: 'success', data: 1001 });
+      mempool.resolves({ status: 'success', data: [] });
+
+      await ownListing.settleOwnListing(A, store);
+
+      sinon.assert.notCalled(resend);
+    });
+
+    it('is not handed to fluxd again once it is mined', async () => {
+      pooledAt(1000);
+      tip.resolves({ status: 'success', data: 1001 });
+      listedAt(A, 1001);
+
+      await ownListing.settleOwnListing(A, store);
+
+      sinon.assert.notCalled(resend);
+    });
+
+    it('is no longer kept once the confirmation is mined', async () => {
+      pooledAt(1000);
+      listedAt(A, 1001);
+
+      await ownListing.settleOwnListing(A, store);
+
+      expect(record.confirmation).to.equal(null);
+      expect(record.offer).to.equal(null);
+    });
+
+    it('is not handed to fluxd in place of the confirmation that replaced it', async () => {
+      pooledAt(1000);
+      record.offer.txid = 'tx0';
+      tip.resolves({ status: 'success', data: 1001 });
+
+      await ownListing.settleOwnListing(A, store);
+
+      sinon.assert.notCalled(resend);
+    });
+
+    it('is not handed to fluxd while fluxd does not say where its tip is', async () => {
+      pooledAt(1000);
+      tip.resolves({ status: 'error', data: { code: -28 } });
+
+      await ownListing.settleOwnListing(A, store);
+
+      sinon.assert.notCalled(resend);
     });
   });
 
