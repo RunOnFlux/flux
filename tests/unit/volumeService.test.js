@@ -154,6 +154,18 @@ describe('volumeService tests', () => {
       expect(copies).to.have.members([APP_VOLUMES, LEGACY_APP_VOLUMES, '/dat'].map((dir) => `${dir}/fluxdb_appFLUXFSVOL.shrink`));
     });
 
+    it('deletes nothing on a disk mounted read-only', async () => {
+      deviceHelperStub.listMountedFilesystems.resolves([
+        row('/dat'), { ...row('/run/flux-telemetryd/containers'), readOnly: true }]);
+
+      await volumeService.removeUnfinishedVolume('fluxdb_app');
+
+      const params = callsFor('rm').flatMap((c) => c.args[1].params);
+      expect(params).to.include('/dat/fluxdb_appFLUXFSVOL.partial');
+      expect(params).to.include('/dat/fluxdb_appFLUXFSVOL.shrink');
+      expect(params.filter((param) => param.startsWith('/run/'))).to.deep.equal([]);
+    });
+
     it('still clears the appvolumes locations when the mount table cannot be read', async () => {
       deviceHelperStub.listMountedFilesystems.rejects(new Error('findmnt failed'));
 
@@ -1289,6 +1301,16 @@ describe('volumeService tests', () => {
   });
 
   describe('getVolumeFilePath tests', () => {
+    it('should find the image on a disk mounted read-only', async () => {
+      deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sda1', target: '/mnt/disk2', readOnly: true }]);
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/mnt/disk2/fluxapp1FLUXFSVOL').resolves();
+
+      const result = await volumeService.getVolumeFilePath('fluxapp1');
+
+      expect(result.path).to.equal('/mnt/disk2/fluxapp1FLUXFSVOL');
+    });
+
     it('should find the image at the root of an eligible host volume', async () => {
       deviceHelperStub.listMountedFilesystems.resolves([
         { source: '/dev/sda1', target: '/dat' },

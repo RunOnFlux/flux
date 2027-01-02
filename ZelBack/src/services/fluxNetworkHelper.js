@@ -1772,8 +1772,12 @@ function fluxSystemUptime(req, res) {
   }
 }
 
-// NTP source detected once at first call, then reused
+// The NTP source that answered, kept once one has. 'none' is asked again at every call.
 let ntpSource = null; // 'chrony' | 'timesyncd' | 'none'
+
+// CSV output: fixed fields in plain numbers, and no reverse DNS lookup of the time server.
+const CHRONY_TRACKING_PARAMS = ['-c', 'tracking'];
+const CHRONY_TRACKING_FIELDS = 14;
 
 function resetNtpSource() { ntpSource = null; }
 
@@ -1782,10 +1786,10 @@ function resetNtpSource() { ntpSource = null; }
  * @returns {Promise<string>} 'chrony', 'timesyncd', or 'none'
  */
 async function detectNtpSource() {
-  if (ntpSource !== null) return ntpSource;
+  if (ntpSource !== null && ntpSource !== 'none') return ntpSource;
 
   const { error: chronyError } = await serviceHelper.runCommand('chronyc', {
-    params: ['tracking'],
+    params: CHRONY_TRACKING_PARAMS,
     timeout: 5000,
     logError: false,
   });
@@ -1806,21 +1810,29 @@ async function detectNtpSource() {
     return ntpSource;
   }
 
+  if (ntpSource !== 'none') log.info('NTP source detected: none');
   ntpSource = 'none';
-  log.info('NTP source detected: none');
   return ntpSource;
 }
 
 /**
- * Parses chrony offset from `chronyc tracking` output.
+ * Parses `chronyc -c tracking` output.
  * @param {string} stdout
- * @returns {number|null} offset in seconds
+ * @returns {{synchronised: boolean|null, offset: number|null}} whether chrony follows
+ * a time source, null when the output cannot be read, and the clock's offset in
+ * seconds, positive when it is fast
  */
-function parseChronyOffset(stdout) {
-  // "System time : 0.000001234 seconds slow of NTP time"
-  const match = stdout.match(/System time\s*:\s*([\d.]+)\s+seconds\s+(slow|fast)/);
-  if (!match) return null;
-  return parseFloat(match[1]) * (match[2] === 'slow' ? -1 : 1);
+function parseChronyTracking(stdout) {
+  const fields = stdout.trim().split(',');
+  const stratum = Number(fields[2]);
+  // chrony counts a slow clock as positive
+  const slowBy = Number.parseFloat(fields[4]);
+  if (fields.length !== CHRONY_TRACKING_FIELDS || Number.isNaN(stratum) || Number.isNaN(slowBy)) {
+    return { synchronised: null, offset: null };
+  }
+  // stratum 0: chrony follows no source, and the offset it prints is a placeholder
+  if (stratum === 0) return { synchronised: false, offset: null };
+  return { synchronised: true, offset: 0 - slowBy };
 }
 
 /**
@@ -1840,7 +1852,8 @@ function parseTimesyncOffset(stdout) {
 
 /**
  * Gets NTP clock drift from the detected source.
- * @returns {Promise<{source: string, offset: number|null, time: number}>}
+ * @returns {Promise<{source: string, synchronised: boolean|null, offset: number|null, time: number}>}
+ * `synchronised` is null where it is not known; only chrony reports it
  */
 async function getClockDrift() {
   const source = await detectNtpSource();
@@ -1848,14 +1861,11 @@ async function getClockDrift() {
 
   if (source === 'chrony') {
     const { error, stdout } = await serviceHelper.runCommand('chronyc', {
-      params: ['tracking'],
+      params: CHRONY_TRACKING_PARAMS,
       timeout: 5000,
       logError: false,
     });
-    if (!error && stdout) {
-      const offset = parseChronyOffset(stdout);
-      if (offset !== null) return { source, offset, time };
-    }
+    if (!error && stdout) return { source, ...parseChronyTracking(stdout), time };
   } else if (source === 'timesyncd') {
     const { error, stdout } = await serviceHelper.runCommand('timedatectl', {
       params: ['timesync-status'],
@@ -1864,11 +1874,11 @@ async function getClockDrift() {
     });
     if (!error && stdout) {
       const offset = parseTimesyncOffset(stdout);
-      if (offset !== null) return { source, offset, time };
+      if (offset !== null) return { source, synchronised: null, offset, time };
     }
   }
 
-  return { source, offset: null, time };
+  return { source, synchronised: null, offset: null, time };
 }
 
 // Cached NTP clock offset in milliseconds. Refreshed every 5 minutes.
@@ -4360,7 +4370,7 @@ module.exports = {
   isFirewallActive: ufw.isFirewallActive,
   // Exports for testing purposes
   resetNtpSource,
-  parseChronyOffset,
+  parseChronyTracking,
   parseTimesyncOffset,
   setStoredFluxBenchAllowed,
   getStoredFluxBenchAllowed,
