@@ -306,7 +306,10 @@ function heldByOperation(identifier) {
  * What syncthing scanned before the stop is in its index, which receiving does
  * not withdraw: it reaches the other holders once the folder is unpaused.
  *
- * A folder a backup or restore holds stays paused.
+ * A folder whose app a backup, a restore, an install, a redeploy or a removal holds
+ * stays paused. One of the last three that takes the app as the folder is unpaused
+ * leaves it unpaused and the component not promoted: the election decides again once
+ * the operation ends.
  *
  * A standby whose container is stopped has 'stopped' recorded as the reconciler's
  * desired state where this process holds none, as holdAsPrimary records 'running',
@@ -346,11 +349,13 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
     // It is the component's writer, and no other holder has taken over: it goes
     // on as the primary. Its folder never stops sending, so a peer asking meanwhile
     // reads it holding the component.
-    log.info(`primaryRole - ${identifier} returned as primary and no other holder runs it; it resumes as primary`);
     const unpaused = await syncthingFolderWrites.patchFolder(appId, { paused: false });
     if (unpaused?.status !== 'success') return;
-    fluxEventBus.publish('primaryRole:returned', { identifier, outcome: 'kept' });
     promote(identifier, appId);
+    // An operation that takes the app down may have taken it since it was asked above.
+    const resumes = inTransition(identifier) === Role.PROMOTING || isPrimary(identifier);
+    log.info(`primaryRole - ${identifier} returned as primary and no other holder runs it; ${resumes ? 'it resumes as primary' : 'it is unpaused and not promoted'}`);
+    fluxEventBus.publish('primaryRole:returned', { identifier, outcome: resumes ? 'kept' : 'notPromoted' });
     return;
   }
   await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly', { scanFirst: true });
