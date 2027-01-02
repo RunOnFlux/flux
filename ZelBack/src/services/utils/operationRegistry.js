@@ -181,7 +181,8 @@ function freeSince(key, since) {
  * Counts work on an app as in flight on it until the work ends, as a pass is. For
  * what a pass begins and leaves running once it has ended: an install, a redeploy
  * or a removal that takes the app waits for it too, so the work must not wait for
- * one of those on its own app.
+ * one of those on its own app. Work that makes the app run asks takingDown first,
+ * and does not begin on an app such an operation holds.
  * @param {string} key The app's name.
  * @param {Promise<*>} work
  */
@@ -225,6 +226,18 @@ function passesActingOn(key, type) {
   if (!inFlight?.size || !WAITS_FOR_PASSES.has(type)) return null;
   fluxEventBus.publish('app:operationWaiting', { appName: key, operation: type, for: 'pass' });
   return Promise.all(inFlight);
+}
+
+/**
+ * Whether an operation that takes down what passes act on holds the app: an install, a
+ * redeploy or a removal. Nothing begins on such an app. The operation waits for what
+ * was in flight on the app as it took it (passesActingOn), and for nothing begun since.
+ * @param {string} key The app's name.
+ * @returns {boolean}
+ */
+function takingDown(key) {
+  const lease = leases.get(key);
+  return Boolean(lease) && WAITS_FOR_PASSES.has(lease.type);
 }
 
 /**
@@ -481,6 +494,7 @@ module.exports = {
   freeSince,
   pass,
   acting,
+  takingDown,
   get,
   isHeld,
   isRemoving,

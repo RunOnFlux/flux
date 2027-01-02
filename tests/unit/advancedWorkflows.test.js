@@ -2969,6 +2969,45 @@ describe('advancedWorkflows tests', () => {
       expect(linesMatching(logInfo, 'scheduling app')).to.have.lengthOf(1);
     });
 
+    // The operation takes the app while the pass is asking the other holders: the pass
+    // began before it, and reaches its start after.
+    it('keeps the seed claim when an operation has taken the app since the pass began, and seeds once the app is let go', async () => {
+      const appName = 'seedheldapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      const count = sinon.spy(fluxEventBus, 'count');
+      const appId = `flux${appName}`;
+      const cache = new Map([[appId, { restarted: true, designatedLeader: true }]]);
+      const runPass = electionFixture(
+        appName,
+        ['192.168.1.90:16127', '192.168.1.91:16127'],
+        { selfRunningSince: '2026-01-01T00:02:30.000Z', receiveOnlyCache: cache },
+      );
+      serviceHelperStub.resolves(fdmNoPrimary());
+      let token = null;
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(async () => {
+        token = token ?? operationRegistry.acquire(appName, 'redeploy', 'test');
+        return { data: { data: [] } };
+      });
+
+      await runPass();
+
+      expect(token, 'fixture: the redeploy took the app during the pass').to.not.equal(null);
+      sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'startHeldForOperation');
+      expect(primaryRole.inTransition(appName), 'a promotion began on the held app').to.equal(null);
+      expect(linesMatching(logInfo, 'seeds without the index stagger')).to.have.lengthOf(0);
+      expect(cache.get(appId).designatedLeader, 'the claim after a start the operation held off').to.equal(true);
+
+      operationRegistry.release(appName, token);
+      axiosGetStub.resetBehavior();
+      axiosGetStub.resolves({ data: { data: [] } });
+      await runPass();
+
+      expect(linesMatching(logInfo, 'seeds without the index stagger')).to.have.lengthOf(1);
+      expect(cache.get(appId).designatedLeader).to.equal(false);
+    });
+
     it('probes every peer at once, so an unreachable fleet costs one timeout and not N', async () => {
       const appName = 'peerconcurrentapp';
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
@@ -3559,6 +3598,45 @@ describe('advancedWorkflows tests', () => {
       clock.tick(1);
       await runPass();
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
+      clock.restore();
+    });
+
+    it('keeps its booked turn when an operation has taken the app since the pass began, and starts once the app is let go', async () => {
+      const appName = 'bookheldapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      const count = sinon.spy(fluxEventBus, 'count');
+      const runPass = electionFixture(
+        appName,
+        ['192.168.1.90:16127'],
+        { selfRunningSince: '2026-01-01T00:02:00.000Z' },
+      );
+      serviceHelperStub.resolves(fdmNoPrimary());
+      const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+      await runPass();
+      expect(linesMatching(logInfo, 'masterSlaveApps: scheduling app'), 'fixture: the turn is booked').to.have.lengthOf(1);
+      clock.tick(config.fluxapps.masterSlaveStaggerMs);
+
+      let token = null;
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(async (url) => {
+        token = token ?? operationRegistry.acquire(appName, 'redeploy', 'test');
+        return peerAnswers({ held: [] })(url);
+      });
+      logInfo.resetHistory();
+      await runPass();
+      expect(token, 'fixture: the redeploy took the app during the pass').to.not.equal(null);
+      sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'startHeldForOperation');
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
+
+      operationRegistry.release(appName, token);
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+      await runPass();
+      expect(linesMatching(logInfo, 'masterSlaveApps: scheduling app'), 'the turn was booked again').to.have.lengthOf(0);
+      expect(linesMatching(logInfo, 'that was scheduled to start at')).to.have.lengthOf(1);
       clock.restore();
     });
 

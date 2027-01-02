@@ -57,6 +57,14 @@ const Role = Object.freeze({
   DEMOTING: 'demoting',
 });
 
+/**
+ * @param {string} identifier `<component>_<app>`, or the app name alone
+ * @returns {string} The app's name.
+ */
+function appOf(identifier) {
+  return identifier.split('_')[1] || identifier;
+}
+
 function isPrimary(identifier) {
   return appReconciler.committedIdentifiers().includes(identifier);
 }
@@ -173,7 +181,7 @@ function begin(identifier, appId, state, from, work) {
     .finally(() => changes.end(identifier, change));
   // The election pass that began the change ends before it does, and an operation
   // that takes the app waits for what is in flight on it.
-  operationRegistry.acting(identifier.split('_')[1] || identifier, change.done);
+  operationRegistry.acting(appOf(identifier), change.done);
   return change;
 }
 
@@ -182,11 +190,13 @@ function begin(identifier, appId, state, from, work) {
  * reconciler to run it. Returns at once; the change runs in the background.
  * @param {string} identifier `<component>_<app>`
  * @param {string} appId Syncthing folder id
- * @returns {boolean} False when a change of role is in progress or this node is
- *   already the primary, so nothing was begun.
+ * @returns {boolean} False when a change of role is in progress, this node is
+ *   already the primary, or an install, a redeploy or a removal holds the app
+ *   (operationRegistry.takingDown), so nothing was begun.
  */
 function promote(identifier, appId) {
   if (changes.get(identifier) || isPrimary(identifier)) return false;
+  if (operationRegistry.takingDown(appOf(identifier))) return false;
   fluxEventBus.publish('masterSlave:started', { identifier });
   fluxEventBus.count('masterSlave:decision', identifier, 'started');
   const change = begin(identifier, appId, Role.PROMOTING, Role.STANDBY, (promoting) => sendThenRun(identifier, appId, promoting));
@@ -315,7 +325,7 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
   const folder = await syncthingFolderWrites.folderConfig(appId);
   if (folder?.paused && folder.type === 'sendreceive') {
     const others = othersHold ? await othersHold() : PeerComponent.UNKNOWN;
-    if (others === PeerComponent.UNKNOWN || heldByOperation(identifier)
+    if (others === PeerComponent.UNKNOWN || heldByOperation(identifier) || operationRegistry.takingDown(appOf(identifier))
       || changes.get(identifier) || isPrimary(identifier)) {
       fluxEventBus.count('primaryRole:returned', identifier, 'heldPaused');
       return;

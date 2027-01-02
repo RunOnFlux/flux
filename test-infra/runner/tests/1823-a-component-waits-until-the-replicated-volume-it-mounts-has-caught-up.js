@@ -24,6 +24,9 @@
  *     Then the primary's node goes down and the first node is promoted, held once
  *     its folder sends and before the component is to run, and its data is replaced:
  *     the redeploy waits for the promotion.
+ *     Last, the other node is promoted with the election held as it is about to decide:
+ *     the redeploy takes the app first, and the election, let go, begins no promotion
+ *     on an app an operation holds.
  *
  * Real syncthing, because every claim is about what crossed between two nodes.
  */
@@ -367,5 +370,67 @@ describe('a component waits until the replicated volume it mounts has caught up'
     }, 'the files the containers were started on').to.deep.equal({ own: 'first', shared: 'first' });
     expect(await elected.heldBy(FIRST), 'what the new primary holds').to.deep.equal(elected.all('first'));
     expect(await elected.heldBy(SECOND), 'what the other holder holds').to.deep.equal(elected.all('first'));
+  });
+
+  // The election pass that would begin a promotion is under way on the app itself. Held as it
+  // is about to decide, it is what the redeploy finds in flight when it takes the app; let go,
+  // it decides with the app held, and begins nothing on it. The redeploy then waits for
+  // nothing more. A later election pass, once the redeploy has let the app go, promotes the
+  // node on the volume it was given.
+  it('the election begins no promotion on an app a forced redeploy took while it was deciding, and the new primary runs on the data the other holder kept', async function () {
+    this.timeout(6 * SYNC_MS + 900000);
+    const node = client(SECOND);
+    const key = `data_${elected.name}`;
+    const since = (from, event, more = () => true) => node.getEventBuffer().some((e) => e.id > from && e.event === event
+      && e.data?.appName === elected.name && e.data.operation === 'redeploy' && more(e.data));
+    const promotionsBegun = (from) => node.getEventBuffer().filter((e) => e.id > from && e.event === 'masterSlave:started' && e.data?.identifier === key).length;
+    const startsHeld = () => node.getDecisionCount('masterSlave:decision', key, 'startHeldForOperation');
+    await elected.typed(SECOND, 'receiveonly', 'fixture: the standby receives');
+    await elected.holds(SECOND, 'first', 'fixture: the standby has the data');
+
+    const from = node.getLastEventId();
+    await node.holdCheckpoint(ELECTION_BEFORE_DECISION, key);
+    let begunUnderTheRedeploy;
+    let heldOff;
+    try {
+      await node.waitForEvent('checkpoint:held', (d) => d.name === ELECTION_BEFORE_DECISION && d.key === key, SYNC_MS, { afterId: from });
+      await crashFluxos(client(FIRST).container, { hold: true });
+      await stopDaemon(client(FIRST));
+      await Promise.all(['data', 'web'].map((name) => elected.on[FIRST].sh(`docker kill ${elected.on[FIRST].container(name)}`)));
+      await electMaster(elected.name, node.ip);
+      const redeploy = { running: elected.redeployData(SECOND) };
+      redeploy.running.catch(() => {});
+      await waitFor(() => since(from, 'app:operationWaiting', (d) => d.for === 'pass'), {
+        timeout: SYNC_MS, interval: 500, label: 'the redeploy holds the app and waits for the election',
+      });
+      expect(since(from, 'app:operationStarted'), 'fixture: the redeploy began before the election was let go').to.equal(false);
+      expect(promotionsBegun(from), 'fixture: promotions begun before the redeploy took the app').to.equal(0);
+
+      const held = await startsHeld();
+      await node.releaseCheckpoint(ELECTION_BEFORE_DECISION, key);
+      // the election, let go, reaches its start of the component
+      await waitFor(async () => (await startsHeld()) > held || promotionsBegun(from) > 0, {
+        timeout: SYNC_MS, interval: 500, label: 'the election asks for the start of the component',
+      });
+      heldOff = (await startsHeld()) - held;
+      await redeploy.running;
+      const ended = node.getEventBuffer().find((e) => e.id > from && e.event === 'app:operationEnded'
+        && e.data?.appName === elected.name && e.data.operation === 'redeploy');
+      begunUnderTheRedeploy = node.getEventBuffer().filter((e) => e.id > from && (!ended || e.id < ended.id)
+        && e.event === 'masterSlave:started' && e.data?.identifier === key).length;
+    } finally {
+      await node.releaseCheckpoint(ELECTION_BEFORE_DECISION, key).catch(() => {});
+      await startDaemon(client(FIRST)).catch(() => {});
+      await releaseFluxos(client(FIRST).container).catch(() => {});
+    }
+    expect(begunUnderTheRedeploy, 'promotions begun on the app while the redeploy held it').to.equal(0);
+    expect(heldOff, 'canary: starts the election asked for and found the app held').to.be.at.least(1);
+
+    await elected.on[SECOND].run(['data', 'web'], 'the new primary runs', 900000);
+    expect({
+      own: await elected.on[SECOND].inApp('data', `cat /etc/${OWN_FILE}`), shared: await elected.webReads(SECOND),
+    }, 'the files the containers were started on').to.deep.equal({ own: 'first', shared: 'first' });
+    expect(await elected.heldBy(SECOND), 'what the new primary holds').to.deep.equal(elected.all('first'));
+    expect(await elected.heldBy(FIRST), 'what the other holder holds').to.deep.equal(elected.all('first'));
   });
 });

@@ -148,6 +148,34 @@ describe('operationRegistry tests', () => {
       expect(await running).to.equal('done');
     });
 
+    it('waits for what is in flight as it takes the app, and for nothing counted since', async () => {
+      let endPass;
+      operationRegistry.acting('app1', new Promise((resolve) => { endPass = resolve; }));
+
+      const running = operationRegistry.submit('app1', 'redeploy', async () => 'done');
+      await new Promise(setImmediate);
+      operationRegistry.acting('app1', new Promise(() => {}));
+      endPass();
+
+      expect(await running).to.equal('done');
+    });
+
+    it('says an install, a redeploy or a removal that holds an app is taking it down, and no other operation', () => {
+      expect(operationRegistry.takingDown('app1'), 'an app nothing holds').to.equal(false);
+      ['install', 'redeploy', 'remove'].forEach((type) => {
+        const token = operationRegistry.acquire('app1', type, 'test');
+        expect(operationRegistry.takingDown('app1'), type).to.equal(true);
+        expect(operationRegistry.takingDown('app2'), `another app under a ${type}`).to.equal(false);
+        operationRegistry.release('app1', token);
+        expect(operationRegistry.takingDown('app1'), `once the ${type} has let go`).to.equal(false);
+      });
+      ['backup', 'restore'].forEach((type) => {
+        const token = operationRegistry.acquire('app1', type, 'test');
+        expect(operationRegistry.takingDown('app1'), type).to.equal(false);
+        operationRegistry.release('app1', token);
+      });
+    });
+
     it('runs once work in flight on its app has failed', async () => {
       operationRegistry.acting('app1', Promise.reject(new Error('the work failed')));
 

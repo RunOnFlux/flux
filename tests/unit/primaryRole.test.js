@@ -262,6 +262,33 @@ describe('primaryRole', () => {
       sinon.assert.calledOnce(t.bus.count);
     });
 
+    it('begins nothing on an app an install, a redeploy or a removal holds, and begins once it is let go', async () => {
+      const t = loadRole();
+
+      ['install', 'redeploy', 'remove'].forEach((type) => {
+        const token = operationRegistry.acquire('n8napp', type, 'test');
+        expect(t.role.promote(APP, FOLDER), `a promotion began under a ${type}`).to.equal(false);
+        operationRegistry.release('n8napp', token);
+      });
+      expect(t.calls).to.deep.equal([]);
+      sinon.assert.notCalled(t.bus.publish);
+      expect(t.changes.promotingIdentifiers()).to.deep.equal([]);
+
+      expect(t.role.promote(APP, FOLDER)).to.equal(true);
+      await t.role.whenSettled(APP);
+    });
+
+    it('begins under a backup of its app', async () => {
+      const t = loadRole();
+      const token = operationRegistry.acquire('n8napp', 'backup', 'test');
+      try {
+        expect(t.role.promote(APP, FOLDER)).to.equal(true);
+        await t.role.whenSettled(APP);
+      } finally {
+        operationRegistry.release('n8napp', token);
+      }
+    });
+
     it('begins nothing once this node is the primary', async () => {
       const t = loadRole({ primary: true });
 
