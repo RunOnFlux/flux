@@ -4430,19 +4430,33 @@ describe('fluxNetworkHelper tests', () => {
     });
   });
 
-  describe('parseChronyOffset tests', () => {
-    it('should parse slow offset', () => {
-      const output = 'System time     : 0.000012345 seconds slow of NTP time';
-      expect(fluxNetworkHelper.parseChronyOffset(output)).to.equal(-0.000012345);
+  describe('parseChronyTracking tests', () => {
+    const line = (stratum, slowBy, leap) => `B97DBE7A,185.125.190.122,${stratum},1798879351.983554270,${slowBy},-0.000720730,0.000463550,-14.029,-0.037,0.233,0.021763705,0.001418836,1040.4,${leap}\n`;
+
+    it('should read a slow clock as a negative offset', () => {
+      expect(fluxNetworkHelper.parseChronyTracking(line(3, '0.000012345', 'Normal')))
+        .to.deep.equal({ synchronised: true, offset: -0.000012345 });
     });
 
-    it('should parse fast offset', () => {
-      const output = 'System time     : 0.000054321 seconds fast of NTP time';
-      expect(fluxNetworkHelper.parseChronyOffset(output)).to.equal(0.000054321);
+    it('should read a fast clock as a positive offset', () => {
+      expect(fluxNetworkHelper.parseChronyTracking(line(2, '-0.000054321', 'Normal')))
+        .to.deep.equal({ synchronised: true, offset: 0.000054321 });
     });
 
-    it('should return null for unparseable output', () => {
-      expect(fluxNetworkHelper.parseChronyOffset('garbage')).to.equal(null);
+    it('should read a clock with no error as 0', () => {
+      expect(fluxNetworkHelper.parseChronyTracking(line(3, '0.000000000', 'Normal')))
+        .to.deep.equal({ synchronised: true, offset: 0 });
+    });
+
+    it('should give no offset at stratum 0, where chrony follows no source', () => {
+      expect(fluxNetworkHelper.parseChronyTracking(line(0, '0.000000000', 'Not synchronised')))
+        .to.deep.equal({ synchronised: false, offset: null });
+    });
+
+    it('should know nothing from output it cannot read', () => {
+      const unknown = { synchronised: null, offset: null };
+      ['', 'garbage', '506 Cannot talk to daemon', 'a,b,0,d,0', line(3, 'x', 'Normal'), line('x', '0.1', 'Normal')]
+        .forEach((output) => expect(fluxNetworkHelper.parseChronyTracking(output)).to.deep.equal(unknown));
     });
   });
 
@@ -4468,6 +4482,8 @@ describe('fluxNetworkHelper tests', () => {
   });
 
   describe('getClockDrift tests', () => {
+    const tracking = ({ stratum = 3, slowBy = '0.000000000', leap = 'Normal' }) => `B97DBE7A,185.125.190.122,${stratum},1798879351.983554270,${slowBy},-0.000720730,0.000463550,-14.029,-0.037,0.233,0.021763705,0.001418836,1040.4,${leap}\n`;
+    const unsynchronised = '00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised\n';
     let runCommandStub;
 
     beforeEach(() => {
@@ -4483,17 +4499,37 @@ describe('fluxNetworkHelper tests', () => {
     it('should return chrony offset when chrony is available', async () => {
       runCommandStub.resolves({
         error: null,
-        stdout: 'System time     : 0.000003456 seconds fast of NTP time',
+        stdout: tracking({ slowBy: '-0.000003456' }),
       });
 
       const result = await fluxNetworkHelper.getClockDrift();
 
       expect(result.source).to.equal('chrony');
+      expect(result.synchronised).to.equal(true);
       expect(result.offset).to.equal(0.000003456);
       expect(result.time).to.be.a('number');
       // detection call + drift call
       sinon.assert.calledTwice(runCommandStub);
-      sinon.assert.alwaysCalledWith(runCommandStub, 'chronyc', sinon.match.object);
+      sinon.assert.alwaysCalledWith(runCommandStub, 'chronyc', sinon.match({ params: ['-c', 'tracking'] }));
+    });
+
+    it('should return a negative offset for a slow clock', async () => {
+      runCommandStub.resolves({ error: null, stdout: tracking({ slowBy: '3.178692000' }) });
+
+      const result = await fluxNetworkHelper.getClockDrift();
+
+      expect(result.synchronised).to.equal(true);
+      expect(result.offset).to.equal(-3.178692);
+    });
+
+    it('should return no offset while chrony follows no source', async () => {
+      runCommandStub.resolves({ error: null, stdout: unsynchronised });
+
+      const result = await fluxNetworkHelper.getClockDrift();
+
+      expect(result.source).to.equal('chrony');
+      expect(result.synchronised).to.equal(false);
+      expect(result.offset).to.equal(null);
     });
 
     it('should fall back to timesyncd when chrony is not available', async () => {
@@ -4509,6 +4545,7 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.getClockDrift();
 
       expect(result.source).to.equal('timesyncd');
+      expect(result.synchronised).to.equal(null);
       expect(result.offset).to.be.closeTo(0.001234, 1e-9);
     });
 
@@ -4521,13 +4558,27 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.getClockDrift();
 
       expect(result.source).to.equal('none');
+      expect(result.synchronised).to.equal(null);
       expect(result.offset).to.equal(null);
+    });
+
+    it('should ask again at the next call when no source answered', async () => {
+      runCommandStub.resolves({ error: new Error('timed out'), stdout: '' });
+      expect((await fluxNetworkHelper.getClockDrift()).source).to.equal('none');
+      expect((await fluxNetworkHelper.getClockDrift()).source).to.equal('none');
+      sinon.assert.calledOnceWithExactly(log.info, 'NTP source detected: none');
+
+      runCommandStub.withArgs('chronyc', sinon.match.any).resolves({ error: null, stdout: tracking({}) });
+      const result = await fluxNetworkHelper.getClockDrift();
+
+      expect(result.source).to.equal('chrony');
+      expect(result.synchronised).to.equal(true);
     });
 
     it('should cache the NTP source and only detect once', async () => {
       runCommandStub.resolves({
         error: null,
-        stdout: 'System time     : 0.000001000 seconds slow of NTP time',
+        stdout: tracking({ slowBy: '0.000001000' }),
       });
 
       await fluxNetworkHelper.getClockDrift();
@@ -4546,8 +4597,9 @@ describe('fluxNetworkHelper tests', () => {
 
       const result = await fluxNetworkHelper.getClockDrift();
 
-      // detection succeeds (no error) so source is chrony, but offset parse fails
+      // detection succeeds (no error) so source is chrony, but the output is not read
       expect(result.source).to.equal('chrony');
+      expect(result.synchronised).to.equal(null);
       expect(result.offset).to.equal(null);
     });
   });
@@ -4570,7 +4622,7 @@ describe('fluxNetworkHelper tests', () => {
     it('should return success response with drift data', async () => {
       runCommandStub.resolves({
         error: null,
-        stdout: 'System time     : 0.000005000 seconds fast of NTP time',
+        stdout: 'B97DBE7A,185.125.190.122,3,1798879351.983554270,-0.000005000,-0.000720730,0.000463550,-14.029,-0.037,0.233,0.021763705,0.001418836,1040.4,Normal\n',
       });
 
       await fluxNetworkHelper.clockDrift(null, res);
